@@ -21,7 +21,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 04 | [Renderers](roadmap/04-renderers.md) | MVP | 02, 03 | ☑ 2026-11-24 |
 | 05 | [Play loop](roadmap/05-play-loop.md) | MVP | 03, 04 | ☑ 2026-11-25 |
 | 06 | [Keyboard input and modes](roadmap/06-keyboard-input-and-modes.md) | MVP | 05 | ☑ 2026-11-27 |
-| 07 | [Core acquisition](roadmap/07-core-acquisition.md) | MVP | 01, 03 | ☐ |
+| 07 | [Core acquisition](roadmap/07-core-acquisition.md) | MVP | 01, 03 | ☑ 2026-11-29 |
 | 08 | [TUI shell and ROM browser](roadmap/08-tui-shell-and-rom-browser.md) | MVP | 05, 06, 07 | ☐ |
 | 09 | [Audio](roadmap/09-audio.md) | MVP | 05 | ☐ |
 | 10 | [Persistence and config](roadmap/10-persistence-and-config.md) | MVP | 05, 06, 08 | ☐ |
@@ -151,8 +151,8 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 16 · Release pipeline
 - **Goal:** tagged releases users can download.
-- **Scope:** pushing a tag publishes a GitHub Release with six archives and checksums; install docs; a note on macOS quarantine.
-- **Decisions:** D12, D2.
+- **Scope:** pushing a tag publishes a GitHub Release with six archives and checksums, built with `ReleaseSafe` (D4); install docs; a note on macOS quarantine.
+- **Decisions:** D12, D2, D4.
 - **Acceptance sketch:** pushing `v0.1.0` produces a release whose checksums verify, and the downloaded binary runs on macOS and Linux.
 - **Seed:** [roadmap/16-release-pipeline.md](roadmap/16-release-pipeline.md)
 

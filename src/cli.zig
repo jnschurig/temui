@@ -5,7 +5,10 @@ const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
 pub const Speed = @import("play/Pacer.zig").Speed;
 
-pub const Command = enum { none, help, version, run, detect, play };
+pub const Command = enum { none, help, version, run, detect, play, core };
+
+/// `temui core <sub>`.
+pub const CoreSub = enum { install, list, update, remove };
 
 /// `play --keyboard`: the input path. Ignored on Windows (console input).
 pub const Keyboard = enum { auto, kitty, legacy };
@@ -25,11 +28,54 @@ pub const Options = struct {
     run: Run = .{},
     /// Set when `command == .play`.
     play: Play = .{},
+    /// Set when `command == .core`.
+    core: Core = .{},
 };
 
-/// `temui run --headless ...`. `core`, `rom` and `frames` are always set once
+/// `temui core <sub> [<system|core>...]`. Install and remove have at least
+/// one name, list has none.
+pub const Core = struct {
+    sub: CoreSub = .list,
+    /// The arguments after the subcommand, options included. `names` picks
+    /// the names out, so they need no fixed-size buffer.
+    rest: []const [:0]const u8 = &.{},
+    name_count: usize = 0,
+    allow_unsigned: bool = false,
+    allow_downgrade: bool = false,
+    check: bool = false,
+
+    pub fn names(c: *const Core) NameIterator {
+        return .{ .rest = c.rest };
+    }
+
+    /// The positional arguments in `rest`, skipping options and the
+    /// separate values of valued options.
+    pub const NameIterator = struct {
+        rest: []const [:0]const u8,
+        i: usize = 0,
+
+        pub fn next(it: *NameIterator) ?[:0]const u8 {
+            while (it.i < it.rest.len) {
+                const a = it.rest[it.i];
+                it.i += 1;
+                if (a.len > 1 and a[0] == '-') {
+                    if (matchValued(a)) |m| if (m.inline_value == null) {
+                        it.i += 1;
+                    };
+                    continue;
+                }
+                return a;
+            }
+            return null;
+        }
+    };
+};
+
+/// `temui run --headless ...`. `rom` and `frames` are always set once
 /// parsing succeeds with `command == .run`.
 pub const Run = struct {
+    /// `--core` as given (empty if not), until `main` replaces it with the
+    /// resolved library path.
     core: []const u8 = "",
     rom: []const u8 = "",
     frames: u64 = 0,
@@ -47,9 +93,10 @@ pub const Run = struct {
     }
 };
 
-/// `temui play <rom> --core <path> ...`. `core` and `rom` are always set once
+/// `temui play <rom> [--core <name|path>] ...`. `rom` is always set once
 /// parsing succeeds with `command == .play`.
 pub const Play = struct {
+    /// As for `Run.core`.
     core: []const u8 = "",
     rom: []const u8 = "",
     speed: Speed = .normal,
@@ -100,6 +147,11 @@ pub const Error = struct {
         detect_only,
         /// `arg` is a play option given without `play`.
         play_only,
+        /// `arg` is a `core` option given without the subcommand it needs.
+        core_only,
+        /// `core` without a known subcommand; `value` is what was given
+        /// (empty when nothing was).
+        invalid_subcommand,
         /// `arg`'s `value` is not one of the allowed choices.
         invalid_choice,
         /// `run` without `--headless`.
@@ -126,8 +178,12 @@ pub const Error = struct {
             .unknown_option => try w.print("temui: unknown option '{s}'\n", .{e.arg}),
             .missing_value => try w.print("temui: option '{s}' requires a value\n", .{e.arg}),
             .unexpected_argument => try w.print("temui: unexpected argument '{s}'\n", .{e.arg}),
-            .run_only, .detect_only, .play_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
+            .run_only, .detect_only, .play_only, .core_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
             .invalid_choice => try w.print("temui: option '{s}' needs one of kitty, halfblock, ascii, auto; got '{s}'\n", .{ e.arg, e.value }),
+            .invalid_subcommand => if (e.value.len == 0)
+                try w.writeAll("temui: core needs one of install, list, update, remove\n")
+            else
+                try w.print("temui: unknown core command '{s}'; expected install, list, update or remove\n", .{e.value}),
             .headless_required => try w.writeAll("temui: run requires --headless (interactive run arrives in a later item)\n"),
             .missing_required => try w.print("temui: {s} requires '{s}'\n", .{ e.value, e.arg }),
             .invalid_number => try w.print("temui: option '{s}' needs a positive integer, got '{s}'\n", .{ e.arg, e.value }),
@@ -177,6 +233,10 @@ const Where = enum {
     run_play,
     detect,
     detect_play,
+    /// `core install` and `core update`; the subcommand is checked after parsing.
+    core_install_update,
+    /// `core update` only.
+    core_update,
 
     fn allows(w: Where, c: Command) bool {
         return switch (w) {
@@ -185,6 +245,15 @@ const Where = enum {
             .run_play => c == .run or c == .play,
             .detect => c == .detect,
             .detect_play => c == .detect or c == .play,
+            .core_install_update, .core_update => c == .core,
+        };
+    }
+
+    fn allowsSub(w: Where, sub: CoreSub) bool {
+        return switch (w) {
+            .core_install_update => sub == .install or sub == .update,
+            .core_update => sub == .update,
+            else => unreachable,
         };
     }
 
@@ -194,6 +263,7 @@ const Where = enum {
             .run, .run_play => .run_only,
             .play => .play_only,
             .detect, .detect_play => .detect_only,
+            .core_install_update, .core_update => .core_only,
         };
     }
 };
@@ -207,6 +277,9 @@ fn whereOf(name: []const u8) ?Where {
         .{ "--speed", .play },           .{ "--present-fps", .play },    .{ "--duration", .play },
         .{ "--overlay", .play },         .{ "--paused", .play },         .{ "--json", .detect },
         .{ "--renderer", .detect_play }, .{ "--keyboard", .play },       .{ "--mode-key", .play },
+        .{ "--allow-unsigned", .core_install_update },
+        .{ "--allow-downgrade", .core_update },
+        .{ "--check", .core_update },
     };
     for (table) |e| if (eql(e[0], name)) return e[1];
     return null;
@@ -220,6 +293,8 @@ fn validWith(name: []const u8) []const u8 {
         .run_play => "'run' or 'play'",
         .detect => "'detect'",
         .detect_play => "'detect' or 'play'",
+        .core_install_update => "'core install' or 'core update'",
+        .core_update => "'core update'",
     };
 }
 
@@ -231,6 +306,7 @@ pub fn parse(args: []const [:0]const u8) Result {
     var cmd: Command = .none;
     var headless = false;
     var frames_set = false;
+    var core_sub: ?CoreSub = null;
     // The first option of each kind and its position, so that once the
     // command is known the earliest misplaced one is reported.
     const Seen = struct { name: []const u8, pos: usize };
@@ -253,6 +329,12 @@ pub fn parse(args: []const [:0]const u8) Result {
             opts.play.overlay = true;
         } else if (eql(arg, "--paused")) {
             opts.play.paused = true;
+        } else if (eql(arg, "--allow-unsigned")) {
+            opts.core.allow_unsigned = true;
+        } else if (eql(arg, "--allow-downgrade")) {
+            opts.core.allow_downgrade = true;
+        } else if (eql(arg, "--check")) {
+            opts.core.check = true;
         } else if (matchValued(arg)) |m| {
             const value = m.inline_value orelse blk: {
                 i += 1;
@@ -303,8 +385,16 @@ pub fn parse(args: []const [:0]const u8) Result {
             }
         } else if (arg.len > 1 and arg[0] == '-') {
             return .{ .err = .{ .kind = .unknown_option, .arg = arg } };
-        } else if (cmd == .none and (eql(arg, "run") or eql(arg, "detect") or eql(arg, "play"))) {
+        } else if (cmd == .none and (eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core"))) {
             cmd = std.meta.stringToEnum(Command, arg).?;
+            continue;
+        } else if (cmd == .core and core_sub == null) {
+            core_sub = std.meta.stringToEnum(CoreSub, arg) orelse
+                return .{ .err = .{ .kind = .invalid_subcommand, .arg = "core", .value = arg } };
+            opts.core.rest = args[i + 1 ..];
+            continue;
+        } else if (cmd == .core) {
+            opts.core.name_count += 1;
             continue;
         } else if (cmd == .play and opts.play.rom.len == 0) {
             opts.play.rom = arg;
@@ -334,14 +424,12 @@ pub fn parse(args: []const [:0]const u8) Result {
         .detect => opts.command = .detect,
         .run => {
             if (!headless) return .{ .err = .{ .kind = .headless_required, .arg = "run" } };
-            if (opts.run.core.len == 0) return missingRequired("--core", "run");
             if (opts.run.rom.len == 0) return missingRequired("--rom", "run");
             if (!frames_set) return missingRequired("--frames", "run");
             opts.command = .run;
         },
         .play => {
             if (opts.play.rom.len == 0) return missingRequired("<rom>", "play");
-            if (opts.run.core.len == 0) return missingRequired("--core", "play");
             const p = &opts.play;
             p.core = opts.run.core;
             p.system_dir = opts.run.system_dir;
@@ -350,6 +438,24 @@ pub fn parse(args: []const [:0]const u8) Result {
             @memcpy(p.option_buf[0..p.option_len], opts.run.options());
             opts.run = .{};
             opts.command = .play;
+        },
+        .core => {
+            const c = &opts.core;
+            c.sub = core_sub orelse return .{ .err = .{ .kind = .invalid_subcommand, .arg = "core" } };
+            for ([_]Where{ .core_install_update, .core_update }) |w| {
+                const seen = first.get(w) orelse continue;
+                if (!w.allowsSub(c.sub)) return .{ .err = .{ .kind = .core_only, .arg = seen.name } };
+            }
+            switch (c.sub) {
+                .list => if (c.name_count > 0) {
+                    var it = c.names();
+                    return .{ .err = .{ .kind = .unexpected_argument, .arg = it.next().? } };
+                },
+                .install => if (c.name_count == 0) return missingRequired("<system|core>", "core install"),
+                .remove => if (c.name_count == 0) return missingRequired("<system|core>", "core remove"),
+                .update => {},
+            }
+            opts.command = .core;
         },
         .help, .version => unreachable,
     }
@@ -401,14 +507,18 @@ fn matchValued(arg: []const u8) ?Match {
     return null;
 }
 
-pub fn usage(w: *std.Io.Writer, log_dir: []const u8) std.Io.Writer.Error!void {
+pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.Io.Writer.Error!void {
     try w.print(
         \\temui — a terminal libretro frontend
         \\
         \\Usage: temui [options]
-        \\       temui play <rom> --core <path> [play options]
-        \\       temui run --headless --core <path> --rom <path> --frames <N> [run options]
+        \\       temui play <rom> [--core <name|path>] [play options]
+        \\       temui run --headless [--core <name|path>] --rom <path> --frames <N> [run options]
         \\       temui detect [--json] [--renderer <name>]
+        \\       temui core install <system|core>... [--allow-unsigned]
+        \\       temui core update [<system|core>...] [--check] [--allow-downgrade] [--allow-unsigned]
+        \\       temui core list
+        \\       temui core remove <system|core>...
         \\
         \\Options:
         \\  -h, --help              Show this help and exit
@@ -418,7 +528,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8) std.Io.Writer.Error!void {
         \\      --renderer <name>   kitty, halfblock, ascii or auto (default); 'play' and 'detect'
         \\
         \\Play options (run a game in this terminal):
-        \\      --core <path>       The libretro core to load
+        \\      --core <name|path>  The core: a library path, or an installed core or system
+        \\                          (default: the system for the ROM's extension)
         \\      --speed <x>         Starting speed: a multiple such as 0.25 or 4, or max (default 1)
         \\      --present-fps <f>   Draw at most <f> frames per second (default: the core's fps)
         \\      --overlay           Start with the detailed stats in the status line
@@ -449,7 +560,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8) std.Io.Writer.Error!void {
         \\
         \\Run options:
         \\      --headless          Run without a display (required for now)
-        \\      --core <path>       The libretro core to load
+        \\      --core <name|path>  The core: a library path, or an installed core or system
+        \\                          (default: the system for the ROM's extension)
         \\      --rom <path>        The content to load
         \\      --frames <N>        Run N frames as fast as possible, then exit
         \\      --dump-ppm <dir>    Write frames to <dir>/frame-NNNNNN.ppm
@@ -458,9 +570,20 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8) std.Io.Writer.Error!void {
         \\      --system-dir <dir>  The core's system (BIOS) directory (default: the ROM's)
         \\      --save-dir <dir>    The core's save directory (default: the ROM's)
         \\
-        \\Logs: {s}
+        \\Core commands (libretro cores from the nightly buildbot, pinned by SHA-256):
+        \\  install <name>...       Download, verify and pin. <name> is a system (snes, nes,
+        \\                          gb, gbc) or a core (snes9x, fceumm, nestopia, gambatte, ...)
+        \\  update [<name>...]      Replace pinned cores with the buildbot's latest (all if none named)
+        \\  list                    Show installed cores and check their hashes
+        \\  remove <name>...        Delete a core and its pin record
+        \\      --allow-unsigned    install, update: accept a core the buildbot publishes no .sig for
+        \\      --check             update: change nothing; exit 10 if an update is available
+        \\      --allow-downgrade   update: accept a signed build older than the pinned one
         \\
-    , .{log_dir});
+        \\Logs: {s}
+        \\Cores: {s}
+        \\
+    , .{ log_dir, cores_dir });
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -529,11 +652,11 @@ test "error message" {
     );
 }
 
-test "usage mentions log dir" {
-    var buf: [4096]u8 = undefined;
+test "usage mentions log and cores dirs" {
+    var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs/here");
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Logs: /logs/here\n") != null);
+    try usage(&w, "/logs/here", "/cores/here");
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Logs: /logs/here\nCores: /cores/here\n") != null);
 }
 
 fn expectRun(args: []const [:0]const u8) !Run {
@@ -587,7 +710,8 @@ test "run: every option, both value forms, any order" {
 
 test "run: usage errors" {
     try expectErr(&.{ "run", "--core", "c", "--rom", "g", "--frames", "1" }, .headless_required, "run");
-    try expectErr(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }, .missing_required, "--core");
+    // Without --core, main picks the core from the ROM's extension.
+    try testing.expectEqualStrings("", (try expectRun(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).core);
     try expectErr(&.{ "run", "--headless", "--core", "c", "--frames", "1" }, .missing_required, "--rom");
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g" }, .missing_required, "--frames");
     try expectErr(&.{ "run", "--headless", "--core" }, .missing_value, "--core");
@@ -783,7 +907,7 @@ test "play: --keyboard and --mode-key" {
 
 test "play: usage errors" {
     try expectErr(&.{ "play", "--core", "c" }, .missing_required, "<rom>");
-    try expectErr(&.{ "play", "g" }, .missing_required, "--core");
+    try testing.expectEqualStrings("", (try expectPlay(&.{ "play", "g" })).play.core);
     try expectErr(&.{"play"}, .missing_required, "<rom>");
     try expectErr(&.{ "play", "g", "h", "--core", "c" }, .unexpected_argument, "h");
     try expectErr(&.{ "play", "g", "--core", "c", "--rom", "x" }, .run_only, "--rom");
@@ -832,8 +956,116 @@ test "play: error messages" {
 test "usage documents play" {
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs");
-    for ([_][]const u8{ "temui play <rom> --core <path>", "--speed <x>", "--present-fps <f>", "--overlay", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
+    try usage(&w, "/logs", "/cores");
+    for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
+        if (std.mem.indexOf(u8, w.buffered(), want) == null) {
+            std.debug.print("usage lacks '{s}'\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn expectCore(args: []const [:0]const u8) !Core {
+    const r = parse(args);
+    if (r == .err) {
+        std.debug.print("unexpected error: {t} {s} {s}\n", .{ r.err.kind, r.err.arg, r.err.value });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(Command.core, r.ok.command);
+    return r.ok.core;
+}
+
+fn expectNames(c: *const Core, want: []const []const u8) !void {
+    try testing.expectEqual(want.len, c.name_count);
+    var it = c.names();
+    for (want) |w| try testing.expectEqualStrings(w, it.next().?);
+    try testing.expectEqual(null, it.next());
+}
+
+test "core: subcommands and names" {
+    const l = try expectCore(&.{ "core", "list" });
+    try testing.expectEqual(CoreSub.list, l.sub);
+    try expectNames(&l, &.{});
+
+    const i = try expectCore(&.{ "core", "install", "snes", "gambatte", "nes" });
+    try testing.expectEqual(CoreSub.install, i.sub);
+    try testing.expect(!i.allow_unsigned);
+    try expectNames(&i, &.{ "snes", "gambatte", "nes" });
+
+    // Options anywhere, including between names; a separate --log-file
+    // value isn't a name.
+    const ins2 = try expectCore(&.{ "-v", "core", "install", "snes", "--allow-unsigned", "--log-file", "x.log", "gb", "--log-file=y.log" });
+    try testing.expect(ins2.allow_unsigned);
+    try expectNames(&ins2, &.{ "snes", "gb" });
+
+    const u = try expectCore(&.{ "core", "update" });
+    try testing.expectEqual(CoreSub.update, u.sub);
+    try expectNames(&u, &.{});
+    const upd2 = try expectCore(&.{ "--check", "core", "update", "snes", "--allow-downgrade", "--allow-unsigned" });
+    try testing.expect(upd2.check and upd2.allow_downgrade and upd2.allow_unsigned);
+    try expectNames(&upd2, &.{"snes"});
+
+    const rm = try expectCore(&.{ "core", "remove", "snes9x" });
+    try testing.expectEqual(CoreSub.remove, rm.sub);
+    try expectNames(&rm, &.{"snes9x"});
+
+    // No fixed cap on names.
+    var many: [2 + 200][:0]const u8 = undefined;
+    many[0] = "core";
+    many[1] = "remove";
+    for (many[2..]) |*a| a.* = "snes";
+    try testing.expectEqual(200, (try expectCore(&many)).name_count);
+
+    try expectOk(&.{ "core", "install", "--help" }, .{ .command = .help });
+    try expectOk(&.{ "core", "--version" }, .{ .command = .version });
+}
+
+test "core: usage errors" {
+    try expectErr(&.{"core"}, .invalid_subcommand, "core");
+    try expectErr(&.{ "core", "bogus" }, .invalid_subcommand, "core");
+    try expectErr(&.{ "core", "list", "snes" }, .unexpected_argument, "snes");
+    try expectErr(&.{ "core", "install" }, .missing_required, "<system|core>");
+    try expectErr(&.{ "core", "remove", "--verbose" }, .missing_required, "<system|core>");
+    // Flags valid only with their subcommands.
+    try expectErr(&.{ "core", "list", "--allow-unsigned" }, .core_only, "--allow-unsigned");
+    try expectErr(&.{ "core", "remove", "snes", "--allow-unsigned" }, .core_only, "--allow-unsigned");
+    try expectErr(&.{ "core", "install", "snes", "--check" }, .core_only, "--check");
+    try expectErr(&.{ "core", "install", "snes", "--allow-downgrade" }, .core_only, "--allow-downgrade");
+    try expectErr(&.{ "core", "list", "--check" }, .core_only, "--check");
+    // And never without `core`.
+    try expectErr(&.{"--check"}, .core_only, "--check");
+    try expectErr(&.{ "play", "g", "--core", "c", "--allow-unsigned" }, .core_only, "--allow-unsigned");
+    // Other commands' options are refused with `core`.
+    try expectErr(&.{ "core", "list", "--core", "c" }, .run_only, "--core");
+    try expectErr(&.{ "core", "list", "--json" }, .detect_only, "--json");
+    try expectErr(&.{ "core", "core" }, .invalid_subcommand, "core");
+    try expectErr(&.{ "core", "play" }, .invalid_subcommand, "core");
+    // After `play`, `core` is the ROM.
+    try testing.expectEqualStrings("core", (try expectPlay(&.{ "play", "core" })).play.rom);
+}
+
+test "core: error messages" {
+    const cases = [_]struct { Error, []const u8 }{
+        .{ .{ .kind = .invalid_subcommand, .arg = "core" }, "temui: core needs one of install, list, update, remove\n" },
+        .{ .{ .kind = .invalid_subcommand, .arg = "core", .value = "x" }, "temui: unknown core command 'x'; expected install, list, update or remove\n" },
+        .{ .{ .kind = .core_only, .arg = "--check" }, "temui: option '--check' is only valid with 'core update'\n" },
+        .{ .{ .kind = .core_only, .arg = "--allow-unsigned" }, "temui: option '--allow-unsigned' is only valid with 'core install' or 'core update'\n" },
+        .{ .{ .kind = .missing_required, .arg = "<system|core>", .value = "core install" }, "temui: core install requires '<system|core>'\n" },
+    };
+    for (cases) |c| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try c[0].write(&w);
+        const out = w.buffered();
+        try testing.expectEqualStrings(c[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
+    }
+}
+
+test "usage documents core" {
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try usage(&w, "/logs", "/cores");
+    for ([_][]const u8{ "temui core install <system|core>...", "temui core list", "Core commands", "--allow-unsigned", "--allow-downgrade", "--check" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;

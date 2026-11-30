@@ -10,6 +10,10 @@ const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
+const CoreContext = @import("cores/Context.zig");
+const core_commands = @import("cores/commands.zig");
+const core_resolve = @import("cores/resolve.zig");
+const catalog = @import("cores/catalog.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -42,8 +46,12 @@ pub fn main(init: std.process.Init) !u8 {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
+    const cores_dir: ?[]const u8 = paths.coresDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
+        error.NoHomeDirectory => null,
+        error.OutOfMemory => return err,
+    };
 
-    const opts = switch (cli.parse(args[1..])) {
+    var opts = switch (cli.parse(args[1..])) {
         .ok => |o| o,
         .err => |e| {
             try e.write(stderr);
@@ -73,7 +81,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     switch (opts.command) {
         // No ROM browser yet (item 08), so bare `temui` shows usage.
-        .none, .help => try cli.usage(stdout, log_dir orelse "(unavailable: home directory not set)"),
+        .none, .help => try cli.usage(
+            stdout,
+            log_dir orelse "(unavailable: home directory not set)",
+            cores_dir orelse "(unavailable: home directory not set)",
+        ),
         .version => try stdout.print("temui {s}\n", .{build_options.version}),
         .detect => {
             const arena = init.arena.allocator();
@@ -92,6 +104,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (code != 0) return code;
         },
         .play => {
+            opts.play.core = try resolveCore(init, cores_dir, opts.play.core, opts.play.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             var summary_buf: [256]u8 = undefined;
             var summary: std.Io.Writer = .fixed(&summary_buf);
@@ -106,7 +119,14 @@ pub fn main(init: std.process.Init) !u8 {
             };
             try stdout.writeAll(summary.buffered());
         },
+        .core => {
+            const code = try coreCommand(init, &opts.core, cores_dir, stdout, stderr);
+            try stdout.flush();
+            try stderr.flush();
+            return code;
+        },
         .run => {
+            opts.run.core = try resolveCore(init, cores_dir, opts.run.core, opts.run.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             run.run(init.gpa, io, &opts.run, stdout, stderr, &diag) catch |err| {
                 const msg = if (diag.len > 0) diag.message() else @errorName(err);
@@ -122,6 +142,76 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+/// `--core` (or the ROM's extension) as a library path, or null after
+/// printing why not. Runs before the terminal session starts, so the
+/// message lands on a normal screen.
+fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var dir: ?std.Io.Dir = null;
+    defer if (dir) |d| d.close(io);
+    const cores: core_resolve.Cores = if (core_arg.len > 0 and core_resolve.isPath(core_arg))
+        .none // unused: a path needs no cores dir
+    else if (cores_dir) |path| blk: {
+        dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk .none,
+            error.Canceled => return err,
+            else => {
+                std.log.err("cores directory {s}: {t}", .{ path, err });
+                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+                try stderr.flush();
+                return null;
+            },
+        };
+        break :blk .{ .dir = .{ .io = io, .dir = dir.?, .path = path, .platform = .native() } };
+    } else .no_home;
+    return core_resolve.resolve(arena, cores, core_arg, rom, stderr) catch |err| switch (err) {
+        error.Reported => {
+            try stderr.flush();
+            return null;
+        },
+        else => return err,
+    };
+}
+
+/// `temui core ...`: the exit status.
+fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    const path = cores_dir orelse {
+        try stderr.writeAll("temui: no cores directory: home directory not set\n");
+        return 1;
+    };
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = c.names();
+    while (it.next()) |n| try names.append(arena, n);
+
+    // Install and update create the cores dir; list and remove treat a
+    // missing one as nothing installed.
+    const create = c.sub == .install or c.sub == .update;
+    var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, create, stdout, stderr) catch |err| switch (err) {
+        error.InvalidBaseUrl => {
+            try stderr.writeAll("temui: ");
+            try CoreContext.badBaseUrl(stderr, init.environ_map.get(CoreContext.base_url_env).?);
+            return 1;
+        },
+        error.Canceled => return err,
+        else => {
+            std.log.err("cores directory {s}: {t}", .{ path, err });
+            try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+            return 1;
+        },
+    };
+    defer ctx.deinit();
+
+    const flags: core_commands.Flags = .{ .allow_unsigned = c.allow_unsigned, .allow_downgrade = c.allow_downgrade, .check = c.check };
+    return switch (c.sub) {
+        .list => core_commands.list(&ctx),
+        .remove => core_commands.remove(&ctx, names.items),
+        .install => core_commands.install(&ctx, names.items, flags),
+        .update => core_commands.update(&ctx, names.items, flags),
+    };
+}
+
 test {
     std.testing.refAllDecls(@This());
     _ = cli;
@@ -133,6 +223,18 @@ test {
     _ = @import("libretro/env.zig");
     _ = @import("libretro/host.zig");
     _ = @import("ppm.zig");
+    _ = @import("cores/catalog.zig");
+    _ = @import("cores/text.zig");
+    _ = @import("cores/sig.zig");
+    _ = @import("cores/pin.zig");
+    _ = @import("cores/store.zig");
+    _ = @import("cores/Capped.zig");
+    _ = @import("cores/extract.zig");
+    _ = @import("cores/fetch.zig");
+    _ = @import("cores/Context.zig");
+    _ = @import("cores/commands.zig");
+    _ = @import("cores/commands_test.zig");
+    _ = core_resolve;
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");

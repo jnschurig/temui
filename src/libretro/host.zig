@@ -247,6 +247,68 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnosti
     });
 }
 
+pub const ProbeError = error{
+    AlreadyLoaded,
+    CoreOpenFailed,
+    MissingSymbol,
+    ApiVersionMismatch,
+    OutOfMemory,
+};
+
+/// What `probe` read from a core. The strings are owned copies, unsanitized.
+pub const ProbeInfo = struct {
+    library_name: []const u8,
+    library_version: []const u8,
+
+    pub fn deinit(p: ProbeInfo, gpa: std.mem.Allocator) void {
+        gpa.free(p.library_name);
+        gpa.free(p.library_version);
+    }
+};
+
+/// Opens the library at `path`, checks that it is a libretro core with the
+/// expected API version, reads its system info and closes it again. The core
+/// is never initialized (`retro_init` is not called) and the process-wide
+/// state is not touched, so it runs before a library is installed. It refuses
+/// to run while a core is loaded, since reopening the same library would
+/// share that core's globals.
+pub fn probe(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) ProbeError!ProbeInfo {
+    if (state != null) {
+        diag.set("a core is already loaded", .{});
+        return error.AlreadyLoaded;
+    }
+
+    var reason_buf: [768]u8 = undefined;
+    var reason: std.Io.Writer = .fixed(&reason_buf);
+    var lib = DynLib.open(gpa, io, path, &reason) catch |err| switch (err) {
+        error.OpenFailed => {
+            diag.set("cannot load core {s}: {s}", .{ path, reason.buffered() });
+            return error.CoreOpenFailed;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer lib.close();
+
+    var missing: []const u8 = "";
+    const sym = resolveSymbols(&lib, lookupLib, &missing) catch {
+        diag.set("{s} is not a libretro core: missing symbol {s}", .{ path, missing });
+        return error.MissingSymbol;
+    };
+    const api = sym.retro_api_version();
+    if (api != c.RETRO_API_VERSION) {
+        diag.set("{s}: libretro API version {d}, expected {d}", .{ path, api, c.RETRO_API_VERSION });
+        return error.ApiVersionMismatch;
+    }
+
+    var info: c.struct_retro_system_info = .{};
+    sym.retro_get_system_info(&info);
+    // Copied before the library closes: the strings live in its data.
+    const name = try gpa.dupe(u8, cstr(info.library_name));
+    errdefer gpa.free(name);
+    const version = try gpa.dupe(u8, cstr(info.library_version));
+    return .{ .library_name = name, .library_version = version };
+}
+
 /// Everything `State` owns, allocated with nothing left behind on failure.
 fn initState(
     gpa: std.mem.Allocator,
@@ -631,6 +693,26 @@ test "the test core resolves and loads; system info" {
     try testing.expectEqual(@as(f64, 60), avInfo().timing.fps);
     var diag: Diagnostic = .{};
     try testing.expectError(error.AlreadyLoaded, load(testing.allocator, testing.io, testConfig(&.{}), &diag));
+}
+
+test "probe: the test core's info, a non-library, and load afterwards" {
+    var diag: Diagnostic = .{};
+    const cfg = testConfig(&.{});
+    const info = try probe(testing.allocator, testing.io, cfg.core_path, &diag);
+    defer info.deinit(testing.allocator);
+    try testing.expectEqualStrings("temui test core", info.library_name);
+    try testing.expectEqualStrings("1", info.library_version);
+    try testing.expect(!isLoaded());
+
+    try testing.expectError(error.CoreOpenFailed, probe(testing.allocator, testing.io, cfg.rom_path, &diag));
+    try testing.expect(std.mem.startsWith(u8, diag.message(), "cannot load core "));
+
+    // The probe left nothing behind: a normal load and run still work.
+    try loadTestCore(&.{});
+    defer unload();
+    try runFrame();
+    try testing.expectEqualStrings("temui test core", systemInfo().name);
+    try testing.expectError(error.AlreadyLoaded, probe(testing.allocator, testing.io, cfg.core_path, &diag));
 }
 
 test "60 frames twice from a fresh load are identical" {
