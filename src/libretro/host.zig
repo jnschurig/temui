@@ -367,6 +367,11 @@ pub fn isLoaded() bool {
     return state != null;
 }
 
+/// The console's reset button: `retro_reset`. The game stays loaded.
+pub fn reset() void {
+    loaded().sym.retro_reset();
+}
+
 /// Runs one frame. The frame's video and audio are available afterwards.
 pub fn runFrame() error{OutOfMemory}!void {
     const s = loaded();

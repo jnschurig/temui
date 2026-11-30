@@ -134,8 +134,8 @@ status_stale: bool = true,
 next_status_ns: i96 = 0,
 /// The layers on screen; null after a clear, so they're drawn again.
 drawn: ?Layers = null,
-menu_text: [Modes.menu_items.len][menu_line_len]u8 = undefined,
-menu_lines: [Modes.menu_items.len][]const u8,
+menu_text: [Modes.max_menu_items][menu_line_len]u8 = undefined,
+menu_lines: [Modes.max_menu_items][]const u8,
 /// What the last present cost: encoding plus writing (0 before the first).
 present_cost_ns: i96 = 0,
 buf: std.Io.Writer.Allocating,
@@ -691,7 +691,8 @@ test "the menu is drawn, then closed with its cells repainted" {
     try testing.expectEqual('┌', h.screen.at(m.row, m.col).cp);
     var buf: [512]u8 = undefined;
     try testing.expect(contains(h.row(&buf, m.row + 1), "p  pause / resume"));
-    try testing.expect(contains(h.row(&buf, m.row + 8), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.row + 8), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.row + 9), "q  quit"));
 
     try v.update(viewSource(1, tui_view), &h.stats, 2);
     try testing.expectEqual(null, v.drawn.?.menu);
@@ -712,7 +713,8 @@ test "the menu draws the items the view gives: no way back to the game when disa
     var r = m.rect.row + 1;
     while (r < m.rect.row + m.rect.rows - 1) : (r += 1)
         try testing.expect(!contains(h.row(&buf, r), "back to game"));
-    try testing.expect(contains(h.row(&buf, m.rect.row + 7), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 7), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 8), "q  quit"));
 }
 
 test "a centered box over the menu; new frames keep clear of both" {

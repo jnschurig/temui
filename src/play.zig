@@ -209,7 +209,7 @@ pub fn run(
     if (p.paused) engine.apply(.step, clock.now());
 
     var fx: Modes.Effects = .{};
-    var modes: Modes = .init(.{ .path = path, .mode_key = p.mode_key });
+    var modes: Modes = .init(.{ .path = path, .mode_key = p.mode_key, .game_name = std.fs.path.stem(p.rom) });
     var decoder: key_decoder.Decoder = .init(if (path == .kitty) .kitty else .legacy);
 
     const start = clock.now();
@@ -353,6 +353,8 @@ fn applyEffects(fx: *Modes.Effects, engine: *Engine, viewer: *Viewer, decoder: *
         // Never on Windows: the console path always has releases.
         .recheck_keyboard => if (!is_windows) recheckKeyboard(decoder, t),
         .quit => quit = true,
+        // `play` has no browser: `Config.browser` is false, so `e` is unbound.
+        .open_browser => unreachable,
     };
     return quit;
 }

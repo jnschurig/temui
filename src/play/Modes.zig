@@ -10,7 +10,8 @@
 //! one layer.
 //!
 //! Layers, bottom to top: the mode, the menu (TUI only), then at most one
-//! centered box: a modal one (the quit prompt or the input-lost box), which
+//! centered box: a modal one (the quit or reset prompt, or the input-lost
+//! box), which
 //! consumes every key, or a transient one (the Ctrl-C prompt or the
 //! game-input-disabled notice), which lets keys through. Ctrl-C reaches the
 //! quit confirmation from every layer.
@@ -55,10 +56,14 @@ pub const Config = struct {
     /// The mode-key chord: Ctrl + this character.
     mode_key: u21 = ']',
     table: []const bindings.Binding = &bindings.default,
+    /// The game's name, for the reset prompt.
+    game_name: []const u8 = "",
+    /// Running under the ROM browser (bare `temui`): `e` returns to it.
+    browser: bool = false,
 };
 
 pub const Mode = enum { game, tui };
-pub const Modal = enum { none, quit_prompt, input_lost };
+pub const Modal = enum { none, quit_prompt, reset_prompt, input_lost };
 pub const Transient = struct {
     kind: enum { ctrl_c, game_disabled },
     /// When it goes away.
@@ -83,6 +88,8 @@ pub const Effect = union(enum) {
     /// Game input is disabled and game mode was asked for: ask the terminal
     /// for the kitty keyboard protocol again, then call `recheckDone`.
     recheck_keyboard,
+    /// Show the ROM browser over the paused game (`Config.browser` only).
+    open_browser,
 };
 
 pub const Effects = struct {
@@ -104,18 +111,18 @@ pub const Effects = struct {
     }
 };
 
-pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, game, quit };
+pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, game, browser, reset, quit };
 
 pub const MenuItem = struct {
     key: u8,
     label: []const u8,
     action: Action,
-    /// Also a direct key in TUI mode. Quit is in the menu only.
+    /// Also a direct key in TUI mode. Quit and reset are in the menu only.
     direct: bool = true,
 };
 
-/// The leader menu, which doubles as on-screen help. Item 08 extends it.
-pub const menu_items = [_]MenuItem{
+/// Every item; `menuFor` picks the ones a run shows.
+const all_items = [_]MenuItem{
     .{ .key = 'p', .label = "pause / resume", .action = .toggle_pause },
     .{ .key = '.', .label = "step one frame", .action = .step },
     .{ .key = '+', .label = "faster", .action = .faster },
@@ -123,22 +130,40 @@ pub const menu_items = [_]MenuItem{
     .{ .key = '0', .label = "normal speed", .action = .reset_speed },
     .{ .key = 'o', .label = "detailed stats", .action = .toggle_stats },
     .{ .key = 'i', .label = "back to game", .action = .game },
+    .{ .key = 'e', .label = "ROM browser", .action = .browser },
+    .{ .key = 'r', .label = "reset", .action = .reset, .direct = false },
     .{ .key = 'q', .label = "quit", .action = .quit, .direct = false },
 };
 
-/// The menu with game input disabled: no way back to a game mode that
-/// can't be entered.
-pub const menu_items_disabled = blk: {
-    var out: [menu_items.len - 1]MenuItem = undefined;
-    var n: usize = 0;
-    for (menu_items) |item| if (item.action != .game) {
-        out[n] = item;
-        n += 1;
-    };
-    break :blk out;
-};
+/// The leader menu, which doubles as on-screen help: `browser` adds the
+/// way back to the ROM browser, and with game input `disabled` there is no
+/// way back to a game mode that can't be entered.
+fn menuFor(comptime browser: bool, comptime disabled: bool) []const MenuItem {
+    comptime {
+        var out: [all_items.len]MenuItem = undefined;
+        var n: usize = 0;
+        for (all_items) |item| {
+            if (item.action == .browser and !browser) continue;
+            if (item.action == .game and disabled) continue;
+            out[n] = item;
+            n += 1;
+        }
+        const final = out[0..n].*;
+        return &final;
+    }
+}
 
-pub const quit_prompt_text = [_][]const u8{"Quit? Enter to confirm, any other key cancels"};
+/// `temui play`'s menu.
+pub const menu_items = menuFor(false, false)[0..].*;
+pub const menu_items_disabled = menuFor(false, true)[0..].*;
+/// The menu over a game launched from the ROM browser.
+pub const menu_items_browser = menuFor(true, false)[0..].*;
+pub const menu_items_browser_disabled = menuFor(true, true)[0..].*;
+/// The longest menu, for the viewer's line buffers.
+pub const max_menu_items = all_items.len;
+
+pub const confirm_hint = "Enter to confirm, any other key cancels";
+pub const quit_prompt_text = [_][]const u8{"Quit? " ++ confirm_hint};
 pub const ctrl_c_text = [_][]const u8{"Press Ctrl-C again to quit"};
 pub const game_disabled_text = [_][]const u8{
     "Game input needs the kitty keyboard protocol",
@@ -189,6 +214,10 @@ hold: FixedHold = .{},
 sent: host.Buttons = @splat(false),
 /// Disabled path: a recheck is out (`recheck_keyboard`).
 rechecking: bool = false,
+/// The reset prompt's text, built when it opens (`m` is at its final
+/// address by then).
+reset_buf: [160]u8 = undefined,
+reset_lines: [2][]const u8 = undefined,
 
 /// Starts in game mode, or in TUI mode with game input disabled.
 pub fn init(config: Config) Modes {
@@ -198,6 +227,21 @@ pub fn init(config: Config) Modes {
         log.warn("game input disabled: the terminal doesn't report key releases (no kitty keyboard protocol detected); if it has the protocol, try --keyboard kitty", .{});
     }
     return m;
+}
+
+/// Starts a fresh game (one launched from the ROM browser) named
+/// `game_name`: game mode, or TUI mode with game input disabled, with no
+/// menu, box or held key. The input path learned so far (a recheck's
+/// result) carries over.
+pub fn prepareLaunch(m: *Modes, game_name: []const u8) void {
+    m.config.game_name = game_name;
+    m.mode = if (m.path == .disabled) .tui else .game;
+    m.menu_open = false;
+    m.modal = .none;
+    m.transient = null;
+    m.releaseAll();
+    m.sent = @splat(false);
+    log.info("new game: {t} mode", .{m.mode});
 }
 
 /// Disables game input until a recheck finds the protocol again (the kitty
@@ -261,6 +305,7 @@ pub fn nextDeadline(m: *const Modes) ?i96 {
 pub fn view(m: *const Modes) View {
     const box: ?Box = switch (m.modal) {
         .quit_prompt => .{ .lines = &quit_prompt_text, .modal = true },
+        .reset_prompt => .{ .lines = &m.reset_lines, .modal = true },
         .input_lost => .{ .lines = &input_lost_text, .modal = true },
         .none => if (m.transient) |t| .{
             .lines = switch (t.kind) {
@@ -288,7 +333,15 @@ pub fn buttons(m: *const Modes) host.Buttons {
 }
 
 fn menu(m: *const Modes) []const MenuItem {
-    return if (m.path == .disabled) &menu_items_disabled else &menu_items;
+    const disabled = m.path == .disabled;
+    if (m.config.browser) return if (disabled) &menu_items_browser_disabled else &menu_items_browser;
+    return if (disabled) &menu_items_disabled else &menu_items;
+}
+
+/// The items whose keys work directly: the menu as if game input were
+/// enabled, so `i` still asks for game mode (a recheck) when it isn't.
+fn directItems(m: *const Modes) []const MenuItem {
+    return if (m.config.browser) &menu_items_browser else &menu_items;
 }
 
 fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) void {
@@ -301,7 +354,7 @@ fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) vo
     }
 
     if (m.modal != .none) {
-        if (e.kind == .press) m.dismissModal(e, out);
+        if (e.kind == .press) m.dismissModal(e, paused, out);
         return;
     }
 
@@ -332,15 +385,27 @@ fn ctrlC(m: *Modes, now: i96, out: *Effects) void {
     out.push(.layers_changed);
 }
 
-fn dismissModal(m: *Modes, e: keys.Event, out: *Effects) void {
+fn dismissModal(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
+    const enter = e.key == .named and e.key.named == .enter and !e.mods.chord();
     switch (m.modal) {
         .none => unreachable,
-        .quit_prompt => if (e.key == .named and e.key.named == .enter and !e.mods.chord()) {
+        .quit_prompt => if (enter) {
             log.info("quit confirmed", .{});
             out.push(.quit);
         } else {
             log.info("quit cancelled", .{});
             m.closeModal(out);
+        },
+        .reset_prompt => {
+            m.closeModal(out);
+            if (!enter) return log.info("reset cancelled", .{});
+            log.info("reset confirmed", .{});
+            out.push(.{ .engine = .reset });
+            // A paused game shows the reset state, and stays paused.
+            if (paused) {
+                out.push(.{ .engine = .step });
+                out.push(.force_present);
+            }
         },
         .input_lost => m.closeModal(out),
     }
@@ -400,7 +465,7 @@ fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
                 out.push(.layers_changed);
                 return;
             }
-            const item = itemFor(&menu_items, c) orelse return;
+            const item = itemFor(m.directItems(), c) orelse return;
             if (item.direct) m.run(item.action, paused, out);
         },
     }
@@ -433,10 +498,15 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
         .reset_speed => out.push(.{ .engine = .reset_speed }),
         .toggle_stats => out.push(.toggle_stats),
         .game => m.enterGame(out),
+        .browser => out.push(.open_browser),
+        .reset => m.openResetPrompt(out),
         .quit => m.openModal(.quit_prompt, out),
     }
     // Speed and pause show on the status line.
-    if (a != .game and a != .quit) out.push(.layers_changed);
+    switch (a) {
+        .game, .browser, .reset, .quit => {},
+        else => out.push(.layers_changed),
+    }
 }
 
 /// The entry in `items` for `c`, including `=` for `+` (the same key
@@ -491,6 +561,19 @@ fn setMode(m: *Modes, mode: Mode, out: *Effects) void {
     m.menu_open = false;
     log.info("mode: {t}", .{mode});
     out.push(.layers_changed);
+}
+
+fn openResetPrompt(m: *Modes, out: *Effects) void {
+    const name = if (m.config.game_name.len > 0) m.config.game_name else "the game";
+    // Cut a long name to the buffer; the box truncates to the screen.
+    const suffix = "? Unsaved progress is lost.";
+    const room = m.reset_buf.len - "Reset ".len - suffix.len;
+    var cut = @min(name.len, room);
+    while (cut < name.len and cut > 0 and name[cut] & 0xC0 == 0x80) cut -= 1; // not mid-sequence
+    var w: std.Io.Writer = .fixed(&m.reset_buf);
+    w.print("Reset {s}{s}", .{ name[0..cut], suffix }) catch unreachable; // sized above
+    m.reset_lines = .{ w.buffered(), confirm_hint };
+    m.openModal(.reset_prompt, out);
 }
 
 fn closeMenu(m: *Modes, out: *Effects) void {
@@ -1164,9 +1247,160 @@ test "switchToDisabled set off by Ctrl-C: the prompt stays, and the next Ctrl-C 
     try testing.expect(hasQuit(h.key(ctrl('c'), 10)));
 }
 
-test "every menu item has a distinct key; only quit is menu-only" {
-    for (menu_items, 0..) |a, i| {
-        for (menu_items[0..i]) |b| try testing.expect(a.key != b.key);
-        try testing.expectEqual(a.action != .quit, a.direct);
+test "every menu item has a distinct key; only quit and reset are menu-only" {
+    for (all_items, 0..) |a, i| {
+        for (all_items[0..i]) |b| try testing.expect(a.key != b.key);
+        try testing.expectEqual(a.action != .quit and a.action != .reset, a.direct);
     }
+}
+
+fn menuHas(items: []const MenuItem, a: Action) bool {
+    for (items) |item| if (item.action == a) return true;
+    return false;
+}
+
+test "menu variants: e only under the browser, i only with game input" {
+    try testing.expect(!menuHas(&menu_items, .browser));
+    try testing.expect(!menuHas(&menu_items_disabled, .browser));
+    try testing.expect(menuHas(&menu_items_browser, .browser));
+    try testing.expect(menuHas(&menu_items_browser_disabled, .browser));
+    for ([_][]const MenuItem{ &menu_items, &menu_items_disabled, &menu_items_browser, &menu_items_browser_disabled }) |items| {
+        try testing.expect(menuHas(items, .reset));
+        try testing.expect(menuHas(items, .quit));
+        try testing.expect(items.len <= max_menu_items);
+    }
+    try testing.expect(menuHas(&menu_items, .game) and menuHas(&menu_items_browser, .game));
+    try testing.expect(!menuHas(&menu_items_disabled, .game) and !menuHas(&menu_items_browser_disabled, .game));
+}
+
+fn toTui(h: *Harness) void {
+    _ = h.key(named(.escape), 0);
+    std.debug.assert(h.m.view().mode == .tui);
+}
+
+test "reset: r alone does nothing; Space r asks; Enter resets a running game" {
+    var h: Harness = .init(.{ .path = .kitty, .game_name = "Super Metroid" });
+    toTui(&h);
+    try testing.expectEqual(0, h.key(press('r'), 10).len);
+    try testing.expect(h.m.view().box == null);
+    _ = h.key(press(' '), 20);
+    _ = h.key(press('r'), 30);
+    const box = h.m.view().box.?;
+    try testing.expect(box.modal);
+    try testing.expectEqualStrings("Reset Super Metroid? Unsaved progress is lost.", box.lines[0]);
+    try testing.expectEqualStrings(confirm_hint, box.lines[1]);
+    try testing.expect(h.m.view().menu == null);
+    const fx = h.key(named(.enter), 40);
+    try testing.expect(has(fx, .{ .engine = .reset }));
+    try testing.expect(!has(fx, .{ .engine = .step }));
+    try testing.expect(!has(fx, .force_present));
+    try testing.expect(h.m.view().box == null);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    try testing.expect(!h.paused);
+}
+
+test "reset: any other key cancels" {
+    var h: Harness = .init(.{ .path = .kitty });
+    toTui(&h);
+    _ = h.key(press(' '), 10);
+    _ = h.key(press('r'), 20);
+    try testing.expectEqualStrings("Reset the game? Unsaved progress is lost.", h.m.view().box.?.lines[0]);
+    for ([_]keys.Event{ press('y'), named(.escape), press(' ') }, 0..) |e, i| {
+        if (i > 0) {
+            _ = h.key(press(' '), 30);
+            _ = h.key(press('r'), 31);
+        }
+        const fx = h.key(e, 40);
+        try testing.expect(!has(fx, .{ .engine = .reset }));
+        try testing.expect(h.m.view().box == null);
+    }
+}
+
+test "reset: a paused game is stepped once and presented, and stays paused" {
+    var h: Harness = .init(.{ .path = .kitty });
+    toTui(&h);
+    h.paused = true;
+    _ = h.key(press(' '), 10);
+    _ = h.key(press('r'), 20);
+    const fx = h.key(named(.enter), 30);
+    try testing.expect(fx.len >= 3);
+    var i: usize = 0;
+    while (fx[i] != .engine or fx[i].engine != .reset) i += 1;
+    try testing.expect(std.meta.eql(fx[i + 1], Effect{ .engine = .step }));
+    try testing.expect(std.meta.eql(fx[i + 2], Effect.force_present));
+    try testing.expect(!has(fx, .{ .engine = .@"resume" }));
+    try testing.expect(h.paused);
+}
+
+test "reset: in the disabled path's menu too, which has no i" {
+    const prev = quietLogs();
+    defer testing.log_level = prev;
+    var h: Harness = .init(.{ .path = .disabled });
+    _ = h.key(press(' '), 0);
+    const items = h.m.view().menu.?;
+    try testing.expect(menuHas(items, .reset) and !menuHas(items, .game));
+    _ = h.key(press('r'), 10);
+    try testing.expect(has(h.key(named(.enter), 20), .{ .engine = .reset }));
+}
+
+test "reset: a long game name is cut without splitting a character" {
+    var name_buf: [180]u8 = undefined;
+    for (0..60) |i| @memcpy(name_buf[i * 3 ..][0..3], "ド");
+    const name: []const u8 = &name_buf;
+    var h: Harness = .init(.{ .path = .kitty, .game_name = name });
+    toTui(&h);
+    _ = h.key(press(' '), 10);
+    _ = h.key(press('r'), 20);
+    const line = h.m.view().box.?.lines[0];
+    try testing.expect(std.unicode.utf8ValidateSlice(line));
+    try testing.expect(std.mem.endsWith(u8, line, "? Unsaved progress is lost."));
+}
+
+test "browser: e opens it only with Config.browser, directly and from the menu" {
+    var p: Harness = .init(.{ .path = .kitty });
+    toTui(&p);
+    try testing.expectEqual(0, p.key(press('e'), 10).len);
+    _ = p.key(press(' '), 20);
+    try testing.expect(!has(p.key(press('e'), 30), .open_browser));
+
+    var h: Harness = .init(.{ .path = .kitty, .browser = true });
+    toTui(&h);
+    try testing.expect(has(h.key(press('e'), 10), .open_browser));
+    _ = h.key(press(' '), 20);
+    try testing.expect(menuHas(h.m.view().menu.?, .browser));
+    try testing.expect(has(h.key(press('e'), 30), .open_browser));
+    try testing.expect(h.m.view().menu == null);
+}
+
+test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {
+    var h: Harness = .init(.{ .path = .kitty, .browser = true });
+    toTui(&h);
+    _ = h.key(press(' '), 10);
+    h.m.prepareLaunch("Other");
+    var v = h.m.view();
+    try testing.expectEqual(Mode.game, v.mode);
+    try testing.expect(v.menu == null and v.box == null);
+    try testing.expect(!h.anyDown());
+    try testing.expectEqualStrings("Other", h.m.config.game_name);
+
+    const prev = quietLogs();
+    defer testing.log_level = prev;
+    var d: Harness = .init(.{ .path = .disabled, .browser = true });
+    d.m.prepareLaunch("Other");
+    v = d.m.view();
+    try testing.expectEqual(Mode.tui, v.mode);
+    try testing.expectEqual(Flag.game_disabled, v.flag);
+}
+
+test "prepareLaunch keeps the path a recheck learned" {
+    const prev = quietLogs();
+    defer testing.log_level = prev;
+    var h: Harness = .init(.{ .path = .disabled, .browser = true });
+    h.recheck = true;
+    _ = h.key(press('i'), 0);
+    try testing.expectEqual(Path.kitty, h.m.path);
+    _ = h.key(named(.escape), 10);
+    h.m.prepareLaunch("Next");
+    try testing.expectEqual(Mode.game, h.m.view().mode);
+    try testing.expectEqual(Flag.none, h.m.view().flag);
 }

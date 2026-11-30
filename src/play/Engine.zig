@@ -46,6 +46,9 @@ pub const Command = union(enum) {
     reset_speed,
     /// The RetroPad state on port 0, applied before each frame from now on.
     set_input: host.Buttons,
+    /// The console's reset button (`retro_reset`). Pause, speed and input
+    /// are unchanged.
+    reset,
     quit,
 };
 
@@ -98,6 +101,10 @@ pub fn apply(e: *Engine, cmd: Command, now: i96) void {
         .slower => p.setSpeed(p.speed.slower(), now),
         .reset_speed => p.setSpeed(.normal, now),
         .set_input => |b| e.input = b,
+        .reset => {
+            log.info("reset", .{});
+            host.reset();
+        },
         .quit => e.quit_requested = true,
     }
 }
@@ -244,6 +251,26 @@ test "N steps while paused advance the core's frame counter by exactly N" {
     try testing.expectEqual(before + 7, coreFrames());
     try testing.expectEqual(7, e.frameSeq());
     try testing.expectEqual(null, e.nextDeadline());
+}
+
+test "reset zeroes the test core's frame counter and keeps the pause" {
+    try loadTestCore();
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    for (0..5) |_| {
+        e.apply(.step, fc.t);
+        _ = try e.tick(fc.t, no_budget);
+    }
+    const before = coreFrames();
+    try testing.expect(before >= 5);
+    e.apply(.reset, fc.t);
+    try testing.expect(e.paused());
+    // The step that shows the reset state runs the first frame after it.
+    e.apply(.step, fc.t);
+    try testing.expectEqual(1, (try e.tick(fc.t, no_budget)).ran);
+    try testing.expectEqual(1, coreFrames());
+    try testing.expect(e.paused());
 }
 
 test "one simulated second at 1x runs 60 frames" {
