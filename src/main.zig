@@ -148,6 +148,7 @@ test {
     _ = @import("cores/store.zig");
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
+    _ = @import("cores/fetch.zig");
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");
