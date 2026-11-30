@@ -65,8 +65,9 @@ jobs:
         if: matrix.target == 'windows-aarch64'
         run: |
           set -uo pipefail
-          zig-out/bin/temui core install snes 2> "$RUNNER_TEMP/err.txt"
-          code=$?
+          # The default shell runs with -e, so capture the expected failure.
+          code=0
+          zig-out/bin/temui core install snes 2> "$RUNNER_TEMP/err.txt" || code=$?
           cat "$RUNNER_TEMP/err.txt"
           [ "$code" -eq 1 ] || { echo "::error::expected exit 1, got $code"; exit 1; }
           grep -q 'publishes no cores for windows-aarch64; download an ARM64 core yourself and pass --core <path>' "$RUNNER_TEMP/err.txt" \
