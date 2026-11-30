@@ -146,6 +146,8 @@ test {
     _ = @import("cores/sig.zig");
     _ = @import("cores/pin.zig");
     _ = @import("cores/store.zig");
+    _ = @import("cores/Capped.zig");
+    _ = @import("cores/extract.zig");
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");
