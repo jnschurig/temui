@@ -268,7 +268,8 @@ pub const Temp = struct {
     final_name: [max_name]u8,
     final_len: usize,
 
-    const max_name = catalog.max_core_name + "_libretro.dylib".len;
+    /// The longest final name: a library's downloaded zip.
+    const max_name = catalog.max_core_name + "_libretro.dylib.zip".len;
 
     pub fn name(t: *const Temp) []const u8 {
         return t.name_buf[0..t.name_len];

@@ -22,6 +22,8 @@ platform: catalog.Platform,
 base_url: []const u8,
 keys: []const sig.Key,
 fetch: fetch_mod.Options,
+/// Size caps, counted as bytes stream; tests lower them.
+limits: Limits = .{},
 /// A fixed clock for tests; null is the real clock.
 fixed_now: ?Io.Timestamp = null,
 /// Results.
@@ -30,6 +32,12 @@ out: *Writer,
 err: *Writer,
 /// Whether `err` is a terminal, so a progress line may be drawn on it.
 stderr_tty: bool,
+
+pub const Limits = struct {
+    zip_bytes: u64 = 256 * 1024 * 1024,
+    lib_bytes: u64 = 256 * 1024 * 1024,
+    sig_bytes: u64 = 4 * 1024,
+};
 
 pub const default_base_url = "https://buildbot.libretro.com/nightly";
 pub const base_url_env = "TEMUI_BUILDBOT_URL";
