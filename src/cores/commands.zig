@@ -193,6 +193,8 @@ const Run = struct {
     fetcher: *Fetcher,
     flags: Flags,
     unsigned_note_shown: bool = false,
+    /// `update --check` found something to update.
+    available: bool = false,
 
     /// Starts a run: refuses windows-aarch64 before any network access, and
     /// sweeps temporary files left by a killed run.
@@ -237,9 +239,10 @@ const Run = struct {
 };
 
 /// A downloaded, verified and probed library, still under its temporary
-/// name. `commit` moves it into place; `discard` deletes it.
+/// name until `commit` moves it into place; `deinit` deletes it otherwise.
 const Fetched = struct {
     lib: store_mod.Temp,
+    committed: bool = false,
     hash: [32]u8,
     build_time: ?u64,
     /// Null when unsigned.
@@ -248,6 +251,7 @@ const Fetched = struct {
     url: []u8,
 
     fn deinit(f: *Fetched, gpa: std.mem.Allocator) void {
+        if (!f.committed) f.lib.discard();
         f.info.deinit(gpa);
         gpa.free(f.url);
     }
@@ -318,18 +322,9 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     if (ctx.platform.signed()) {
         var sig_buf: [max_sig_bytes]u8 = undefined;
         if (try fetchSig(r, core, lib_name, &sig_buf)) |v| {
-            sig.verify(v, lib_name, ex.sha256, ctx.keys) catch |err| return switch (err) {
-                error.Malformed => unreachable, // parse checked it
-                error.UnknownKey => report(ctx, "{s}: {s}.sig is signed with an unknown key {s}; refusing", .{ core, lib_name, &std.fmt.bytesToHex(v.key_id, .lower) }),
-                error.BadSignature => report(ctx, "{s}: {s}.sig does not verify (bad signature); refusing", .{ core, lib_name }),
-                error.WrongName => report(ctx, "{s}: {s}.sig signs {f}, not {s}; refusing", .{ core, lib_name, text.sanitized(v.name), lib_name }),
-                error.Modified => report(ctx, "{s}: {s} does not match its signature (sha256 {s}, signed {s}); refusing", .{
-                    core, lib_name, &text.hexPrefix(ex.sha256), &text.hexPrefix(v.hash),
-                }),
-            };
+            try verifySig(ctx, core, lib_name, v, ex.sha256);
             key_id = v.key_id;
             build_time = v.build_time;
-            log.info("{s}: signature verified (key {s})", .{ core, &std.fmt.bytesToHex(v.key_id, .lower) });
         }
     } else if (!r.unsigned_note_shown) {
         r.unsigned_note_shown = true;
@@ -356,6 +351,20 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         .info = info,
         .url = zip_url,
     };
+}
+
+/// Verifies `v` against the library's hash, reporting each failure kind.
+fn verifySig(ctx: *const Context, core: []const u8, lib_name: []const u8, v: sig.Sig, lib_hash: [32]u8) !void {
+    sig.verify(v, lib_name, lib_hash, ctx.keys) catch |err| return switch (err) {
+        error.Malformed => unreachable, // parse checked it
+        error.UnknownKey => report(ctx, "{s}: {s}.sig is signed with an unknown key {s}; refusing", .{ core, lib_name, &std.fmt.bytesToHex(v.key_id, .lower) }),
+        error.BadSignature => report(ctx, "{s}: {s}.sig does not verify (bad signature); refusing", .{ core, lib_name }),
+        error.WrongName => report(ctx, "{s}: {s}.sig signs {f}, not {s}; refusing", .{ core, lib_name, text.sanitized(v.name), lib_name }),
+        error.Modified => report(ctx, "{s}: {s} does not match its signature (sha256 {s}, signed {s}); refusing", .{
+            core, lib_name, &text.hexPrefix(lib_hash), &text.hexPrefix(v.hash),
+        }),
+    };
+    log.info("{s}: signature verified (key {s})", .{ core, &std.fmt.bytesToHex(v.key_id, .lower) });
 }
 
 /// A `.sig` is 139 bytes for snes9x; the format allows at most 376.
@@ -430,13 +439,11 @@ fn installOne(r: *Run, name: []const u8) anyerror!void {
 /// which `core update` repairs.
 fn commit(r: *Run, core: []const u8, f: *Fetched) !void {
     const ctx = r.ctx;
-    f.lib.commit() catch |err| {
-        f.lib.discard();
-        return switch (err) {
-            error.InUse => report(ctx, "cannot replace {s}: a running temui is using {s}", .{ core, core }),
-            else => err,
-        };
+    f.lib.commit() catch |err| return switch (err) {
+        error.InUse => report(ctx, "cannot replace {s}: a running temui is using {s}", .{ core, core }),
+        else => err,
     };
+    f.committed = true;
     var key_hex: [16]u8 = undefined;
     const verification: pin_mod.Verification = if (f.key_id) |k| v: {
         key_hex = std.fmt.bytesToHex(k, .lower);
@@ -482,11 +489,142 @@ pub fn printInstalled(w: *Writer, verb: []const u8, core: []const u8, info: host
     try w.print(", sha256 {s}\n", .{&text.hexPrefix(hash)});
 }
 
-// ---- update (Step 10) --------------------------------------------------
+// ---- update ----------------------------------------------------------
 
+/// Replaces pinned cores with the buildbot's latest. No names means every
+/// installed core. With `--check` nothing is replaced, and the status is 10
+/// when an update is available (1 still wins if any core failed).
 pub fn update(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 {
-    _ = names;
-    _ = flags;
-    try ctx.err.writeAll("temui: core update is not implemented yet\n");
-    return 1;
+    const s = try Run.begin(ctx) orelse return 1;
+    var arena_state: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena_state.deinit();
+    const targets: []const []const u8 = if (names.len > 0) names else try s.list(arena_state.allocator());
+    if (targets.len == 0) {
+        try ctx.out.writeAll("No cores installed. To install one: temui core install snes\n");
+        return 0;
+    }
+    var fetcher: Fetcher = undefined;
+    try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
+    defer fetcher.deinit();
+    var r: Run = .{ .ctx = ctx, .store = s, .fetcher = &fetcher, .flags = flags };
+    const code = try r.each(targets, updateOne);
+    if (code != 0) return code;
+    return if (r.available) 10 else 0;
 }
+
+fn updateOne(r: *Run, name: []const u8) anyerror!void {
+    const ctx = r.ctx;
+    const gpa = ctx.gpa;
+    const res = try resolveName(ctx, name) orelse return error.Reported;
+    const core = res.core;
+    const c = r.store.check(gpa, core) catch |err| switch (err) {
+        error.NotInstalled => return report(ctx, "{s} is not installed; run: temui core install {s}", .{ core, core }),
+        else => return err,
+    };
+    defer c.deinit();
+    const old: ?pin_mod.Pin = if (c.pin) |p| p.value else null;
+
+    if (r.flags.check) {
+        if (c.status != .ok) {
+            try ctx.out.print("{s}: {s}; temui core update {s} would reinstall it\n", .{ core, c.status.label(), core });
+            r.available = true;
+            return;
+        }
+        // Where the pin was signed, the `.sig` alone says whether there is
+        // something new.
+        if (ctx.platform.signed() and old.?.verification == .signed) {
+            if (try checkBySig(r, core, old.?)) return;
+        }
+    }
+
+    var f = try fetchCore(r, core, res.system);
+    defer f.deinit(gpa);
+    if (c.status == .ok and std.mem.eql(u8, &f.hash, &old.?.hash())) {
+        try ctx.out.print("{s} is up to date ({f})\n", .{ core, builtOnly(f.build_time) });
+        log.info("{s} is up to date", .{core});
+        return;
+    }
+    if (old) |p| if (f.key_id != null) try refuseDowngrade(r, core, p, f.build_time);
+
+    const t: Transition = .{ .old = old, .status = c.status, .new_time = f.build_time, .new_hash = f.hash };
+    if (r.flags.check) {
+        try ctx.out.print("{s}: update available: {f}\n", .{ core, t });
+        r.available = true;
+        return;
+    }
+    try commit(r, core, &f);
+    try ctx.out.print("updated {s}: {f}\n", .{ core, t });
+    log.info("updated {s}: {f}", .{ core, t });
+}
+
+/// `update --check` from the `.sig` alone: verifies it and compares its
+/// hash and build time with the pin. False when the buildbot has no `.sig`
+/// and `--allow-unsigned` was given, so the caller downloads instead.
+fn checkBySig(r: *Run, core: []const u8, old: pin_mod.Pin) !bool {
+    const ctx = r.ctx;
+    var lbuf: catalog.LibNameBuf = undefined;
+    const lib_name = r.store.libName(&lbuf, core);
+    var sig_buf: [max_sig_bytes]u8 = undefined;
+    const v = try fetchSig(r, core, lib_name, &sig_buf) orelse return false;
+    // There is no new library to hash: check the signature and name only.
+    try verifySig(ctx, core, lib_name, v, v.hash);
+    if (std.mem.eql(u8, &v.hash, &old.hash())) {
+        try ctx.out.print("{s} is up to date ({f})\n", .{ core, builtOnly(v.build_time) });
+        return true;
+    }
+    try refuseDowngrade(r, core, old, v.build_time);
+    const t: Transition = .{ .old = old, .status = .ok, .new_time = v.build_time, .new_hash = v.hash };
+    try ctx.out.print("{s}: update available: {f}\n", .{ core, t });
+    r.available = true;
+    return true;
+}
+
+/// Refuses a signed build older than the pinned one, unless
+/// `--allow-downgrade`. A pin without a build time can't be compared.
+fn refuseDowngrade(r: *Run, core: []const u8, old: pin_mod.Pin, new_time: ?u64) !void {
+    if (r.flags.allow_downgrade) return;
+    const pinned = old.build_time orelse return;
+    const offered = new_time orelse return;
+    if (offered >= pinned) return;
+    return report(r.ctx, "{s}: buildbot offers {s}, older than pinned {s}; refusing (use --allow-downgrade)", .{
+        core, &text.dateOf(offered), &text.dateOf(pinned),
+    });
+}
+
+/// `built 2026-11-27`, or `build date unknown`.
+const BuiltOnly = struct {
+    t: ?u64,
+    pub fn format(b: BuiltOnly, w: *Writer) Writer.Error!void {
+        if (b.t) |t| try w.print("built {s}", .{&text.dateOf(t)}) else try w.writeAll("build date unknown");
+    }
+};
+
+fn builtOnly(t: ?u64) BuiltOnly {
+    return .{ .t = t };
+}
+
+/// `2026-11-20 3fa1c2d4e5f6 → 2026-11-27 8bb521a0b1c2`, naming a repair.
+const Transition = struct {
+    old: ?pin_mod.Pin,
+    status: store_mod.Status,
+    new_time: ?u64,
+    new_hash: [32]u8,
+
+    pub fn format(t: Transition, w: *Writer) Writer.Error!void {
+        if (t.old) |p| {
+            try side(w, p.build_time, p.hash());
+        } else try w.writeAll("broken record");
+        try w.writeAll(" \u{2192} ");
+        try side(w, t.new_time, t.new_hash);
+        switch (t.status) {
+            .modified => try w.writeAll(" (replaces a modified library)"),
+            .missing => try w.writeAll(" (replaces a missing library)"),
+            .ok, .broken => {},
+        }
+    }
+
+    fn side(w: *Writer, time: ?u64, hash: [32]u8) Writer.Error!void {
+        if (time) |x| try w.writeAll(&text.dateOf(x)) else try w.writeAll("unknown");
+        try w.print(" {s}", .{&text.hexPrefix(hash)});
+    }
+};

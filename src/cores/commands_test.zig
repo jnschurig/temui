@@ -161,6 +161,19 @@ const Harness = struct {
         return h.own(try std.fmt.allocPrint(testing.allocator, "/{s}/latest/{s}.{s}", .{ h.ctx.platform.buildbotDir() orelse "none", h.libName(&lbuf, core), suffix }));
     }
 
+    /// Serves `lib` as `core`'s new upstream build, signed with build time `time`.
+    fn setUpstream(h: *Harness, core: []const u8, lib: []const u8, time: u64) !void {
+        var lbuf: catalog.LibNameBuf = undefined;
+        const name = h.libName(&lbuf, core);
+        h.route(core, "zip").response = .{ .ok = .{ .body = try h.zip(name, lib) } };
+        h.route(core, "sig").response = .{ .ok = .{ .body = try h.signed(name, lib, time) } };
+    }
+
+    /// The test core with bytes appended: a different hash, still loadable.
+    fn variant(h: *Harness, tag: []const u8) ![]u8 {
+        return h.own(try std.mem.concat(testing.allocator, u8, &.{ h.lib_bytes.?, tag }));
+    }
+
     fn route(h: *Harness, core: []const u8, suffix: []const u8) *TestServer.Route {
         var pbuf: [256]u8 = undefined;
         var lbuf: catalog.LibNameBuf = undefined;
@@ -568,4 +581,201 @@ test "printInstalled sanitizes the core's strings" {
     const info: @import("../libretro/host.zig").ProbeInfo = .{ .library_name = "Evil\x1b]52;c;x\x07", .library_version = "1\x1b[2J\u{9b}" };
     try commands.printInstalled(&w, "installed", "evil", info, null, null, @splat(0));
     try testing.expectEqualStrings("installed evil: Evil?]52;c;x? 1?[2J?, build date unknown, unsigned, sha256 000000000000\n", w.buffered());
+}
+
+// ---- update ------------------------------------------------------------
+
+const day = 24 * 60 * 60;
+
+fn hashOf(b: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    Sha256.hash(b, &out, .{});
+    return out;
+}
+
+fn installed(h: *Harness) !void {
+    try expectCode(h, 0, try commands.install(&h.ctx, &.{test_core}, .{}));
+    h.reset();
+}
+
+fn libHash(h: *Harness) ![32]u8 {
+    var lbuf: catalog.LibNameBuf = undefined;
+    return h.ctx.store().?.hashFile(libFile(h, &lbuf));
+}
+
+test "update: up to date" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    try installed(&h);
+    try expectCode(&h, 0, try commands.update(&h.ctx, &.{}, .{}));
+    try testing.expectEqualStrings("temui_test is up to date (built 2026-11-27)\n", h.out.written());
+    try testing.expectEqualStrings("", h.err.written());
+}
+
+test "update: replaces the library and rewrites the pin" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    try installed(&h);
+    const v2 = try h.variant("v2");
+    try h.setUpstream(test_core, v2, build_time + day);
+
+    try expectCode(&h, 0, try commands.update(&h.ctx, &.{test_core}, .{}));
+    const want = try std.fmt.allocPrint(testing.allocator, "updated temui_test: 2026-11-27 {s} \u{2192} 2026-11-28 {s}\n", .{
+        &text.hexPrefix(hashOf(h.lib_bytes.?)), &text.hexPrefix(hashOf(v2)),
+    });
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, h.out.written());
+    try testing.expectEqual(hashOf(v2), try libHash(&h));
+    const p = try h.ctx.store().?.readPin(testing.allocator, test_core);
+    defer p.deinit();
+    try testing.expectEqual(@as(?u64, build_time + day), p.value.build_time);
+    try testing.expectEqual(hashOf(v2), p.value.hash());
+    var lbuf: catalog.LibNameBuf = undefined;
+    try h.expectFiles(&.{ "temui_test.json", libFile(&h, &lbuf) });
+}
+
+test "update --check: only the .sig is fetched, and nothing changes" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    try installed(&h);
+    const zip_hits = h.hits(test_core, "zip");
+
+    try expectCode(&h, 0, try commands.update(&h.ctx, &.{}, .{ .check = true }));
+    try testing.expectEqualStrings("temui_test is up to date (built 2026-11-27)\n", h.out.written());
+
+    const v2 = try h.variant("v2");
+    try h.setUpstream(test_core, v2, build_time + day);
+    h.reset();
+    try expectCode(&h, 10, try commands.update(&h.ctx, &.{}, .{ .check = true }));
+    try expectContains(h.out.written(), "temui_test: update available: 2026-11-27 ");
+    try expectContains(h.out.written(), " \u{2192} 2026-11-28 ");
+    try testing.expectEqual(zip_hits, h.hits(test_core, "zip"));
+    try testing.expectEqual(3, h.hits(test_core, "sig"));
+    try testing.expectEqual(hashOf(h.lib_bytes.?), try libHash(&h));
+}
+
+test "update --check on an unsigned pin downloads but doesn't replace" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    const good_sig = h.route(test_core, "sig").response;
+    h.route(test_core, "sig").response = .not_found;
+    try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{ .allow_unsigned = true }));
+    h.route(test_core, "sig").response = good_sig;
+    try h.setUpstream(test_core, try h.variant("v2"), build_time + day);
+    h.reset();
+
+    try expectCode(&h, 10, try commands.update(&h.ctx, &.{test_core}, .{ .check = true }));
+    try expectContains(h.out.written(), "temui_test: update available: unknown ");
+    try testing.expectEqual(2, h.hits(test_core, "zip"));
+    try testing.expectEqual(hashOf(h.lib_bytes.?), try libHash(&h));
+    var lbuf: catalog.LibNameBuf = undefined;
+    try h.expectFiles(&.{ "temui_test.json", libFile(&h, &lbuf) });
+}
+
+test "update: an error and an update together exit 1" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.addCoreLater("temui_test2");
+    try h.serve(signed_platform);
+    try expectCode(&h, 0, try commands.install(&h.ctx, &.{ test_core, "temui_test2" }, .{}));
+    const v2 = try h.variant("v2");
+    try h.setUpstream(test_core, v2, build_time + day);
+    h.route("temui_test2", "zip").response = .not_found;
+    h.reset();
+
+    try expectCode(&h, 1, try commands.update(&h.ctx, &.{}, .{}));
+    try expectContains(h.out.written(), "updated temui_test: ");
+    try expectContains(h.err.written(), "temui: temui_test2 is not available for ");
+    try testing.expectEqual(hashOf(v2), try libHash(&h));
+
+    // --check too: the error wins over the available update. (It reads
+    // only the `.sig`, so that is what fails.)
+    try h.setUpstream(test_core, try h.variant("v3"), build_time + 2 * day);
+    h.route("temui_test2", "sig").response = .not_found;
+    h.reset();
+    try expectCode(&h, 1, try commands.update(&h.ctx, &.{}, .{ .check = true }));
+}
+
+test "update: a downgrade is refused, then allowed" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    try installed(&h);
+    const old = try h.variant("old");
+    try h.setUpstream(test_core, old, build_time - 7 * day);
+
+    for ([_]bool{ false, true }) |check| {
+        h.reset();
+        try expectCode(&h, 1, try commands.update(&h.ctx, &.{test_core}, .{ .check = check }));
+        try testing.expectEqualStrings("temui: temui_test: buildbot offers 2026-11-20, older than pinned 2026-11-27; refusing (use --allow-downgrade)\n", h.err.written());
+    }
+    try testing.expectEqual(hashOf(h.lib_bytes.?), try libHash(&h));
+
+    h.reset();
+    try expectCode(&h, 0, try commands.update(&h.ctx, &.{test_core}, .{ .allow_downgrade = true }));
+    try expectContains(h.out.written(), "updated temui_test: 2026-11-27 ");
+    try testing.expectEqual(hashOf(old), try libHash(&h));
+}
+
+test "update repairs modified, missing and broken records" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    try installed(&h);
+    var lbuf: catalog.LibNameBuf = undefined;
+    const lib = libFile(&h, &lbuf);
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "modified", " (replaces a modified library)\n" },
+        .{ "missing", " (replaces a missing library)\n" },
+        .{ "broken record", "updated temui_test: broken record \u{2192} 2026-11-27 " },
+    };
+    for (cases) |c| {
+        if (std.mem.eql(u8, c[0], "modified")) {
+            try h.tmp.dir.writeFile(testing.io, .{ .sub_path = lib, .data = "tampered" });
+        } else if (std.mem.eql(u8, c[0], "missing")) {
+            try h.tmp.dir.deleteFile(testing.io, lib);
+        } else {
+            try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui_test.json", .data = "{" });
+        }
+        // --check says so without changing anything.
+        h.reset();
+        try expectCode(&h, 10, try commands.update(&h.ctx, &.{test_core}, .{ .check = true }));
+        const want = try std.fmt.allocPrint(testing.allocator, "temui_test: {s}; temui core update temui_test would reinstall it\n", .{c[0]});
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, h.out.written());
+
+        h.reset();
+        try expectCode(&h, 0, try commands.update(&h.ctx, &.{test_core}, .{}));
+        try expectContains(h.out.written(), c[1]);
+        try testing.expectEqual(store_mod.Status.ok, try h.ctx.store().?.status(testing.allocator, test_core));
+    }
+}
+
+test "update: a name that isn't installed, nothing installed, windows-aarch64" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    try expectCode(&h, 0, try commands.update(&h.ctx, &.{}, .{}));
+    try testing.expectEqualStrings("No cores installed. To install one: temui core install snes\n", h.out.written());
+    h.reset();
+    try expectCode(&h, 1, try commands.update(&h.ctx, &.{"nes"}, .{}));
+    try testing.expectEqualStrings("temui: fceumm is not installed; run: temui core install fceumm\n", h.err.written());
+    try testing.expectEqual(0, h.totalHits());
+
+    h.ctx.platform = .windows_aarch64;
+    h.reset();
+    try expectCode(&h, 1, try commands.update(&h.ctx, &.{}, .{}));
+    try testing.expectEqualStrings("temui: " ++ commands.windows_aarch64_msg ++ "\n", h.err.written());
 }
