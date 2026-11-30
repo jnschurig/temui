@@ -12,6 +12,8 @@ const detect = @import("term/detect.zig");
 const play = @import("play.zig");
 const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
+const core_resolve = @import("cores/resolve.zig");
+const catalog = @import("cores/catalog.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -49,7 +51,7 @@ pub fn main(init: std.process.Init) !u8 {
         error.OutOfMemory => return err,
     };
 
-    const opts = switch (cli.parse(args[1..])) {
+    var opts = switch (cli.parse(args[1..])) {
         .ok => |o| o,
         .err => |e| {
             try e.write(stderr);
@@ -102,6 +104,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (code != 0) return code;
         },
         .play => {
+            opts.play.core = try resolveCore(init, cores_dir, opts.play.core, opts.play.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             var summary_buf: [256]u8 = undefined;
             var summary: std.Io.Writer = .fixed(&summary_buf);
@@ -123,6 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
             return code;
         },
         .run => {
+            opts.run.core = try resolveCore(init, cores_dir, opts.run.core, opts.run.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             run.run(init.gpa, io, &opts.run, stdout, stderr, &diag) catch |err| {
                 const msg = if (diag.len > 0) diag.message() else @errorName(err);
@@ -136,6 +140,38 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try stdout.flush();
     return 0;
+}
+
+/// `--core` (or the ROM's extension) as a library path, or null after
+/// printing why not. Runs before the terminal session starts, so the
+/// message lands on a normal screen.
+fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var dir: ?std.Io.Dir = null;
+    defer if (dir) |d| d.close(io);
+    const cores: core_resolve.Cores = if (core_arg.len > 0 and core_resolve.isPath(core_arg))
+        .none // unused: a path needs no cores dir
+    else if (cores_dir) |path| blk: {
+        dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk .none,
+            error.Canceled => return err,
+            else => {
+                std.log.err("cores directory {s}: {t}", .{ path, err });
+                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+                try stderr.flush();
+                return null;
+            },
+        };
+        break :blk .{ .dir = .{ .io = io, .dir = dir.?, .path = path, .platform = .native() } };
+    } else .no_home;
+    return core_resolve.resolve(arena, cores, core_arg, rom, stderr) catch |err| switch (err) {
+        error.Reported => {
+            try stderr.flush();
+            return null;
+        },
+        else => return err,
+    };
 }
 
 /// `temui core ...`: the exit status.
@@ -198,6 +234,7 @@ test {
     _ = @import("cores/Context.zig");
     _ = @import("cores/commands.zig");
     _ = @import("cores/commands_test.zig");
+    _ = core_resolve;
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");

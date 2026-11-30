@@ -71,9 +71,11 @@ pub const Core = struct {
     };
 };
 
-/// `temui run --headless ...`. `core`, `rom` and `frames` are always set once
+/// `temui run --headless ...`. `rom` and `frames` are always set once
 /// parsing succeeds with `command == .run`.
 pub const Run = struct {
+    /// `--core` as given (empty if not), until `main` replaces it with the
+    /// resolved library path.
     core: []const u8 = "",
     rom: []const u8 = "",
     frames: u64 = 0,
@@ -91,9 +93,10 @@ pub const Run = struct {
     }
 };
 
-/// `temui play <rom> --core <path> ...`. `core` and `rom` are always set once
+/// `temui play <rom> [--core <name|path>] ...`. `rom` is always set once
 /// parsing succeeds with `command == .play`.
 pub const Play = struct {
+    /// As for `Run.core`.
     core: []const u8 = "",
     rom: []const u8 = "",
     speed: Speed = .normal,
@@ -421,14 +424,12 @@ pub fn parse(args: []const [:0]const u8) Result {
         .detect => opts.command = .detect,
         .run => {
             if (!headless) return .{ .err = .{ .kind = .headless_required, .arg = "run" } };
-            if (opts.run.core.len == 0) return missingRequired("--core", "run");
             if (opts.run.rom.len == 0) return missingRequired("--rom", "run");
             if (!frames_set) return missingRequired("--frames", "run");
             opts.command = .run;
         },
         .play => {
             if (opts.play.rom.len == 0) return missingRequired("<rom>", "play");
-            if (opts.run.core.len == 0) return missingRequired("--core", "play");
             const p = &opts.play;
             p.core = opts.run.core;
             p.system_dir = opts.run.system_dir;
@@ -511,8 +512,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\temui — a terminal libretro frontend
         \\
         \\Usage: temui [options]
-        \\       temui play <rom> --core <path> [play options]
-        \\       temui run --headless --core <path> --rom <path> --frames <N> [run options]
+        \\       temui play <rom> [--core <name|path>] [play options]
+        \\       temui run --headless [--core <name|path>] --rom <path> --frames <N> [run options]
         \\       temui detect [--json] [--renderer <name>]
         \\       temui core install <system|core>... [--allow-unsigned]
         \\       temui core update [<system|core>...] [--check] [--allow-downgrade] [--allow-unsigned]
@@ -527,7 +528,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\      --renderer <name>   kitty, halfblock, ascii or auto (default); 'play' and 'detect'
         \\
         \\Play options (run a game in this terminal):
-        \\      --core <path>       The libretro core to load
+        \\      --core <name|path>  The core: a library path, or an installed core or system
+        \\                          (default: the system for the ROM's extension)
         \\      --speed <x>         Starting speed: a multiple such as 0.25 or 4, or max (default 1)
         \\      --present-fps <f>   Draw at most <f> frames per second (default: the core's fps)
         \\      --overlay           Start with the detailed stats in the status line
@@ -558,7 +560,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\
         \\Run options:
         \\      --headless          Run without a display (required for now)
-        \\      --core <path>       The libretro core to load
+        \\      --core <name|path>  The core: a library path, or an installed core or system
+        \\                          (default: the system for the ROM's extension)
         \\      --rom <path>        The content to load
         \\      --frames <N>        Run N frames as fast as possible, then exit
         \\      --dump-ppm <dir>    Write frames to <dir>/frame-NNNNNN.ppm
@@ -707,7 +710,8 @@ test "run: every option, both value forms, any order" {
 
 test "run: usage errors" {
     try expectErr(&.{ "run", "--core", "c", "--rom", "g", "--frames", "1" }, .headless_required, "run");
-    try expectErr(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }, .missing_required, "--core");
+    // Without --core, main picks the core from the ROM's extension.
+    try testing.expectEqualStrings("", (try expectRun(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).core);
     try expectErr(&.{ "run", "--headless", "--core", "c", "--frames", "1" }, .missing_required, "--rom");
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g" }, .missing_required, "--frames");
     try expectErr(&.{ "run", "--headless", "--core" }, .missing_value, "--core");
@@ -903,7 +907,7 @@ test "play: --keyboard and --mode-key" {
 
 test "play: usage errors" {
     try expectErr(&.{ "play", "--core", "c" }, .missing_required, "<rom>");
-    try expectErr(&.{ "play", "g" }, .missing_required, "--core");
+    try testing.expectEqualStrings("", (try expectPlay(&.{ "play", "g" })).play.core);
     try expectErr(&.{"play"}, .missing_required, "<rom>");
     try expectErr(&.{ "play", "g", "h", "--core", "c" }, .unexpected_argument, "h");
     try expectErr(&.{ "play", "g", "--core", "c", "--rom", "x" }, .run_only, "--rom");
@@ -953,7 +957,7 @@ test "usage documents play" {
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores");
-    for ([_][]const u8{ "temui play <rom> --core <path>", "--speed <x>", "--present-fps <f>", "--overlay", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
+    for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;
@@ -1036,7 +1040,8 @@ test "core: usage errors" {
     try expectErr(&.{ "core", "list", "--json" }, .detect_only, "--json");
     try expectErr(&.{ "core", "core" }, .invalid_subcommand, "core");
     try expectErr(&.{ "core", "play" }, .invalid_subcommand, "core");
-    try expectErr(&.{ "play", "core" }, .missing_required, "--core");
+    // After `play`, `core` is the ROM.
+    try testing.expectEqualStrings("core", (try expectPlay(&.{ "play", "core" })).play.rom);
 }
 
 test "core: error messages" {
