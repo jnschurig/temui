@@ -401,7 +401,7 @@ fn matchValued(arg: []const u8) ?Match {
     return null;
 }
 
-pub fn usage(w: *std.Io.Writer, log_dir: []const u8) std.Io.Writer.Error!void {
+pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.Io.Writer.Error!void {
     try w.print(
         \\temui — a terminal libretro frontend
         \\
@@ -459,8 +459,9 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8) std.Io.Writer.Error!void {
         \\      --save-dir <dir>    The core's save directory (default: the ROM's)
         \\
         \\Logs: {s}
+        \\Cores: {s}
         \\
-    , .{log_dir});
+    , .{ log_dir, cores_dir });
 }
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -529,11 +530,11 @@ test "error message" {
     );
 }
 
-test "usage mentions log dir" {
-    var buf: [4096]u8 = undefined;
+test "usage mentions log and cores dirs" {
+    var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs/here");
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Logs: /logs/here\n") != null);
+    try usage(&w, "/logs/here", "/cores/here");
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Logs: /logs/here\nCores: /cores/here\n") != null);
 }
 
 fn expectRun(args: []const [:0]const u8) !Run {
@@ -832,7 +833,7 @@ test "play: error messages" {
 test "usage documents play" {
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs");
+    try usage(&w, "/logs", "/cores");
     for ([_][]const u8{ "temui play <rom> --core <path>", "--speed <x>", "--present-fps <f>", "--overlay", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});

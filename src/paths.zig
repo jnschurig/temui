@@ -1,11 +1,13 @@
-//! Default log directory per OS. Pure: the environment is passed in, so every
-//! OS branch is testable on any host.
+//! Default log and cores directories per OS. Pure: the environment is passed
+//! in, so every OS branch is testable on any host.
 
 const std = @import("std");
 
-/// The environment variables `logDir` consults. Empty strings count as unset.
+/// The environment variables `logDir` and `coresDir` consult. Empty strings
+/// count as unset.
 pub const Env = struct {
     xdg_state_home: ?[]const u8 = null,
+    xdg_data_home: ?[]const u8 = null,
     home: ?[]const u8 = null,
     local_app_data: ?[]const u8 = null,
 };
@@ -38,11 +40,39 @@ pub fn logDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u
     }
 }
 
-/// Reads the variables `logDir` needs from the process environment.
+/// Returns the directory installed cores live in, allocated with `gpa`.
+/// Installed cores are pinned, so they are user data rather than cache (D4).
+/// - Linux (and other Unix): `$XDG_DATA_HOME/temui/cores`, or
+///   `$HOME/.local/share/temui/cores` when `XDG_DATA_HOME` is unset, empty or
+///   relative.
+/// - macOS: `$HOME/Library/Application Support/temui/cores`
+/// - Windows: `%LOCALAPPDATA%\temui\cores`
+pub fn coresDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
+    switch (os) {
+        .windows => {
+            const base = nonEmpty(env.local_app_data) orelse return error.NoHomeDirectory;
+            return join(gpa, '\\', base, &.{ "temui", "cores" });
+        },
+        .macos => {
+            const home = nonEmpty(env.home) orelse return error.NoHomeDirectory;
+            return join(gpa, '/', home, &.{ "Library", "Application Support", "temui", "cores" });
+        },
+        else => {
+            if (nonEmpty(env.xdg_data_home)) |xdg| {
+                if (xdg[0] == '/') return join(gpa, '/', xdg, &.{ "temui", "cores" });
+            }
+            const home = nonEmpty(env.home) orelse return error.NoHomeDirectory;
+            return join(gpa, '/', home, &.{ ".local", "share", "temui", "cores" });
+        },
+    }
+}
+
+/// Reads the variables `logDir` and `coresDir` need from the process environment.
 /// This is the only place that touches the real environment.
 pub fn envFromProcess(map: *const std.process.Environ.Map) Env {
     return .{
         .xdg_state_home = map.get("XDG_STATE_HOME"),
+        .xdg_data_home = map.get("XDG_DATA_HOME"),
         .home = map.get("HOME"),
         .local_app_data = map.get("LOCALAPPDATA"),
     };
@@ -107,12 +137,55 @@ test "windows" {
     try testing.expectError(error.NoHomeDirectory, logDir(testing.allocator, .windows, .{ .local_app_data = "" }));
 }
 
+fn expectCores(want: []const u8, os: std.Target.Os.Tag, env: Env) !void {
+    const got = try coresDir(testing.allocator, os, env);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "cores: linux uses XDG_DATA_HOME when absolute" {
+    try expectCores("/xdg/temui/cores", .linux, .{ .xdg_data_home = "/xdg", .home = "/home/a" });
+    try expectCores("/xdg/temui/cores", .linux, .{ .xdg_data_home = "/xdg/", .home = "/home/a" });
+    try expectCores("/xdg/temui/cores", .linux, .{ .xdg_data_home = "/xdg" });
+}
+
+test "cores: linux falls back to HOME when XDG_DATA_HOME is unset, empty or relative" {
+    try expectCores("/home/a/.local/share/temui/cores", .linux, .{ .home = "/home/a" });
+    try expectCores("/home/a/.local/share/temui/cores", .linux, .{ .xdg_data_home = "", .home = "/home/a" });
+    try expectCores("/home/a/.local/share/temui/cores", .linux, .{ .xdg_data_home = "rel/data", .home = "/home/a" });
+    try expectCores("/home/a/.local/share/temui/cores", .linux, .{ .home = "/home/a/" });
+    // XDG_STATE_HOME is for logs only.
+    try expectCores("/home/a/.local/share/temui/cores", .linux, .{ .xdg_state_home = "/xdg", .home = "/home/a" });
+}
+
+test "cores: linux without HOME" {
+    try testing.expectError(error.NoHomeDirectory, coresDir(testing.allocator, .linux, .{}));
+    try testing.expectError(error.NoHomeDirectory, coresDir(testing.allocator, .linux, .{ .home = "" }));
+    try testing.expectError(error.NoHomeDirectory, coresDir(testing.allocator, .linux, .{ .xdg_data_home = "rel" }));
+}
+
+test "cores: macos" {
+    try expectCores("/Users/a/Library/Application Support/temui/cores", .macos, .{ .home = "/Users/a", .xdg_data_home = "/xdg" });
+    try expectCores("/Users/a/Library/Application Support/temui/cores", .macos, .{ .home = "/Users/a/" });
+    try testing.expectError(error.NoHomeDirectory, coresDir(testing.allocator, .macos, .{}));
+    try testing.expectError(error.NoHomeDirectory, coresDir(testing.allocator, .macos, .{ .home = "" }));
+}
+
+test "cores: windows" {
+    try expectCores("C:\\Users\\a\\AppData\\Local\\temui\\cores", .windows, .{ .local_app_data = "C:\\Users\\a\\AppData\\Local" });
+    try expectCores("C:\\L\\temui\\cores", .windows, .{ .local_app_data = "C:\\L\\" });
+    try testing.expectError(error.NoHomeDirectory, coresDir(testing.allocator, .windows, .{ .home = "C:\\Users\\a" }));
+    try testing.expectError(error.NoHomeDirectory, coresDir(testing.allocator, .windows, .{ .local_app_data = "" }));
+}
+
 test "envFromProcess" {
     var map: std.process.Environ.Map = .init(testing.allocator);
     defer map.deinit();
     try map.put("HOME", "/h");
     try map.put("LOCALAPPDATA", "C:\\L");
+    try map.put("XDG_DATA_HOME", "/d");
     const env = envFromProcess(&map);
+    try testing.expectEqualStrings("/d", env.xdg_data_home.?);
     try testing.expectEqualStrings("/h", env.home.?);
     try testing.expectEqualStrings("C:\\L", env.local_app_data.?);
     try testing.expectEqual(null, env.xdg_state_home);

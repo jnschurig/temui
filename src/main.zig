@@ -42,6 +42,10 @@ pub fn main(init: std.process.Init) !u8 {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
+    const cores_dir: ?[]const u8 = paths.coresDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
+        error.NoHomeDirectory => null,
+        error.OutOfMemory => return err,
+    };
 
     const opts = switch (cli.parse(args[1..])) {
         .ok => |o| o,
@@ -73,7 +77,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     switch (opts.command) {
         // No ROM browser yet (item 08), so bare `temui` shows usage.
-        .none, .help => try cli.usage(stdout, log_dir orelse "(unavailable: home directory not set)"),
+        .none, .help => try cli.usage(
+            stdout,
+            log_dir orelse "(unavailable: home directory not set)",
+            cores_dir orelse "(unavailable: home directory not set)",
+        ),
         .version => try stdout.print("temui {s}\n", .{build_options.version}),
         .detect => {
             const arena = init.arena.allocator();
