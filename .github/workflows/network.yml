@@ -1,0 +1,85 @@
+# Installs a real core from the libretro buildbot on every runner, to check
+# that TLS (certificate loading) and the download/verify/pin path work per OS.
+# The main CI stays offline (D14); this is the only workflow that touches the
+# network.
+name: Network
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  pull_request:
+    paths:
+      - .github/workflows/network.yml
+      - src/cores/**
+      - src/main.zig
+      - src/cli.zig
+      - src/libretro/host.zig
+      - build.zig
+      - mise.toml
+
+concurrency:
+  group: network-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: core install (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { target: macos-aarch64, runner: macos-15 }
+          - { target: macos-x86_64, runner: macos-15-intel }
+          - { target: windows-x86_64, runner: windows-2025 }
+          - { target: windows-aarch64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Build
+        run: zig build
+
+      - name: Install snes and list it
+        if: matrix.target != 'windows-aarch64'
+        run: |
+          set -euo pipefail
+          zig-out/bin/temui core install snes
+          zig-out/bin/temui core list | tee "$RUNNER_TEMP/list.txt"
+          grep -Eq '^snes9x .* ok$' "$RUNNER_TEMP/list.txt" \
+            || { echo "::error::snes9x is not listed as ok"; exit 1; }
+
+      - name: windows-aarch64 refuses with the local-path message
+        if: matrix.target == 'windows-aarch64'
+        run: |
+          set -uo pipefail
+          zig-out/bin/temui core install snes 2> "$RUNNER_TEMP/err.txt"
+          code=$?
+          cat "$RUNNER_TEMP/err.txt"
+          [ "$code" -eq 1 ] || { echo "::error::expected exit 1, got $code"; exit 1; }
+          grep -q 'publishes no cores for windows-aarch64; download an ARM64 core yourself and pass --core <path>' "$RUNNER_TEMP/err.txt" \
+            || { echo "::error::local-path message missing"; exit 1; }
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: network-log-${{ matrix.target }}
+          path: |
+            ~/.local/state/temui/logs/
+            ~/Library/Logs/temui/
+            ~/AppData/Local/temui/logs/
+          retention-days: 14
+          if-no-files-found: ignore
