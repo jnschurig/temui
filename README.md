@@ -25,7 +25,7 @@ It ships as one binary for Linux, macOS and Windows on x86_64 and aarch64, with 
 
 ## Status
 
-Pre-alpha: temui can play a game in the terminal with the keyboard, using a core you supply (see [Playing a game](#playing-a-game)). There is no audio or saving yet, and cores aren't downloaded for you. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
+Pre-alpha: temui can download and pin a core (see [Cores](#cores)) and play a game in the terminal with the keyboard (see [Playing a game](#playing-a-game)). There is no audio or saving yet, and `play` doesn't install a missing core for you. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
 
 - [Architecture decisions](docs/decisions.md): what was chosen and why (D1–D15).
 - [Roadmap](docs/roadmap.md): ordered work items, each with a seed prompt in [`docs/roadmap/`](docs/roadmap/).
@@ -44,19 +44,56 @@ zig build bench                           # renderer benchmarks: zig-out/bin/tem
 
 `temui-bench encode` times each renderer backend without a terminal; `temui-bench live` draws in the current terminal at a paced 60 fps and reports frame rate, frame-interval p99 and CPU (`temui-bench --help`).
 
+## Cores
+
+temui downloads [libretro cores](https://docs.libretro.com/guides/core-list/) from the libretro buildbot's nightly channel and **pins** each one by SHA-256: it keeps the version you installed until you run `temui core update`.
+
+```sh
+temui core install snes gb            # systems or core names: snes9x, fceumm, nestopia, gambatte, sameboy, ...
+temui core list                       # installed cores, rechecking each hash
+temui core update                     # every installed core (or name some)
+temui core update --check             # change nothing; exit 10 if an update is available
+temui core remove gambatte
+```
+
+| System | Default core | Alternative |
+| --- | --- | --- |
+| `snes` | snes9x | — |
+| `nes` | fceumm | nestopia |
+| `gb`, `gbc` | gambatte | sameboy (not on linux-aarch64) |
+
+Installing a core that is already installed does nothing and makes no network request. `install` prints the core, its version and build date, whether it was signed, and the start of its SHA-256. `list` shows each core's status: `ok`, `modified` (the library no longer matches its pin), `missing` (a record without a library) or `broken record`. `update` is the only command that changes an installed core, and it also repairs a `modified`, `missing` or broken one. It refuses a signed build older than the one pinned unless you pass `--allow-downgrade`. With several names, each is handled in turn and the exit status is 1 if any failed.
+
+**Signatures.** On linux-x86_64, linux-aarch64 and windows-x86_64 the buildbot signs every core, and temui checks the signature against libretro's public keys before installing. A signature that is present but doesn't verify always stops the install. If the buildbot publishes no signature for a core, `install` and `update` refuse it unless you pass `--allow-unsigned`, which records it as `unsigned`.
+
+**macOS cores are not signed by libretro.** temui trusts the first download (protected only by HTTPS) and pins it by hash, so later changes are detected. Install says so each time.
+
+**windows-aarch64:** the buildbot publishes no cores for it, and an x64 DLL can't load into an ARM64 process. `core install` and `core update` fail with a message; supply an ARM64 core yourself and pass `--core <path>`.
+
+Cores live in the per-user data directory (`temui --help` shows it), beside one `<core>.json` pin record each:
+
+| OS | Directory |
+| --- | --- |
+| Linux | `$XDG_DATA_HOME/temui/cores` (default `~/.local/share/temui/cores`) |
+| macOS | `~/Library/Application Support/temui/cores` |
+| Windows | `%LOCALAPPDATA%\temui\cores` |
+
+**Network.** HTTPS uses the system's certificate store, with no fallback to unverified TLS. `https_proxy`, `HTTPS_PROXY` and `all_proxy` are honored; `NO_PROXY` is not. `TEMUI_BUILDBOT_URL` replaces the base URL (default `https://buildbot.libretro.com/nightly`) for a mirror; it must be `https://`, and signatures are still checked. Connecting times out after 15 s, and a download stalled for 30 s fails. When stderr is a terminal, a progress line shows while downloading.
+
 ## Playing a game
 
 `temui play` loads a core and a ROM and draws the game in the current terminal, using the renderer `temui detect` would pick. Emulation is paced to the core's frame rate by a wall-clock timer; drawing is decoupled from it, so at high speed temui emulates every frame but draws at most `--present-fps` of them.
 
 ```sh
-temui play game.sfc --core snes9x_libretro.dylib
-temui play game.sfc --core snes9x_libretro.dylib --speed 4 --present-fps 30 --overlay
+temui play game.sfc                       # the installed core for .sfc (snes)
+temui play game.sfc --core snes9x --speed 4 --present-fps 30 --overlay
+temui play game.sfc --core ./snes9x_libretro.dylib
 temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --renderer halfblock
 ```
 
 | Option | |
 | --- | --- |
-| `--core <path>` | The libretro core to load (required) |
+| `--core <name\|path>` | The core: an installed core or system (`snes9x`, `snes`), or a library path (anything containing `/` or `\`, or ending in `.so`, `.dylib` or `.dll`), used as is. Default: the system for the ROM's extension (`.sfc`/`.smc`, `.nes`, `.gb`, `.gbc`). An installed core is checked against its pinned hash before it loads |
 | `--speed <x>` | Starting speed: a multiple such as `0.25` or `4`, or `max` for unthrottled (default 1) |
 | `--present-fps <f>` | Draw at most `<f>` frames per second (default: the core's fps) |
 | `--overlay` | Start with the detailed stats in the status line: presented fps, bytes/s, encode and write time per second, and lag |
@@ -112,10 +149,10 @@ On exit temui prints one summary line (`N frames in S s: emu X fps, presented Y 
 
 ## Running a core headless
 
-`temui run --headless` loads a core and a ROM, runs a fixed number of frames as fast as possible, and can write frames out as PPM images. It is a test harness for the libretro host, and you supply the core yourself.
+`temui run --headless` loads a core and a ROM, runs a fixed number of frames as fast as possible, and can write frames out as PPM images. It is a test harness for the libretro host. `--core` works as for `play`.
 
 ```sh
-temui run --headless --core snes9x_libretro.dylib --rom game.sfc --frames 600 \
+temui run --headless --core snes9x --rom game.sfc --frames 600 \
     --dump-ppm frames/ --dump-every 60 --option snes9x_region=ntsc
 ```
 
@@ -148,4 +185,4 @@ Files roll over at 5 MB, and the newest 20 (up to 50 MB in total) are kept. `--v
 
 ## License
 
-[MIT](LICENSE). temui never bundles or links libretro cores; they are downloaded separately and keep their own licenses.
+[MIT](LICENSE). temui never bundles or links libretro cores; they are downloaded separately (`temui core install`) and keep their own licenses.

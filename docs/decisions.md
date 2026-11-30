@@ -71,7 +71,19 @@ Status: accepted 2026-11-23. Facts marked *verified* were checked on that date (
 
 ## D4: Core acquisition — nightly buildbot, pinned on first download
 
-**Decision.** Download cores on demand from the libretro buildbot **nightly** channel (`https://buildbot.libretro.com/nightly/{platform}/latest/{core}_libretro.{so,dylib,dll}.zip`) into a per-user cache, and extract them with `std.zip`. A core is **pinned** on first download: its hash is recorded then, and the installed core changes only through an explicit `temui core update`. The user can always override with a local path. On platforms with no buildbot cores (windows-aarch64), download fails with a message pointing to the local-path option.
+**Decision.** Download cores from the libretro buildbot **nightly** channel (`https://buildbot.libretro.com/nightly/{platform}/latest/{core}_libretro.{so,dylib,dll}.zip`) and extract them with `std.zip`. A core is **pinned** on first download: its hash is recorded then, and the installed core changes only through an explicit `temui core update`. The user can always override with a local path. On platforms with no buildbot cores (windows-aarch64), download fails with a message pointing to the local-path option.
+
+**Implemented in 07** (`temui core install|update|list|remove`):
+- **Storage:** the per-user **data** directory, not the cache, because a pinned core is user state that must not be cleaned away: `$XDG_DATA_HOME/temui/cores` (default `~/.local/share/temui/cores`), `~/Library/Application Support/temui/cores`, `%LOCALAPPDATA%\temui\cores`. Every file is written to an exclusively created temporary name and renamed into place; leftovers older than 1 h are swept by `install` and `update`.
+- **Pin record:** `<core>.json` beside the library, with a format `version` (1), the core, source URL, download time, upstream build time (from the `.sig`, else the zip's `Last-Modified`, else absent), the SHA-256 of the extracted library, the verification (`signed` with the key id, or `unsigned`), and the core's `library_name` and `library_version`. A record that doesn't parse is reported as broken and never silently rewritten; only `update` and `remove` touch it.
+- **Signatures** where the buildbot signs: linux-x86_64, linux-aarch64 and windows-x86_64 publish `{core}_libretro.{ext}.sig` (`RACSIG01`: key id, build time, the SHA-256 of the extracted library, its file name, and a P-256 ECDSA signature over the rest, reimplemented from the format's description). Both libretro public keys are built in, key 1 `d28989b6af403a92` (current) and key 2 `2e4da262818f7488` (standby), so a rotation keeps working. A `.sig` that is present but fails (malformed, unknown key, wrong name, hash mismatch, bad signature) is always fatal. A missing `.sig` (404) is fatal unless `--allow-unsigned`, which records the core as `unsigned`.
+- **macOS: trust on first download.** apple/osx publishes no `.sig` files, so the core is pinned by hash only, recorded `unsigned`, and install says so.
+- **Post-install check:** after the signature check, the library is opened and `retro_api_version` / `retro_get_system_info` are called (never `retro_init`), which also catches a validly signed library for the wrong platform, since the `.sig` doesn't cover the platform.
+- **No downgrades:** `update` refuses a signed build older than the pinned build time unless `--allow-downgrade`. A pin without a build time skips the check.
+- **Lookup:** `play` and `run` take `--core <name|path>`. A path is loaded as is (the local-path override, no pin check). A core or system name resolves to an installed core (a system's default, else its first installed alternative), and with no `--core` the ROM's extension picks the system. An installed core's SHA-256 is checked against the pin on every load; a mismatch refuses to load and names `temui core update`. `play` and `run` never download (08 adds install on launch).
+- **Base URL:** `TEMUI_BUILDBOT_URL` overrides it (it moves into config in 10). Only `https://` is accepted, plus `http://` to the literal `127.0.0.1` or `[::1]` for tests; signature checks apply whatever the URL. temui follows redirects itself (at most 3, never HTTPS→HTTP or off loopback). Proxies come from `https_proxy`/`HTTPS_PROXY`/`all_proxy`; `NO_PROXY` is not honored.
+- **Limits:** 256 MiB per download and per extracted entry, counted while streaming; a 15 s connect timeout and a 30 s stall timeout. Only the exactly named entry is extracted, and archive paths are never used.
+- **Release builds use `ReleaseSafe`, never `ReleaseFast`**, because the zip and inflate code parses untrusted bytes before the signature is checked (and, on macOS, with no signature at all). This binds 16.
 
 A built-in system→core map covers the first systems:
 
@@ -91,9 +103,10 @@ Cores are never bundled with temui.
 - *Re-downloading the latest nightly on every launch:* not reproducible, and slow.
 
 **Risks / open questions.**
-- Each nightly core has a `.sig` file (magic `RACSIG01`, 139 bytes), which looks like RetroArch's core signatures. If the public key and format can be found, verify signatures instead of relying on trust-on-first-download. → 07.
-- Zig std TLS loading the system certificates on Linux and Windows (verified on macOS only). → 07.
-- The buildbot's layout or availability could change. Mitigation: the local-path override; the mirror URL is a config setting.
+- ~~Each nightly core has a `.sig` file; verify it if the key and format can be found.~~ **Resolved in 07:** the format and both keys come from RetroArch (`core_signature.h`, `core_signing_keys.h`; data only, no GPL code linked). A real `snes9x_libretro.so.sig` verifies against key 1 and is a committed test vector. Signed on linux-x86_64, linux-aarch64 and windows-x86_64; not on macOS.
+- ~~Zig std TLS loading the system certificates on Linux and Windows.~~ **Resolved in 07:** `network.yml` ([run, 2026-11-29](https://github.com/jnschurig/temui/actions/runs/46346380204)) installed snes9x from the real buildbot on all five platforms that have cores: signed (key `d28989b6…`) on linux-x86_64, linux-aarch64 and windows-x86_64, and unsigned on both macOS runners. windows-aarch64 printed the local-path message. A certificate store that fails to load fails the request; there is no fallback to unverified TLS. The workflow runs weekly and on changes to the core-acquisition sources.
+- **Accepted risk:** on macOS, Zig std TLS is the only protection for the first download, so a TLS flaw or a hostile proxy the system trusts means running attacker code. Later downloads are pinned by hash. Certificate pinning was rejected as too brittle (the buildbot's certificate rotates outside our control).
+- The buildbot's layout or availability could change. Mitigation: the local-path override and `TEMUI_BUILDBOT_URL`.
 
 **Roadmap.** [07-core-acquisition](roadmap/07-core-acquisition.md).
 
@@ -271,7 +284,7 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 ## D12: Distribution — GitHub Releases from a CI cross-compile matrix
 
-**Decision.** Publish GitHub Releases built by a CI cross-compile matrix, with checksums. Homebrew and Scoop come later, as do macOS signing and notarization.
+**Decision.** Publish GitHub Releases built by a CI cross-compile matrix, with checksums. Release binaries are built with `ReleaseSafe` (D4). Homebrew and Scoop come later, as do macOS signing and notarization.
 
 **Rationale.** One CI host can cross-compile all six targets with Zig. Releases with checksums are the minimum trustworthy channel.
 
@@ -375,8 +388,8 @@ tmux is best-effort: kitty graphics needs `allow-passthrough`, and half-block wo
 |---|---|---|
 | Kitty-graphics throughput at 60 fps per transport, in kitty / Ghostty / WezTerm / Rex | **retired for Ghostty and Rex** (all transports pass 60 fps; [results](spikes/02-terminal-graphics.md)); confirmed through the production renderer in 04 ([results](bench/04-renderers.md)); kitty, WezTerm, SSH, tmux not measured | [02](roadmap/02-spike-terminal-graphics.md), [04](roadmap/04-renderers.md) |
 | Terminal capability detection is reliable | **implemented in 04**: DA1 sentinel plus a 500 ms hard timeout, kitty transports probed at startup; verified live in Ghostty 1.4.0 and Rex (`temui detect`); kitty, WezTerm, tmux and a dumb terminal covered by recorded-reply unit tests; not measured over SSH | [02](roadmap/02-spike-terminal-graphics.md), [04](roadmap/04-renderers.md) |
-| Zig std TLS loads system certificates on Linux and Windows | verified on macOS only | [07](roadmap/07-core-acquisition.md) |
-| `.sig` (`RACSIG01`) core signatures can be verified | open | [07](roadmap/07-core-acquisition.md) |
+| Zig std TLS loads system certificates on Linux and Windows | **retired in 07**: `temui core install snes` succeeded against the real buildbot on linux and macOS (x86_64, aarch64) and windows-x86_64 ([run](https://github.com/jnschurig/temui/actions/runs/46346380204)); rechecked weekly by `network.yml` | [07](roadmap/07-core-acquisition.md) |
+| `.sig` (`RACSIG01`) core signatures can be verified | **retired in 07**: verified against libretro key 1 (key 2 is built in as a standby) on linux-x86_64, linux-aarch64 and windows-x86_64; macOS publishes no `.sig` (trust on first download, D4) | [07](roadmap/07-core-acquisition.md) |
 | Windows AF_UNIX works at runtime from Zig std | supported in source; untested | [12](roadmap/12-control-protocol-and-registry.md) (fallback: named pipes) |
 | Cross-platform shared memory for frames | open | [12](roadmap/12-control-protocol-and-registry.md) |
 | SDL3 gamepad-only static build on all six targets | open | [15](roadmap/15-gamepad.md) |
