@@ -143,6 +143,7 @@ test {
     _ = @import("ppm.zig");
     _ = @import("cores/catalog.zig");
     _ = @import("cores/text.zig");
+    _ = @import("cores/sig.zig");
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");
