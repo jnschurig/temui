@@ -141,6 +141,8 @@ test {
     _ = @import("libretro/env.zig");
     _ = @import("libretro/host.zig");
     _ = @import("ppm.zig");
+    _ = @import("cores/catalog.zig");
+    _ = @import("cores/text.zig");
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");
