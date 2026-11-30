@@ -37,6 +37,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 20 | [Packaging](roadmap/20-packaging.md) | later | 16 | ☐ |
 | 21 | [More systems](roadmap/21-more-systems.md) | later | 03, 07, 11 | ☐ |
 | 22 | [Multi-instance input broadcast](roadmap/22-multi-instance-input-broadcast.md) | later | 12, 13, 14 | ☐ |
+| 23 | [Zipped ROMs](roadmap/23-zipped-roms.md) | later | 08 | ☐ |
 
 ---
 
@@ -175,3 +176,6 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 22 · Multi-instance input broadcast
 - **Goal:** game mode attached to N selected instances, sending each input to all of them at once. **Decisions:** D6, D15. **Acceptance sketch:** one keypress reaches every instance in the group, and the group is visible in the grid. **Seed:** [roadmap/22-multi-instance-input-broadcast.md](roadmap/22-multi-instance-input-broadcast.md)
+
+### 23 · Zipped ROMs
+- **Goal:** `.zip` ROMs listed in the browser by the system of their single ROM entry, and launchable (optional; deferred from 08). **Decisions:** D4. **Acceptance sketch:** a zip holding one `.sfc` is listed under SNES and plays; other zips are skipped and logged. **Seed:** [roadmap/23-zipped-roms.md](roadmap/23-zipped-roms.md)
