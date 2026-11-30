@@ -1,0 +1,128 @@
+//! Everything a `temui core` command touches, injected so tests can point
+//! it at a tmp cores dir, a loopback server, a test key and another platform.
+
+const std = @import("std");
+const Io = std.Io;
+const Writer = Io.Writer;
+const catalog = @import("catalog.zig");
+const sig = @import("sig.zig");
+const fetch_mod = @import("fetch.zig");
+const Store = @import("store.zig").Store;
+
+const Context = @This();
+
+gpa: std.mem.Allocator,
+io: Io,
+/// The cores directory, opened for iteration, or null when it doesn't exist
+/// (`list` and `remove` treat that as nothing installed).
+cores_dir: ?Io.Dir,
+cores_path: []const u8,
+platform: catalog.Platform,
+/// The buildbot's nightly root, without a trailing `/`.
+base_url: []const u8,
+keys: []const sig.Key,
+fetch: fetch_mod.Options,
+/// A fixed clock for tests; null is the real clock.
+fixed_now: ?Io.Timestamp = null,
+/// Results.
+out: *Writer,
+/// Errors, notes and the progress line.
+err: *Writer,
+/// Whether `err` is a terminal, so a progress line may be drawn on it.
+stderr_tty: bool,
+
+pub const default_base_url = "https://buildbot.libretro.com/nightly";
+pub const base_url_env = "TEMUI_BUILDBOT_URL";
+
+pub fn now(c: *const Context) Io.Timestamp {
+    return c.fixed_now orelse Io.Timestamp.now(c.io, .real);
+}
+
+/// The store over `cores_dir`, or null when there is no cores dir.
+pub fn store(c: *const Context) ?Store {
+    const dir = c.cores_dir orelse return null;
+    return .{ .io = c.io, .dir = dir, .path = c.cores_path, .platform = c.platform };
+}
+
+pub const FromProcessError = error{
+    /// `TEMUI_BUILDBOT_URL` fails `fetch.checkUrl`; `badBaseUrl` explains.
+    InvalidBaseUrl,
+} || Io.Dir.OpenError || Io.Dir.CreateDirPathOpenError || Io.Cancelable;
+
+/// The real process: `TEMUI_BUILDBOT_URL` (validated up front), the native
+/// platform, libretro's keys and the environment's proxies. With `create`,
+/// the cores dir is created if missing (install, update); otherwise a
+/// missing one is `cores_dir = null`. Call `deinit`.
+pub fn fromProcess(
+    gpa: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    cores_path: []const u8,
+    create: bool,
+    out: *Writer,
+    err: *Writer,
+) FromProcessError!Context {
+    const base_url = try baseUrl(environ_map.get(base_url_env));
+    const cwd = Io.Dir.cwd();
+    const dir: ?Io.Dir = if (create)
+        try cwd.createDirPathOpen(io, cores_path, .{ .open_options = .{ .iterate = true } })
+    else
+        cwd.openDir(io, cores_path, .{ .iterate = true }) catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => return e,
+        };
+    return .{
+        .gpa = gpa,
+        .io = io,
+        .cores_dir = dir,
+        .cores_path = cores_path,
+        .platform = .native(),
+        .base_url = base_url,
+        .keys = &sig.libretro_keys,
+        .fetch = .{ .proxy_env = environ_map },
+        .out = out,
+        .err = err,
+        .stderr_tty = try Io.File.stderr().isTty(io),
+    };
+}
+
+pub fn deinit(c: *Context) void {
+    if (c.cores_dir) |d| d.close(c.io);
+    c.cores_dir = null;
+}
+
+/// The base URL from `TEMUI_BUILDBOT_URL` (unset or empty means the
+/// default), with trailing slashes dropped.
+pub fn baseUrl(env_value: ?[]const u8) error{InvalidBaseUrl}![]const u8 {
+    const v = env_value orelse return default_base_url;
+    if (v.len == 0) return default_base_url;
+    const trimmed = std.mem.trimEnd(u8, v, "/");
+    fetch_mod.checkUrl(trimmed) catch return error.InvalidBaseUrl;
+    return trimmed;
+}
+
+/// The message for `InvalidBaseUrl`, without the `temui: ` prefix.
+pub fn badBaseUrl(w: *Writer, env_value: []const u8) Writer.Error!void {
+    try w.print("{s}={f} is not allowed: {s}\n", .{ base_url_env, @import("text.zig").redacted(env_value), fetch_mod.url_rule });
+}
+
+const testing = std.testing;
+
+test "baseUrl" {
+    try testing.expectEqualStrings(default_base_url, try baseUrl(null));
+    try testing.expectEqualStrings(default_base_url, try baseUrl(""));
+    try testing.expectEqualStrings("https://mirror.example/nightly", try baseUrl("https://mirror.example/nightly/"));
+    try testing.expectEqualStrings("http://127.0.0.1:8080", try baseUrl("http://127.0.0.1:8080"));
+    try testing.expectError(error.InvalidBaseUrl, baseUrl("http://mirror.example/nightly"));
+    try testing.expectError(error.InvalidBaseUrl, baseUrl("http://localhost:8080"));
+    try testing.expectError(error.InvalidBaseUrl, baseUrl("ftp://x"));
+    try testing.expectError(error.InvalidBaseUrl, baseUrl("not a url"));
+}
+
+test "badBaseUrl redacts credentials" {
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try badBaseUrl(&w, "http://u:p@mirror.example/x");
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "u:p") == null);
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "TEMUI_BUILDBOT_URL=http://mirror.example/x is not allowed: only https://"));
+}

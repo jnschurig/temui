@@ -10,6 +10,8 @@ const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
+const CoreContext = @import("cores/Context.zig");
+const core_commands = @import("cores/commands.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -114,6 +116,12 @@ pub fn main(init: std.process.Init) !u8 {
             };
             try stdout.writeAll(summary.buffered());
         },
+        .core => {
+            const code = try coreCommand(init, &opts.core, cores_dir, stdout, stderr);
+            try stdout.flush();
+            try stderr.flush();
+            return code;
+        },
         .run => {
             var diag: host.Diagnostic = .{};
             run.run(init.gpa, io, &opts.run, stdout, stderr, &diag) catch |err| {
@@ -128,6 +136,44 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try stdout.flush();
     return 0;
+}
+
+/// `temui core ...`: the exit status.
+fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+    const arena = init.arena.allocator();
+    const path = cores_dir orelse {
+        try stderr.writeAll("temui: no cores directory: home directory not set\n");
+        return 1;
+    };
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = c.names();
+    while (it.next()) |n| try names.append(arena, n);
+
+    // Install and update create the cores dir; list and remove treat a
+    // missing one as nothing installed.
+    const create = c.sub == .install or c.sub == .update;
+    var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, create, stdout, stderr) catch |err| switch (err) {
+        error.InvalidBaseUrl => {
+            try stderr.writeAll("temui: ");
+            try CoreContext.badBaseUrl(stderr, init.environ_map.get(CoreContext.base_url_env).?);
+            return 1;
+        },
+        error.Canceled => return err,
+        else => {
+            std.log.err("cores directory {s}: {t}", .{ path, err });
+            try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+            return 1;
+        },
+    };
+    defer ctx.deinit();
+
+    const flags: core_commands.Flags = .{ .allow_unsigned = c.allow_unsigned, .allow_downgrade = c.allow_downgrade, .check = c.check };
+    return switch (c.sub) {
+        .list => core_commands.list(&ctx),
+        .remove => core_commands.remove(&ctx, names.items),
+        .install => core_commands.install(&ctx, names.items, flags),
+        .update => core_commands.update(&ctx, names.items, flags),
+    };
 }
 
 test {
@@ -149,6 +195,9 @@ test {
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
     _ = @import("cores/fetch.zig");
+    _ = @import("cores/Context.zig");
+    _ = @import("cores/commands.zig");
+    _ = @import("cores/commands_test.zig");
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");
