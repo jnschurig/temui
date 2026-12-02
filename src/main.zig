@@ -233,6 +233,7 @@ test {
     _ = @import("browse/path.zig");
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");
+    _ = @import("browse/pathinput.zig");
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
     _ = @import("cores/fetch.zig");
