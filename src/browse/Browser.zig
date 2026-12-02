@@ -22,8 +22,8 @@
 //! the quit confirmation from every layer.
 //!
 //! Keys are dispatched only through the tables (`common_keys`,
-//! `browse_keys`, `search_keys`, `path_keys`), which the help overlay is
-//! generated from, so the help can't drift from the bindings.
+//! `browse_keys`, `search_keys`, `path_keys`, `help_keys`), which the help
+//! overlay is generated from, so the help can't drift from the bindings.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -282,6 +282,17 @@ pub const path_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "cancel", .action = .back },
 } ++ passthrough_keys;
 
+/// The help box's keys: it scrolls, since it is taller than most windows.
+pub const help_keys = [_]Binding{
+    .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "scroll down", .action = .down },
+    .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "scroll up", .action = .up },
+    .{ .keys = &.{ .{ .named = .page_down }, .{ .ctrl = 'd' } }, .label = "page down", .action = .page_down },
+    .{ .keys = &.{ .{ .named = .page_up }, .{ .ctrl = 'u' } }, .label = "page up", .action = .page_up },
+    .{ .keys = &.{ .{ .char = 'g' }, .{ .named = .home } }, .label = "top", .action = .first },
+    .{ .keys = &.{ .{ .char = 'G' }, .{ .named = .end } }, .label = "bottom", .action = .last },
+    .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
+};
+
 pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
     for (table) |b| for (b.keys) |k| if (k.matches(e)) return b.action;
     return null;
@@ -297,6 +308,7 @@ pub const help_sections = [_]HelpSection{
     .{ .title = "Browse", .bindings = &(browse_keys ++ common_keys) },
     .{ .title = "Search (/)", .bindings = &search_keys },
     .{ .title = "Path (:)", .bindings = &path_keys },
+    .{ .title = "Help (?)", .bindings = &help_keys },
 };
 
 pub const MenuItem = struct {
@@ -448,6 +460,9 @@ box_lines: [max_box_lines][]const u8 = undefined,
 box_len: usize = 0,
 /// When the Ctrl-C prompt goes away, while it shows.
 ctrl_c_until: ?i96 = null,
+/// The help box's first line shown. The view clamps it to the help's
+/// length (`clampHelpScroll`), which depends on the window.
+help_scroll: usize = 0,
 
 pub fn init(gpa: Allocator, config: Config) Browser {
     return .{ .gpa = gpa, .config = config };
@@ -677,6 +692,7 @@ pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator
         return;
     }
     if (b.box != null) {
+        if (b.box.? == .help) return b.helpKey(e, out);
         if (e.kind == .press) try b.boxKey(e, out);
         return;
     }
@@ -759,7 +775,10 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
             log.debug("path prompt opened", .{});
             out.push(.redraw);
         },
-        .help => b.openBox(.help, &.{}, null, out),
+        .help => {
+            b.help_scroll = 0;
+            b.openBox(.help, &.{}, null, out);
+        },
         .menu => {
             b.menu_open = true;
             log.info("menu opened", .{});
@@ -864,7 +883,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
     const named: ?keys.Named = if (e.key == .named and !e.mods.chord()) e.key.named else null;
     const enter = named == .enter;
     switch (b.box.?) {
-        .help => if (enter or named == .escape or (KeySpec{ .char = '?' }).matches(e)) b.closeBox(out),
+        .help => unreachable, // `helpKey`
         .quit => if (enter) {
             log.info("quit confirmed", .{});
             out.push(.quit);
@@ -902,6 +921,32 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
         .err => b.closeBox(out),
         .ctrl_c => unreachable, // never in `box`
     }
+}
+
+/// The help box: scrolling (held keys repeat) and closing.
+fn helpKey(b: *Browser, e: keys.Event, out: *Effects) void {
+    const a = actionFor(&help_keys, e) orelse return;
+    if (e.kind == .repeat and !repeats(a)) return;
+    const page = b.list_rows;
+    const old = b.help_scroll;
+    switch (a) {
+        .down => b.help_scroll +|= 1,
+        .up => b.help_scroll -|= 1,
+        .page_down => b.help_scroll +|= page,
+        .page_up => b.help_scroll -|= page,
+        .first => b.help_scroll = 0,
+        // The view clamps it to the last page.
+        .last => b.help_scroll = std.math.maxInt(usize),
+        .back => return b.closeBox(out),
+        else => unreachable,
+    }
+    if (b.help_scroll != old) out.push(.redraw);
+}
+
+/// The help box shows `max + 1` positions (`0..max`): keeps the scroll in
+/// them. Called by the view, which knows how many lines fit.
+pub fn clampHelpScroll(b: *Browser, max: usize) void {
+    b.help_scroll = @min(b.help_scroll, max);
 }
 
 fn menuKey(b: *Browser, e: keys.Event, now: i96, out: *Effects) Allocator.Error!void {
@@ -1215,6 +1260,37 @@ pub fn boxView(b: *const Browser) ?BoxView {
     if (b.ctrl_c_until != null) return .{ .kind = .ctrl_c, .lines = &Modes.ctrl_c_text, .modal = false };
     const box = b.box orelse return null;
     return .{ .kind = box, .lines = b.box_lines[0..b.box_len], .modal = true };
+}
+
+/// The directory the header shows: the current one, or the one being read
+/// before the first read ends.
+pub fn headerDir(b: *const Browser) ?[]const u8 {
+    return b.baseDir();
+}
+
+/// The search filter once the search prompt has closed and kept it.
+pub fn keptFilter(b: *const Browser) ?[]const u8 {
+    if (b.search != null or b.filter.items.len == 0) return null;
+    return b.filter.items;
+}
+
+/// The entries the filter leaves, in order.
+pub fn visibleCount(b: *const Browser) usize {
+    return b.visible.items.len;
+}
+
+pub fn visibleEntry(b: *const Browser, i: usize) Listing.Entry {
+    return b.content.listing.entries[b.visible.items[i]];
+}
+
+/// The selection's index into the visible entries, and the first one shown.
+pub fn selection(b: *const Browser) struct { sel: usize, scroll: usize } {
+    return .{ .sel = b.sel, .scroll = b.scroll };
+}
+
+pub fn loadedName(b: *const Browser) ?[]const u8 {
+    const l = b.loaded orelse return null;
+    return l.name;
 }
 
 /// The path prompt's text, or the search query while searching.
@@ -2328,8 +2404,9 @@ test "help: ? opens it, ? Esc or Enter close it, and ? is typed in prompts" {
         const v = h.b.boxView().?;
         try testing.expectEqual(BoxKind.help, v.kind);
         try testing.expectEqual(@as(usize, 0), v.lines.len);
-        try testing.expectEqual(@as(usize, 0), (try h.char('j')).len); // consumed
+        try testing.expectEqual(@as(usize, 0), (try h.char('x')).len); // consumed
         try testing.expectEqual(@as(usize, 0), (try h.char(' ')).len);
+        try testing.expectEqual(@as(usize, 0), (try h.char('k')).len); // at the top
         _ = try h.key(close, 0);
         try testing.expect(h.b.boxView() == null);
     }
@@ -2344,6 +2421,39 @@ test "help: ? opens it, ? Esc or Enter close it, and ? is typed in prompts" {
     _ = try h.char('?');
     try testing.expectEqualStrings("?", h.b.promptText().?);
     try testing.expect(h.b.boxView() == null);
+}
+
+test "help scrolls: j/k by a line, pages, g/G; reopening starts at the top" {
+    var h: Harness = .init();
+    defer h.deinit();
+    try h.start("/roms", &ten);
+    _ = try h.key(shifted('/', '?'), 0);
+    try testing.expect(has(try h.char('j'), .redraw));
+    try testing.expect(has(try h.named(.down), .redraw));
+    try testing.expectEqual(@as(usize, 2), h.b.help_scroll);
+    _ = try h.char('k');
+    try testing.expectEqual(@as(usize, 1), h.b.help_scroll);
+    _ = try h.named(.page_down);
+    try testing.expectEqual(@as(usize, 6), h.b.help_scroll);
+    _ = try h.key(ctrl('u'), 0);
+    try testing.expectEqual(@as(usize, 1), h.b.help_scroll);
+    _ = try h.key(shifted('g', 'G'), 0);
+    h.b.clampHelpScroll(30);
+    try testing.expectEqual(@as(usize, 30), h.b.help_scroll);
+    _ = try h.char('k');
+    try testing.expectEqual(@as(usize, 29), h.b.help_scroll);
+    // Held keys repeat the scroll.
+    _ = try h.key(.{ .key = .{ .char = 'j' }, .kind = .repeat }, 0);
+    try testing.expectEqual(@as(usize, 30), h.b.help_scroll);
+    _ = try h.char('g');
+    try testing.expectEqual(@as(usize, 0), h.b.help_scroll);
+    _ = try h.char('G');
+    _ = try h.named(.escape);
+    _ = try h.key(shifted('/', '?'), 0);
+    try testing.expectEqual(@as(usize, 0), h.b.help_scroll);
+    // The list underneath didn't move.
+    _ = try h.named(.enter);
+    try h.expectSelected("d0");
 }
 
 test "the menu: browser actions, back to game when loaded, and q" {
@@ -2386,7 +2496,7 @@ fn eventFor(spec: KeySpec) keys.Event {
 }
 
 test "key tables: each entry dispatches to its action, and help lists it" {
-    const tables = [_][]const Binding{ &(browse_keys ++ common_keys), &(common_keys ++ search_keys), &(common_keys ++ path_keys) };
+    const tables = [_][]const Binding{ &(browse_keys ++ common_keys), &(common_keys ++ search_keys), &(common_keys ++ path_keys), &(common_keys ++ help_keys) };
     for (tables, help_sections) |table, section| {
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();

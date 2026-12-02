@@ -367,7 +367,7 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
     v.next_status_ns = now + status_period_ns;
     var tmp: [statusline.max_len]u8 = undefined;
     const row_text = statusline.format(&tmp, .{
-        .mode = src.view.mode,
+        .mode = .fromMode(src.view.mode),
         .flag = src.view.flag,
         .message = overflow,
         .game = src.game,
@@ -381,22 +381,10 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
     @memcpy(v.status_buf[0..line.len], line);
     v.status_len = line.len;
     v.status_stale = false;
-    try sgr.cup(w, row, 1);
-    const style = boxes.style(v.basic_color);
-    try w.writeAll(style);
-    if (row_text.alert) |a| {
-        try w.writeAll(line[0..a.start]);
-        try w.writeAll(sgr.reset ++ alert_style);
-        try w.writeAll(line[a.start..a.end]);
-        try w.writeAll(sgr.reset);
-        try w.writeAll(style);
-        try w.writeAll(line[a.end..]);
-    } else try w.writeAll(line);
-    try w.writeAll(sgr.reset);
+    try statusline.draw(w, row, row_text, v.basic_color);
 }
 
-/// White on red, from the basic 16 colours, so every terminal shows it.
-pub const alert_style = "\x1b[97;41m";
+pub const alert_style = statusline.alert_style;
 
 fn rectEql(a: Rect, b: Rect) bool {
     return a.col == b.col and a.row == b.row and a.cols == b.cols and a.rows == b.rows;
@@ -734,7 +722,7 @@ test "a centered box over the menu; new frames keep clear of both" {
     const m = v.drawn.?.menu.?.rect;
     const b = v.drawn.?.box.?.rect;
     var buf: [512]u8 = undefined;
-    try testing.expect(contains(h.row(&buf, b.row + 1), "│ Quit? Enter to confirm, a │"));
+    try testing.expect(contains(h.row(&buf, b.row + 1), "│ Quit? Enter to confirm, … │"));
 
     // A new frame: the renderer leaves both boxes alone.
     try v.update(viewSource(2, both), &h.stats, 17 * ms);
