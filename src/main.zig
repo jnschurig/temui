@@ -230,6 +230,8 @@ test {
     _ = @import("atomic_file.zig");
     _ = @import("cores/store.zig");
     _ = @import("browse/state.zig");
+    _ = @import("browse/path.zig");
+    _ = @import("browse/Listing.zig");
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
     _ = @import("cores/fetch.zig");

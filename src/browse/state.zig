@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const atomic_file = @import("../atomic_file.zig");
 const text = @import("../play/text.zig");
+const storable = @import("path.zig").storable;
 
 const log = std.log.scoped(.browse);
 
@@ -23,12 +24,6 @@ const Record = struct {
     version: u32,
     dir: []const u8,
 };
-
-/// Whether `p` can be stored: valid UTF-8, or WTF-8 on Windows (where paths
-/// may hold unpaired surrogates).
-pub fn storable(p: []const u8, os: std.Target.Os.Tag) bool {
-    return if (os == .windows) std.unicode.wtf8ValidateSlice(p) else std.unicode.utf8ValidateSlice(p);
-}
 
 /// The saved directory, allocated with `gpa`, or null when there is none:
 /// no file, or one that can't be read, doesn't parse, has an unknown
@@ -182,15 +177,6 @@ test "a path that isn't valid UTF-8 is not saved, and the old file stays" {
     try save(testing.io, testing.allocator, tmp.dir, "/roms");
     try save(testing.io, testing.allocator, tmp.dir, "/roms/\xff\xfe");
     try expectLoaded(tmp.dir, "/roms");
-}
-
-test "storable" {
-    try testing.expect(storable("/roms/日本", .linux));
-    try testing.expect(!storable("/roms/\xff", .linux));
-    // An unpaired surrogate (WTF-8) is a valid Windows path, not valid UTF-8.
-    try testing.expect(storable("C:\\a\xed\xa0\x80", .windows));
-    try testing.expect(!storable("/a\xed\xa0\x80", .macos));
-    try testing.expect(!storable("C:\\\xff", .windows));
 }
 
 test "sweep removes stale temp files and keeps fresh ones" {
