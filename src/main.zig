@@ -227,7 +227,9 @@ test {
     _ = @import("cores/text.zig");
     _ = @import("cores/sig.zig");
     _ = @import("cores/pin.zig");
+    _ = @import("atomic_file.zig");
     _ = @import("cores/store.zig");
+    _ = @import("browse/state.zig");
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
     _ = @import("cores/fetch.zig");
