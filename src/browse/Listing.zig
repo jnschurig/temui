@@ -147,6 +147,7 @@ fn lessThan(_: void, l: Entry, r: Entry) bool {
 /// Such ROMs need not be adjacent in display order (`Game.sfc`,
 /// `Game.sfc.gb`, `Game.smc`), so they are grouped through a sorted index.
 fn markDuplicateStems(a: Allocator, entries: []Entry) !void {
+    if (entries.len < 2) return;
     const idx = try a.alloc(usize, entries.len);
     defer a.free(idx);
     for (idx, 0..) |*x, i| x.* = i;
@@ -201,6 +202,7 @@ pub fn reason(err: anyerror) []const u8 {
         error.NotDir => "not a directory",
         error.AccessDenied, error.PermissionDenied => "permission denied",
         error.NetworkNotFound => "network path not found",
+        error.Timeout => "timed out",
         error.SymLinkLoop => "too many levels of symbolic links",
         error.NameTooLong => "name too long",
         error.BadPathName => "invalid path",
@@ -273,6 +275,19 @@ test "directories first, then ROMs, case-insensitive then by bytes" {
     const lower: Entry = .{ .name = "nes", .system = null };
     try testing.expect(lessThan({}, upper, lower));
     try testing.expect(!lessThan({}, lower, upper));
+}
+
+test "an empty directory, or one with nothing shown, lists nothing" {
+    var t = try Tree.init();
+    defer t.deinit();
+    var empty = try t.read(.{});
+    defer empty.deinit();
+    try expectNames(empty, &.{});
+    try t.file("notes.txt");
+    var none = try t.read(.{});
+    defer none.deinit();
+    try expectNames(none, &.{});
+    try testing.expectEqual(@as(usize, 0), none.dir_count);
 }
 
 test "hidden, non-ROM and zip entries are skipped" {

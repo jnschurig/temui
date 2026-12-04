@@ -540,6 +540,14 @@ pub fn readFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!voi
     out.push(.redraw);
 }
 
+/// The app gave up on the pending read (the startup fallback): it is
+/// dropped, and what was shown stays. The app abandons it in the `Reader`.
+pub fn dropRead(b: *Browser, out: *Effects) void {
+    if (b.pending == null) return;
+    b.dropPending();
+    out.push(.redraw);
+}
+
 /// The reader couldn't start the pending read: it is dropped, and a notice
 /// says so.
 pub fn readBusy(b: *Browser, now: i96, out: *Effects) void {
