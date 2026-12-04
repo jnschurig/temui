@@ -299,6 +299,7 @@ test {
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
     _ = @import("play/Viewer.zig");
+    _ = @import("play/Game.zig");
     _ = @import("play/smoke_test.zig");
     _ = play;
     _ = app;

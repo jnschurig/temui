@@ -1,0 +1,287 @@
+//! One loaded game (items 05, 08): the core and ROM, the `Engine` and the
+//! `Viewer`, and what one loop iteration does with them. `play` runs one
+//! for its whole session; the app (bare `temui`) starts, suspends, resumes
+//! and stops them over one session, at most one at a time (D5).
+//!
+//! The caller owns the session, `Events`, the key decoder, the `Watchdog`,
+//! the shared `Modes` and the stdio drain, and handles the kitty keyboard
+//! recheck and answers: `applyEffects` reports a recheck rather than
+//! writing to the terminal itself.
+//!
+//! A `Game` must not move once started: the engine's and viewer's clock
+//! points at its `io`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const host = @import("../libretro/host.zig");
+const env = @import("../libretro/env.zig");
+const caps = @import("../term/caps.zig");
+const session = @import("../term/session.zig");
+const keys = @import("../term/keys.zig");
+const Renderer = @import("../render/Renderer.zig");
+const Engine = @import("Engine.zig");
+const Viewer = @import("Viewer.zig");
+const Modes = @import("Modes.zig");
+const overlay = @import("overlay.zig");
+const stdio = @import("stdio.zig");
+
+const Game = @This();
+
+const log = std.log.scoped(.play);
+const ns_per_s = std.time.ns_per_s;
+
+pub const Config = struct {
+    core_path: []const u8,
+    rom_path: []const u8,
+    /// Default: the ROM's directory.
+    system_dir: ?[]const u8 = null,
+    /// Default: the ROM's directory.
+    save_dir: ?[]const u8 = null,
+    options: []const env.Override = &.{},
+    speed: Engine.Speed = .{ .x = 1 },
+    paused: bool = false,
+    /// Default: the core's frame rate.
+    present_fps: ?f64 = null,
+    detailed_stats: bool = false,
+    choice: caps.Choice,
+    window: caps.WinSize,
+    /// The session's stdio drain, if any: drained each tick and on stop.
+    drain: ?*stdio.Drain = null,
+};
+
+/// What the caller does after effects are applied.
+pub const Outcome = struct {
+    quit: bool = false,
+    /// `e`: suspend this game and show the browser.
+    open_browser: bool = false,
+    /// Ask the terminal for the kitty keyboard protocol again (POSIX).
+    recheck_keyboard: bool = false,
+
+    fn merge(a: *Outcome, b: Outcome) void {
+        a.quit = a.quit or b.quit;
+        a.open_browser = a.open_browser or b.open_browser;
+        a.recheck_keyboard = a.recheck_keyboard or b.recheck_keyboard;
+    }
+};
+
+io: std.Io,
+engine: Engine,
+viewer: Viewer,
+drain: ?*stdio.Drain,
+/// The status line's game information, e.g. `Super Metroid · Snes9x 1.63`.
+label: []u8,
+gpa: std.mem.Allocator,
+/// The next per-second stats log line.
+next_log: i96,
+
+/// Loads the core and ROM, then sets up the engine and viewer, in place.
+/// On failure `diag` says why and nothing stays loaded.
+pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *host.Diagnostic) !void {
+    const rom_dir = std.fs.path.dirname(cfg.rom_path) orelse ".";
+    try host.load(gpa, io, .{
+        .core_path = cfg.core_path,
+        .rom_path = cfg.rom_path,
+        .system_dir = cfg.system_dir orelse rom_dir,
+        .save_dir = cfg.save_dir orelse rom_dir,
+        .options = cfg.options,
+    }, diag);
+    errdefer host.unload();
+    // stderr is contained, so warnings go to the log only.
+    for (host.optionWarnings()) |w| log.warn("{s}", .{w});
+
+    g.io = io;
+    g.gpa = gpa;
+    g.drain = cfg.drain;
+    const clk = g.clock();
+    g.engine = .init(clk, .{ .speed = cfg.speed, .paused = cfg.paused });
+    const core_fps = g.engine.pacer.fps;
+    const present_fps = cfg.present_fps orelse core_fps;
+    log.info("play: core {d:.3} fps, speed {f}, present at most {d:.3} fps{s}", .{
+        core_fps, SpeedFmt{ .s = cfg.speed }, present_fps, if (cfg.paused) ", paused" else "",
+    });
+
+    const si = host.systemInfo();
+    g.label = try std.fmt.allocPrint(gpa, "{s} · {s} {s}", .{ std.fs.path.stem(cfg.rom_path), si.name, si.version });
+    errdefer gpa.free(g.label);
+
+    g.viewer = Viewer.init(gpa, io, cfg.choice, clk, .{ .writeFn = writeTerminal }, .{
+        .present_fps = present_fps,
+        .detailed_stats = cfg.detailed_stats,
+        .window = cfg.window,
+    }) catch |err| {
+        diag.set("cannot start the {t} renderer: {t}", .{ cfg.choice.backend, err });
+        return err;
+    };
+
+    // `--paused` shows the first frame: one step, presented at once.
+    if (cfg.paused) g.engine.apply(.step, clk.now());
+    g.next_log = clk.now() + ns_per_s;
+}
+
+/// Removes the image, unloads the core (cores print in `retro_deinit`
+/// too), then flushes C stdio and drains the pipe into the log. The caller
+/// stops the watchdog first.
+pub fn stop(g: *Game) void {
+    g.viewer.deinit(g.engine.stats());
+    host.unload();
+    session.flushContained();
+    if (g.drain) |d| d.drain(stdio.LogSink{});
+    g.gpa.free(g.label);
+    g.* = undefined;
+}
+
+pub fn clock(g: *Game) Engine.Clock {
+    return .{ .ctx = &g.io, .nowFn = awakeNow };
+}
+
+/// One iteration's work: runs the frames due, drains the core's stdio, and
+/// presents and redraws the boxes and status line as due. On failure `diag`
+/// says why.
+pub fn tick(g: *Game, now_in: i96, view: Modes.View, diag: *host.Diagnostic) !void {
+    var now = now_in;
+    _ = try g.engine.tick(now, engineBudget(now, g.viewer.next_present_ns, g.viewer.present_cost_ns));
+    if (g.drain) |d| d.drain(stdio.LogSink{});
+
+    now = g.clock().now();
+    g.viewer.update(.{
+        .frame = Renderer.frameFrom(g.engine.frame()),
+        .seq = g.engine.frameSeq(),
+        .aspect = if (g.engine.aspect()) |a| @floatCast(a) else null,
+        .on_schedule = g.engine.onSchedule(),
+        .status = g.status(now),
+        .view = view,
+        .game = g.label,
+    }, g.engine.stats(), now) catch |err| {
+        diag.set("drawing failed: {t}", .{err});
+        return err;
+    };
+
+    if (now >= g.next_log) {
+        var buf: [overlay.max_len]u8 = undefined;
+        log.info("stats: {s}", .{overlay.format(&buf, g.status(now), overlay.max_len)});
+        g.next_log = Viewer.nextPresent(g.next_log, now, ns_per_s);
+    }
+}
+
+/// When the game next needs a tick: a frame, a present, the status line or
+/// the stats log. Unthrottled and running, frames are always due.
+pub fn deadline(g: *const Game, now: i96) ?i96 {
+    var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline();
+    d = earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
+    return earliest(d, g.next_log);
+}
+
+/// The window changed size. On failure `diag` says why.
+pub fn resize(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
+    g.viewer.resize(ws, g.engine.stats()) catch |err| {
+        diag.set("redrawing after a resize failed: {t}", .{err});
+        return err;
+    };
+}
+
+/// Removes the image and clears the screen, for the browser to draw over.
+pub fn @"suspend"(g: *Game) !void {
+    try g.viewer.resize(null, g.engine.stats());
+}
+
+/// Shows the game again in `ws`: a full repaint on the next tick.
+pub fn resumeView(g: *Game, ws: ?caps.WinSize) !void {
+    try g.viewer.resize(ws, g.engine.stats());
+}
+
+/// Routes one key to the shared `Modes`, then applies its effects.
+pub fn handle(g: *Game, modes: *Modes, in: keys.Input, t: i96, fx: *Modes.Effects) Outcome {
+    modes.handle(in, t, g.engine.paused(), fx);
+    return g.applyEffects(fx, t);
+}
+
+/// Carries out `Modes`' effects, then clears them.
+pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
+    defer fx.clear();
+    var out: Outcome = .{};
+    for (fx.slice()) |e| switch (e) {
+        .engine => |cmd| {
+            g.engine.apply(cmd, t);
+            if (cmd != .set_input) g.viewer.statusChanged();
+        },
+        // The viewer compares the layers itself; this refreshes the status
+        // line at once too.
+        .layers_changed => g.viewer.statusChanged(),
+        .toggle_stats => g.viewer.toggleStats(),
+        .force_present => g.viewer.forcePresent(),
+        // Never on Windows: the console path always has releases.
+        .recheck_keyboard => if (builtin.os.tag != .windows) out.merge(.{ .recheck_keyboard = true }),
+        .quit => out.quit = true,
+        .open_browser => out.open_browser = true,
+    };
+    return out;
+}
+
+pub fn status(g: *Game, now: i96) overlay.State {
+    return .{
+        .rates = g.engine.stats().rates(now),
+        .speed = g.engine.speed(),
+        .paused = g.engine.paused(),
+        .rebases = g.engine.stats().rebases,
+    };
+}
+
+/// Bounds for `engineBudget`: at least `min_budget_ns`, so an overdue
+/// present doesn't shrink ticks to nothing, and at most `max_budget_ns`, so
+/// keys stay responsive when the present period is long (e.g.
+/// `--present-fps 0.2`) or presents are very slow.
+const min_budget_ns: i96 = 1 * std.time.ns_per_ms;
+const max_budget_ns: i96 = 20 * std.time.ns_per_ms;
+
+/// The engine's time for one tick. It ends at the next present deadline, so
+/// presents stay on time when frames are always due (unthrottled, or a high
+/// speed). It is never shorter than the last present took (up to
+/// `max_budget_ns`): when presents cost more than the present period (a
+/// large frame, zlib, a slow terminal, a Debug build), every present is
+/// overdue, and without that floor the engine got 1 ms per loop, so
+/// unthrottled play fell to about one frame per present, below 1×. With it,
+/// emulation gets at least half of each loop while a present takes up to
+/// `max_budget_ns`.
+pub fn engineBudget(now: i96, next_present_ns: i96, present_cost_ns: i96) u64 {
+    const until_present = std.math.clamp(next_present_ns - now, min_budget_ns, max_budget_ns);
+    return @intCast(@max(until_present, @min(present_cost_ns, max_budget_ns)));
+}
+
+pub fn earliest(a: ?i96, b: ?i96) ?i96 {
+    const x = a orelse return b;
+    const y = b orelse return x;
+    return @min(x, y);
+}
+
+fn awakeNow(ctx: ?*anyopaque) i96 {
+    const io: *const std.Io = @ptrCast(@alignCast(ctx.?));
+    return std.Io.Clock.awake.now(io.*).nanoseconds;
+}
+
+fn writeTerminal(_: ?*anyopaque, bytes: []const u8) error{WriteFailed}!void {
+    return session.writeOut(bytes);
+}
+
+const SpeedFmt = struct {
+    s: Engine.Speed,
+
+    pub fn format(f: SpeedFmt, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (f.s) {
+            .max => try w.writeAll("max"),
+            .x => |x| try w.print("{d}x", .{x}),
+        }
+    }
+};
+
+test "engine budget: up to the next present, never less than the last present took" {
+    const ms = std.time.ns_per_ms;
+    // Cheap presents: time left until the next one, within the bounds.
+    try std.testing.expectEqual(10 * ms, engineBudget(0, 10 * ms, 2 * ms));
+    try std.testing.expectEqual(1 * ms, engineBudget(50 * ms, 10 * ms, 0)); // overdue
+    try std.testing.expectEqual(20 * ms, engineBudget(0, 5000 * ms, 2 * ms)); // long period
+    // Slow presents: at least as long as the last one took...
+    try std.testing.expectEqual(16 * ms, engineBudget(50 * ms, 10 * ms, 16 * ms));
+    try std.testing.expectEqual(16 * ms, engineBudget(0, 10 * ms, 16 * ms));
+    // ...but never past the upper bound.
+    try std.testing.expectEqual(20 * ms, engineBudget(50 * ms, 10 * ms, 80 * ms));
+}
