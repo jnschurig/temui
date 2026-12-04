@@ -22,7 +22,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 05 | [Play loop](roadmap/05-play-loop.md) | MVP | 03, 04 | ☑ 2026-11-25 |
 | 06 | [Keyboard input and modes](roadmap/06-keyboard-input-and-modes.md) | MVP | 05 | ☑ 2026-11-27 |
 | 07 | [Core acquisition](roadmap/07-core-acquisition.md) | MVP | 01, 03 | ☑ 2026-11-29 |
-| 08 | [TUI shell and ROM browser](roadmap/08-tui-shell-and-rom-browser.md) | MVP | 05, 06, 07 | ☐ |
+| 08 | [TUI shell and ROM browser](roadmap/08-tui-shell-and-rom-browser.md) | MVP | 05, 06, 07 | ☑ |
 | 09 | [Audio](roadmap/09-audio.md) | MVP | 05 | ☐ |
 | 10 | [Persistence and config](roadmap/10-persistence-and-config.md) | MVP | 05, 06, 08 | ☐ |
 | 11 | [Game control mapping](roadmap/11-game-control-mapping.md) | MVP | 06, 10 | ☐ |
@@ -37,6 +37,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 20 | [Packaging](roadmap/20-packaging.md) | later | 16 | ☐ |
 | 21 | [More systems](roadmap/21-more-systems.md) | later | 03, 07, 11 | ☐ |
 | 22 | [Multi-instance input broadcast](roadmap/22-multi-instance-input-broadcast.md) | later | 12, 13, 14 | ☐ |
+| 23 | [Zipped ROMs](roadmap/23-zipped-roms.md) | later | 08 | ☐ |
 
 ---
 
@@ -93,9 +94,9 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 08 · TUI shell and ROM browser
 - **Goal:** `temui` with no arguments opens a browser and launches games.
-- **Scope:** the TUI shell; vim-style navigation; the `?` help overlay; `/` search; browsing the configured ROM directories; launching a ROM with its mapped core (installing the core if missing).
-- **Decisions:** D15, D4.
-- **Acceptance sketch:** pick a ROM with `j`/`k` and Enter, play it, press the leader key, and return to the browser. Search filters the list as you type. `?` lists the key bindings.
+- **Scope:** the TUI shell; a one-directory-at-a-time browser starting in the last launch directory; vim-style navigation; the `?` help overlay; `/` search; the `:` path prompt; launching a ROM with its mapped core (installing the core after asking); `e` back to the browser with the game paused; Space `r` reset.
+- **Decisions:** D15, D4, D11.
+- **Acceptance sketch:** pick a ROM with `j`/`k` and Enter, play it, press `e` in TUI mode, and return to the browser with the game paused. Search filters the list as you type. `?` lists the key bindings.
 - **Seed:** [roadmap/08-tui-shell-and-rom-browser.md](roadmap/08-tui-shell-and-rom-browser.md)
 
 ### 09 · Audio
@@ -175,3 +176,6 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 22 · Multi-instance input broadcast
 - **Goal:** game mode attached to N selected instances, sending each input to all of them at once. **Decisions:** D6, D15. **Acceptance sketch:** one keypress reaches every instance in the group, and the group is visible in the grid. **Seed:** [roadmap/22-multi-instance-input-broadcast.md](roadmap/22-multi-instance-input-broadcast.md)
+
+### 23 · Zipped ROMs
+- **Goal:** `.zip` ROMs listed in the browser by the system of their single ROM entry, and launchable (optional; deferred from 08). **Decisions:** D4. **Acceptance sketch:** a zip holding one `.sfc` is listed under SNES and plays; other zips are skipped and logged. **Seed:** [roadmap/23-zipped-roms.md](roadmap/23-zipped-roms.md)

@@ -1,18 +1,26 @@
 //! The cores directory: one `{core}_libretro.{ext}` library and one
-//! `{core}.json` pin record per installed core. Every write goes to a
-//! dot-prefixed temporary file created exclusively in the same directory and
-//! is renamed into place, so an interrupted install never leaves something
-//! that looks installed but isn't whole.
+//! `{core}.json` pin record per installed core. Every write goes through
+//! `atomic_file` (an exclusive temporary file renamed into place), so an
+//! interrupted install never leaves something that looks installed but
+//! isn't whole.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
+const atomic_file = @import("../atomic_file.zig");
 const catalog = @import("catalog.zig");
 const pin_mod = @import("pin.zig");
 const Pin = pin_mod.Pin;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-const log = std.log.scoped(.cores);
+/// A temporary file in the cores directory (see `atomic_file.Temp`).
+pub const Temp = atomic_file.Temp;
+pub const default_temp_max_age = atomic_file.default_temp_max_age;
+const inUse = atomic_file.inUse;
+
+comptime {
+    // The longest name the store writes: a library's downloaded zip.
+    std.debug.assert(catalog.max_core_name + "_libretro.dylib.zip".len <= atomic_file.max_name);
+}
 
 /// Pin records are small; anything bigger is not ours.
 const max_pin_bytes = 64 * 1024;
@@ -83,32 +91,12 @@ pub const Store = struct {
     /// Creates a temporary file for `final_name`, which `Temp.commit` renames
     /// into place.
     pub fn createTemp(s: Store, final_name: []const u8) !Temp {
-        var token: [8]u8 = undefined;
-        s.io.random(&token);
-        return s.createTempWith(final_name, token);
-    }
-
-    /// `createTemp` with a chosen token, so tests can collide on purpose.
-    pub fn createTempWith(s: Store, final_name: []const u8, token: [8]u8) !Temp {
-        var t: Temp = .{ .store = s, .file = undefined, .final_name = undefined, .final_len = final_name.len, .name_len = 0 };
-        @memcpy(t.final_name[0..final_name.len], final_name);
-        t.name_len = tempName(&t.name_buf, final_name, token).len;
-        // Exclusive: a pre-placed file or symlink can't redirect the write.
-        t.file = try s.dir.createFile(s.io, t.name(), .{ .exclusive = true });
-        t.open = true;
-        return t;
+        return atomic_file.createTemp(s.io, s.dir, final_name);
     }
 
     /// Writes `bytes` to `name` atomically.
     pub fn writeAtomic(s: Store, name: []const u8, bytes: []const u8) !void {
-        var t = try s.createTemp(name);
-        errdefer t.discard();
-        var buf: [4096]u8 = undefined;
-        var fw = t.file.writer(s.io, &buf);
-        try fw.interface.writeAll(bytes);
-        try fw.interface.flush();
-        try t.close();
-        try t.commit();
+        return atomic_file.writeAtomic(s.io, s.dir, name, bytes);
     }
 
     pub fn writePin(s: Store, gpa: std.mem.Allocator, p: Pin) !void {
@@ -228,108 +216,11 @@ pub const Store = struct {
     /// install's files safe. Best effort: a file that can't be deleted is
     /// logged and left. Returns how many were deleted.
     pub fn sweepTemps(s: Store, now: Io.Timestamp, max_age: Io.Duration) !u32 {
-        var deleted: u32 = 0;
-        var it = s.dir.iterate();
-        while (try it.next(s.io)) |e| {
-            if (e.kind != .file or !isTempName(e.name)) continue;
-            const st = s.dir.statFile(s.io, e.name, .{}) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-            if (st.mtime.durationTo(now).nanoseconds <= max_age.nanoseconds) continue;
-            s.dir.deleteFile(s.io, e.name) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                error.Canceled => return error.Canceled,
-                else => {
-                    log.warn("could not delete stale temporary file {s}: {t}", .{ e.name, err });
-                    continue;
-                },
-            };
-            log.info("deleted stale temporary file {s}", .{e.name});
-            deleted += 1;
-        }
-        return deleted;
+        return atomic_file.sweepTemps(s.io, s.dir, now, max_age);
     }
 };
-
-pub const default_temp_max_age: Io.Duration = .fromSeconds(60 * 60);
 
 pub const PinNameBuf = [catalog.max_core_name + ".json".len]u8;
-
-/// A temporary file in the cores directory. Write through `file`, `close`
-/// it (it is synced first), then `commit` it into place; `discard` it on any
-/// failure.
-pub const Temp = struct {
-    store: Store,
-    file: Io.File,
-    open: bool = false,
-    name_buf: TempNameBuf = undefined,
-    name_len: usize,
-    final_name: [max_name]u8,
-    final_len: usize,
-
-    /// The longest final name: a library's downloaded zip.
-    const max_name = catalog.max_core_name + "_libretro.dylib.zip".len;
-
-    pub fn name(t: *const Temp) []const u8 {
-        return t.name_buf[0..t.name_len];
-    }
-
-    pub fn finalName(t: *const Temp) []const u8 {
-        return t.final_name[0..t.final_len];
-    }
-
-    /// Syncs and closes the file, so it can be loaded or renamed (Windows
-    /// can't rename an open file).
-    pub fn close(t: *Temp) !void {
-        if (!t.open) return;
-        t.open = false;
-        defer t.file.close(t.store.io);
-        try t.file.sync(t.store.io);
-    }
-
-    /// Renames the temporary file over the final name.
-    pub fn commit(t: *Temp) !void {
-        try t.close();
-        const d = t.store.dir;
-        d.rename(t.name(), d, t.finalName(), t.store.io) catch |err| return inUse(Io.Dir.RenameError, err);
-    }
-
-    /// Closes and deletes the temporary file, ignoring failures: it is
-    /// already a failure path, and `sweepTemps` catches what is left.
-    pub fn discard(t: *Temp) void {
-        if (t.open) {
-            t.open = false;
-            t.file.close(t.store.io);
-        }
-        t.store.dir.deleteFile(t.store.io, t.name()) catch |err| {
-            log.warn("could not delete temporary file {s}: {t}", .{ t.name(), err });
-        };
-    }
-};
-
-const TempNameBuf = [1 + Temp.max_name + 1 + 16 + ".tmp".len]u8;
-
-/// `.{stem}.{token}.tmp{ext}`: the extension stays last, so Windows
-/// `LoadLibrary` doesn't append `.dll` when the post-install check loads it.
-fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [8]u8) []const u8 {
-    const dot = std.mem.lastIndexOfScalar(u8, final_name, '.') orelse final_name.len;
-    const hex = std.fmt.bytesToHex(token, .lower);
-    return std.fmt.bufPrint(buf, ".{s}.{s}.tmp{s}", .{ final_name[0..dot], &hex, final_name[dot..] }) catch unreachable;
-}
-
-fn isTempName(n: []const u8) bool {
-    return n.len > 1 and n[0] == '.' and std.mem.indexOf(u8, n, ".tmp") != null;
-}
-
-/// On Windows a loaded DLL can't be replaced or deleted; say so plainly.
-fn inUse(comptime E: type, err: E) (E || error{InUse}) {
-    if (builtin.os.tag == .windows) switch (err) {
-        error.AccessDenied, error.FileBusy => return error.InUse,
-        else => {},
-    };
-    return err;
-}
 
 fn lessThan(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
@@ -375,15 +266,6 @@ const TestStore = struct {
     }
 };
 
-test "temp names keep the extension last" {
-    var buf: TempNameBuf = undefined;
-    const tok: [8]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 0xff };
-    try testing.expectEqualStrings(".snes9x_libretro.00010203040506ff.tmp.dll", tempName(&buf, "snes9x_libretro.dll", tok));
-    try testing.expectEqualStrings(".snes9x.00010203040506ff.tmp.json", tempName(&buf, "snes9x.json", tok));
-    try testing.expect(isTempName(".snes9x.00010203040506ff.tmp.json"));
-    try testing.expect(!isTempName("snes9x.json"));
-}
-
 test "atomic write leaves only the final file" {
     const gpa = testing.allocator;
     var t = TestStore.init();
@@ -396,15 +278,6 @@ test "atomic write leaves only the final file" {
     const names = try t.names(gpa);
     defer Store.freeList(gpa, names);
     try testing.expectEqual(@as(usize, 1), names.len);
-}
-
-test "temp files are created exclusively" {
-    var t = TestStore.init();
-    defer t.deinit();
-    const tok: [8]u8 = @splat(7);
-    var buf: TempNameBuf = undefined;
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = tempName(&buf, "a.json", tok), .data = "planted" });
-    try testing.expectError(error.PathAlreadyExists, t.store.createTempWith("a.json", tok));
 }
 
 test "discard deletes the temp file" {

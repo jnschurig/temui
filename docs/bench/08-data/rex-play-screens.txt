@@ -1,0 +1,99 @@
+## play-01-start.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+ BROWSE  ?: help  Space: menu                    3/3
+## play-02-snes.txt
+ ~/games/roms/snes
+ Final Fantasy III (U) (V1.0) [!]               SNES
+ Fire Striker (USA)                             SNES
+ Lufia & The Fortress of Doom (U) [!]           SNES
+ Lufia II - Rise of the Sinistrals (U) - Fix …  SNES
+ Plok! (U) [!]                                  SNES
+ Secret of Mana (U) [!]                         SNES
+ Sky Blazer (Beta1)                             SNES
+ Sky Blazer (Beta2)                             SNES
+ Skyblazer (USA)                                SNES
+ Soul Blazer (U) [!]                            SNES
+ Super Bomberman (USA)                          SNES
+ Super Mario All-Stars + Super Mario World (U…  SNES
+ Super Metroid (JU) [!]                         SNES
+ SUPER METROID REDESIGN (JU) [!]                SNES
+ Zelda no Densetsu - Kamigami no Triforce (J)…  SNES
+ Zelda no Densetsu - Kamigami no Triforce (J)…  SNES
+ BROWSE  ?: help  Space: menu                  16/16
+## play-03-search.txt
+ ~/games/roms/snes
+ Super Mario All-Stars + Super Mario World (U…  SNES
+/mari
+ SEARCH                                         1/16
+## play-04-filter-kept.txt
+ ~/games/roms/snes                  /mari
+ Super Mario All-Stars + Super Mario World (U…  SNES
+ BROWSE  ?: help  Space: menu                   1/16
+## play-05-launched.txt
+ GAME  Super Mario All-Stars + Super Mario World (U) [!]  60.0 fps · 1×
+## play-06-browser-over-game.txt
+ ~/games/roms/snes                                     /mari
+ Super Mario All-Stars + Super Mario World (U) [!]                 SNES
+ BROWSE  ?: help  Space: menu  Super Mario All-Stars + Super Mari  1/16
+## play-07-resumed.txt
+ TUI  Space: menu  Super Mario All-Stars + Super Mario W  61.0 fps · 1×
+## play-08-parent.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+ BROWSE  ?: help  Space: menu  Super Mario All-Stars + Super Mario  3/3
+## play-09-switch-prompt.txt
+ ~/games/roms/gb
+ Metroid II - Return of Samus (W)                                    GB
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stop Super Mario All-Stars + Super Mario World (U) [!] and launch M… │
+│ Enter to confirm, any other key cancels                              │
+└──────────────────────────────────────────────────────────────────────┘
+ BROWSE  ?: help  Space: menu  Super Mario All-Stars + Super Mario  1/1
+## play-10-gb-launched.txt
+ GAME  Metroid II - Return of Samus (W) · Gambatte v0.5.  59.0 fps · 1×
+## play-11-menu.txt
+                         ┌───────────────────┐
+                         │ p  pause / resume │
+                         │ .  step one frame │
+                         │ +  faster         │
+                         │ -  slower         │
+                         │ 0  normal speed   │
+                         │ o  detailed stats │
+                         │ i  back to game   │
+                         │ e  ROM browser    │
+                         │ r  reset          │
+                         │ q  quit           │
+                         └───────────────────┘
+ TUI  Space: menu  Metroid II - Return of Samus (W) · Ga  59.0 fps · 1×
+## play-12-reset-prompt.txt
+ ┌───────────────────────────────────────────────────────────────────┐
+ │ Reset Metroid II - Return of Samus (W)? Unsaved progress is lost. │
+ │ Enter to confirm, any other key cancels                           │
+ └───────────────────────────────────────────────────────────────────┘
+ TUI  Space: menu  Metroid II - Return of Samus (W) · Ga  60.0 fps · 1×
+## play-13-reset.txt
+ TUI  Space: menu  Metroid II - Return of Samus (W) · Ga  60.0 fps · 1×
+## play-14-switch-back-prompt.txt
+ ~/games/roms/snes                                     /mari
+ Super Mario All-Stars + Super Mario World (U) [!]                 SNES
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stop Metroid II - Return of Samus (W) and launch Super Mario All-St… │
+│ Enter to confirm, any other key cancels                              │
+└──────────────────────────────────────────────────────────────────────┘
+ BROWSE  ?: help  Space: menu  Metroid II - Return of Samus (W) ·  1/16
+## play-15-snes-reloaded.txt
+ GAME  Super Mario All-Stars + Super Mario World (U) [!]  60.0 fps · 1×
+## play-16-paused-kept.txt
+ TUI  Space: menu  Super Mario All-Stars + Super Mario World (U  paused
+## play-17-unpaused.txt
+ TUI  Space: menu  Super Mario All-Stars + Super Mario W  57.0 fps · 1×
+## play-18-quit-prompt.txt
+           ┌───────────────────────────────────────────────┐
+           │ Quit? Enter to confirm, any other key cancels │
+           └───────────────────────────────────────────────┘
+ TUI  Space: menu  Super Mario All-Stars + Super Mario W  60.0 fps · 1×

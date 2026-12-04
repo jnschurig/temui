@@ -30,6 +30,10 @@ pub const Options = struct {
     proxy_env: ?*const std.process.Environ.Map = null,
     connect_timeout: Io.Duration = .fromSeconds(15),
     stall_timeout: Io.Duration = .fromSeconds(30),
+    /// Set from another thread to give up: checked every tick, after which
+    /// the request is cancelled and `get` returns `Canceled`. A connect
+    /// stuck in the kernel ends at the latest with `connect_timeout`.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 /// The one-line reason a request failed: names the URL (credentials removed)
@@ -49,11 +53,25 @@ pub const Diagnostic = struct {
     }
 };
 
-/// A progress line on a terminal (the caller only passes one when stderr is
-/// a TTY): `downloading <label>  N KiB / M KiB`, cleared when done.
-pub const Progress = struct {
-    out: *Writer,
-    label: []const u8,
+/// How a download shows its progress.
+pub const Progress = union(enum) {
+    /// A line on a terminal (the caller only passes one when stderr is a
+    /// TTY): `downloading <label>  N KiB / M KiB`, cleared when done.
+    line: Line,
+    /// Counters another thread reads (the TUI's install box).
+    counters: *Counters,
+
+    pub const Line = struct {
+        out: *Writer,
+        label: []const u8,
+    };
+};
+
+/// Bytes of the current download, updated every tick once connected.
+/// `total` is 0 while unknown. Each `get` starts them from 0.
+pub const Counters = struct {
+    received: std.atomic.Value(u64) = .init(0),
+    total: std.atomic.Value(u64) = .init(0),
 };
 
 pub const Result = struct {
@@ -183,13 +201,26 @@ pub fn get(
     sel.async(.tick, sleepTick, .{f.io});
 
     var shown = false;
-    defer if (shown) clearProgress(progress.?.out);
+    defer if (shown) clearProgress(progress.?.line.out);
+    if (progress) |p| switch (p) {
+        .counters => |c| {
+            c.received.store(0, .release);
+            c.total.store(0, .release);
+        },
+        .line => {},
+    };
     var seen = live.activity.load(.acquire);
     var since = Io.Timestamp.now(f.io, .awake);
     while (true) {
         switch (try sel.await()) {
             .done => |r| return r,
             .tick => {
+                if (f.opts.cancel) |c| if (c.load(.acquire)) {
+                    // Wait for the task to finish before returning.
+                    sel.cancelDiscard();
+                    log.info("{f}: canceled", .{text.redacted(url)});
+                    return error.Canceled;
+                };
                 const now = Io.Timestamp.now(f.io, .awake);
                 const activity = live.activity.load(.acquire);
                 if (activity != seen) {
@@ -211,9 +242,15 @@ pub fn get(
                     log.warn("{s}", .{diag.message()});
                     return error.ConnectTimeout;
                 }
-                if (progress) |p| if (connected) {
-                    drawProgress(p, live.received.load(.acquire), live.total.load(.acquire));
-                    shown = true;
+                if (progress) |p| if (connected) switch (p) {
+                    .line => |l| {
+                        drawProgress(l, live.received.load(.acquire), live.total.load(.acquire));
+                        shown = true;
+                    },
+                    .counters => |c| {
+                        c.received.store(live.received.load(.acquire), .release);
+                        c.total.store(live.total.load(.acquire), .release);
+                    },
                 };
                 sel.async(.tick, sleepTick, .{f.io});
             },
@@ -225,7 +262,7 @@ fn sleepTick(io: Io) Io.Cancelable!void {
     return io.sleep(tick, .awake);
 }
 
-fn drawProgress(p: Progress, received: u64, total: u64) void {
+fn drawProgress(p: Progress.Line, received: u64, total: u64) void {
     // Progress is cosmetic: a failed write to stderr is ignored.
     if (total != 0) {
         p.out.print("\r\x1b[2Kdownloading {f}  {d} KiB / {d} KiB", .{ text.sanitized(p.label), received / 1024, total / 1024 }) catch {};
@@ -624,8 +661,41 @@ test "progress draws on the given writer and is cleared" {
     defer sink.deinit();
     var diag: Diagnostic = .{};
     var buf: [256]u8 = undefined;
-    try testing.expectError(error.StallTimeout, f.get(server.url(&buf, "/p"), &sink.writer, 1 << 20, .{ .out = &term.writer, .label = "x.zip" }, &diag));
+    try testing.expectError(error.StallTimeout, f.get(server.url(&buf, "/p"), &sink.writer, 1 << 20, .{ .line = .{ .out = &term.writer, .label = "x.zip" } }, &diag));
     const shown = term.written();
     try testing.expect(std.mem.indexOf(u8, shown, "downloading x.zip  2 KiB / 8 KiB") != null);
     try testing.expect(std.mem.endsWith(u8, shown, "\r\x1b[2K"));
+}
+
+test "counters advance, and cancel stops a stalled download" {
+    const body: [8192]u8 = @splat('c');
+    var routes = [_]TestServer.Route{.{ .path = "/c", .response = .{ .stall = .{ .body = &body, .after = 3072 } } }};
+    var server: TestServer = undefined;
+    try server.start(testing.io, &routes);
+    defer server.deinit();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var f: Fetcher = undefined;
+    try f.init(testing.allocator, testing.io, .{ .stall_timeout = .fromSeconds(30), .cancel = &cancel });
+    defer f.deinit();
+    var counters: Counters = .{};
+    var sink: Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var diag: Diagnostic = .{};
+    var buf: [256]u8 = undefined;
+
+    const Canceler = struct {
+        fn run(c: *Counters, flag: *std.atomic.Value(bool)) void {
+            // Cancel once the counters show the first 3 KiB.
+            while (c.received.load(.acquire) < 3072) std.Thread.yield() catch {};
+            flag.store(true, .release);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Canceler.run, .{ &counters, &cancel });
+    const start = Io.Timestamp.now(testing.io, .awake);
+    const got = f.get(server.url(&buf, "/c"), &sink.writer, 1 << 20, .{ .counters = &counters }, &diag);
+    t.join();
+    try testing.expectError(error.Canceled, got);
+    try testing.expect(start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds() < 5000);
+    try testing.expectEqual(@as(u64, 3072), counters.received.load(.acquire));
+    try testing.expectEqual(@as(u64, body.len), counters.total.load(.acquire));
 }

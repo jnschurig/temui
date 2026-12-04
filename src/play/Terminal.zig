@@ -1,0 +1,253 @@
+//! The terminal side of a run, shared by `play` and the app (bare `temui`):
+//! detection, the renderer and input path choices, the session (alternate
+//! screen, raw mode, stdio contained), the stdio drain, the `Watchdog`,
+//! `Events` and the key decoder, plus the kitty keyboard query handling
+//! both loops do.
+//!
+//! Startup order: detection (raw mode only while it queries), renderer
+//! choice, then the session, so anything a core prints while loading is
+//! contained. `leave` tears down in reverse; the caller stops the watchdog
+//! and unloads any core first (cores print in `retro_deinit` too).
+//!
+//! A `Terminal` must not move once entered: `Events` holds the watchdog's
+//! handback.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const cli = @import("../cli.zig");
+const log_mod = @import("../log.zig");
+const host = @import("../libretro/host.zig");
+const caps = @import("../term/caps.zig");
+const detect = @import("../term/detect.zig");
+const session = @import("../term/session.zig");
+const key_decoder = @import("../term/key_decoder.zig");
+const Events = @import("events.zig");
+const Modes = @import("Modes.zig");
+const Watchdog = @import("Watchdog.zig");
+const stdio = @import("stdio.zig");
+
+const Terminal = @This();
+
+const log = std.log.scoped(.play);
+const is_windows = builtin.os.tag == .windows;
+
+/// The kitty keyboard flags pushed (D9): disambiguate, event types,
+/// alternate keys and all keys as escape codes.
+pub const kitty_flags: u8 = 15;
+
+/// The window size assumed when the terminal reports none.
+pub const fallback_window: caps.WinSize = .{ .cols = 80, .rows = 24, .px_w = 0, .px_h = 0 };
+
+pub const Options = struct {
+    renderer: ?caps.Backend,
+    keyboard: cli.Keyboard,
+    /// For "<what> needs a terminal on stdin and stdout".
+    what: []const u8,
+};
+
+choice: caps.Choice,
+path: Modes.Path,
+/// The window size detection saw.
+detected_window: ?caps.WinSize,
+pipe_fd: ?session.Fd,
+drain: ?stdio.Drain,
+watchdog: Watchdog,
+events: Events,
+decoder: key_decoder.Decoder,
+
+/// Detects the terminal and enters the session, in place. On failure `diag`
+/// says why, when known, and the terminal is as it was.
+/// `error.Interrupted`: Ctrl-C during detection.
+pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, opts: Options, diag: *host.Diagnostic) !void {
+    const cs = detect.run(arena, io, env, .{}) catch |err| {
+        // Windows sends no queries, so it can't be interrupted.
+        if (comptime builtin.os.tag != .windows) if (err == error.Interrupted) return error.Interrupted;
+        if (err == error.InputNotPollable) {
+            diag.set("{s}", .{detect.input_not_pollable_msg});
+        } else diag.set("terminal detection failed: {t}", .{err});
+        return err;
+    };
+    if (!cs.is_tty) {
+        diag.set("{s} needs a terminal on stdin and stdout", .{opts.what});
+        return error.NotATerminal;
+    }
+    t.choice = caps.select(cs, opts.renderer, caps.osOf(builtin.os.tag));
+    log.info("renderer: {t} ({s}) transports={any} kitty_z={d} cell_px={d}x{d}", .{
+        t.choice.backend,            if (opts.renderer != null) "--renderer" else "auto",
+        t.choice.transports.slice(), t.choice.kitty_z,
+        t.choice.cell_px.w,          t.choice.cell_px.h,
+    });
+    t.detected_window = cs.winsize;
+
+    t.path = inputPath(opts.keyboard, cs.kitty_keyboard_flags != null, is_windows);
+    if (is_windows) {
+        log.info("keyboard: console input{s}", .{if (opts.keyboard != .auto) " (--keyboard is ignored on Windows)" else ""});
+    } else {
+        switch (t.path) {
+            .kitty => log.info("keyboard: kitty ({s}), pushing flags 15", .{if (opts.keyboard == .auto) "detected" else "--keyboard"}),
+            .legacy => log.info("keyboard: legacy (--keyboard, fixed 100 ms hold)", .{}),
+            .disabled => log.info("keyboard: disabled (no kitty keyboard protocol detected)", .{}),
+            .console => unreachable,
+        }
+    }
+
+    session.enter(.{
+        .alt_screen = true,
+        .contain_stdio = if (log_mod.isActive()) .pipe else .discard,
+        .kitty_keyboard_flags = if (t.path == .kitty) kitty_flags else null,
+        .focus_events = true,
+        // A paste is discarded, never read as keys (D9).
+        .bracketed_paste = true,
+        .vt_input = false,
+    }) catch |err| {
+        diag.set("cannot set up the terminal: {t}", .{err});
+        return err;
+    };
+    // Closed only after `restore`: fds 1 and 2 point at its write end until
+    // then, and writing to a pipe with no reader raises SIGPIPE.
+    t.pipe_fd = session.stdioPipe();
+    errdefer if (t.pipe_fd) |fd| closeFd(fd);
+    errdefer session.restore();
+    t.drain = if (t.pipe_fd) |fd| .{ .fd = fd } else null;
+    errdefer {
+        session.flushContained();
+        if (t.drain) |*d| d.finish(stdio.LogSink{});
+    }
+
+    // Armed just before the first wait (`armWatchdog`).
+    t.watchdog = .init(io, .{ .in = session.inFd() });
+    t.events = Events.init(io, .{
+        .in = session.inFd(),
+        .out = session.outFd(),
+        .stdio = t.pipe_fd,
+        .handback = t.watchdog.handback(),
+    }) catch |err| {
+        diag.set("cannot wait for terminal events: {t}", .{err});
+        return err;
+    };
+    t.decoder = .init(if (t.path == .kitty) .kitty else .legacy);
+}
+
+/// Stops the watchdog, then restores the terminal: events closed, C stdio
+/// flushed and drained into the log, session restored, pipe closed. Unload
+/// any core first.
+pub fn leave(t: *Terminal) void {
+    t.watchdog.stop();
+    t.events.deinit();
+    session.flushContained();
+    if (t.drain) |*d| d.finish(stdio.LogSink{});
+    session.restore();
+    if (t.pipe_fd) |fd| closeFd(fd);
+    t.* = undefined;
+}
+
+/// The session's stdio drain, if any.
+pub fn drainPtr(t: *Terminal) ?*stdio.Drain {
+    return if (t.drain) |*d| d else null;
+}
+
+/// The window to draw in now (see `startWindow`).
+pub fn window(t: *const Terminal) caps.WinSize {
+    return startWindow(t.events.winSize(), t.detected_window);
+}
+
+/// Arms the watchdog once the loop runs, so detection and core loading
+/// never count. On failure `diag` says why.
+pub fn armWatchdog(t: *Terminal, diag: *host.Diagnostic) !void {
+    if (t.watchdog.thread != null) return;
+    t.watchdog.start() catch |err| {
+        diag.set("cannot start the watchdog thread: {t}", .{err});
+        return err;
+    };
+}
+
+/// After a wait's keys are handled (POSIX): a key in legacy form asks the
+/// terminal whether the protocol is still on, and its answer is applied.
+/// Returns true when `modes` changed (its flag may differ).
+pub fn afterKeys(t: *Terminal, modes: *Modes, paused: bool, now: i96, fx: *Modes.Effects) bool {
+    if (is_windows) return false;
+    if (t.decoder.wantsQuery()) {
+        // A key in legacy form: maybe the protocol is gone, maybe the tail
+        // of a split sequence. The terminal says which.
+        log.info("a key arrived in legacy form; asking the terminal for the kitty keyboard flags", .{});
+        session.writeOut(session.kitty_query) catch |err| log.warn("kitty keyboard query: {t}", .{err});
+        t.decoder.querySent(now);
+    }
+    const answer = t.decoder.takeAnswer() orelse return false;
+    keyboardAnswer(answer, &t.decoder, modes, paused, now, fx);
+    return true;
+}
+
+/// Asks the terminal for the kitty keyboard protocol again, for a recheck
+/// before game mode (POSIX). A failed write leaves the query to time out.
+pub fn recheckKeyboard(t: *Terminal, now: i96) void {
+    session.requestKittyFlags(kitty_flags) catch |err| log.warn("kitty keyboard recheck: {t}", .{err});
+    t.decoder.querySent(now);
+}
+
+/// The terminal's answer to a kitty keyboard query (POSIX): the one at
+/// enter, one after a key in legacy form, or a recheck before game mode.
+fn keyboardAnswer(answer: key_decoder.Answer, decoder: *key_decoder.Decoder, modes: *Modes, paused: bool, t: i96, fx: *Modes.Effects) void {
+    if (modes.rechecking) {
+        if (answer == .active) decoder.switchToKitty();
+        modes.recheckDone(answer == .active, t, fx);
+        return;
+    }
+    switch (answer) {
+        .active => log.debug("kitty keyboard protocol active", .{}),
+        .inactive => if (modes.path == .kitty) {
+            log.warn("the kitty keyboard protocol isn't active", .{});
+            // TUI keys still arrive, in legacy form.
+            decoder.switchToLegacy();
+            modes.switchToDisabled(paused, fx);
+        },
+    }
+}
+
+/// The input path: Windows console input always; otherwise `--keyboard`,
+/// with `auto` following detection. Without the kitty protocol, `auto`
+/// disables game input (D9); only `--keyboard legacy` gives the fixed hold.
+fn inputPath(k: cli.Keyboard, detected: bool, windows: bool) Modes.Path {
+    if (windows) return .console;
+    return switch (k) {
+        .kitty => .kitty,
+        .legacy => .legacy,
+        .auto => if (detected) .kitty else .disabled,
+    };
+}
+
+/// The window to start in: the first size that is known and non-empty. A
+/// pty whose size was never set reports 0x0 (a container's `-t` before its
+/// first resize), which would draw nothing until a resize. A 0x0 resize
+/// later on is taken as given: the window really is too small.
+fn startWindow(now: ?caps.WinSize, at_detect: ?caps.WinSize) caps.WinSize {
+    for ([_]?caps.WinSize{ now, at_detect }) |ws| {
+        if (ws) |s| if (s.cols > 0 and s.rows > 0) return s;
+    }
+    return fallback_window;
+}
+
+fn closeFd(fd: session.Fd) void {
+    if (builtin.os.tag != .windows) _ = std.c.close(fd);
+}
+
+test "input path: Windows is always console; auto follows detection" {
+    try std.testing.expectEqual(Modes.Path.console, inputPath(.legacy, true, true));
+    try std.testing.expectEqual(Modes.Path.console, inputPath(.auto, false, true));
+    try std.testing.expectEqual(Modes.Path.kitty, inputPath(.auto, true, false));
+    try std.testing.expectEqual(Modes.Path.disabled, inputPath(.auto, false, false));
+    try std.testing.expectEqual(Modes.Path.kitty, inputPath(.kitty, false, false));
+    try std.testing.expectEqual(Modes.Path.legacy, inputPath(.legacy, true, false));
+}
+
+test "start window: a 0x0 size counts as unknown" {
+    const zero: caps.WinSize = .{ .cols = 0, .rows = 0, .px_w = 0, .px_h = 0 };
+    const at_detect: caps.WinSize = .{ .cols = 100, .rows = 30, .px_w = 0, .px_h = 0 };
+    const now: caps.WinSize = .{ .cols = 120, .rows = 40, .px_w = 0, .px_h = 0 };
+    try std.testing.expectEqual(now, startWindow(now, at_detect));
+    try std.testing.expectEqual(at_detect, startWindow(zero, at_detect));
+    try std.testing.expectEqual(at_detect, startWindow(null, at_detect));
+    try std.testing.expectEqual(fallback_window, startWindow(zero, zero));
+    try std.testing.expectEqual(fallback_window, startWindow(null, null));
+    try std.testing.expectEqual(fallback_window, startWindow(.{ .cols = 80, .rows = 0, .px_w = 0, .px_h = 0 }, null));
+}

@@ -5,7 +5,9 @@ const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
 pub const Speed = @import("play/Pacer.zig").Speed;
 
-pub const Command = enum { none, help, version, run, detect, play, core };
+/// `browse` is bare `temui` (no command word): the ROM browser. `none` is
+/// only the default before parsing decides.
+pub const Command = enum { none, help, version, browse, run, detect, play, core };
 
 /// `temui core <sub>`.
 pub const CoreSub = enum { install, list, update, remove };
@@ -20,7 +22,7 @@ pub const Options = struct {
     command: Command = .none,
     verbose: bool = false,
     log_file: ?[]const u8 = null,
-    /// `--renderer`; null is `auto`. Valid with `detect` and `play`.
+    /// `--renderer`; null is `auto`. Valid with `detect`, `play` and `browse`.
     renderer: ?Backend = null,
     /// `detect --json`.
     json: bool = false,
@@ -30,6 +32,18 @@ pub const Options = struct {
     play: Play = .{},
     /// Set when `command == .core`.
     core: Core = .{},
+    /// Set when `command == .browse`.
+    browse: Browse = .{},
+};
+
+/// Bare `temui`: the ROM browser. The options a launched game takes from
+/// the command line; the rest of `Play` has its defaults there.
+pub const Browse = struct {
+    /// `--core` as given (empty if not): used for every launch.
+    core: []const u8 = "",
+    overlay: bool = false,
+    keyboard: Keyboard = .auto,
+    mode_key: u8 = ']',
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least
@@ -226,13 +240,16 @@ fn valuedName(v: Valued) []const u8 {
     };
 }
 
-/// Which commands a command-specific option is valid with.
+/// Which commands a command-specific option is valid with. `browse` is bare
+/// `temui`, which parses as `Command.none` until the end.
 const Where = enum {
     run,
     play,
+    play_browse,
     run_play,
+    run_play_browse,
     detect,
-    detect_play,
+    detect_play_browse,
     /// `core install` and `core update`; the subcommand is checked after parsing.
     core_install_update,
     /// `core update` only.
@@ -242,9 +259,11 @@ const Where = enum {
         return switch (w) {
             .run => c == .run,
             .play => c == .play,
+            .play_browse => c == .play or c == .none,
             .run_play => c == .run or c == .play,
+            .run_play_browse => c == .run or c == .play or c == .none,
             .detect => c == .detect,
-            .detect_play => c == .detect or c == .play,
+            .detect_play_browse => c == .detect or c == .play or c == .none,
             .core_install_update, .core_update => c == .core,
         };
     }
@@ -260,9 +279,9 @@ const Where = enum {
     /// The error for using an option of this kind with the wrong command.
     fn misplaced(w: Where) Error.Kind {
         return switch (w) {
-            .run, .run_play => .run_only,
-            .play => .play_only,
-            .detect, .detect_play => .detect_only,
+            .run, .run_play, .run_play_browse => .run_only,
+            .play, .play_browse => .play_only,
+            .detect, .detect_play_browse => .detect_only,
             .core_install_update, .core_update => .core_only,
         };
     }
@@ -271,12 +290,12 @@ const Where = enum {
 /// Null for global options (and unknown names).
 fn whereOf(name: []const u8) ?Where {
     const table = [_]struct { []const u8, Where }{
-        .{ "--headless", .run },         .{ "--rom", .run },             .{ "--frames", .run },
-        .{ "--dump-ppm", .run },         .{ "--dump-every", .run },      .{ "--core", .run_play },
-        .{ "--option", .run_play },      .{ "--system-dir", .run_play }, .{ "--save-dir", .run_play },
-        .{ "--speed", .play },           .{ "--present-fps", .play },    .{ "--duration", .play },
-        .{ "--overlay", .play },         .{ "--paused", .play },         .{ "--json", .detect },
-        .{ "--renderer", .detect_play }, .{ "--keyboard", .play },       .{ "--mode-key", .play },
+        .{ "--headless", .run },                .{ "--rom", .run },                .{ "--frames", .run },
+        .{ "--dump-ppm", .run },                .{ "--dump-every", .run },         .{ "--core", .run_play_browse },
+        .{ "--option", .run_play },             .{ "--system-dir", .run_play },    .{ "--save-dir", .run_play },
+        .{ "--speed", .play },                  .{ "--present-fps", .play },       .{ "--duration", .play },
+        .{ "--overlay", .play_browse },         .{ "--paused", .play },            .{ "--json", .detect },
+        .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },   .{ "--mode-key", .play_browse },
         .{ "--allow-unsigned", .core_install_update },
         .{ "--allow-downgrade", .core_update },
         .{ "--check", .core_update },
@@ -290,9 +309,11 @@ fn validWith(name: []const u8) []const u8 {
     return switch (whereOf(name) orelse return "another command") {
         .run => "'run'",
         .play => "'play'",
+        .play_browse => "'play' or bare 'temui'",
         .run_play => "'run' or 'play'",
+        .run_play_browse => "'run', 'play' or bare 'temui'",
         .detect => "'detect'",
-        .detect_play => "'detect' or 'play'",
+        .detect_play_browse => "'detect', 'play' or bare 'temui'",
         .core_install_update => "'core install' or 'core update'",
         .core_update => "'core update'",
     };
@@ -420,7 +441,18 @@ pub fn parse(args: []const [:0]const u8) Result {
     if (misplaced) |m| return .{ .err = .{ .kind = m[0].misplaced(), .arg = m[1].name } };
 
     switch (cmd) {
-        .none => {},
+        .none => {
+            // Parsed into `play` and `run`, as for those commands.
+            opts.browse = .{
+                .core = opts.run.core,
+                .overlay = opts.play.overlay,
+                .keyboard = opts.play.keyboard,
+                .mode_key = opts.play.mode_key,
+            };
+            opts.run = .{};
+            opts.play = .{};
+            opts.command = .browse;
+        },
         .detect => opts.command = .detect,
         .run => {
             if (!headless) return .{ .err = .{ .kind = .headless_required, .arg = "run" } };
@@ -457,7 +489,7 @@ pub fn parse(args: []const [:0]const u8) Result {
             }
             opts.command = .core;
         },
-        .help, .version => unreachable,
+        .help, .version, .browse => unreachable,
     }
     return .{ .ok = opts };
 }
@@ -511,7 +543,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
     try w.print(
         \\temui — a terminal libretro frontend
         \\
-        \\Usage: temui [options]
+        \\Usage: temui [--core <name|path>] [browser options]
         \\       temui play <rom> [--core <name|path>] [play options]
         \\       temui run --headless [--core <name|path>] --rom <path> --frames <N> [run options]
         \\       temui detect [--json] [--renderer <name>]
@@ -525,7 +557,15 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\  -V, --version           Show the version and exit
         \\  -v, --verbose           Log at debug level
         \\      --log-file <path>   Log to <path> instead of the log directory
-        \\      --renderer <name>   kitty, halfblock, ascii or auto (default); 'play' and 'detect'
+        \\      --renderer <name>   kitty, halfblock, ascii or auto (default); 'play', 'detect'
+        \\                          and the browser
+        \\
+        \\Browser (bare 'temui' in a terminal; prints this help elsewhere):
+        \\Browse directories and launch a ROM. It starts in the directory a ROM
+        \\was last launched from, else the working directory. Press ? for its keys.
+        \\      --core <name|path>  The core for every launch (default: the system for
+        \\                          the ROM's extension; offers to install a missing one)
+        \\      --overlay, --keyboard, --mode-key   As for 'play'
         \\
         \\Play options (run a game in this terminal):
         \\      --core <name|path>  The core: a library path, or an installed core or system
@@ -541,9 +581,10 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\      --option, --system-dir, --save-dir   As for 'run'
         \\
         \\Play keys: game mode sends keys to the game; the mode key (Esc where the
-        \\terminal reports releases, and Ctrl-] everywhere) switches to TUI mode.
+        \\terminal reports releases, and Ctrl-] everywhere) toggles TUI mode, which
+        \\dims the game.
         \\  Game:  e s d f  Up Left Down Right   l k i j  A B X Y   a ;  L R
-        \\         h  Start   g  Select
+        \\         h  Start   g  Select   + - 0  Faster, slower, normal speed
         \\  TUI:   p  Pause / resume       .  Step one frame    o  Detailed stats
         \\         + or =  Faster          -  Slower            0  Normal speed
         \\         i, Enter  Back to game  Space  Menu (q: quit)   Esc  Back out
@@ -611,8 +652,8 @@ fn expectErr(args: []const [:0]const u8, kind: Error.Kind, arg: []const u8) !voi
     try testing.expectEqualStrings(arg, r.err.arg);
 }
 
-test "no arguments" {
-    try expectOk(&.{}, .{});
+test "no arguments is the browser" {
+    try expectOk(&.{}, .{ .command = .browse });
 }
 
 test "help and version flags" {
@@ -625,10 +666,10 @@ test "help and version flags" {
 }
 
 test "verbose and log file" {
-    try expectOk(&.{"-v"}, .{ .verbose = true });
+    try expectOk(&.{"-v"}, .{ .command = .browse, .verbose = true });
     try expectOk(&.{ "--verbose", "--version" }, .{ .command = .version, .verbose = true });
-    try expectOk(&.{ "--log-file", "/tmp/x.log" }, .{ .log_file = "/tmp/x.log" });
-    try expectOk(&.{"--log-file=/tmp/y.log"}, .{ .log_file = "/tmp/y.log" });
+    try expectOk(&.{ "--log-file", "/tmp/x.log" }, .{ .command = .browse, .log_file = "/tmp/x.log" });
+    try expectOk(&.{"--log-file=/tmp/y.log"}, .{ .command = .browse, .log_file = "/tmp/y.log" });
     try expectOk(&.{ "-v", "--log-file", "a", "-V" }, .{ .command = .version, .verbose = true, .log_file = "a" });
 }
 
@@ -716,7 +757,7 @@ test "run: usage errors" {
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g" }, .missing_required, "--frames");
     try expectErr(&.{ "run", "--headless", "--core" }, .missing_value, "--core");
     try expectErr(&.{ "run", "--headless", "--core=" }, .missing_value, "--core");
-    try expectErr(&.{ "--core", "c" }, .run_only, "--core");
+    try expectErr(&.{ "detect", "--core", "c" }, .run_only, "--core");
     try expectErr(&.{"--headless"}, .run_only, "--headless");
     try expectErr(&.{ "run", "run" }, .unexpected_argument, "run");
     try expectErr(&.{ "run", "--bogus" }, .unknown_option, "--bogus");
@@ -791,7 +832,6 @@ test "detect: command, --json and --renderer" {
 }
 
 test "detect: usage errors" {
-    try expectErr(&.{ "--renderer", "kitty" }, .detect_only, "--renderer");
     try expectErr(&.{"--json"}, .detect_only, "--json");
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g", "--frames", "1", "--renderer", "ascii" }, .detect_only, "--renderer");
     try expectErr(&.{ "detect", "--renderer", "sixel" }, .invalid_choice, "--renderer");
@@ -901,7 +941,7 @@ test "play: --keyboard and --mode-key" {
     for ([_][:0]const u8{ "ctrl-c", "ctrl-C", "ctrl-h", "ctrl-i", "ctrl-j", "ctrl-m", "ctrl-[", "ctrl-_", "ctrl-1", "ctrl-", "ctrl-ab", "alt-a", "]", "esc" }) |bad| {
         try expectErr(&.{ "play", "g", "--core", "c", "--mode-key", bad }, .invalid_mode_key, "--mode-key");
     }
-    try expectErr(&.{ "--keyboard", "kitty" }, .play_only, "--keyboard");
+    try expectErr(&.{ "detect", "--keyboard", "kitty" }, .play_only, "--keyboard");
     try expectErr(&.{ "detect", "--mode-key=ctrl-a" }, .play_only, "--mode-key");
 }
 
@@ -918,9 +958,9 @@ test "play: usage errors" {
     try expectErr(&.{ "detect", "play" }, .unexpected_argument, "play");
     // Play options without `play`.
     for ([_][:0]const u8{ "--overlay", "--paused" }) |flag| {
-        try expectErr(&.{flag}, .play_only, flag);
         try expectErr(&.{ "detect", flag }, .play_only, flag);
     }
+    try expectErr(&.{"--paused"}, .play_only, "--paused");
     try expectErr(&.{ "--speed", "2" }, .play_only, "--speed");
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g", "--frames", "1", "--duration=5" }, .play_only, "--duration");
     // The earliest misplaced option is the one reported.
@@ -934,10 +974,12 @@ test "play: error messages" {
     const cases = [_]struct { Error, []const u8 }{
         .{ .{ .kind = .missing_required, .arg = "<rom>", .value = "play" }, "temui: play requires '<rom>'\n" },
         .{ .{ .kind = .missing_required, .arg = "--core", .value = "run" }, "temui: run requires '--core'\n" },
-        .{ .{ .kind = .play_only, .arg = "--overlay" }, "temui: option '--overlay' is only valid with 'play'\n" },
-        .{ .{ .kind = .run_only, .arg = "--core" }, "temui: option '--core' is only valid with 'run' or 'play'\n" },
+        .{ .{ .kind = .play_only, .arg = "--paused" }, "temui: option '--paused' is only valid with 'play'\n" },
+        .{ .{ .kind = .play_only, .arg = "--overlay" }, "temui: option '--overlay' is only valid with 'play' or bare 'temui'\n" },
+        .{ .{ .kind = .run_only, .arg = "--option" }, "temui: option '--option' is only valid with 'run' or 'play'\n" },
+        .{ .{ .kind = .run_only, .arg = "--core" }, "temui: option '--core' is only valid with 'run', 'play' or bare 'temui'\n" },
         .{ .{ .kind = .run_only, .arg = "--frames" }, "temui: option '--frames' is only valid with 'run'\n" },
-        .{ .{ .kind = .detect_only, .arg = "--renderer" }, "temui: option '--renderer' is only valid with 'detect' or 'play'\n" },
+        .{ .{ .kind = .detect_only, .arg = "--renderer" }, "temui: option '--renderer' is only valid with 'detect', 'play' or bare 'temui'\n" },
         .{ .{ .kind = .detect_only, .arg = "--json" }, "temui: option '--json' is only valid with 'detect'\n" },
         .{ .{ .kind = .invalid_speed, .arg = "--speed", .value = "0" }, "temui: option '--speed' needs a number from 0.001 to 1000000 or 'max', got '0'\n" },
         .{ .{ .kind = .invalid_positive, .arg = "--duration", .value = "x" }, "temui: option '--duration' needs a number from 0.001 to 1000000, got 'x'\n" },
@@ -958,6 +1000,82 @@ test "usage documents play" {
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores");
     for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
+        if (std.mem.indexOf(u8, w.buffered(), want) == null) {
+            std.debug.print("usage lacks '{s}'\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn expectBrowse(args: []const [:0]const u8) !Options {
+    const r = parse(args);
+    if (r == .err) {
+        std.debug.print("unexpected error: {t} {s} {s}\n", .{ r.err.kind, r.err.arg, r.err.value });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(Command.browse, r.ok.command);
+    return r.ok;
+}
+
+test "browse: defaults and every allowed option" {
+    const d = try expectBrowse(&.{});
+    try testing.expectEqualStrings("", d.browse.core);
+    try testing.expect(!d.browse.overlay);
+    try testing.expectEqual(Keyboard.auto, d.browse.keyboard);
+    try testing.expectEqual(@as(u8, ']'), d.browse.mode_key);
+    try testing.expectEqual(null, d.renderer);
+
+    const o = try expectBrowse(&.{ "--renderer", "halfblock", "--keyboard=kitty", "--mode-key", "ctrl-g", "--overlay", "--core", "snes9x" });
+    try testing.expectEqual(@as(?Backend, .halfblock), o.renderer);
+    try testing.expectEqual(Keyboard.kitty, o.browse.keyboard);
+    try testing.expectEqual(@as(u8, 'g'), o.browse.mode_key);
+    try testing.expect(o.browse.overlay);
+    try testing.expectEqualStrings("snes9x", o.browse.core);
+    // Parsed through `run` and `play`, which are left at their defaults.
+    try testing.expectEqualStrings("", o.run.core);
+    try testing.expect(!o.play.overlay);
+
+    // One at a time, both value forms.
+    try testing.expectEqual(@as(?Backend, .kitty), (try expectBrowse(&.{"--renderer=kitty"})).renderer);
+    try testing.expectEqual(Keyboard.legacy, (try expectBrowse(&.{ "--keyboard", "legacy" })).browse.keyboard);
+    try testing.expectEqual(@as(u8, '\\'), (try expectBrowse(&.{"--mode-key=ctrl-\\"})).browse.mode_key);
+    try testing.expect((try expectBrowse(&.{"--overlay"})).browse.overlay);
+    try testing.expectEqualStrings("/x/core.so", (try expectBrowse(&.{"--core=/x/core.so"})).browse.core);
+
+    const v = try expectBrowse(&.{ "-v", "--log-file", "t.log", "--overlay" });
+    try testing.expect(v.verbose);
+    try testing.expectEqualStrings("t.log", v.log_file.?);
+}
+
+test "browse: play-only and run-only options are refused, naming the command" {
+    for ([_][]const [:0]const u8{
+        &.{ "--speed", "2" },      &.{"--paused"},             &.{ "--duration", "5" },
+        &.{"--present-fps=30"},
+    }) |args| try expectErr(args, .play_only, args[0][0 .. std.mem.indexOfScalar(u8, args[0], '=') orelse args[0].len]);
+    for ([_][]const [:0]const u8{
+        &.{ "--option", "a=1" }, &.{ "--system-dir", "s" }, &.{"--save-dir=d"},
+    }) |args| try expectErr(args, .run_only, args[0][0 .. std.mem.indexOfScalar(u8, args[0], '=') orelse args[0].len]);
+    try expectErr(&.{ "--frames", "1" }, .run_only, "--frames");
+    try expectErr(&.{"--json"}, .detect_only, "--json");
+    try expectErr(&.{"--allow-unsigned"}, .core_only, "--allow-unsigned");
+    // Each message names 'play' (or 'run' or 'play').
+    for ([_][]const u8{ "--speed", "--paused", "--duration", "--present-fps", "--option", "--system-dir", "--save-dir" }) |name| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try (Error{ .kind = if (whereOf(name).? == .play) .play_only else .run_only, .arg = name }).write(&w);
+        try testing.expect(std.mem.indexOf(u8, w.buffered(), "'play'") != null);
+    }
+    // A positional is still an error, and help and version win.
+    try expectErr(&.{"g.sfc"}, .unexpected_argument, "g.sfc");
+    try expectOk(&.{ "--overlay", "--help" }, .{ .command = .help });
+    try expectOk(&.{ "--core", "c", "-V" }, .{ .command = .version });
+}
+
+test "usage documents the browser" {
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try usage(&w, "/logs", "/cores");
+    for ([_][]const u8{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else the working directory", "Press ? for its keys" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;

@@ -3,6 +3,7 @@
 //! item 10's config can rearrange them.
 //!
 //!   ` TUI  LEGACY  Space: menu      Super Metroid · Snes9x 1.63      60.0 fps · 1× `
+//!   ` BROWSE  ?: help  Space: menu        Super Metroid · paused         12/40 `
 //!
 //! On a narrow window the center is cut first, then the right; the left is
 //! cut only by the window's edge. Drawing it is the viewer's job; this only
@@ -10,22 +11,43 @@
 //! bytes of it are an alert (`GAME MODE DISABLED`, drawn white on red).
 
 const std = @import("std");
+const sgr = @import("../render/sgr.zig");
 const Modes = @import("Modes.zig");
+const boxes = @import("boxes.zig");
 const overlay = @import("overlay.zig");
 const text = @import("text.zig");
 
+/// The mode's name, first on the line.
+pub const Label = enum {
+    browse,
+    search,
+    path,
+    game,
+    tui,
+
+    pub fn fromMode(m: Modes.Mode) Label {
+        return switch (m) {
+            .game => .game,
+            .tui => .tui,
+        };
+    }
+};
+
 pub const Component = enum {
-    /// `GAME` or `TUI`.
+    /// `GAME`, `TUI`, `BROWSE`, `SEARCH` or `PATH`.
     mode,
     /// `LEGACY` on the fixed-hold path, or `GAME MODE DISABLED` (an alert)
     /// with game input disabled.
     flags,
-    /// A box's text when the window is too small for the box; else
-    /// `Space: menu` in TUI mode.
+    /// A box's text when the window is too small for the box, or a
+    /// notice; else `Space: menu` in TUI mode, `?: help  Space: menu` in
+    /// the browser.
     hint,
-    /// The ROM and core, e.g. `Super Metroid · Snes9x 1.63`; hidden while
-    /// the detailed stats are on.
+    /// The ROM and core, e.g. `Super Metroid · Snes9x 1.63`, or the loaded
+    /// game in the browser; hidden while the detailed stats are on.
     game,
+    /// The browser's entries: `shown/total`.
+    counts,
     /// Item 05's overlay minus emulated fps and speed; only while on.
     detailed_stats,
     /// `60.0 fps · 1×`, `paused`.
@@ -44,14 +66,27 @@ pub const default_layout: Layout = .{
     .right = &.{.basic_stats},
 };
 
+/// The browse layout: no stats, the entry counts on the right.
+pub const browser_layout: Layout = .{
+    .left = &.{ .mode, .flags, .hint },
+    .center = &.{.game},
+    .right = &.{.counts},
+};
+
+pub const Counts = struct { shown: usize, total: usize };
+
 pub const State = struct {
-    mode: Modes.Mode,
+    mode: Label,
     flag: Modes.Flag = .none,
-    /// A box that didn't fit; its lines are joined with spaces.
+    /// A box that didn't fit, or a notice; its lines are joined with
+    /// spaces. Names in it are escaped.
     message: []const []const u8 = &.{},
+    /// Escaped (plain), since it holds a ROM's name.
     game: []const u8 = "",
     detailed: bool = false,
-    stats: overlay.State,
+    /// The game's stats; null in the browser.
+    stats: ?overlay.State = null,
+    counts: ?Counts = null,
 };
 
 /// Wider windows get a line this wide; the rest of the row is left alone.
@@ -113,6 +148,9 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
         .mode => try w.writeAll(switch (st.mode) {
             .game => "GAME",
             .tui => "TUI",
+            .browse => "BROWSE",
+            .search => "SEARCH",
+            .path => "PATH",
         }),
         .flags => try w.writeAll(switch (st.flag) {
             .none => "",
@@ -124,15 +162,43 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
             for (st.message) |line| {
                 if (line.len == 0) continue;
                 if (!first) try w.writeByte(' ');
-                try w.writeAll(line);
+                _ = try text.writeEscaped(w, line, std.math.maxInt(usize), .{ .plain = true });
                 first = false;
             }
-        } else if (st.mode == .tui) try w.writeAll("Space: menu"),
-        .game => if (!st.detailed) try w.writeAll(st.game),
-        .detailed_stats => if (st.detailed) try overlay.writeDetailed(w, st.stats),
-        .basic_stats => try overlay.writeBasic(w, st.stats),
+        } else switch (st.mode) {
+            .tui => try w.writeAll("Space: menu"),
+            .browse => try w.writeAll("?: help  Space: menu"),
+            .game, .search, .path => {},
+        },
+        .game => if (!st.detailed) {
+            _ = try text.writeEscaped(w, st.game, std.math.maxInt(usize), .{ .plain = true });
+        },
+        .counts => if (st.counts) |n| try w.print("{d}/{d}", .{ n.shown, n.total }),
+        .detailed_stats => if (st.detailed) if (st.stats) |s| try overlay.writeDetailed(w, s),
+        .basic_stats => if (st.stats) |s| try overlay.writeBasic(w, s),
     }
 }
+
+/// Draws `row` (from `format`) on screen row `at`, in the boxes' colours
+/// with its alert white on red. Ends with SGR reset.
+pub fn draw(w: *std.Io.Writer, at: u32, row: Row, basic_color: bool) std.Io.Writer.Error!void {
+    const line = row.text;
+    try sgr.cup(w, at, 1);
+    const style = boxes.style(basic_color);
+    try w.writeAll(style);
+    if (row.alert) |a| {
+        try w.writeAll(line[0..a.start]);
+        try w.writeAll(sgr.reset ++ alert_style);
+        try w.writeAll(line[a.start..a.end]);
+        try w.writeAll(sgr.reset);
+        try w.writeAll(style);
+        try w.writeAll(line[a.end..]);
+    } else try w.writeAll(line);
+    try w.writeAll(sgr.reset);
+}
+
+/// White on red, from the basic 16 colours, so every terminal shows it.
+pub const alert_style = "\x1b[97;41m";
 
 /// ` L  ..  C  ..  R `: one space at each edge and at least two between
 /// segments. `cols` cells exactly.
@@ -238,7 +304,7 @@ test "TUI mode with the legacy flag and the hint" {
 
 test "detailed stats replace the game" {
     var st: State = .{ .mode = .game, .game = game, .detailed = true, .stats = steady };
-    st.stats.rebases = 3;
+    st.stats.?.rebases = 3;
     try expectRow(
         " GAME        pres 60.0 · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · lag 3  60.0 fps · 1× ",
         st,
@@ -248,10 +314,10 @@ test "detailed stats replace the game" {
 
 test "paused and max on the right" {
     var st: State = .{ .mode = .game, .stats = steady };
-    st.stats.paused = true;
+    st.stats.?.paused = true;
     try expectRow(" GAME                       paused ", st, 35);
-    st.stats.paused = false;
-    st.stats.speed = .max;
+    st.stats.?.paused = false;
+    st.stats.?.speed = .max;
     try expectRow(" GAME              60.0 fps · max ", st, 34);
 }
 
@@ -280,12 +346,26 @@ test "a box's text replaces the hint" {
     );
 }
 
-test "the game name is cleaned and wide characters count two cells" {
+test "the game name is escaped and wide characters count two cells" {
     try expectRow(
-        " GAME  ドラ?[2J  60.0 fps · 1× ",
+        " GAME  ドラ\\e[2J  60.0 fps · 1× ",
         .{ .mode = .game, .game = "ドラ\x1b[2J", .stats = steady },
-        31,
+        32,
     );
+}
+
+test "browser labels, hint, counts and the loaded game" {
+    const lay = browser_layout;
+    var buf: [max_len]u8 = undefined;
+    var got = format(&buf, .{ .mode = .browse, .counts = .{ .shown = 12, .total = 40 } }, lay, 40);
+    try testing.expectEqualStrings(" BROWSE  ?: help  Space: menu     12/40 ", got.text);
+    got = format(&buf, .{ .mode = .search, .counts = .{ .shown = 3, .total = 40 }, .game = "Zelda · paused" }, lay, 40);
+    try testing.expectEqualStrings(" SEARCH      Zelda · paused        3/40 ", got.text);
+    got = format(&buf, .{ .mode = .path }, lay, 12);
+    try testing.expectEqualStrings(" PATH       ", got.text);
+    // A notice replaces the hint, escaped.
+    got = format(&buf, .{ .mode = .browse, .message = &.{"no \x1b dir"} }, lay, 30);
+    try testing.expectEqualStrings(" BROWSE  no \\e dir            ", got.text);
 }
 
 test "a custom layout" {

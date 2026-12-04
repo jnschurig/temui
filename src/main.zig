@@ -10,6 +10,7 @@ const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
+const app = @import("app.zig");
 const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
@@ -80,12 +81,26 @@ pub fn main(init: std.process.Init) !u8 {
     });
 
     switch (opts.command) {
-        // No ROM browser yet (item 08), so bare `temui` shows usage.
-        .none, .help => try cli.usage(
-            stdout,
-            log_dir orelse "(unavailable: home directory not set)",
-            cores_dir orelse "(unavailable: home directory not set)",
-        ),
+        // `parse` never returns `.none`.
+        .none, .help => try printUsage(stdout, log_dir, cores_dir),
+        .browse => {
+            // Not in a terminal (a pipe, a script): show usage instead.
+            if (!(try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io))) {
+                try printUsage(stdout, log_dir, cores_dir);
+                try stdout.flush();
+                return 0;
+            }
+            var diag: host.Diagnostic = .{};
+            // Returns with the terminal restored, on success and on error.
+            app.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
+                if (err == error.Interrupted) return 130;
+                const msg = if (diag.len > 0) diag.message() else @errorName(err);
+                std.log.err("browser failed: {s}", .{msg});
+                try stderr.print("temui: {s}\n", .{msg});
+                try stderr.flush();
+                return 1;
+            };
+        },
         .version => try stdout.print("temui {s}\n", .{build_options.version}),
         .detect => {
             const arena = init.arena.allocator();
@@ -142,29 +157,33 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const u8) !void {
+    try cli.usage(
+        stdout,
+        log_dir orelse "(unavailable: home directory not set)",
+        cores_dir orelse "(unavailable: home directory not set)",
+    );
+}
+
 /// `--core` (or the ROM's extension) as a library path, or null after
 /// printing why not. Runs before the terminal session starts, so the
 /// message lands on a normal screen.
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
     const io = init.io;
     const arena = init.arena.allocator();
-    var dir: ?std.Io.Dir = null;
-    defer if (dir) |d| d.close(io);
     const cores: core_resolve.Cores = if (core_arg.len > 0 and core_resolve.isPath(core_arg))
         .none // unused: a path needs no cores dir
-    else if (cores_dir) |path| blk: {
-        dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :blk .none,
+    else
+        core_resolve.openCores(io, cores_dir) catch |err| switch (err) {
             error.Canceled => return err,
             else => {
-                std.log.err("cores directory {s}: {t}", .{ path, err });
-                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+                std.log.err("cores directory {s}: {t}", .{ cores_dir.?, err });
+                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ cores_dir.?, err });
                 try stderr.flush();
                 return null;
             },
         };
-        break :blk .{ .dir = .{ .io = io, .dir = dir.?, .path = path, .platform = .native() } };
-    } else .no_home;
+    defer core_resolve.closeCores(cores);
     return core_resolve.resolve(arena, cores, core_arg, rom, stderr) catch |err| switch (err) {
         error.Reported => {
             try stderr.flush();
@@ -227,7 +246,16 @@ test {
     _ = @import("cores/text.zig");
     _ = @import("cores/sig.zig");
     _ = @import("cores/pin.zig");
+    _ = @import("atomic_file.zig");
     _ = @import("cores/store.zig");
+    _ = @import("browse/state.zig");
+    _ = @import("browse/path.zig");
+    _ = @import("browse/Listing.zig");
+    _ = @import("browse/Reader.zig");
+    _ = @import("browse/pathinput.zig");
+    _ = @import("browse/Browser.zig");
+    _ = @import("browse/View.zig");
+    _ = @import("browse/Installer.zig");
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
     _ = @import("cores/fetch.zig");
@@ -267,8 +295,12 @@ test {
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
     _ = @import("play/Viewer.zig");
+    _ = @import("play/Game.zig");
+    _ = @import("play/Terminal.zig");
     _ = @import("play/smoke_test.zig");
+    _ = @import("browse/smoke_test.zig");
     _ = play;
+    _ = app;
 }
 
 test "vendored libretro.h translates" {

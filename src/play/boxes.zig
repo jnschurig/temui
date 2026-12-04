@@ -6,6 +6,9 @@
 //!   ┌──────────────────────────────┐
 //!   │ Press Ctrl-C again to quit   │
 //!   └──────────────────────────────┘
+//!
+//! Lines are drawn escaped (`text.writeEscaped`), since they can hold file
+//! names and paths, and cut with `…` when they don't fit.
 
 const std = @import("std");
 const Rect = @import("../render/layout.zig").Rect;
@@ -28,7 +31,7 @@ const frame_rows = 2;
 pub fn layout(lines: []const []const u8, anchor: Anchor, within: Rect) ?Rect {
     if (lines.len == 0 or within.cols < min_cols or within.rows < min_rows) return null;
     var widest: usize = 0;
-    for (lines) |l| widest = @max(widest, text.width(l));
+    for (lines) |l| widest = @max(widest, text.escapedWidth(l, .{}));
     const cols: u32 = @intCast(@min(widest + frame_cols, within.cols));
     const rows: u32 = @intCast(@min(lines.len + frame_rows, within.rows));
     return .{
@@ -64,7 +67,7 @@ pub fn draw(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basic_colo
         }
         try w.writeAll("│ ");
         const l = if (r - 1 < lines.len) lines[r - 1] else "";
-        var n = try text.writeClean(w, l, inner);
+        var n = try text.writeEscaped(w, l, inner, .{});
         while (n < inner) : (n += 1) try w.writeByte(' ');
         try w.writeAll(" │");
     }
@@ -145,9 +148,19 @@ test "clipped: long lines cut, extra lines dropped, still solid" {
     try drawOn(&screen, rect, &lines, false);
     try expectSolid(&screen, rect);
     var buf: [512]u8 = undefined;
-    try testing.expectEqualStrings("│ a line much long │", trimmed(screen.line(&buf, 3), rect));
+    try testing.expectEqualStrings("│ a line much lon… │", trimmed(screen.line(&buf, 3), rect));
     try testing.expectEqualStrings("│ two              │", trimmed(screen.line(&buf, 4), rect));
     try testing.expectEqualStrings("└──────────────────┘", trimmed(screen.line(&buf, 5), rect));
+}
+
+test "lines are escaped, and sized by their escaped width" {
+    var screen: TestScreen = .init(40, 10);
+    const lines = [_][]const u8{"Stop a\x1bb?"};
+    const rect = layout(&lines, .center, .{ .cols = 40, .rows = 10 }).?;
+    try testing.expectEqual(@as(u32, 10 + 4), rect.cols);
+    try drawOn(&screen, rect, &lines, false);
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings("│ Stop a\\eb? │", trimmed(screen.line(&buf, rect.row + 1), rect));
 }
 
 /// The part of a screen line inside `rect`'s columns.

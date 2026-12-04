@@ -25,7 +25,7 @@ It ships as one binary for Linux, macOS and Windows on x86_64 and aarch64, with 
 
 ## Status
 
-Pre-alpha: temui can download and pin a core (see [Cores](#cores)) and play a game in the terminal with the keyboard (see [Playing a game](#playing-a-game)). There is no audio or saving yet, and `play` doesn't install a missing core for you. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
+Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard (see [Playing a game](#playing-a-game)). There is no audio or saving yet. The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
 
 - [Architecture decisions](docs/decisions.md): what was chosen and why (D1–D15).
 - [Roadmap](docs/roadmap.md): ordered work items, each with a seed prompt in [`docs/roadmap/`](docs/roadmap/).
@@ -80,6 +80,41 @@ Cores live in the per-user data directory (`temui --help` shows it), beside one 
 
 **Network.** HTTPS uses the system's certificate store, with no fallback to unverified TLS. `https_proxy`, `HTTPS_PROXY` and `all_proxy` are honored; `NO_PROXY` is not. `TEMUI_BUILDBOT_URL` replaces the base URL (default `https://buildbot.libretro.com/nightly`) for a mirror; it must be `https://`, and signatures are still checked. Connecting times out after 15 s, and a download stalled for 30 s fails. When stderr is a terminal, a progress line shows while downloading.
 
+## Browsing ROMs
+
+Run `temui` with no arguments in a terminal to open the ROM browser. It shows one directory at a time, its subdirectories and then its ROM files (`.sfc`/`.smc`, `.nes`, `.gb`, `.gbc`, each shown with its system), and starts in the directory you last launched a ROM from, or the working directory the first time.
+
+```sh
+temui                                     # browse, starting in the last launch directory
+temui --core ./snes9x_libretro.dylib      # use this core for every launch
+temui --renderer halfblock --mode-key ctrl-g
+```
+
+It takes `--core`, `--renderer`, `--keyboard`, `--mode-key` and `--overlay` as `play` does. Options for one ROM (`--speed`, `--paused`, `--duration`, …) belong to `play`.
+
+| Key | |
+| --- | --- |
+| `j` `k`, ↓ ↑ | Down, up |
+| `g` `G`, Home End | First, last entry |
+| PgDn PgUp, Ctrl-D Ctrl-U | A page down, up |
+| `l`, → | Into the directory |
+| `h`, ← | The parent directory, with the one you left selected |
+| Enter | Into the directory, or launch the ROM |
+| `/` | Search: type to filter (Space separates terms); Enter keeps the filter, Esc clears it |
+| `:` | Go to a path (absolute, relative or `~`): Tab and Shift-Tab complete, Enter goes there or launches the ROM |
+| `R` | Re-read the directory |
+| `i` | Back to the loaded game (Esc too, once nothing is left to close) |
+| `?` | Help (in a prompt, `?` is typed instead) |
+| Space | The menu: these actions, "back to game" when a game is loaded, and `q` quit |
+
+Enter on a ROM launches it with its system's core. If that core isn't installed, temui asks, then installs it as `temui core install` does (see [Cores](#cores)), showing progress; Esc cancels. Once a game is running, `e` in TUI mode goes back to the browser and pauses the game, which stays loaded. The browser then opens as a panel over the game, which shows dimmed around it (and, with kitty graphics, darker still behind the list). `i`, or Esc once nothing is left to close, returns to it, resuming it only if it was running. Launching a different ROM asks first, since its progress isn't saved. Quitting asks first, as in `play`.
+
+Directories are read in the background, so a slow network mount never freezes temui: after a moment a "Reading…" notice appears, and Esc gives up on it. If the remembered directory is gone or doesn't answer within 3 s, the browser opens the working directory instead and says so. The only thing remembered is the last launch directory, in `browser-state.json` in the per-user state directory (`$XDG_STATE_HOME/temui`, default `~/.local/state/temui`; `~/Library/Application Support/temui`; `%LOCALAPPDATA%\temui`).
+
+Names are shown as they are, except that control characters, invalid UTF-8 and bidi overrides are shown escaped and dimmed (`\e`, `\x8f`, `\u{202E}`), so a file name can't disturb the screen. Hidden files and other file types (including `.zip`) aren't listed.
+
+Browsing, launching, switching between snes9x and gambatte in one process, installing a missing core and a stuck network mount were verified in Rex ([results](docs/bench/08-browser.md)).
+
 ## Playing a game
 
 `temui play` loads a core and a ROM and draws the game in the current terminal, using the renderer `temui detect` would pick. Emulation is paced to the core's frame rate by a wall-clock timer; drawing is decoupled from it, so at high speed temui emulates every frame but draws at most `--present-fps` of them.
@@ -108,7 +143,7 @@ The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY
 
 ### Keys
 
-temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere. Esc only ever backs out one layer, so pressing it again is always safe.
+temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first.
 
 Game mode, one RetroPad for SNES, NES and Game Boy alike (remapping arrives in roadmap 11):
 
@@ -119,6 +154,7 @@ Game mode, one RetroPad for SNES, NES and Game Boy alike (remapping arrives in r
 | `a` `;` | L, R |
 | `h` | Start |
 | `g` | Select |
+| `+` or `=`, `-`, `0` | Faster, slower, normal speed, as in TUI mode (not RetroPad buttons) |
 
 Keys are matched by the character they type, with Shift ignored, and never with Ctrl, Alt or Super held. On a non-US layout, Ctrl-] may be awkward to type or not reach the terminal at all: pick another chord with `--mode-key`.
 
@@ -130,8 +166,11 @@ TUI mode:
 | `.` | Step one frame (while paused) |
 | `+` or `=`, `-`, `0` | Faster, slower, normal speed (0.25×, 0.5×, 1×, 2×, 4×, 8×, max) |
 | `o` | Show / hide the detailed stats |
-| `i`, Enter, the mode-key chord | Back to the game |
-| Space | The leader menu: lists these keys and `q` quit; Space or Esc closes it |
+| `i`, Enter, the mode key | Back to the game |
+| `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
+| Space | The leader menu: lists these keys, `r` reset and `q` quit; Space or Esc closes it |
+
+Space `r` presses the console's reset button, after a confirmation (progress since the last in-game save is lost). The game keeps its paused or running state.
 
 Quitting always asks first, because nothing is saved yet: Space `q` then Enter, or Ctrl-C twice within 3 s from anywhere (the first shows a prompt; the game keeps running meanwhile). If temui stops responding (a core stuck in a loop, or a terminal that stopped reading), two Ctrl-Cs quit at once with exit code 130.
 

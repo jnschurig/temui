@@ -1,15 +1,21 @@
 //! Test-only: a tiny terminal model that replays the bytes the viewer and
-//! boxes write. It knows CUP, SGR (only whether the background is
-//! non-default), ECH and `CSI 2 J`, and puts one code point per cell.
+//! boxes write. It knows CUP, SGR (whether the background is non-default,
+//! and dim), ECH and `CSI 2 J`. A wide character takes two cells (the
+//! second holds `wide_tail`), and a combining mark joins the cell before.
 //! Other sequences (private modes, kitty graphics) are skipped.
 
 const std = @import("std");
+const text = @import("text.zig");
 const TestScreen = @This();
+
+/// The second cell of a wide character; `line` leaves it out.
+pub const wide_tail: u21 = 0;
 
 pub const Cell = struct {
     cp: u21 = ' ',
     /// A non-default background (a colour or reverse video).
     bg: bool = false,
+    dim: bool = false,
 };
 
 pub const max_cells = 200 * 60;
@@ -21,6 +27,7 @@ row: u32 = 1,
 col: u32 = 1,
 bg_set: bool = false,
 reverse: bool = false,
+dim: bool = false,
 
 pub fn init(cols: u32, rows: u32) TestScreen {
     std.debug.assert(cols * rows <= max_cells);
@@ -34,8 +41,21 @@ pub fn at(s: *const TestScreen, row: u32, col: u32) Cell {
 
 fn put(s: *TestScreen, cp: u21, bg: bool) void {
     if (s.row >= 1 and s.row <= s.rows and s.col >= 1 and s.col <= s.cols)
-        s.cells[(s.row - 1) * s.cols + (s.col - 1)] = .{ .cp = cp, .bg = bg };
+        s.cells[(s.row - 1) * s.cols + (s.col - 1)] = .{ .cp = cp, .bg = bg, .dim = s.dim };
     s.col += 1;
+}
+
+/// A character as it lands on screen: wide ones take two cells, and
+/// combining marks none.
+fn putChar(s: *TestScreen, cp: u21, bg: bool) void {
+    switch (text.displayWidth(cp)) {
+        0 => {},
+        2 => {
+            s.put(cp, bg);
+            s.put(wide_tail, bg);
+        },
+        else => s.put(cp, bg),
+    }
 }
 
 pub fn feed(s: *TestScreen, bytes: []const u8) !void {
@@ -59,7 +79,7 @@ pub fn feed(s: *TestScreen, bytes: []const u8) !void {
         }
         const n = try std.unicode.utf8ByteSequenceLength(bytes[i]);
         const cp = try std.unicode.utf8Decode(bytes[i .. i + n]);
-        s.put(cp, s.bg_set or s.reverse);
+        s.putChar(cp, s.bg_set or s.reverse);
         i += n;
     }
 }
@@ -94,7 +114,10 @@ fn csi(s: *TestScreen, params: []const u8, final: u8) !void {
                 0 => {
                     s.bg_set = false;
                     s.reverse = false;
+                    s.dim = false;
                 },
+                2 => s.dim = true,
+                22 => s.dim = false,
                 7 => s.reverse = true,
                 27 => s.reverse = false,
                 49 => s.bg_set = false,
@@ -113,8 +136,10 @@ fn csi(s: *TestScreen, params: []const u8, final: u8) !void {
 pub fn line(s: *const TestScreen, buf: []u8, row: u32) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     for (1..s.cols + 1) |c| {
+        const cp = s.at(row, @intCast(c)).cp;
+        if (cp == wide_tail) continue;
         var tmp: [4]u8 = undefined;
-        const k = std.unicode.utf8Encode(s.at(row, @intCast(c)).cp, &tmp) catch unreachable;
+        const k = std.unicode.utf8Encode(cp, &tmp) catch unreachable;
         w.writeAll(tmp[0..k]) catch break;
     }
     return w.buffered();
@@ -129,4 +154,13 @@ test "CUP, SGR and ECH" {
     try std.testing.expect(!s.at(2, 6).bg);
     try std.testing.expectEqual(' ', s.at(3, 1).cp);
     try std.testing.expect(!s.at(3, 1).bg);
+}
+
+test "wide characters, combining marks and dim" {
+    var s: TestScreen = .init(10, 1);
+    try s.feed("aド\x1b[2mb\x1b[22me\u{301}c");
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("aドbec    ", s.line(&buf, 1));
+    try std.testing.expect(s.at(1, 4).dim);
+    try std.testing.expect(!s.at(1, 5).dim);
 }

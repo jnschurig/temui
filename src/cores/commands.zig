@@ -279,7 +279,12 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         var wbuf: [64 * 1024]u8 = undefined;
         var fw = zip_tmp.file.writer(ctx.io, &wbuf);
         var diag: Fetcher.Diagnostic = .{};
-        const progress: ?Fetcher.Progress = if (ctx.stderr_tty) .{ .out = ctx.err, .label = zip_name } else null;
+        const progress: ?Fetcher.Progress = if (ctx.counters) |c|
+            .{ .counters = c }
+        else if (ctx.stderr_tty)
+            .{ .line = .{ .out = ctx.err, .label = zip_name } }
+        else
+            null;
         const res = r.fetcher.get(zip_url, &fw.interface, ctx.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             error.SinkFailed => return fw.err orelse err,
@@ -295,6 +300,7 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         break :blk res.last_modified;
     };
     try zip_tmp.close();
+    try checkCanceled(ctx);
 
     // 2. Only the entry named `lib_name`, to a temporary library.
     var lib_tmp = try r.store.createTemp(lib_name);
@@ -316,6 +322,8 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     };
     log.info("extracted {s}: {d} bytes, sha256 {s}", .{ lib_name, ex.size, &pin_mod.hexHash(ex.sha256) });
 
+    try checkCanceled(ctx);
+
     // 3. The signature, where the buildbot signs.
     var build_time = last_modified;
     var key_id: ?[8]u8 = null;
@@ -333,6 +341,7 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     }
 
     // 4. The post-install check, only after the signature passed.
+    try checkCanceled(ctx);
     try lib_tmp.close();
     const lib_path = try r.store.pathOf(gpa, lib_tmp.name());
     defer gpa.free(lib_path);
@@ -351,6 +360,16 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         .info = info,
         .url = zip_url,
     };
+}
+
+/// `Canceled` once `ctx.fetch.cancel` is set (install on launch), between
+/// the stages a download already checks within.
+fn checkCanceled(ctx: *const Context) error{Canceled}!void {
+    const c = ctx.fetch.cancel orelse return;
+    if (c.load(.acquire)) {
+        log.info("install canceled", .{});
+        return error.Canceled;
+    }
 }
 
 /// Verifies `v` against the library's hash, reporting each failure kind.
@@ -400,6 +419,33 @@ pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8
     defer fetcher.deinit();
     var r: Run = .{ .ctx = ctx, .store = s, .fetcher = &fetcher, .flags = flags };
     return r.each(names, installOne);
+}
+
+/// Install on launch (the TUI): installs `core`, which `resolve` found
+/// missing, for `system`. One core, never `--allow-unsigned`. Set
+/// `ctx.fetch.cancel` to stop it between reads and stages (`Canceled`,
+/// leaving no files) and `ctx.counters` to follow the download. Every other
+/// failure is printed to `ctx.err` as a `temui: ` line, logged, and
+/// returned as `Reported`; the result line goes to `ctx.out`.
+pub fn installForLaunch(ctx: *const Context, core: []const u8, system: ?catalog.System) (error{ Reported, Canceled, OutOfMemory } || Writer.Error)!void {
+    installLaunchInner(ctx, core, system) catch |err| switch (err) {
+        error.Reported, error.Canceled, error.OutOfMemory, error.WriteFailed => |e| return e,
+        else => return report(ctx, "{s}: {t}", .{ core, err }),
+    };
+}
+
+fn installLaunchInner(ctx: *const Context, core: []const u8, system: ?catalog.System) anyerror!void {
+    const s = try Run.begin(ctx) orelse return error.Reported;
+    var fetcher: Fetcher = undefined;
+    try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
+    defer fetcher.deinit();
+    var r: Run = .{ .ctx = ctx, .store = s, .fetcher = &fetcher, .flags = .{} };
+    var f = try fetchCore(&r, core, system);
+    defer f.deinit(ctx.gpa);
+    try checkCanceled(ctx);
+    try commit(&r, core, &f);
+    try printInstalled(ctx.out, "installed", core, f.info, f.build_time, f.key_id, f.hash);
+    log.info("installed {s} on launch", .{core});
 }
 
 fn installOne(r: *Run, name: []const u8) anyerror!void {

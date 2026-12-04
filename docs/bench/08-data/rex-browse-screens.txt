@@ -1,0 +1,228 @@
+## browse-01-start-saved.txt
+ ~/games/roms/snes
+ Final Fantasy III (U) (V1.0) [!]                                  SNES
+ Fire Striker (USA)                                                SNES
+ Lufia & The Fortress of Doom (U) [!]                              SNES
+ Lufia II - Rise of the Sinistrals (U) - Fix Patched               SNES
+ Plok! (U) [!]                                                     SNES
+ Secret of Mana (U) [!]                                            SNES
+ Sky Blazer (Beta1)                                                SNES
+ Sky Blazer (Beta2)                                                SNES
+ Skyblazer (USA)                                                   SNES
+ Soul Blazer (U) [!]                                               SNES
+ Super Bomberman (USA)                                             SNES
+ Super Mario All-Stars + Super Mario World (U) [!]                 SNES
+ Super Metroid (JU) [!]                                            SNES
+ SUPER METROID REDESIGN (JU) [!]                                   SNES
+ Zelda no Densetsu - Kamigami no Triforce (J) (V1.0).sfc           SNES
+ Zelda no Densetsu - Kamigami no Triforce (J) (V1.0).smc           SNES
+ BROWSE  ?: help  Space: menu                                     16/16
+## browse-02-complete-1.txt
+ ~/games/roms/snes
+ Final Fantasy III (U) (V1.0) [!]                                  SNES
+ Fire Striker (USA)                                                SNES
+ Lufia & The Fortress of Doom (U) [!]                              SNES
+ Lufia II - Rise of the Sinistrals (U) - Fix Patched               SNES
+ Plok! (U) [!]                                                     SNES
+ Secret of Mana (U) [!]                                            SNES
+ Sky Blazer (Beta1)                                                SNES
+ Sky Blazer (Beta2)                                                SNES
+ Skyblazer (USA)                                                   SNES
+ Soul Blazer (U) [!]                                               SNES
+ Super Bomberman (USA)                                             SNES
+ Super Mario All-Stars + Super Mario World (U) [!]                 SNES
+ Super Metroid (JU) [!]                                            SNES
+ SUPER METROID REDESIGN (JU) [!]                                   SNES
+ Zelda no Densetsu - Kamigami no Triforce (J) (V1.0).sfc           SNES
+ Zelda no Densetsu - Kamigami no Triforce (J) (V1.0).smc           SNES
+:~/games/
+ PATH                                                             16/16
+## browse-03-complete-2.txt
+ ~/games/roms/snes
+ Final Fantasy III (U) (V1.0) [!]                                  SNES
+ Fire Striker (USA)                                                SNES
+ Lufia & The Fortress of Doom (U) [!]                              SNES
+ Lufia II - Rise of the Sinistrals (U) - Fix Patched               SNES
+ Plok! (U) [!]                                                     SNES
+ Secret of Mana (U) [!]                                            SNES
+ Sky Blazer (Beta1)                                                SNES
+ Sky Blazer (Beta2)                                                SNES
+ Skyblazer (USA)                                                   SNES
+ Soul Blazer (U) [!]                                               SNES
+ Super Bomberman (USA)                                             SNES
+ Super Mario All-Stars + Super Mario World (U) [!]                 SNES
+ Super Metroid (JU) [!]                                            SNES
+ SUPER METROID REDESIGN (JU) [!]                                   SNES
+ Zelda no Densetsu - Kamigami no Triforce (J) (V1.0).sfc           SNES
+ Zelda no Densetsu - Kamigami no Triforce (J) (V1.0).smc           SNES
+:~/games/roms/
+ PATH                                                             16/16
+## browse-04-path-enter.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+ BROWSE  ?: help  Space: menu                                       3/3
+## browse-05-path-missing.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+:nope   no such file or directory: ~/games/roms/nope
+ PATH                                                               3/3
+## browse-06-help.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+        ┌─────────────────────────────────────────────────────┐
+        │ Browse                                              │
+        │   j ↓          down                                 │
+        │   k ↑          up                                   │
+        │   g Home       first entry                          │
+        │   G End        last entry                           │
+        │   PgDn Ctrl-D  page down                            │
+        │   PgUp Ctrl-U  page up                              │
+        │   l →          into directory                       │
+        │   Enter        open directory / launch ROM          │
+        │   h ←          parent directory                     │
+        │   R            re-read directory                    │
+        │   /            search                               │
+        │   :            go to path                           │
+        │   i            back to the loaded game              │
+        │   ?            help                                 │
+        │   Space        menu                                 │
+        │   Esc          clear the search / cancel a read     │
+        │   Ctrl-C       quit (twice, or Enter at the prompt) │
+        │                                                     │
+        │ Search (/)                                          │
+        │   text         type (Space separates terms)         │
+        │   Backspace    delete a character                   │
+        │   Ctrl-U       clear                                │
+        │   Enter        keep the filter                      │
+        │   Esc          clear the filter                     │
+        │   ↓            down                                 │
+        │   ↑            up                                   │
+        │   PgDn         page down                            │
+        │   PgUp         page up                              │
+        │                                                     │
+        │ Path (:)                                            │
+        │   text         type                                 │
+        │   Backspace    delete a character                   │
+        │   Ctrl-W       delete a path component              │
+        │   Ctrl-U       clear                                │
+        │   Shift-Tab    previous completion                  │
+        │   Tab          complete / next completion           │
+        │   Enter        go to the directory / launch the ROM │
+        │   Esc          cancel                               │
+        │   ↓            down                                 │
+        │   ↑            up                                   │
+        │   PgDn         page down                            │
+        │   PgUp         page up                              │
+        │                                                     │
+        │ Help (?)                                            │
+        │   j ↓          scroll down                          │
+        │   k ↑          scroll up                            │
+        │   PgDn Ctrl-D  page down                            │
+        │   PgUp Ctrl-U  page up                              │
+        │   g Home       top                                  │
+        │   G End        bottom                               │
+        │   ? Esc Enter  close help                           │
+        └─────────────────────────────────────────────────────┘
+ BROWSE  ?: help  Space: menu                                       3/3
+## browse-07-help-bottom.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+        ┌─────────────────────────────────────────────────────┐
+        │ Browse                                              │
+        │   j ↓          down                                 │
+        │   k ↑          up                                   │
+        │   g Home       first entry                          │
+        │   G End        last entry                           │
+        │   PgDn Ctrl-D  page down                            │
+        │   PgUp Ctrl-U  page up                              │
+        │   l →          into directory                       │
+        │   Enter        open directory / launch ROM          │
+        │   h ←          parent directory                     │
+        │   R            re-read directory                    │
+        │   /            search                               │
+        │   :            go to path                           │
+        │   i            back to the loaded game              │
+        │   ?            help                                 │
+        │   Space        menu                                 │
+        │   Esc          clear the search / cancel a read     │
+        │   Ctrl-C       quit (twice, or Enter at the prompt) │
+        │                                                     │
+        │ Search (/)                                          │
+        │   text         type (Space separates terms)         │
+        │   Backspace    delete a character                   │
+        │   Ctrl-U       clear                                │
+        │   Enter        keep the filter                      │
+        │   Esc          clear the filter                     │
+        │   ↓            down                                 │
+        │   ↑            up                                   │
+        │   PgDn         page down                            │
+        │   PgUp         page up                              │
+        │                                                     │
+        │ Path (:)                                            │
+        │   text         type                                 │
+        │   Backspace    delete a character                   │
+        │   Ctrl-W       delete a path component              │
+        │   Ctrl-U       clear                                │
+        │   Shift-Tab    previous completion                  │
+        │   Tab          complete / next completion           │
+        │   Enter        go to the directory / launch the ROM │
+        │   Esc          cancel                               │
+        │   ↓            down                                 │
+        │   ↑            up                                   │
+        │   PgDn         page down                            │
+        │   PgUp         page up                              │
+        │                                                     │
+        │ Help (?)                                            │
+        │   j ↓          scroll down                          │
+        │   k ↑          scroll up                            │
+        │   PgDn Ctrl-D  page down                            │
+        │   PgUp Ctrl-U  page up                              │
+        │   g Home       top                                  │
+        │   G End        bottom                               │
+        │   ? Esc Enter  close help                           │
+        └─────────────────────────────────────────────────────┘
+ BROWSE  ?: help  Space: menu                                       3/3
+## browse-08-reread.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+ BROWSE  ?: help  Space: menu                                       3/3
+## browse-09-search-question.txt
+ ~/games/roms
+ no matches
+/?zz
+ SEARCH                                                             0/3
+## browse-10-ctrl-c.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+                     ┌────────────────────────────┐
+                     │ Press Ctrl-C again to quit │
+                     └────────────────────────────┘
+ BROWSE  ?: help  Space: menu                                       3/3
+## browse-11-menu.txt
+ ~/games/roms
+ gb/
+ snes/
+ xbox360/
+                     ┌────────────────────────────┐
+                     │ Press Ctrl-C again to quit │
+                     └────────────────────────────┘
+                        ┌──────────────────────┐
+                        │ /  search            │
+                        │ :  go to path        │
+                        │ R  re-read directory │
+                        │ ?  help              │
+                        │ q  quit              │
+                        └──────────────────────┘
+ BROWSE  ?: help  Space: menu                                       3/3

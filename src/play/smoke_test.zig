@@ -24,55 +24,82 @@ const tiocswinsz = if (builtin.os.tag.isDarwin()) @as(c_int, @bitCast(@as(u32, 0
 
 /// Bytes written to the pty once the alternate screen is up, each after
 /// waiting `after_ms` from the previous step.
-const Step = struct { after_ms: u32, bytes: []const u8 };
+pub const Step = struct { after_ms: u32, bytes: []const u8 };
 
-const Run = struct {
+pub const Run = struct {
     /// The raw `waitpid` status.
     status: u32,
     /// Everything the child wrote to the terminal.
     out: std.ArrayList(u8),
     log_text: []u8,
 
-    fn deinit(r: *Run, gpa: std.mem.Allocator) void {
+    pub fn deinit(r: *Run, gpa: std.mem.Allocator) void {
         r.out.deinit(gpa);
         gpa.free(r.log_text);
     }
 
-    fn exitCode(r: *const Run) ?u8 {
+    pub fn exitCode(r: *const Run) ?u8 {
         return if (posix.W.IFEXITED(r.status)) posix.W.EXITSTATUS(r.status) else null;
     }
 
-    fn dump(r: *const Run) void {
+    pub fn dump(r: *const Run) void {
         std.debug.print("status {d}; pty output:\n{f}\nlog:\n{s}\n", .{ r.status, std.ascii.hexEscape(r.out.items, .lower), r.log_text });
     }
 };
 
 /// Runs `temui play` on the test core on a pty, with `extra` arguments,
-/// writing `script` once the alternate screen is entered. Reads the pty
-/// until the child has exited and its output is drained, so `play` never
-/// blocks writing to the terminal.
+/// writing `script` once the alternate screen is entered.
 fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !Run {
     const o = @import("test_options");
-
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var log_buf: [256]u8 = undefined;
-    const log_path = try std.fmt.bufPrintSentinel(&log_buf, ".zig-cache/tmp/{s}/play.log", .{tmp.sub_path}, 0);
-
-    // Everything the child needs is prepared before fork.
-    const exe = try gpa.dupeSentinel(u8, o.temui_exe, 0);
-    defer gpa.free(exe);
+    const tmp_path = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(tmp_path);
+    const log_path = try std.fs.path.joinZ(gpa, &.{ tmp_path, "play.log" });
+    defer gpa.free(log_path);
     const rom = try gpa.dupeSentinel(u8, o.testcore_rom, 0);
     defer gpa.free(rom);
     const core = try gpa.dupeSentinel(u8, o.test_core_path, 0);
     defer gpa.free(core);
-    const base = [_]?[*:0]const u8{ exe, "play", rom, "--core", core, "--renderer", "ascii", "--log-file", log_path };
-    var argv_buf: [base.len + 16:null]?[*:0]const u8 = undefined;
-    @memcpy(argv_buf[0..base.len], &base);
-    for (extra, base.len..) |a, i| argv_buf[i] = a.ptr;
-    argv_buf[base.len + extra.len] = null;
+    var args: std.ArrayList([:0]const u8) = .empty;
+    defer args.deinit(gpa);
+    try args.appendSlice(gpa, &.{ "play", rom, "--core", core, "--renderer", "ascii", "--log-file", log_path });
+    try args.appendSlice(gpa, extra);
+    return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, script);
+}
+
+pub const Spawn = struct {
+    /// The arguments after the program name.
+    args: []const [:0]const u8,
+    /// The `--log-file` given in `args` (absolute): read after the run.
+    log_path: [:0]const u8,
+    /// `NAME=value` entries besides `TERM`.
+    env: []const [:0]const u8 = &.{},
+    /// The child's working directory (absolute), if not this one.
+    cwd: ?[:0]const u8 = null,
+};
+
+/// Runs the built binary on a pty, writing `script` once the alternate
+/// screen is entered. Reads the pty until the child has exited and its
+/// output is drained, so it never blocks writing to the terminal.
+pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run {
+    const o = @import("test_options");
+
+    // Everything the child needs is prepared before fork.
+    // Absolute: the child may change directory first.
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, o.temui_exe, gpa);
+    defer gpa.free(exe);
+    var argv_buf: [32:null]?[*:0]const u8 = undefined;
+    std.debug.assert(spawn.args.len + 1 < argv_buf.len);
+    argv_buf[0] = exe;
+    for (spawn.args, 1..) |a, i| argv_buf[i] = a.ptr;
+    argv_buf[spawn.args.len + 1] = null;
     const argv: [*:null]const ?[*:0]const u8 = &argv_buf;
-    const envp = [_:null]?[*:0]const u8{"TERM=xterm-256color"};
+    var envp: [16:null]?[*:0]const u8 = undefined;
+    std.debug.assert(spawn.env.len + 1 < envp.len);
+    envp[0] = "TERM=xterm-256color";
+    for (spawn.env, 1..) |e, i| envp[i] = e.ptr;
+    envp[spawn.env.len + 1] = null;
 
     const master = posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
     if (master < 0) return error.OpenPtFailed;
@@ -92,6 +119,7 @@ fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const 
         _ = c.ioctl(fd, tiocswinsz, @intFromPtr(&ws));
         if (c.dup2(fd, 0) < 0 or c.dup2(fd, 1) < 0 or c.dup2(fd, 2) < 0) c._exit(121);
         if (fd > 2) _ = c.close(fd);
+        if (spawn.cwd) |d| if (c.chdir(d) != 0) c._exit(123);
         _ = c.execve(exe, argv, &envp);
         c._exit(122);
     }
@@ -146,11 +174,11 @@ fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const 
         if (ready > 0) std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
     }
     if (next_step < script.len) {
-        std.debug.print("exited before script step {d}\n", .{next_step});
+        std.debug.print("exited before script step {d}, status {d}; pty output:\n{f}\n", .{ next_step, status, std.ascii.hexEscape(out.items, .lower) });
         return error.ScriptNotFinished;
     }
 
-    const log_text = try tmp.dir.readFileAlloc(testing.io, "play.log", gpa, .limited(1 << 20));
+    const log_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, spawn.log_path, gpa, .limited(1 << 20));
     return .{ .status = @bitCast(status), .out = out, .log_text = log_text };
 }
 
@@ -317,14 +345,14 @@ fn summaryFrames(out: []const u8, from: usize) !u64 {
 }
 
 /// `needle` occurs in `out[from..to]`.
-fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8) !void {
+pub fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8) !void {
     const end = @min(to, out.len);
     if (std.mem.indexOf(u8, out[from..end], needle) != null) return;
     std.debug.print("pty output lacks {f} in [{d}, {d}):\n{f}\n", .{ std.ascii.hexEscape(needle, .lower), from, end, std.ascii.hexEscape(out, .lower) });
     return error.TestUnexpectedResult;
 }
 
-fn expectContains(log_text: []const u8, needle: []const u8) !void {
+pub fn expectContains(log_text: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, log_text, needle) != null) return;
     std.debug.print("log lacks \"{s}\":\n{s}\n", .{ needle, log_text });
     return error.TestUnexpectedResult;
