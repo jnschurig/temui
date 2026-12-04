@@ -10,6 +10,7 @@ const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
+const app = @import("app.zig");
 const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
@@ -80,12 +81,26 @@ pub fn main(init: std.process.Init) !u8 {
     });
 
     switch (opts.command) {
-        // No ROM browser yet (item 08), so bare `temui` shows usage.
-        .none, .help => try cli.usage(
-            stdout,
-            log_dir orelse "(unavailable: home directory not set)",
-            cores_dir orelse "(unavailable: home directory not set)",
-        ),
+        // `parse` never returns `.none`.
+        .none, .help => try printUsage(stdout, log_dir, cores_dir),
+        .browse => {
+            // Not in a terminal (a pipe, a script): show usage instead.
+            if (!(try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io))) {
+                try printUsage(stdout, log_dir, cores_dir);
+                try stdout.flush();
+                return 0;
+            }
+            var diag: host.Diagnostic = .{};
+            // Returns with the terminal restored, on success and on error.
+            app.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
+                if (err == error.Interrupted) return 130;
+                const msg = if (diag.len > 0) diag.message() else @errorName(err);
+                std.log.err("browser failed: {s}", .{msg});
+                try stderr.print("temui: {s}\n", .{msg});
+                try stderr.flush();
+                return 1;
+            };
+        },
         .version => try stdout.print("temui {s}\n", .{build_options.version}),
         .detect => {
             const arena = init.arena.allocator();
@@ -140,6 +155,14 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try stdout.flush();
     return 0;
+}
+
+fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const u8) !void {
+    try cli.usage(
+        stdout,
+        log_dir orelse "(unavailable: home directory not set)",
+        cores_dir orelse "(unavailable: home directory not set)",
+    );
 }
 
 /// `--core` (or the ROM's extension) as a library path, or null after
@@ -278,6 +301,7 @@ test {
     _ = @import("play/Viewer.zig");
     _ = @import("play/smoke_test.zig");
     _ = play;
+    _ = app;
 }
 
 test "vendored libretro.h translates" {
