@@ -29,6 +29,22 @@ pub fn isPath(arg: []const u8) bool {
     return false;
 }
 
+/// What `resolveOutcome` found.
+pub const Outcome = union(enum) {
+    /// The library to load. Caller owns it.
+    path: []u8,
+    /// Nothing installed for the ROM. The app offers to install `core`.
+    not_installed: NotInstalled,
+};
+
+pub const NotInstalled = struct {
+    /// `--core <name>` as given, or the system's default core. Points into
+    /// `core_arg` or static memory.
+    core: []const u8,
+    /// The system the core was picked for, if any.
+    system: ?catalog.System,
+};
+
 /// The library to load for `core_arg` (empty when `--core` wasn't given)
 /// and `rom`. On failure the reason is printed to `err` as a `temui: ` line
 /// and logged, and the result is `error.Reported`. Caller owns the path.
@@ -36,32 +52,44 @@ pub fn isPath(arg: []const u8) bool {
 /// The hash is checked here, before the library is loaded by path; anyone
 /// who can swap the file in between can already write the cores dir.
 pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, err: *Writer) ![]u8 {
-    if (core_arg.len > 0 and isPath(core_arg)) return gpa.dupe(u8, core_arg);
+    return switch (try resolveOutcome(gpa, cores, core_arg, rom, err)) {
+        .path => |p| p,
+        .not_installed => notInstalled(err, if (core_arg.len > 0) core_arg else @tagName(catalog.systemForRom(rom).?)),
+    };
+}
 
-    // The cores to try, in order, and the name the messages use.
+/// As `resolve`, but a core that isn't installed is an outcome rather than
+/// a message, so the app can offer to install it. Every other failure is
+/// reported as `resolve` reports it.
+pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, err: *Writer) !Outcome {
+    if (core_arg.len > 0 and isPath(core_arg)) return .{ .path = try gpa.dupe(u8, core_arg) };
+
+    // The cores to try, in order, and what to install when none is.
     var one: [1][]const u8 = undefined;
     var candidates: []const []const u8 = undefined;
-    var label: []const u8 = undefined;
+    var missing: NotInstalled = undefined;
     if (core_arg.len > 0) {
-        label = core_arg;
         if (catalog.System.fromName(core_arg)) |s| {
             candidates = s.cores();
+            missing = .{ .core = s.defaultCore(), .system = s };
         } else if (catalog.validCoreName(core_arg)) {
             one = .{core_arg};
             candidates = &one;
+            missing = .{ .core = core_arg, .system = null };
         } else {
             return report(err, "'{f}' is not a core path, a system (snes, nes, gb, gbc) or a core name ([a-z0-9_], 1-64 characters)", .{text.sanitized(core_arg)});
         }
     } else {
         const s = catalog.systemForRom(rom) orelse
             return report(err, "cannot tell the system from the extension of {f} (known: .sfc, .smc, .nes, .gb, .gbc); pass --core <name|path>", .{text.sanitized(rom)});
-        label = @tagName(s);
         candidates = s.cores();
+        missing = .{ .core = s.defaultCore(), .system = s };
     }
+    const label = if (core_arg.len > 0) core_arg else @tagName(missing.system.?);
 
     const store = switch (cores) {
         .dir => |s| s,
-        .none => return notInstalled(err, label),
+        .none => return .{ .not_installed = missing },
         .no_home => return report(err, "no cores directory (home directory not set); pass --core <path>", .{}),
     };
 
@@ -76,7 +104,7 @@ pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: 
         switch (c.status) {
             .ok => {
                 log.info("--core {s}: {s} ({s})", .{ label, core, lib_path });
-                return lib_path;
+                return .{ .path = lib_path };
             },
             .modified => return report(err, "{f} was modified since it was pinned (its sha256 no longer matches); run: temui core update {s}", .{ text.sanitized(lib_path), core }),
             .missing => return report(err, "{s} has a pin record but no library at {f}; run: temui core update {s}", .{ core, text.sanitized(lib_path), core }),
@@ -88,7 +116,7 @@ pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: 
             },
         }
     }
-    return notInstalled(err, label);
+    return .{ .not_installed = missing };
 }
 
 fn notInstalled(err: *Writer, label: []const u8) (error{Reported} || Writer.Error) {
@@ -215,6 +243,30 @@ test "not installed" {
     try f.expectRefused(f.cores(), "mgba", "g.gba", "temui: no core installed for mgba; run: temui core install mgba\n");
     try f.expectRefused(.no_home, "snes", "g.sfc", "temui: no cores directory (home directory not set); pass --core <path>\n");
     try f.expectRefused(f.cores(), "Foo\x1b", "g.sfc", "temui: 'Foo?' is not a core path, a system (snes, nes, gb, gbc) or a core name ([a-z0-9_], 1-64 characters)\n");
+}
+
+test "resolveOutcome: not installed names the core to install" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    const Case = struct { cores: Cores, arg: []const u8, rom: []const u8, core: []const u8, system: ?catalog.System };
+    for ([_]Case{
+        .{ .cores = f.cores(), .arg = "", .rom = "g.sfc", .core = "snes9x", .system = .snes },
+        .{ .cores = .none, .arg = "", .rom = "g.nes", .core = "fceumm", .system = .nes },
+        .{ .cores = f.cores(), .arg = "gbc", .rom = "g.zip", .core = "gambatte", .system = .gbc },
+        .{ .cores = f.cores(), .arg = "mgba", .rom = "g.gba", .core = "mgba", .system = null },
+    }) |c| {
+        const o = try resolveOutcome(testing.allocator, c.cores, c.arg, c.rom, &f.err.writer);
+        try testing.expectEqualStrings(c.core, o.not_installed.core);
+        try testing.expectEqual(c.system, o.not_installed.system);
+    }
+    try testing.expectEqualStrings("", f.err.written());
+
+    // Installed, and the other failures, are unchanged.
+    try f.install("snes9x", "snes lib");
+    const o = try resolveOutcome(testing.allocator, f.cores(), "", "g.sfc", &f.err.writer);
+    defer testing.allocator.free(o.path);
+    try testing.expectError(error.Reported, resolveOutcome(testing.allocator, .no_home, "", "g.sfc", &f.err.writer));
+    try testing.expectError(error.Reported, resolveOutcome(testing.allocator, f.cores(), "", "g.zip", &f.err.writer));
 }
 
 test "a modified, missing or broken core is refused with the update hint" {

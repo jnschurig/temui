@@ -32,6 +32,9 @@ out: *Writer,
 err: *Writer,
 /// Whether `err` is a terminal, so a progress line may be drawn on it.
 stderr_tty: bool,
+/// Download progress for another thread to read (install on launch). When
+/// set, no progress line is drawn on `err`.
+counters: ?*fetch_mod.Counters = null,
 
 pub const Limits = struct {
     zip_bytes: u64 = 256 * 1024 * 1024,
