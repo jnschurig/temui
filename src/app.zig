@@ -127,7 +127,18 @@ pub fn run(
     try a.browser.open(start_dir, .first, now, &a.fx);
     a.dirty = true;
 
-    try a.loop();
+    a.loop() catch |e| {
+        if (!a.reader.pending()) return e;
+        // As below: a stuck read keeps `main` from tearing down `io`.
+        const msg = if (diag.len > 0) diag.message() else @errorName(e);
+        log.err("browser failed: {s}; a directory read is still running: exiting without waiting for it", .{msg});
+        a.shutdown();
+        term.leave();
+        term_up = false;
+        log_mod.deinit();
+        std.debug.print("temui: {s}\n", .{msg});
+        std.process.exit(1);
+    };
 
     if (a.reader.pending()) {
         // A thread may be inside a call that never returns (a hard NFS
@@ -165,8 +176,8 @@ const PendingLaunch = struct {
     /// Points into `--core` or static memory.
     core: []const u8,
     system: ?catalog.System,
-    /// A game was stopped for this launch: a failure says none is loaded.
-    stopped: bool,
+    /// Its install has started: the job's result is this launch's.
+    installing: bool = false,
 };
 
 const App = struct {
@@ -228,7 +239,7 @@ const App = struct {
             const now_ns = a.now();
             try a.pollReader(now_ns);
             if (a.startup.active()) _ = try a.startupEvent(.tick, now_ns);
-            if (a.installing()) try a.pollInstaller(now_ns);
+            if (a.installing()) try a.pollInstaller();
             if (!a.gameShown()) a.browser.tick(now_ns, &a.fx);
             try a.applyEffects(now_ns);
             if (a.quit) return;
@@ -325,8 +336,11 @@ const App = struct {
                 .abandon_read => {
                     a.reader.abandon();
                     if (a.startup.active()) {
-                        // The path prompt replacing it: the user took over.
-                        const replaced = i + 1 < s.len and (s[i + 1] == .read_dir or s[i + 1] == .complete);
+                        // The path prompt replacing it (its read comes later in
+                        // the batch, after a redraw): the user took over.
+                        const replaced = for (s[i + 1 ..]) |later| {
+                            if (later == .read_dir or later == .complete) break true;
+                        } else false;
                         _ = try a.startupEvent(if (replaced) .took_over else .abandoned, t);
                     }
                 },
@@ -337,7 +351,7 @@ const App = struct {
                     log.info("launch of {f} dropped: {s} not installed", .{ text.escaped(pl.rom), pl.core });
                     a.dropPendingLaunch();
                 },
-                .cancel_install => if (a.installer) |*inst| inst.cancel(),
+                .cancel_install => a.cancelInstall(t),
                 .quit => a.quit = true,
             };
         }
@@ -345,40 +359,48 @@ const App = struct {
 
     // ---- Games -------------------------------------------------------------
 
-    /// Launches `rom_in` (logical), stopping the loaded game first (the
-    /// switch was confirmed). A core that isn't installed is offered for
-    /// install, and the launch goes on once it is.
+    /// Launches `rom_in` (logical), stopping the loaded game (the switch was
+    /// confirmed) once its core is found. A core that isn't installed is
+    /// offered for install, and the launch goes on once it is; until then
+    /// the loaded game stays.
     fn launch(a: *App, rom_in: []const u8) !void {
         const rom = try a.gpa.dupe(u8, rom_in);
         var owned = true;
         defer if (owned) a.gpa.free(rom);
-        const stopped = a.loaded != null;
-        if (stopped) a.stopGame();
 
         var err: Io.Writer.Allocating = .init(a.gpa);
         defer err.deinit();
         const outcome = a.resolveCore(rom, &err.writer) catch |e| switch (e) {
             error.OutOfMemory => return e,
-            error.Reported => return a.launchFailed(rom, reported(err.written()), stopped),
+            error.Reported => return a.launchFailed(rom, reported(err.written()), false),
             else => {
                 log.err("checking the installed cores for {f}: {t}", .{ text.escaped(rom), e });
-                return a.launchFailed(rom, @errorName(e), stopped);
+                return a.launchFailed(rom, @errorName(e), false);
             },
         };
         switch (outcome) {
             .path => |core| {
                 owned = false;
-                try a.startGame(rom, core, false, stopped);
+                try a.switchTo(rom, core, false);
             },
             .not_installed => |ni| {
                 const platform: catalog.Platform = .native();
-                if (platform.buildbotDir() == null) return a.launchFailed(rom, commands.windows_aarch64_msg, stopped);
+                if (platform.buildbotDir() == null) return a.launchFailed(rom, commands.windows_aarch64_msg, false);
                 log.info("{f}: {s} isn't installed; asking to install it", .{ text.escaped(rom), ni.core });
                 owned = false;
-                a.pending_launch = .{ .rom = rom, .core = ni.core, .system = ni.system, .stopped = stopped };
+                a.dropPendingLaunch();
+                a.pending_launch = .{ .rom = rom, .core = ni.core, .system = ni.system };
                 try a.browser.askInstall(ni.core, !platform.signed(), &a.fx);
             },
         }
+    }
+
+    /// Stops the loaded game, if any, and starts `rom` with `core` (both
+    /// owned).
+    fn switchTo(a: *App, rom: []u8, core: []u8, installed: bool) !void {
+        const stopped = a.loaded != null;
+        if (stopped) a.stopGame();
+        try a.startGame(rom, core, installed, stopped);
     }
 
     /// The library for `rom`: `--core` as a path, else from the cores dir.
@@ -444,6 +466,9 @@ const App = struct {
     fn stopGame(a: *App) void {
         const l = a.loaded orelse return;
         log.info("stopping {f}", .{text.escaped(l.rom)});
+        // Nothing below may race the thread (as `play`); the loop arms it
+        // again.
+        a.term.watchdog.stop();
         a.game.stop();
         a.browser.clearLoaded();
         a.modes.config.game_name = "";
@@ -517,20 +542,23 @@ const App = struct {
             .ok => |i| i,
             .refused => |reason| {
                 defer a.dropPendingLaunch();
-                return a.launchFailed(pl.rom, reason, pl.stopped);
+                return a.launchFailed(pl.rom, reason, false);
             },
         };
         const started = inst.start(pl.core, pl.system) catch |e| {
             if (e == error.OutOfMemory) return e;
             log.err("cannot start the install of {s}: {t}", .{ pl.core, e });
             defer a.dropPendingLaunch();
-            return a.launchFailed(pl.rom, @errorName(e), pl.stopped);
+            return a.launchFailed(pl.rom, @errorName(e), false);
         };
         switch (started) {
-            .started => try a.browser.installStarted(pl.core, &a.fx),
+            .started => {
+                a.pending_launch.?.installing = true;
+                try a.browser.installStarted(pl.core, &a.fx);
+            },
             .refused => |msg| {
                 defer a.dropPendingLaunch();
-                try a.launchFailed(pl.rom, msg, pl.stopped);
+                try a.launchFailed(pl.rom, msg, false);
             },
             .busy => {
                 log.info("install of {s} not started: a cancelled one is still ending", .{pl.core});
@@ -561,14 +589,31 @@ const App = struct {
         return .{ .ok = &a.installer.? };
     }
 
-    fn pollInstaller(a: *App, t: i96) !void {
+    /// Esc on the progress box: the launch is dropped now, and the job's
+    /// result, whenever it ends, is discarded.
+    fn cancelInstall(a: *App, t: i96) void {
+        if (a.installer) |*inst| inst.cancel();
+        const pl = a.pending_launch orelse return;
+        log.info("install of {s} cancelled; {f} not launched", .{ pl.core, text.escaped(pl.rom) });
+        a.dropPendingLaunch();
+        a.browser.setNotice("Install cancelled", t);
+        a.dirty = true;
+    }
+
+    /// The launch the running install is for, if it is still wanted.
+    fn installingLaunch(a: *App) ?PendingLaunch {
+        const pl = a.pending_launch orelse return null;
+        return if (pl.installing) pl else null;
+    }
+
+    fn pollInstaller(a: *App) !void {
         const inst = &(a.installer orelse return);
         switch (inst.poll()) {
             .idle => {},
-            .running => |r| try a.browser.installProgress(r.received, r.total, &a.fx),
+            .running => |r| if (a.installingLaunch() != null) try a.browser.installProgress(r.received, r.total, &a.fx),
             .done => {
+                const pl = a.installingLaunch() orelse return log.info("a cancelled install ended", .{});
                 a.browser.installEnded(&a.fx);
-                const pl = a.pending_launch orelse return;
                 a.pending_launch = null;
                 log.info("installed {s}; launching {f}", .{ pl.core, text.escaped(pl.rom) });
                 var err: Io.Writer.Allocating = .init(a.gpa);
@@ -576,31 +621,25 @@ const App = struct {
                 const outcome = a.resolveCore(pl.rom, &err.writer) catch |e| {
                     defer a.gpa.free(pl.rom);
                     if (e == error.OutOfMemory) return e;
-                    return a.launchFailed(pl.rom, if (e == error.Reported) reported(err.written()) else @errorName(e), pl.stopped);
+                    return a.launchFailed(pl.rom, if (e == error.Reported) reported(err.written()) else @errorName(e), false);
                 };
                 switch (outcome) {
-                    .path => |core| try a.startGame(pl.rom, core, true, pl.stopped),
+                    .path => |core| try a.switchTo(pl.rom, core, true),
                     .not_installed => {
                         defer a.gpa.free(pl.rom);
-                        try a.launchFailed(pl.rom, "the core was installed but can't be found", pl.stopped);
+                        try a.launchFailed(pl.rom, "the core was installed but can't be found", false);
                     },
                 }
             },
             .failed => |msg| {
+                const pl = a.installingLaunch() orelse return log.info("a cancelled install ended", .{});
                 a.browser.installEnded(&a.fx);
-                const pl = a.pending_launch orelse return;
                 defer a.dropPendingLaunch();
                 log.err("install of {s} failed: {s}", .{ pl.core, msg });
-                try a.launchFailed(pl.rom, msg, pl.stopped);
+                try a.launchFailed(pl.rom, msg, false);
             },
-            .canceled => {
-                a.browser.installEnded(&a.fx);
-                const pl = a.pending_launch orelse return;
-                log.info("install of {s} cancelled; {f} not launched", .{ pl.core, text.escaped(pl.rom) });
-                a.dropPendingLaunch();
-                a.browser.setNotice("Install cancelled", t);
-                a.dirty = true;
-            },
+            // Esc already dropped the launch; nothing else cancels.
+            .canceled => log.info("a cancelled install ended", .{}),
         }
     }
 
@@ -614,11 +653,7 @@ const App = struct {
             inst.join();
         }
         a.dropPendingLaunch();
-        if (a.loaded != null) {
-            // Nothing below may race the thread (as `play`).
-            a.term.watchdog.stop();
-            a.stopGame();
-        }
+        a.stopGame();
     }
 
     // ---- Reading -----------------------------------------------------------
@@ -866,10 +901,14 @@ fn workingDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) Alloc
     return path.normalize(gpa, real, os);
 }
 
+/// Whether `p` (absolute) names the working directory. Real paths, not
+/// inode numbers: those repeat across filesystems.
 fn sameAsCwd(io: Io, p: []const u8) bool {
-    const a = Io.Dir.cwd().statFile(io, p, .{}) catch return false;
-    const b = Io.Dir.cwd().statFile(io, ".", .{}) catch return false;
-    return a.kind == .directory and a.inode == b.inode;
+    var p_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const p_len = Io.Dir.realPathFileAbsolute(io, p, &p_buf) catch return false;
+    const cwd_len = Io.Dir.cwd().realPath(io, &cwd_buf) catch return false;
+    return std.mem.eql(u8, p_buf[0..p_len], cwd_buf[0..cwd_len]);
 }
 
 /// `~` in the path prompt.
@@ -887,6 +926,16 @@ fn earliest(a: ?i96, b: ?i96) ?i96 {
 
 const testing = std.testing;
 const s_ns = std.time.ns_per_s;
+
+test "sameAsCwd compares real paths" {
+    if (is_windows) return error.SkipZigTest;
+    const cwd = try std.process.currentPathAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(cwd);
+    try testing.expect(sameAsCwd(testing.io, cwd));
+    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
+    try testing.expect(!sameAsCwd(testing.io, parent));
+    try testing.expect(!sameAsCwd(testing.io, "/no/such/dir/for/temui"));
+}
 
 test "startup: the saved directory read in time is used" {
     var s: Startup = .init(true, 0);
