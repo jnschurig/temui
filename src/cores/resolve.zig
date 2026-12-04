@@ -21,6 +21,24 @@ pub const Cores = union(enum) {
     no_home,
 };
 
+/// The cores dir at `path` (null: no home directory), as `resolve` takes
+/// it: a missing one is `.none`. Close it with `closeCores`.
+pub fn openCores(io: std.Io, path: ?[]const u8) std.Io.Dir.OpenError!Cores {
+    const p = path orelse return .no_home;
+    const dir = std.Io.Dir.cwd().openDir(io, p, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .none,
+        else => return err,
+    };
+    return .{ .dir = .{ .io = io, .dir = dir, .path = p, .platform = .native() } };
+}
+
+pub fn closeCores(cores: Cores) void {
+    switch (cores) {
+        .dir => |s| s.dir.close(s.io),
+        .none, .no_home => {},
+    }
+}
+
 /// A path, not a name: it has a separator or a library extension.
 pub fn isPath(arg: []const u8) bool {
     if (std.mem.indexOfAny(u8, arg, "/\\") != null) return true;

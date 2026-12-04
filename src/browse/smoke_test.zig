@@ -32,8 +32,9 @@ const Tree = struct {
         try tmp.dir.createDirPath(io, "roms/beta");
         try tmp.dir.createDirPath(io, "home");
         try tmp.dir.createDirPath(io, "state");
+        // Any bytes load in the test core, but not none.
         for ([_][]const u8{ "roms/beta/inner.sfc", "roms/mario.nes", "roms/zelda.sfc", "roms/readme.txt" }) |f|
-            try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "" });
+            try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "temui smoke test rom\n" });
         const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
         errdefer gpa.free(root);
         return .{
@@ -76,6 +77,32 @@ const Tree = struct {
         const args = [_][:0]const u8{ "--renderer", "ascii", "--verbose", "--log-file", t.log_path };
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
+    }
+
+    /// As `run`, launching every ROM with the test core (`--core <path>`).
+    fn runWithCore(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
+        // Absolute: the child runs in `roms/`.
+        const rel = @import("test_options").test_core_path;
+        const real = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, rel, gpa);
+        defer gpa.free(real);
+        const core = try gpa.dupeSentinel(u8, real, 0);
+        defer gpa.free(core);
+        const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--verbose", "--log-file", t.log_path };
+        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
+        return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
+    }
+
+    /// The saved launch directory, if any.
+    fn loadState(t: *Tree, gpa: std.mem.Allocator) !?[]u8 {
+        const home = try std.fmt.allocPrint(gpa, "{s}/home", .{t.root});
+        defer gpa.free(home);
+        const xdg = try std.fmt.allocPrint(gpa, "{s}/state", .{t.root});
+        defer gpa.free(xdg);
+        const sd = try paths.stateDir(gpa, builtin.os.tag, .{ .home = home, .xdg_state_home = xdg });
+        defer gpa.free(sd);
+        var d = try std.Io.Dir.cwd().openDir(testing.io, sd, .{});
+        defer d.close(testing.io);
+        return state.load(testing.io, gpa, d);
     }
 };
 
@@ -164,4 +191,107 @@ test "browser: a saved directory that is gone opens the working directory with a
     try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     // The notice, on the status line.
     try smoke.expectBetween(r.out.items, 0, r.out.items.len, "Cannot read ");
+}
+
+test "browser: launches, returns with e, resumes with i, switches games, resets; the next run starts where it launched" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+
+    // Entries: alpha/ beta/ mario zelda. Nothing answers detection, so game
+    // input is disabled: the game starts in TUI mode, where `e` and `i`
+    // are direct keys.
+    var r = try t.runWithCore(gpa, &.{
+        // Launch mario.
+        .{ .after_ms = 400, .bytes = "j" },
+        .{ .after_ms = 100, .bytes = "j" },
+        .{ .after_ms = 100, .bytes = "\r" },
+        // Back to the browser, then the game again.
+        .{ .after_ms = 600, .bytes = "e" },
+        .{ .after_ms = 400, .bytes = "i" },
+        .{ .after_ms = 400, .bytes = "e" },
+        // mario is selected again: `k` to beta, `l` into it, Enter on
+        // inner.sfc asks to switch, Enter confirms.
+        .{ .after_ms = 400, .bytes = "k" },
+        .{ .after_ms = 100, .bytes = "l" },
+        .{ .after_ms = 400, .bytes = "\r" },
+        .{ .after_ms = 200, .bytes = "\r" },
+        // Space r Enter resets; Space q Enter quits.
+        .{ .after_ms = 600, .bytes = " " },
+        .{ .after_ms = 100, .bytes = "r" },
+        .{ .after_ms = 100, .bytes = "\r" },
+        .{ .after_ms = 300, .bytes = " " },
+        .{ .after_ms = 100, .bytes = "q" },
+        .{ .after_ms = 100, .bytes = "\r" },
+    });
+    defer r.deinit(gpa);
+    try expectExit0(&r);
+
+    const log_text = r.log_text;
+    var buf: [1024]u8 = undefined;
+    const mario = try std.fmt.allocPrint(gpa, "{s}/mario.nes", .{t.roms});
+    defer gpa.free(mario);
+    const inner = try std.fmt.allocPrint(gpa, "{s}/beta/inner.sfc", .{t.roms});
+    defer gpa.free(inner);
+
+    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with ", .{mario}));
+    try expectContains(log_text, "info(app): to the browser: game paused\n");
+    // The return re-reads the ROM's directory.
+    if (countOf(log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms})) < 3) {
+        std.debug.print("expected the start and two returns to read roms:\n{s}\n", .{log_text});
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(log_text, "info(app): back to the game, running");
+    try expectContains(log_text, "info(browse): switch confirmed");
+    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): stopping {s}\n", .{mario}));
+    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with ", .{inner}));
+    // The test core, loaded twice in one process.
+    if (countOf(log_text, "info(libretro): loaded ") != 2) {
+        std.debug.print("expected the core loaded twice:\n{s}\n", .{log_text});
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(log_text, "info(input): reset confirmed");
+    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): stopping {s}\n", .{inner}));
+
+    const saved = (try t.loadState(gpa)) orelse return error.NothingSaved;
+    defer gpa.free(saved);
+    const beta = try std.fmt.allocPrint(gpa, "{s}/beta", .{t.roms});
+    defer gpa.free(beta);
+    try testing.expectEqualStrings(beta, saved);
+
+    // The next run starts in the directory of the last launch.
+    var again = try t.run(gpa, &.{
+        .{ .after_ms = 400, .bytes = " " },
+        .{ .after_ms = 100, .bytes = "q" },
+        .{ .after_ms = 100, .bytes = "\r" },
+    });
+    defer again.deinit(gpa);
+    try expectExit0(&again);
+    try expectContains(again.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in the saved directory {s}\n", .{beta}));
+    try expectContains(again.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 1 entries", .{beta}));
+}
+
+test "browser: a launch that fails shows why and loads nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+
+    // No core given and none installed (an empty home): mario asks to
+    // install fceumm; any other key declines.
+    var r = try t.run(gpa, &.{
+        .{ .after_ms = 400, .bytes = "jj" },
+        .{ .after_ms = 100, .bytes = "\r" },
+        .{ .after_ms = 300, .bytes = "x" },
+        .{ .after_ms = 200, .bytes = " " },
+        .{ .after_ms = 100, .bytes = "q" },
+        .{ .after_ms = 100, .bytes = "\r" },
+    });
+    defer r.deinit(gpa);
+    try expectExit0(&r);
+    try expectContains(r.log_text, "info(browse): install declined");
+    try expectContains(r.log_text, "dropped: ");
+    try testing.expect(std.mem.indexOf(u8, r.log_text, "info(app): launched ") == null);
+    try smoke.expectBetween(r.out.items, 0, r.out.items.len, "from the libretro buildbot?");
 }

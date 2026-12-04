@@ -171,23 +171,19 @@ fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const 
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
     const io = init.io;
     const arena = init.arena.allocator();
-    var dir: ?std.Io.Dir = null;
-    defer if (dir) |d| d.close(io);
     const cores: core_resolve.Cores = if (core_arg.len > 0 and core_resolve.isPath(core_arg))
         .none // unused: a path needs no cores dir
-    else if (cores_dir) |path| blk: {
-        dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :blk .none,
+    else
+        core_resolve.openCores(io, cores_dir) catch |err| switch (err) {
             error.Canceled => return err,
             else => {
-                std.log.err("cores directory {s}: {t}", .{ path, err });
-                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+                std.log.err("cores directory {s}: {t}", .{ cores_dir.?, err });
+                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ cores_dir.?, err });
                 try stderr.flush();
                 return null;
             },
         };
-        break :blk .{ .dir = .{ .io = io, .dir = dir.?, .path = path, .platform = .native() } };
-    } else .no_home;
+    defer core_resolve.closeCores(cores);
     return core_resolve.resolve(arena, cores, core_arg, rom, stderr) catch |err| switch (err) {
         error.Reported => {
             try stderr.flush();

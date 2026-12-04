@@ -29,6 +29,7 @@ const caps = @import("term/caps.zig");
 const session = @import("term/session.zig");
 const keys = @import("term/keys.zig");
 const text = @import("play/text.zig");
+const Game = @import("play/Game.zig");
 const Modes = @import("play/Modes.zig");
 const Terminal = @import("play/Terminal.zig");
 const stdio = @import("play/stdio.zig");
@@ -36,9 +37,16 @@ const Browser = @import("browse/Browser.zig");
 const View = @import("browse/View.zig");
 const Reader = @import("browse/Reader.zig");
 const Listing = @import("browse/Listing.zig");
+const Installer = @import("browse/Installer.zig");
 const pathinput = @import("browse/pathinput.zig");
 const path = @import("browse/path.zig");
 const state = @import("browse/state.zig");
+const resolve = @import("cores/resolve.zig");
+const catalog = @import("cores/catalog.zig");
+const CoreContext = @import("cores/Context.zig");
+const commands = @import("cores/commands.zig");
+const sig = @import("cores/sig.zig");
+const fetch = @import("cores/fetch.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;
@@ -47,7 +55,7 @@ const ns_per_ms = std.time.ns_per_ms;
 
 /// How long the startup read of a directory may take before it is dropped.
 pub const startup_timeout_ns: i96 = 3 * std.time.ns_per_s;
-/// How often a pending read is polled.
+/// How often a pending read or a running install is polled.
 const poll_ns: i96 = 100 * ns_per_ms;
 
 /// Runs the browser until the user quits. On failure `diag` says why, with
@@ -75,9 +83,17 @@ pub fn run(
     defer if (saved) |s| gpa.free(s);
     const cwd = try workingDir(gpa, io, env);
     defer gpa.free(cwd);
+    const cores_path: ?[]const u8 = paths.coresDir(arena, os, paths.envFromProcess(env)) catch |err| switch (err) {
+        error.NoHomeDirectory => null,
+        error.OutOfMemory => return err,
+    };
 
     var a: App = .{
+        .gpa = gpa,
         .io = io,
+        .env = env,
+        .opts = b,
+        .diag = diag,
         .term = &term,
         .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
@@ -85,12 +101,16 @@ pub fn run(
         .browser = .init(gpa, .{ .home = home(env) }),
         .view = undefined,
         .out = .init(gpa),
+        .state_dir = state_dir,
+        .cores_path = cores_path,
         .saved = saved,
         .cwd = cwd,
         .startup = undefined,
     };
     defer a.browser.deinit();
     defer a.out.deinit();
+    // Before the terminal is left: cores print in `retro_deinit` too.
+    defer a.shutdown();
     const ws = term.window();
     a.view = .init(.{
         .cols = ws.cols,
@@ -108,12 +128,13 @@ pub fn run(
     try a.browser.open(start_dir, .first, now, &a.fx);
     a.dirty = true;
 
-    try a.loop(diag);
+    try a.loop();
 
     if (a.reader.pending()) {
         // A thread may be inside a call that never returns (a hard NFS
         // mount): don't let `main` tear down what it uses.
         log.info("a directory read is still running; exiting without waiting for it", .{});
+        a.shutdown();
         term.leave();
         term_up = false;
         log_mod.deinit();
@@ -122,8 +143,39 @@ pub fn run(
     a.reader.deinit();
 }
 
+/// The loaded game, if any (D5: at most one).
+const Loaded = struct {
+    /// The ROM's logical path. Owned.
+    rom: []u8,
+    /// The library it was loaded with. Owned.
+    core: []u8,
+    /// Its name, for `Modes`' prompts. Owned.
+    stem: []u8,
+    /// The game is on screen; else the browser is, over it.
+    shown: bool = true,
+    /// The game was running when the browser was opened over it: going
+    /// back resumes it.
+    was_running: bool = false,
+};
+
+/// A launch waiting for its core's install: the confirmation, then the
+/// install itself.
+const PendingLaunch = struct {
+    /// Owned.
+    rom: []u8,
+    /// Points into `--core` or static memory.
+    core: []const u8,
+    system: ?catalog.System,
+    /// A game was stopped for this launch: a failure says none is loaded.
+    stopped: bool,
+};
+
 const App = struct {
+    gpa: Allocator,
     io: Io,
+    env: *const std.process.Environ.Map,
+    opts: *const cli.Browse,
+    diag: *host.Diagnostic,
     term: *Terminal,
     modes: Modes,
     reader: Reader,
@@ -133,9 +185,19 @@ const App = struct {
     out: Io.Writer.Allocating,
     fx: Browser.Effects = .{},
     mfx: Modes.Effects = .{},
-    /// Something shown changed: draw before the next wait.
+    /// Something the browser shows changed: draw before the next wait.
     dirty: bool = false,
     quit: bool = false,
+    state_dir: ?Io.Dir,
+    /// Null without a home directory.
+    cores_path: ?[]const u8,
+    /// Created by the first install.
+    installer: ?Installer = null,
+    pending_launch: ?PendingLaunch = null,
+    /// `game` is started.
+    loaded: ?Loaded = null,
+    /// Valid while `loaded` is set. Never moves: `App` doesn't.
+    game: Game = undefined,
     /// The saved directory, if any.
     saved: ?[]const u8,
     /// The working directory (logical).
@@ -150,25 +212,42 @@ const App = struct {
         return Io.Clock.awake.now(a.io).nanoseconds;
     }
 
-    fn loop(a: *App, diag: *host.Diagnostic) !void {
+    fn gameShown(a: *const App) bool {
+        return if (a.loaded) |l| l.shown else false;
+    }
+
+    fn installing(a: *const App) bool {
+        return if (a.installer) |i| i.job != null else false;
+    }
+
+    fn loop(a: *App) !void {
         const decoder = &a.term.decoder;
         while (true) {
             const now_ns = a.now();
             try a.pollReader(now_ns);
             if (a.startup.active()) _ = try a.startupEvent(.tick, now_ns);
-            a.browser.tick(now_ns, &a.fx);
+            if (a.installing()) try a.pollInstaller(now_ns);
+            if (!a.gameShown()) a.browser.tick(now_ns, &a.fx);
             try a.applyEffects(now_ns);
             if (a.quit) return;
-            if (a.dirty) try a.draw(diag);
 
-            var deadline = a.browser.nextDeadline();
-            if (a.reader.current != null) deadline = earliest(deadline, now_ns + poll_ns);
+            var deadline: ?i96 = null;
+            if (a.gameShown()) {
+                try a.game.tick(now_ns, a.modes.view(), a.diag);
+                const after = a.now();
+                deadline = a.game.deadline(after);
+                deadline = earliest(deadline, a.modes.nextDeadline());
+            } else {
+                if (a.dirty) try a.draw();
+                deadline = a.browser.nextDeadline();
+            }
+            if (a.reader.current != null or a.installing()) deadline = earliest(deadline, now_ns + poll_ns);
             if (a.startup.active()) deadline = earliest(deadline, a.startup.deadline);
             if (!is_windows) deadline = earliest(deadline, decoder.deadline());
 
-            try a.term.armWatchdog(diag);
+            try a.term.armWatchdog(a.diag);
             const wake = a.term.events.wait(deadline) catch |err| {
-                diag.set("waiting for input failed: {t}", .{err});
+                a.diag.set("waiting for input failed: {t}", .{err});
                 return err;
             };
             if (wake.eof) {
@@ -177,7 +256,7 @@ const App = struct {
             }
             if (wake.resized) if (a.term.events.winSize()) |s| {
                 a.view.resize(s.cols, s.rows);
-                a.dirty = true;
+                if (a.gameShown()) try a.game.resize(s, a.diag) else a.dirty = true;
             };
             if (wake.stdio_ready) if (a.term.drainPtr()) |d| d.drain(stdio.LogSink{});
 
@@ -189,21 +268,43 @@ const App = struct {
                 var it = decoder.feed(wake.input, t);
                 while (it.next()) |in| if (try a.key(in, t)) return;
                 if (decoder.expire(t)) |in| if (try a.key(in, t)) return;
-                if (a.term.afterKeys(&a.modes, false, t, &a.mfx)) {
-                    // No game to apply them to; the flag may have changed.
-                    a.mfx.clear();
-                    a.view.cfg.flag = a.modes.view().flag;
-                    a.dirty = true;
+                const paused = if (a.loaded != null) a.game.engine.paused() else false;
+                if (a.term.afterKeys(&a.modes, paused, t, &a.mfx)) {
+                    if (a.gameShown()) {
+                        if (try a.gameOutcome(a.game.applyEffects(&a.mfx, t), t)) return;
+                    } else {
+                        // The game, if any, is paused already.
+                        a.mfx.clear();
+                        a.view.cfg.flag = a.modes.view().flag;
+                        a.dirty = true;
+                    }
                 }
+            }
+            if (a.gameShown()) {
+                a.modes.tick(t, &a.mfx);
+                if (try a.gameOutcome(a.game.applyEffects(&a.mfx, t), t)) return;
             }
         }
     }
 
-    /// One key to the browser. Returns true to quit.
+    /// One key to the game or the browser, whichever is shown. Returns true
+    /// to quit.
     fn key(a: *App, in: keys.Input, t: i96) !bool {
+        if (a.gameShown()) return a.gameOutcome(a.game.handle(&a.modes, in, t, &a.mfx), t);
         try a.browser.handle(in, t, &a.fx);
         try a.applyEffects(t);
         return a.quit;
+    }
+
+    /// Acts on what the game's effects asked for. Returns true to quit.
+    fn gameOutcome(a: *App, o: Game.Outcome, t: i96) !bool {
+        if (o.recheck_keyboard) a.term.recheckKeyboard(t);
+        if (o.quit) {
+            a.quit = true;
+            return true;
+        }
+        if (o.open_browser) try a.openBrowser(t);
+        return false;
     }
 
     fn applyEffects(a: *App, t: i96) !void {
@@ -225,13 +326,301 @@ const App = struct {
                     }
                 },
                 .path_enter => |p| try a.browser.pathResult(pathinput.classify(a.io, p), t, &a.fx),
-                // Launching comes with the game session (roadmap 08, step 13).
-                .launch => try a.browser.showError(&.{ "Launching from the browser isn't built yet.", "Use temui play <rom>." }, &a.fx),
-                .resume_game, .install, .install_declined, .cancel_install => {},
+                .launch => |p| try a.launch(p),
+                .resume_game => try a.resumeGame(t),
+                .install => try a.startInstall(),
+                .install_declined => if (a.pending_launch) |pl| {
+                    log.info("launch of {f} dropped: {s} not installed", .{ text.escaped(pl.rom), pl.core });
+                    a.dropPendingLaunch();
+                },
+                .cancel_install => if (a.installer) |*inst| inst.cancel(),
                 .quit => a.quit = true,
             };
         }
     }
+
+    // ---- Games -------------------------------------------------------------
+
+    /// Launches `rom_in` (logical), stopping the loaded game first (the
+    /// switch was confirmed). A core that isn't installed is offered for
+    /// install, and the launch goes on once it is.
+    fn launch(a: *App, rom_in: []const u8) !void {
+        const rom = try a.gpa.dupe(u8, rom_in);
+        var owned = true;
+        defer if (owned) a.gpa.free(rom);
+        const stopped = a.loaded != null;
+        if (stopped) a.stopGame();
+
+        var err: Io.Writer.Allocating = .init(a.gpa);
+        defer err.deinit();
+        const outcome = a.resolveCore(rom, &err.writer) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.Reported => return a.launchFailed(rom, reported(err.written()), stopped),
+            else => {
+                log.err("checking the installed cores for {f}: {t}", .{ text.escaped(rom), e });
+                return a.launchFailed(rom, @errorName(e), stopped);
+            },
+        };
+        switch (outcome) {
+            .path => |core| {
+                owned = false;
+                try a.startGame(rom, core, false, stopped);
+            },
+            .not_installed => |ni| {
+                const platform: catalog.Platform = .native();
+                if (platform.buildbotDir() == null) return a.launchFailed(rom, commands.windows_aarch64_msg, stopped);
+                log.info("{f}: {s} isn't installed; asking to install it", .{ text.escaped(rom), ni.core });
+                owned = false;
+                a.pending_launch = .{ .rom = rom, .core = ni.core, .system = ni.system, .stopped = stopped };
+                try a.browser.askInstall(ni.core, !platform.signed(), &a.fx);
+            },
+        }
+    }
+
+    /// The library for `rom`: `--core` as a path, else from the cores dir.
+    fn resolveCore(a: *App, rom: []const u8, err: *Io.Writer) !resolve.Outcome {
+        const core_arg = a.opts.core;
+        const cores: resolve.Cores = if (core_arg.len > 0 and resolve.isPath(core_arg))
+            .none // unused: a path needs no cores dir
+        else
+            resolve.openCores(a.io, a.cores_path) catch |e| switch (e) {
+                error.Canceled => return e,
+                else => {
+                    err.print("temui: cannot open the cores directory {s}: {t}\n", .{ a.cores_path.?, e }) catch {};
+                    log.warn("cores directory {f}: {t}", .{ text.escaped(a.cores_path.?), e });
+                    return error.Reported;
+                },
+            };
+        defer resolve.closeCores(cores);
+        return resolve.resolveOutcome(a.gpa, cores, core_arg, rom, err);
+    }
+
+    /// Loads `rom` (owned) with `core` (owned) and shows it. On failure an
+    /// error box says why and nothing is loaded.
+    fn startGame(a: *App, rom: []u8, core: []u8, installed: bool, stopped: bool) !void {
+        var keep = false;
+        defer if (!keep) {
+            a.gpa.free(core);
+            a.gpa.free(rom);
+        };
+        var diag: host.Diagnostic = .{};
+        a.game.start(a.gpa, a.io, .{
+            .core_path = core,
+            .rom_path = rom,
+            .detailed_stats = a.opts.overlay,
+            .choice = a.term.choice,
+            .window = a.term.window(),
+            .drain = a.term.drainPtr(),
+        }, &diag) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            const msg = if (diag.len > 0) diag.message() else @errorName(e);
+            return a.launchFailed(rom, msg, stopped);
+        };
+        const stem = a.gpa.dupe(u8, std.fs.path.stem(rom)) catch |e| {
+            a.game.stop();
+            return e;
+        };
+        keep = true;
+        a.loaded = .{ .rom = rom, .core = core, .stem = stem };
+        log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
+        try a.browser.setLoaded(rom, stem);
+        a.modes.prepareLaunch(stem);
+        // Clears the browser off the screen.
+        a.game.resumeView(a.term.window()) catch |e| {
+            a.diag.set("drawing failed: {t}", .{e});
+            return e;
+        };
+
+        const dir = (path.parent(rom, os) orelse return).dir;
+        if (a.state_dir) |d| state.save(a.io, a.gpa, d, dir) catch |e|
+            log.warn("cannot save the launch directory {f}: {t}", .{ text.escaped(dir), e });
+    }
+
+    /// Unloads the game. The browser is on screen, or about to be.
+    fn stopGame(a: *App) void {
+        const l = a.loaded orelse return;
+        log.info("stopping {f}", .{text.escaped(l.rom)});
+        a.game.stop();
+        a.browser.clearLoaded();
+        a.modes.config.game_name = "";
+        a.gpa.free(l.rom);
+        a.gpa.free(l.core);
+        a.gpa.free(l.stem);
+        a.loaded = null;
+        a.dirty = true;
+    }
+
+    /// `e` in the game: pause it, release its buttons, and show the browser
+    /// in the ROM's directory with the ROM selected.
+    fn openBrowser(a: *App, t: i96) !void {
+        const l = &(a.loaded orelse return);
+        l.was_running = !a.game.engine.paused();
+        if (l.was_running) a.game.engine.apply(.pause, t);
+        a.game.engine.apply(.{ .set_input = @splat(false) }, t);
+        log.info("to the browser: game paused{s}", .{if (l.was_running) "" else " (it already was)"});
+        a.game.@"suspend"() catch |e| {
+            a.diag.set("drawing failed: {t}", .{e});
+            return e;
+        };
+        l.shown = false;
+        a.view.cfg.flag = a.modes.view().flag;
+        a.dirty = true;
+
+        if (a.browser.pending != null) {
+            a.reader.abandon();
+            a.browser.dropRead(&a.fx);
+        }
+        const p = path.parent(l.rom, os) orelse return;
+        const name = try a.gpa.dupe(u8, p.child_name);
+        a.browser.open(p.dir, .{ .name = name }, t, &a.fx) catch |e| {
+            a.gpa.free(name);
+            return e;
+        };
+    }
+
+    /// Back to the loaded game, running again if it was.
+    fn resumeGame(a: *App, t: i96) !void {
+        const l = &(a.loaded orelse return);
+        if (l.shown) return;
+        l.shown = true;
+        a.game.resumeView(a.term.window()) catch |e| {
+            a.diag.set("drawing failed: {t}", .{e});
+            return e;
+        };
+        if (l.was_running) a.game.engine.apply(.@"resume", t);
+        log.info("back to the game{s}", .{if (l.was_running) ", running" else ", paused"});
+    }
+
+    /// Says why `rom` (owned by the caller) can't be launched.
+    fn launchFailed(a: *App, rom: []const u8, reason: []const u8, stopped: bool) !void {
+        log.err("cannot launch {f}: {f}", .{ text.escaped(rom), text.escaped(reason) });
+        var buf: [256]u8 = undefined;
+        const first = std.fmt.bufPrint(&buf, "Cannot launch {s}", .{std.fs.path.stem(rom)}) catch &buf;
+        if (stopped) {
+            try a.browser.showError(&.{ first, reason, "No game is loaded." }, &a.fx);
+        } else try a.browser.showError(&.{ first, reason }, &a.fx);
+    }
+
+    fn dropPendingLaunch(a: *App) void {
+        const pl = a.pending_launch orelse return;
+        a.gpa.free(pl.rom);
+        a.pending_launch = null;
+    }
+
+    // ---- Installing --------------------------------------------------------
+
+    /// The install confirmation was accepted.
+    fn startInstall(a: *App) !void {
+        const pl = a.pending_launch orelse return;
+        const inst = switch (a.getInstaller()) {
+            .ok => |i| i,
+            .refused => |reason| {
+                defer a.dropPendingLaunch();
+                return a.launchFailed(pl.rom, reason, pl.stopped);
+            },
+        };
+        const started = inst.start(pl.core, pl.system) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            log.err("cannot start the install of {s}: {t}", .{ pl.core, e });
+            defer a.dropPendingLaunch();
+            return a.launchFailed(pl.rom, @errorName(e), pl.stopped);
+        };
+        switch (started) {
+            .started => try a.browser.installStarted(pl.core, &a.fx),
+            .refused => |msg| {
+                defer a.dropPendingLaunch();
+                try a.launchFailed(pl.rom, msg, pl.stopped);
+            },
+            .busy => {
+                log.info("install of {s} not started: a cancelled one is still ending", .{pl.core});
+                a.dropPendingLaunch();
+                a.browser.setNotice("A cancelled install is still ending; try again in a moment", a.now());
+                a.dirty = true;
+            },
+        }
+    }
+
+    /// The installer, created on first use, else the reason to show.
+    fn getInstaller(a: *App) union(enum) { ok: *Installer, refused: []const u8 } {
+        if (a.installer) |*i| return .{ .ok = i };
+        const cores_path = a.cores_path orelse return .{ .refused = "no cores directory (home directory not set)" };
+        const base_url = CoreContext.baseUrl(a.env.get(CoreContext.base_url_env)) catch {
+            log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, fetch.url_rule });
+            return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ fetch.url_rule };
+        };
+        a.installer = .init(.{
+            .io = a.io,
+            .gpa = a.gpa,
+            .cores_path = cores_path,
+            .platform = .native(),
+            .base_url = base_url,
+            .keys = &sig.libretro_keys,
+            .fetch = .{ .proxy_env = a.env },
+        });
+        return .{ .ok = &a.installer.? };
+    }
+
+    fn pollInstaller(a: *App, t: i96) !void {
+        const inst = &(a.installer orelse return);
+        switch (inst.poll()) {
+            .idle => {},
+            .running => |r| try a.browser.installProgress(r.received, r.total, &a.fx),
+            .done => {
+                a.browser.installEnded(&a.fx);
+                const pl = a.pending_launch orelse return;
+                a.pending_launch = null;
+                log.info("installed {s}; launching {f}", .{ pl.core, text.escaped(pl.rom) });
+                var err: Io.Writer.Allocating = .init(a.gpa);
+                defer err.deinit();
+                const outcome = a.resolveCore(pl.rom, &err.writer) catch |e| {
+                    defer a.gpa.free(pl.rom);
+                    if (e == error.OutOfMemory) return e;
+                    return a.launchFailed(pl.rom, if (e == error.Reported) reported(err.written()) else @errorName(e), pl.stopped);
+                };
+                switch (outcome) {
+                    .path => |core| try a.startGame(pl.rom, core, true, pl.stopped),
+                    .not_installed => {
+                        defer a.gpa.free(pl.rom);
+                        try a.launchFailed(pl.rom, "the core was installed but can't be found", pl.stopped);
+                    },
+                }
+            },
+            .failed => |msg| {
+                a.browser.installEnded(&a.fx);
+                const pl = a.pending_launch orelse return;
+                defer a.dropPendingLaunch();
+                log.err("install of {s} failed: {s}", .{ pl.core, msg });
+                try a.launchFailed(pl.rom, msg, pl.stopped);
+            },
+            .canceled => {
+                a.browser.installEnded(&a.fx);
+                const pl = a.pending_launch orelse return;
+                log.info("install of {s} cancelled; {f} not launched", .{ pl.core, text.escaped(pl.rom) });
+                a.dropPendingLaunch();
+                a.browser.setNotice("Install cancelled", t);
+                a.dirty = true;
+            },
+        }
+    }
+
+    /// Ends what may still run, before the terminal is left: a running
+    /// install is cancelled and joined (bounded by fetch's timeouts), and the
+    /// game unloaded. Idempotent.
+    fn shutdown(a: *App) void {
+        if (a.installer) |*inst| {
+            if (inst.job != null) log.info("quitting: cancelling the install", .{});
+            inst.cancel();
+            inst.join();
+        }
+        a.dropPendingLaunch();
+        if (a.loaded != null) {
+            // Nothing below may race the thread (as `play`).
+            a.term.watchdog.stop();
+            a.stopGame();
+        }
+    }
+
+    // ---- Reading -----------------------------------------------------------
 
     fn startRead(a: *App, p: []const u8, opts: Listing.Options, t: i96) !void {
         const started = a.reader.start(p, opts, .{ .nanoseconds = t }) catch |err| switch (err) {
@@ -312,16 +701,28 @@ const App = struct {
         return false;
     }
 
-    fn draw(a: *App, diag: *host.Diagnostic) !void {
+    fn draw(a: *App) !void {
         a.out.clearRetainingCapacity();
         try a.view.draw(&a.out.writer, &a.browser);
         session.writeOut(a.out.written()) catch |err| {
-            diag.set("drawing failed: {t}", .{err});
+            a.diag.set("drawing failed: {t}", .{err});
             return err;
         };
         a.dirty = false;
     }
 };
+
+/// The reason in `resolve`'s `temui: ` lines: the last one, without the
+/// prefix.
+fn reported(lines: []const u8) []const u8 {
+    const prefix = "temui: ";
+    var last: []const u8 = "the core can't be found";
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |line| if (std.mem.startsWith(u8, line, prefix)) {
+        last = line[prefix.len..];
+    };
+    return last;
+}
 
 /// The startup policy (pure): read the saved directory, else the working
 /// directory, each within `startup_timeout_ns`.
