@@ -581,9 +581,10 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\      --option, --system-dir, --save-dir   As for 'run'
         \\
         \\Play keys: game mode sends keys to the game; the mode key (Esc where the
-        \\terminal reports releases, and Ctrl-] everywhere) switches to TUI mode.
+        \\terminal reports releases, and Ctrl-] everywhere) toggles TUI mode, which
+        \\dims the game.
         \\  Game:  e s d f  Up Left Down Right   l k i j  A B X Y   a ;  L R
-        \\         h  Start   g  Select
+        \\         h  Start   g  Select   + - 0  Faster, slower, normal speed
         \\  TUI:   p  Pause / resume       .  Step one frame    o  Detailed stats
         \\         + or =  Faster          -  Slower            0  Normal speed
         \\         i, Enter  Back to game  Space  Menu (q: quit)   Esc  Back out

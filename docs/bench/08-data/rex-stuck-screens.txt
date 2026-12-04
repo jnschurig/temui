@@ -1,0 +1,29 @@
+## stuck-01-waiting.txt
+ …ad/dav/mnt/stuck7
+ Reading… 0 entries
+ BROWSE  ?: help  Sp
+## stuck-02-fallback.txt
+ …/games/roms
+ gb/
+ snes/
+ xbox360/
+ BROWSE  /private/tm
+## stuck-03-reading.txt
+ …/games/roms
+ Reading… 0 entries
+:…ad/dav/mnt/stuck8
+ PATH           3/3
+## stuck-04-abandoned.txt
+ …/games/roms
+ gb/
+ snes/
+ xbox360/
+:…ad/dav/mnt/stuck8
+ PATH           3/3
+## stuck-05-busy.txt
+ …/games/roms
+ gb/
+ snes/
+ xbox360/
+ BROWSE  Still readi
+## stuck-06-quit.txt

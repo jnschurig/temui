@@ -35,6 +35,7 @@ const Modes = @import("../play/Modes.zig");
 const path = @import("path.zig");
 const pathinput = @import("pathinput.zig");
 const Listing = @import("Listing.zig");
+const catalog = @import("../cores/catalog.zig");
 
 const log = std.log.scoped(.browse);
 
@@ -73,7 +74,8 @@ pub const Effect = union(enum) {
     redraw,
     /// Read this directory (absolute, logical) and answer with
     /// `listingReady` or `readFailed`, or `readBusy` if the reader can't
-    /// start. Valid until the read ends.
+    /// start. Valid until the read ends. Enter in the path prompt asks for
+    /// one too, to learn what the path is without a stat on the main loop.
     read_dir: []const u8,
     /// As `read_dir`, with hidden entries (`include_hidden`): the path
     /// prompt's Tab completion.
@@ -86,9 +88,6 @@ pub const Effect = union(enum) {
     launch: []const u8,
     /// Return to the loaded game.
     resume_game,
-    /// Enter in the path prompt: classify this path (absolute, logical) and
-    /// answer with `pathResult`. Valid until then.
-    path_enter: []const u8,
     /// The install confirmation was accepted: install, then launch.
     install,
     /// The install confirmation was declined: drop the launch.
@@ -250,7 +249,7 @@ pub const browse_keys = [_]Binding{
     .{ .keys = &.{.{ .char = 'i' }}, .label = "back to the loaded game", .action = .back_to_game },
     .{ .keys = &.{.{ .char = '?' }}, .label = "help", .action = .help },
     .{ .keys = &.{.{ .char = ' ' }}, .label = "menu", .action = .menu },
-    .{ .keys = &.{.{ .named = .escape }}, .label = "clear the search / cancel a read", .action = .back },
+    .{ .keys = &.{.{ .named = .escape }}, .label = "clear the search / cancel a read / back to the game", .action = .back },
 };
 
 /// The arrows and page keys, which pass through the prompts.
@@ -366,6 +365,15 @@ const Pending = struct {
     /// A completion read (`complete`): the prompt text it completes (owned)
     /// and the length of its last component.
     completion: ?struct { text: []u8, prefix_len: usize } = null,
+    /// Enter in the path prompt: `path` is what was entered. A directory
+    /// becomes current; `error.NotDir` means a file, launched if it is a
+    /// ROM; anything else is said in the prompt.
+    path_enter: bool = false,
+
+    /// The path prompt asked for it: Esc cancels the read, not the prompt.
+    fn forPrompt(p: Pending) bool {
+        return p.completion != null or p.path_enter;
+    }
 };
 
 const Notice = struct {
@@ -426,8 +434,6 @@ const PathPrompt = struct {
     cycle: ?pathinput.Cycle = null,
     /// "no matches", or why Enter or Tab failed. Owned.
     msg: ?[]u8 = null,
-    /// The expanded path of a `path_enter` awaiting `pathResult`. Owned.
-    entered: ?[]u8 = null,
 };
 
 gpa: Allocator,
@@ -493,10 +499,15 @@ pub fn open(b: *Browser, dir: []const u8, select: Select, now: i96, out: *Effect
 
 /// The pending read is done, and `listing` is now owned by the browser. A
 /// directory read replaces what was shown and applies the pending
-/// selection; a completion read completes the path prompt's text.
+/// selection; a completion read completes the path prompt's text; the path
+/// prompt's Enter on a directory closes the prompt and goes there.
 pub fn listingReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Error!void {
     const p = b.pending.?;
     if (p.completion != null) return b.completionReady(listing, out);
+    if (p.path_enter) {
+        log.info("path prompt: directory {f}", .{text.escaped(p.path)});
+        b.dropPathPrompt();
+    }
     b.pending = null;
     defer b.freeSelect(p.select);
     const same_dir = b.isCurrentDir(p.path);
@@ -519,9 +530,11 @@ pub fn listingReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Erro
 
 /// The pending read failed. A directory read makes the directory current,
 /// showing why it can't be read (`h` still goes up from it); a completion
-/// read says so in the path prompt.
+/// read says so in the path prompt; the path prompt's Enter launches a ROM
+/// file or says why it can't go there.
 pub fn readFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!void {
     const p = b.pending.?;
+    if (p.path_enter) return b.pathEnterFailed(err, out);
     log.warn("cannot read {f}: {s}", .{ text.escaped(p.path), Listing.reason(err) });
     if (p.completion != null) {
         defer b.dropPending();
@@ -566,43 +579,32 @@ pub fn readProgress(b: *Browser, entries: u32, now: i96, out: *Effects) void {
     if (p.shown) out.push(.redraw);
 }
 
-/// The answer to `path_enter`: what the path is, or why it couldn't be
-/// looked at. A directory is read and becomes current; a ROM is launched
-/// as Enter in the list does; anything else keeps the prompt open and
-/// says why.
-pub fn pathResult(b: *Browser, result: anyerror!pathinput.Kind, now: i96, out: *Effects) Allocator.Error!void {
-    const pp = &(b.path_prompt orelse return);
-    const expanded = pp.entered orelse return;
-    pp.entered = null;
+/// Enter in the path prompt on something that isn't a readable directory.
+/// A file (`error.NotDir`) is launched if its extension is a ROM's, as Enter
+/// in the list does; anything else keeps the prompt open and says why. A
+/// path whose parent is a file is `NotDir` too, and fails at launch.
+fn pathEnterFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!void {
+    const p = b.pending.?;
+    b.pending = null;
+    b.freeSelect(p.select);
+    const entered = p.path;
     var owned = true;
-    defer if (owned) b.gpa.free(expanded);
-
-    const kind = result catch |err| {
-        log.info("path prompt: cannot open {f}: {t}", .{ text.escaped(expanded), err });
-        try b.setPromptMsg("cannot open {s}: {s}", .{ expanded, Listing.reason(err) });
-        out.push(.redraw);
-        return;
-    };
-    switch (kind) {
-        .directory, .rom_file => {
-            log.info("path prompt: {t} {f}", .{ kind, text.escaped(expanded) });
+    defer if (owned) b.gpa.free(entered);
+    out.push(.redraw);
+    if (b.path_prompt == null) return;
+    switch (err) {
+        error.NotDir => {
+            if (catalog.systemForRom(entered) == null)
+                return b.setPromptMsg("not a known ROM type: {s}", .{entered});
+            log.info("path prompt: ROM {f}", .{text.escaped(entered)});
             b.dropPathPrompt();
-            b.supersedePending(out);
             owned = false;
-            if (kind == .directory) {
-                try b.requestRead(expanded, .first, now, out);
-            } else {
-                try b.launchOrSwitch(expanded, romStem(expanded, b.config.os), out);
-            }
-            out.push(.redraw);
+            try b.launchOrSwitch(entered, romStem(entered, b.config.os), out);
         },
-        .other_file => {
-            try b.setPromptMsg("not a known ROM type: {s}", .{expanded});
-            out.push(.redraw);
-        },
-        .missing => {
-            try b.setPromptMsg("no such file or directory: {s}", .{expanded});
-            out.push(.redraw);
+        error.FileNotFound => try b.setPromptMsg("no such file or directory: {s}", .{entered}),
+        else => {
+            log.info("path prompt: cannot open {f}: {t}", .{ text.escaped(entered), err });
+            try b.setPromptMsg("cannot open {s}: {s}", .{ entered, Listing.reason(err) });
         },
     }
 }
@@ -799,14 +801,15 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
         .backspace => try b.editPrompt(.backspace, out),
         .clear => try b.editPrompt(.clear, out),
         .delete_word => try b.editPrompt(.delete_word, out),
-        .accept => try b.accept(out),
+        .accept => try b.accept(now, out),
         .complete => try b.complete(.forward, now, out),
         .complete_back => try b.complete(.back, now, out),
     }
 }
 
 /// Esc with no box or menu open: the prompt, then the kept filter, then
-/// the pending read. With nothing open it does nothing (D15).
+/// the pending read, then back to the loaded game (as `i`). With nothing
+/// open and no game loaded it does nothing (D15).
 fn back(b: *Browser, out: *Effects) Allocator.Error!void {
     switch (b.context()) {
         .search => {
@@ -822,9 +825,9 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
             out.push(.redraw);
         },
         .path => {
-            if (b.pending) |p| if (p.completion != null) {
-                // A completion read belongs to the prompt: Esc cancels it
-                // first, and the prompt stays.
+            if (b.pending) |p| if (p.forPrompt()) {
+                // A completion or Enter read belongs to the prompt: Esc
+                // cancels it first, and the prompt stays.
                 b.abandonPending(out);
                 return;
             };
@@ -843,7 +846,11 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
                 out.push(.redraw);
                 return;
             }
-            if (b.pending != null) b.abandonPending(out);
+            if (b.pending != null) return b.abandonPending(out);
+            if (b.loaded != null) {
+                log.info("back to the loaded game (Esc)", .{});
+                out.push(.resume_game);
+            }
         },
     }
 }
@@ -1113,9 +1120,9 @@ fn promptEdited(b: *Browser, pp: *PathPrompt) void {
     pp.msg = null;
 }
 
-/// Enter in a prompt: search keeps the filter, the path prompt asks the
-/// app what the path is.
-fn accept(b: *Browser, out: *Effects) Allocator.Error!void {
+/// Enter in a prompt: search keeps the filter, the path prompt reads what
+/// was entered (see `Pending.path_enter`).
+fn accept(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     switch (b.context()) {
         .search => {
             b.dropSearch();
@@ -1126,9 +1133,11 @@ fn accept(b: *Browser, out: *Effects) Allocator.Error!void {
             const pp = &b.path_prompt.?;
             const base = b.baseDir() orelse return b.noBaseDir(out);
             const expanded = try pathinput.expand(b.gpa, pp.text.items, base, b.config.home, b.config.os);
-            if (pp.entered) |old| b.gpa.free(old);
-            pp.entered = expanded;
-            out.push(.{ .path_enter = expanded });
+            b.supersedePending(out);
+            b.pending = .{ .path = expanded, .select = .first, .since = now, .path_enter = true };
+            log.debug("path prompt: read {f}", .{text.escaped(expanded)});
+            out.push(.{ .read_dir = expanded });
+            out.push(.redraw);
         },
         .browse => unreachable,
     }
@@ -1192,7 +1201,7 @@ fn completionReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Error
 /// current one, or the one being read before the first read ends.
 fn baseDir(b: *const Browser) ?[]const u8 {
     if (b.dir) |d| return d;
-    if (b.pending) |p| if (p.completion == null) return p.path;
+    if (b.pending) |p| if (!p.forPrompt()) return p.path;
     return null;
 }
 
@@ -1442,7 +1451,6 @@ fn dropSearch(b: *Browser) void {
 fn dropPathPrompt(b: *Browser) void {
     const pp = if (b.path_prompt) |*x| x else return;
     b.promptEdited(pp);
-    if (pp.entered) |e| b.gpa.free(e);
     pp.text.deinit(b.gpa);
     b.path_prompt = null;
 }
@@ -1495,7 +1503,6 @@ fn romStem(rom: []const u8, os: Os) []const u8 {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
-const catalog = @import("../cores/catalog.zig");
 const ms = std.time.ns_per_ms;
 
 /// A listing of `names`, in the order given: a trailing `/` makes a
@@ -1834,8 +1841,12 @@ test "reading: the notice after 250 ms, Esc abandons and keeps the listing" {
     try testing.expectEqual(@as(?u32, null), h.b.readingNotice());
     try testing.expectEqualStrings("/roms", h.b.dir.?);
     try h.expectSelected("a.gb");
-    // With nothing pending, Esc does nothing.
+    // With nothing pending and no game loaded, Esc does nothing.
     try testing.expectEqual(@as(usize, 0), (try h.key(.named(.escape), 1600)).len);
+    // With a game loaded it goes back to it, as `i` does.
+    try h.b.setLoaded("/roms/a.gb", "a");
+    try testing.expect(has(try h.key(.named(.escape), 1650), .resume_game));
+    h.b.clearLoaded();
     // And reads work again.
     _ = try h.key(.char('k'), 1700);
     try testing.expect(has(try h.key(.char('l'), 1700), .read_dir));
@@ -1901,14 +1912,6 @@ fn shifted(base: u21, c: u21) keys.Event {
 fn completeAsked(effects: []const Effect) ?[]const u8 {
     for (effects) |e| switch (e) {
         .complete => |p| return p,
-        else => {},
-    };
-    return null;
-}
-
-fn entered(effects: []const Effect) ?[]const u8 {
-    for (effects) |e| switch (e) {
-        .path_enter => |p| return p,
         else => {},
     };
     return null;
@@ -2160,42 +2163,45 @@ test "path prompt: Enter goes to a directory or launches a ROM; anything else st
     defer h.deinit();
     try h.start("/roms", &ten);
 
-    // A directory, relative to the current one.
+    // A directory, relative to the current one: read through the reader,
+    // with the prompt open until it is.
     _ = try h.char(':');
     try typeStr(&h, "snes/../gb");
-    try testing.expectEqualStrings("/roms/gb", entered(try h.named(.enter)).?);
-    h.out.clear();
-    try h.b.pathResult(.directory, 0, &h.out);
-    try h.record();
-    try testing.expectEqual(Context.browse, h.b.context());
+    _ = try h.named(.enter);
     try h.expectAsked("/roms/gb");
+    try testing.expectEqual(Context.path, h.b.context());
     try h.ready(&.{"t.gb"});
+    try testing.expectEqual(Context.browse, h.b.context());
     try testing.expectEqualStrings("/roms/gb", h.b.dir.?);
+    try h.expectSelected("t.gb");
 
     // Not a ROM, missing, or unreadable: a message, and the prompt stays.
     _ = try h.char(':');
     try typeStr(&h, "/etc/passwd");
     _ = try h.named(.enter);
+    try h.expectAsked("/etc/passwd");
     h.out.clear();
-    try h.b.pathResult(.other_file, 0, &h.out);
+    try h.b.readFailed(error.NotDir, &h.out);
     try testing.expectEqualStrings("not a known ROM type: /etc/passwd", h.b.promptMessage().?);
     try testing.expectEqual(Context.path, h.b.context());
+    try testing.expectEqualStrings("/roms/gb", h.b.dir.?);
     _ = try h.named(.enter);
-    try h.b.pathResult(.missing, 0, &h.out);
+    try h.b.readFailed(error.FileNotFound, &h.out);
     try testing.expectEqualStrings("no such file or directory: /etc/passwd", h.b.promptMessage().?);
     _ = try h.named(.enter);
     const prev = testing.log_level;
     testing.log_level = .err;
-    try h.b.pathResult(error.AccessDenied, 0, &h.out);
+    try h.b.readFailed(error.AccessDenied, &h.out);
     testing.log_level = prev;
     try testing.expectEqualStrings("cannot open /etc/passwd: permission denied", h.b.promptMessage().?);
+    try testing.expectEqual(@as(?u32, null), h.b.readingNotice());
 
-    // A ROM launches.
+    // A ROM file launches.
     _ = try h.key(ctrl('u'), 0);
     try typeStr(&h, "/x/Tetris.gb");
     _ = try h.named(.enter);
     h.out.clear();
-    try h.b.pathResult(.rom_file, 0, &h.out);
+    try h.b.readFailed(error.NotDir, &h.out);
     try testing.expectEqualStrings("/x/Tetris.gb", launched(h.out.slice()).?);
     try testing.expectEqual(Context.browse, h.b.context());
 
@@ -2205,8 +2211,27 @@ test "path prompt: Enter goes to a directory or launches a ROM; anything else st
     try typeStr(&h, "/x/Tetris.gb");
     _ = try h.named(.enter);
     h.out.clear();
-    try h.b.pathResult(.rom_file, 0, &h.out);
+    try h.b.readFailed(error.NotDir, &h.out);
     try testing.expectEqualStrings("Stop Mario and launch Tetris? Unsaved progress is lost.", h.b.boxView().?.lines[0]);
+}
+
+test "path prompt: Enter on a slow path shows the reading notice, and Esc cancels the read, not the prompt" {
+    var h: Harness = .init();
+    defer h.deinit();
+    try h.start("/roms", &ten);
+    _ = try h.char(':');
+    try typeStr(&h, "/mnt/stuck");
+    _ = try h.key(.named(.enter), 1000);
+    try h.expectAsked("/mnt/stuck");
+    h.out.clear();
+    h.b.tick(1300 * ms, &h.out);
+    try testing.expectEqual(@as(?u32, 0), h.b.readingNotice());
+    try testing.expect(has(try h.key(.named(.escape), 1400), .abandon_read));
+    try testing.expectEqual(Context.path, h.b.context());
+    try testing.expectEqualStrings("/mnt/stuck", h.b.promptText().?);
+    try testing.expectEqualStrings("/roms", h.b.dir.?);
+    try testing.expect(!has(try h.key(.named(.escape), 1500), .abandon_read));
+    try testing.expectEqual(Context.browse, h.b.context());
 }
 
 test "path prompt: a typed path replaces a pending read" {
@@ -2217,11 +2242,7 @@ test "path prompt: a typed path replaces a pending read" {
     try h.expectAsked("/roms/slow");
     _ = try h.char(':');
     try typeStr(&h, "/other");
-    _ = try h.named(.enter);
-    h.out.clear();
-    try h.b.pathResult(.directory, 0, &h.out);
-    try h.record();
-    const fx = h.out.slice();
+    const fx = try h.named(.enter);
     try testing.expect(fx[0] == .abandon_read);
     try h.expectAsked("/other");
     try h.ready(&.{"a.gb"});

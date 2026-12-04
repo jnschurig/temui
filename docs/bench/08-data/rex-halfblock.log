@@ -1,0 +1,25 @@
+2026-12-04T03:06:27.993Z info(term): detect: terminal=rex 0.1.0-preview.19 TERM=xterm-256color TERM_PROGRAM=rex COLORTERM=truecolor da1=true kitty_graphics=true transports_ok={shm=true,file=true,zlib=true} kitty_keyboard=0 truecolor=true cell_px=8x16 (reply) winsize=.{ .cols = 80, .rows = 24, .px_w = 640, .px_h = 384 }
+2026-12-04T03:06:27.993Z info(play): renderer: halfblock (--renderer) transports={  } kitty_z=0 cell_px=8x16
+2026-12-04T03:06:27.993Z info(play): keyboard: kitty (detected), pushing flags 15
+2026-12-04T03:06:27.993Z info(app): starting in the saved directory ~/games/roms/gb
+2026-12-04T03:06:27.993Z info(app): read ~/games/roms/gb: 1 entries in 0 ms
+2026-12-04T03:06:30.155Z info(browse): launch ~/games/roms/gb/Metroid II - Return of Samus (W).gb
+2026-12-04T03:06:30.157Z info(cores): --core gb: gambatte (~/Library/Application Support/temui/cores/gambatte_libretro.dylib)
+2026-12-04T03:06:30.158Z info(core): [Gambatte] MBC1 ROM+RAM+BATTERY loaded.
+2026-12-04T03:06:30.158Z info(core): [Gambatte] rambanks: 1
+2026-12-04T03:06:30.158Z info(core): [Gambatte] rombanks: 16
+2026-12-04T03:06:30.158Z info(core): [Gambatte] Got internal game name: METROID2.
+2026-12-04T03:06:30.158Z info(libretro): loaded Gambatte v0.5.0-netlink b14881d with ~/games/roms/gb/Metroid II - Return of Samus (W).gb: 160x144 at 59.728 fps, 32768 Hz, RGB565
+2026-12-04T03:06:30.158Z info(play): play: core 59.728 fps, speed 1x, present at most 59.728 fps
+2026-12-04T03:06:30.158Z info(app): launched ~/games/roms/gb/Metroid II - Return of Samus (W).gb with ~/Library/Application Support/temui/cores/gambatte_libretro.dylib
+2026-12-04T03:06:30.158Z info(input): new game: game mode
+2026-12-04T03:06:30.159Z info(browse): saved the launch directory ~/games/roms/gb
+2026-12-04T03:06:33.380Z info(input): mode: tui
+2026-12-04T03:06:33.751Z info(app): to the browser: game paused
+2026-12-04T03:06:33.851Z info(app): read ~/games/roms/gb: 1 entries in 100 ms
+2026-12-04T03:06:34.984Z info(browse): back to the loaded game
+2026-12-04T03:06:34.984Z info(app): back to the game, running
+2026-12-04T03:06:36.189Z info(input): menu opened
+2026-12-04T03:06:36.212Z info(input): box: quit_prompt
+2026-12-04T03:06:36.235Z info(input): quit confirmed
+2026-12-04T03:06:36.247Z info(app): stopping ~/games/roms/gb/Metroid II - Return of Samus (W).gb

@@ -1,0 +1,24 @@
+## install-01-install-prompt.txt
+ ~/games/roms/gb
+ Metroid II - Return of Samus (W)                 GB
+┌───────────────────────────────────────────────────┐
+│ Install sameboy from the libretro buildbot?       │
+│ macOS builds are unsigned: trusted on first down… │
+│ Enter installs, any other key cancels             │
+└───────────────────────────────────────────────────┘
+ BROWSE  ?: help  Space: menu                    1/1
+## install-02-installing.txt
+ ~/games/roms/gb
+ Metroid II - Return of Samus (W)                 GB
+               ┌────────────────────┐
+               │ Installing sameboy │
+               │ 0 KiB              │
+               │ Esc cancels        │
+               └────────────────────┘
+ BROWSE  ?: help  Space: menu                    1/1
+## install-03-cancelled.txt
+ ~/games/roms/gb
+ Metroid II - Return of Samus (W)                 GB
+ BROWSE  Install cancelled                       1/1
+## install-04-launched.txt
+ GAME  Metroid II - Return of Samus (  59.0 fps · 1×

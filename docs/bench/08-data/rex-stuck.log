@@ -1,0 +1,12 @@
+2026-12-04T03:15:54.265Z info(term): detect: terminal=rex 0.1.0-preview.19 TERM=xterm-256color TERM_PROGRAM=rex COLORTERM=truecolor da1=true kitty_graphics=true transports_ok={shm=true,file=true,zlib=true} kitty_keyboard=0 truecolor=true cell_px=8x16 (reply) winsize=.{ .cols = 80, .rows = 24, .px_w = 640, .px_h = 384 }
+2026-12-04T03:15:54.266Z info(play): renderer: kitty (auto) transports={ .zlib, .shm, .file } kitty_z=-1073741825 cell_px=8x16
+2026-12-04T03:15:54.266Z info(play): keyboard: kitty (detected), pushing flags 15
+2026-12-04T03:15:54.266Z info(app): starting in the saved directory $SCRATCH/dav/mnt/stuck7
+2026-12-04T03:15:57.266Z warning(app): the saved directory $SCRATCH/dav/mnt/stuck7 didn't answer within 3 s; opening the working directory
+2026-12-04T03:15:57.367Z info(app): read ~/games/roms: 3 entries in 100 ms
+2026-12-04T03:16:02.888Z info(browse): read abandoned: $SCRATCH/dav/mnt/stuck8
+2026-12-04T03:16:03.425Z info(browse): reader busy: not reading ~/games/roms
+2026-12-04T03:16:04.144Z info(browse): menu opened
+2026-12-04T03:16:04.168Z info(browse): box: quit
+2026-12-04T03:16:04.191Z info(browse): quit confirmed
+2026-12-04T03:16:04.191Z info(app): a directory read is still running; exiting without waiting for it

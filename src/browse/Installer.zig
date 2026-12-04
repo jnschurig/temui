@@ -120,7 +120,8 @@ pub const Start = union(enum) {
     /// No install is possible here (windows-aarch64): show this instead.
     refused: []const u8,
     /// A cancelled install is still winding down: try again once `poll`
-    /// says it ended.
+    /// says it ended. One that has ended but wasn't polled yet doesn't
+    /// count: `start` reaps it.
     busy,
 };
 
@@ -130,7 +131,11 @@ pub fn start(i: *Installer, core: []const u8, system: ?catalog.System) (Allocato
         log.info("install {s}: {s}", .{ core, commands.windows_aarch64_msg });
         return .{ .refused = commands.windows_aarch64_msg };
     }
-    if (i.job != null) return .busy;
+    if (i.job) |job| {
+        if (!job.finished.load(.acquire)) return .busy;
+        // Ended between the main loop's polls: discard its result.
+        _ = i.poll();
+    }
     const gpa = i.cfg.gpa;
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
@@ -369,6 +374,22 @@ test "counters advance, and cancel mid-download leaves no files" {
     try testing.expect(h.installer.poll().running.canceled);
     try testing.expectEqual(Poll.canceled, try h.wait());
     try testing.expectEqual(0, try h.files());
+}
+
+test "a cancelled install that ended but wasn't polled doesn't block the next start" {
+    var h: Harness = undefined;
+    try h.init(test_platform);
+    defer h.deinit();
+    h.routes[0].response = .{ .stall = .{ .body = h.zip, .after = h.zip.len / 2 } };
+    _ = try h.installer.start(test_core, null);
+    h.installer.cancel();
+    for (0..1000) |_| {
+        if (h.installer.job.?.finished.load(.acquire)) break;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestTimeout;
+    h.routes[0].response = .{ .ok = .{ .body = h.zip } };
+    try testing.expectEqual(Start.started, try h.installer.start(test_core, null));
+    try testing.expectEqual(Poll.done, try h.wait());
 }
 
 test "windows-aarch64 is refused with 07's message, with no network access" {

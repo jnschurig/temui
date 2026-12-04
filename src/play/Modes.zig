@@ -417,6 +417,20 @@ fn gameKey(m: *Modes, e: keys.Event, now: i96, out: *Effects) void {
         if (e.kind == .press) m.setMode(.tui, out);
         return;
     }
+    if (speedKey(e)) |a| {
+        // No RetroPad button is on these keys. A press steps once; repeats
+        // and the release are swallowed.
+        if (e.kind == .press) {
+            log.debug("action: {t} (game mode)", .{a});
+            out.push(.{ .engine = switch (a) {
+                .faster => .faster,
+                .slower => .slower,
+                else => .reset_speed,
+            } });
+            out.push(.layers_changed);
+        }
+        return;
+    }
     switch (m.path) {
         .kitty, .console => {
             // A release always lets go, even with a modifier held since the
@@ -449,13 +463,29 @@ fn gameKey(m: *Modes, e: keys.Event, now: i96, out: *Effects) void {
     }
 }
 
+/// `+` (or `=`, the same key unshifted), `-` and `0` with no Ctrl, Alt or
+/// Super: the speed keys, which work in game mode too.
+fn speedKey(e: keys.Event) ?Action {
+    if (e.mods.chord()) return null;
+    const c = e.produced() orelse return null;
+    return switch (c) {
+        '+', '=' => .faster,
+        '-' => .slower,
+        '0' => .reset_speed,
+        else => null,
+    };
+}
+
 fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
-    if (e.isChord(m.config.mode_key)) return m.enterGame(out);
+    // The mode key toggles: Esc where it is the mode key (nothing is open
+    // to back out of here), and the chord everywhere. Elsewhere a lone Esc
+    // does nothing.
+    if (m.isModeKey(e)) return m.enterGame(out);
     if (e.mods.chord()) return;
     switch (e.key) {
         .named => |n| switch (n) {
             .enter => m.enterGame(out),
-            else => {}, // Esc: nothing open, nothing to back out of.
+            else => {},
         },
         .char => {
             const c = keys.lower(e.produced().?);
@@ -795,13 +825,20 @@ test "kitty: a key held through the return to game mode stays released" {
     try testing.expect(h.down(.up));
 }
 
-test "mode key chord on every path; Enter and i return; Esc in TUI does nothing" {
+test "mode key chord on every path; Enter and i return; Esc in TUI toggles only where it is the mode key" {
     for ([_]Path{ .kitty, .console, .legacy }) |path| {
         var h: Harness = .init(.{ .path = path });
         _ = h.key(ctrl(']'), 1);
         try testing.expectEqual(Mode.tui, h.m.view().mode);
-        try testing.expectEqual(0, h.key(named(.escape), 2).len);
-        try testing.expectEqual(Mode.tui, h.m.view().mode);
+        if (path == .legacy) {
+            try testing.expectEqual(0, h.key(named(.escape), 2).len);
+            try testing.expectEqual(Mode.tui, h.m.view().mode);
+        } else {
+            _ = h.key(named(.escape), 2);
+            try testing.expectEqual(Mode.game, h.m.view().mode);
+            _ = h.key(named(.escape), 2);
+            try testing.expectEqual(Mode.tui, h.m.view().mode);
+        }
         _ = h.key(ctrl(']'), 3);
         try testing.expectEqual(Mode.game, h.m.view().mode);
         _ = h.key(ctrl(']'), 4);
@@ -810,6 +847,52 @@ test "mode key chord on every path; Enter and i return; Esc in TUI does nothing"
         _ = h.key(ctrl(']'), 6);
         _ = h.key(.{ .key = .{ .char = 'i' }, .shifted = 'I', .mods = .{ .shift = true } }, 7);
         try testing.expectEqual(Mode.game, h.m.view().mode);
+    }
+}
+
+test "Esc toggles on a press only, and backs out of the menu and a box first" {
+    var h: Harness = .init(.{ .path = .kitty });
+    _ = h.key(named(.escape), 0);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    // The release and repeats of the Esc that entered TUI mode don't toggle.
+    try testing.expectEqual(0, h.key(.{ .key = .{ .named = .escape }, .kind = .repeat }, 1).len);
+    try testing.expectEqual(0, h.key(.{ .key = .{ .named = .escape }, .kind = .release }, 2).len);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    // Menu open: Esc closes it, then toggles.
+    _ = h.key(press(' '), 3);
+    _ = h.key(named(.escape), 4);
+    try testing.expect(h.m.view().menu == null);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    // A box: Esc dismisses it (the quit prompt counts it as cancelled).
+    _ = h.key(press(' '), 5);
+    _ = h.key(press('q'), 6);
+    try testing.expect(h.m.view().box != null);
+    _ = h.key(named(.escape), 7);
+    try testing.expect(h.m.view().box == null);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    _ = h.key(named(.escape), 8);
+    try testing.expectEqual(Mode.game, h.m.view().mode);
+}
+
+test "+ (or =), - and 0 change the speed in game mode too, once per press" {
+    for ([_]Path{ .kitty, .console, .legacy }) |path| {
+        var h: Harness = .init(.{ .path = path });
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+        var fx = h.key(press('+'), 1);
+        try testing.expect(has(fx, .{ .engine = .faster }) and has(fx, .layers_changed));
+        try testing.expect(has(h.key(press('='), 2), .{ .engine = .faster }));
+        try testing.expect(has(h.key(.{ .key = .{ .char = '=' }, .shifted = '+', .mods = .{ .shift = true } }, 3), .{ .engine = .faster }));
+        try testing.expect(has(h.key(press('-'), 4), .{ .engine = .slower }));
+        try testing.expect(has(h.key(press('0'), 4), .{ .engine = .reset_speed }));
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+        if (path == .legacy) continue;
+        // Repeats and releases don't step, and nothing is held.
+        try testing.expectEqual(0, h.key(kind('-', .repeat), 5).len);
+        try testing.expectEqual(0, h.key(kind('-', .release), 6).len);
+        try testing.expect(!h.anyDown());
+        // With Ctrl it isn't a speed key.
+        fx = h.key(.{ .key = .{ .char = '-' }, .mods = .{ .ctrl = true } }, 7);
+        try testing.expect(!has(fx, .{ .engine = .slower }));
     }
 }
 

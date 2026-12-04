@@ -1,0 +1,49 @@
+2026-12-04T03:05:39.101Z info(term): detect: terminal=rex 0.1.0-preview.19 TERM=xterm-256color TERM_PROGRAM=rex COLORTERM=truecolor da1=true kitty_graphics=true transports_ok={shm=true,file=true,zlib=true} kitty_keyboard=0 truecolor=true cell_px=8x16 (reply) winsize=.{ .cols = 80, .rows = 24, .px_w = 640, .px_h = 384 }
+2026-12-04T03:05:39.101Z info(play): renderer: kitty (auto) transports={ .zlib, .shm, .file } kitty_z=-1073741825 cell_px=8x16
+2026-12-04T03:05:39.101Z info(play): keyboard: kitty (detected), pushing flags 15
+2026-12-04T03:05:39.101Z info(app): starting in the saved directory ~/games/roms/snes
+2026-12-04T03:05:39.101Z info(app): read ~/games/roms/snes: 16 entries in 0 ms
+2026-12-04T03:05:41.555Z info(browse): path prompt: directory ~/games/roms/gb
+2026-12-04T03:05:41.555Z info(app): read ~/games/roms/gb: 1 entries in 0 ms
+2026-12-04T03:05:42.422Z info(browse): launch ~/games/roms/gb/Metroid II - Return of Samus (W).gb
+2026-12-04T03:05:42.423Z info(app): ~/games/roms/gb/Metroid II - Return of Samus (W).gb: sameboy isn't installed; asking to install it
+2026-12-04T03:05:42.423Z info(browse): box: install
+2026-12-04T03:05:43.146Z info(browse): install confirmed
+2026-12-04T03:05:43.146Z info(cores): installing sameboy on launch
+2026-12-04T03:05:43.146Z info(browse): box: installing
+2026-12-04T03:05:43.146Z info(cores): downloading https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/sameboy_libretro.dylib.zip
+2026-12-04T03:05:43.146Z info(cores): GET https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/sameboy_libretro.dylib.zip
+2026-12-04T03:05:43.679Z info(browse): install cancelled
+2026-12-04T03:05:43.766Z info(cores): https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/sameboy_libretro.dylib.zip: canceled
+2026-12-04T03:05:43.779Z info(app): install of sameboy cancelled; ~/games/roms/gb/Metroid II - Return of Samus (W).gb not launched
+2026-12-04T03:05:46.431Z info(browse): launch ~/games/roms/gb/Metroid II - Return of Samus (W).gb
+2026-12-04T03:05:46.431Z info(app): ~/games/roms/gb/Metroid II - Return of Samus (W).gb: sameboy isn't installed; asking to install it
+2026-12-04T03:05:46.431Z info(browse): box: install
+2026-12-04T03:05:46.795Z info(browse): install confirmed
+2026-12-04T03:05:46.795Z info(cores): installing sameboy on launch
+2026-12-04T03:05:46.795Z info(browse): box: installing
+2026-12-04T03:05:46.796Z info(cores): downloading https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/sameboy_libretro.dylib.zip
+2026-12-04T03:05:46.796Z info(cores): GET https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/sameboy_libretro.dylib.zip
+2026-12-04T03:05:47.244Z info(cores): https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/sameboy_libretro.dylib.zip: 111189 bytes
+2026-12-04T03:05:47.249Z info(cores): extracted sameboy_libretro.dylib: 324296 bytes, sha256 bd66272935c44fc234430f763f2abc97f3d03f235521f31e2757f53374101e40
+2026-12-04T03:05:47.249Z info(cores): macOS cores are not signed by libretro; pinned by hash only
+2026-12-04T03:05:47.466Z info(cores): sameboy: probed SameBoy 1.0.5 90e2899
+2026-12-04T03:05:47.467Z info(cores): sameboy: pinned sha256 bd66272935c44fc234430f763f2abc97f3d03f235521f31e2757f53374101e40
+2026-12-04T03:05:47.467Z info(cores): installed sameboy on launch
+2026-12-04T03:05:47.496Z info(app): installed sameboy; launching ~/games/roms/gb/Metroid II - Return of Samus (W).gb
+2026-12-04T03:05:47.497Z info(cores): --core sameboy: sameboy (~/Library/Application Support/temui/cores/sameboy_libretro.dylib)
+2026-12-04T03:05:47.504Z info(core): Initializing as model: dmg
+2026-12-04T03:05:47.504Z info(core): Loading boot image: ~/games/roms/gb/dmg_boot.bin
+2026-12-04T03:05:47.505Z error(core): Could not open boot ROM: No such file or directory.
+2026-12-04T03:05:47.505Z info(libretro): loaded SameBoy 1.0.5 90e2899 with ~/games/roms/gb/Metroid II - Return of Samus (W).gb: 160x144 at 59.728 fps, 2097152 Hz, XRGB8888
+2026-12-04T03:05:47.505Z info(play): play: core 59.728 fps, speed 1x, present at most 59.728 fps
+2026-12-04T03:05:47.505Z info(app): launched ~/games/roms/gb/Metroid II - Return of Samus (W).gb with ~/Library/Application Support/temui/cores/sameboy_libretro.dylib (installed just now)
+2026-12-04T03:05:47.505Z info(input): new game: game mode
+2026-12-04T03:05:47.506Z info(browse): saved the launch directory ~/games/roms/gb
+2026-12-04T03:05:49.030Z info(core): Wrote 00 to ff7f (HW Register)
+2026-12-04T03:06:20.645Z info(input): mode: tui
+2026-12-04T03:06:20.998Z info(input): menu opened
+2026-12-04T03:06:21.028Z info(input): box: quit_prompt
+2026-12-04T03:06:21.052Z info(input): quit confirmed
+2026-12-04T03:06:21.149Z info(app): stopping ~/games/roms/gb/Metroid II - Return of Samus (W).gb
+2026-12-04T03:06:21.150Z info(core): Unloading GB: 1

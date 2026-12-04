@@ -38,7 +38,6 @@ const View = @import("browse/View.zig");
 const Reader = @import("browse/Reader.zig");
 const Listing = @import("browse/Listing.zig");
 const Installer = @import("browse/Installer.zig");
-const pathinput = @import("browse/pathinput.zig");
 const path = @import("browse/path.zig");
 const state = @import("browse/state.zig");
 const resolve = @import("cores/resolve.zig");
@@ -187,6 +186,9 @@ const App = struct {
     mfx: Modes.Effects = .{},
     /// Something the browser shows changed: draw before the next wait.
     dirty: bool = false,
+    /// The game behind the browser must be drawn again (the browser was
+    /// just opened over it, or the window changed size).
+    backdrop_stale: bool = false,
     quit: bool = false,
     state_dir: ?Io.Dir,
     /// Null without a home directory.
@@ -256,7 +258,10 @@ const App = struct {
             }
             if (wake.resized) if (a.term.events.winSize()) |s| {
                 a.view.resize(s.cols, s.rows);
-                if (a.gameShown()) try a.game.resize(s, a.diag) else a.dirty = true;
+                if (a.gameShown()) try a.game.resize(s, a.diag) else {
+                    a.dirty = true;
+                    a.backdrop_stale = true;
+                }
             };
             if (wake.stdio_ready) if (a.term.drainPtr()) |d| d.drain(stdio.LogSink{});
 
@@ -325,7 +330,6 @@ const App = struct {
                         _ = try a.startupEvent(if (replaced) .took_over else .abandoned, t);
                     }
                 },
-                .path_enter => |p| try a.browser.pathResult(pathinput.classify(a.io, p), t, &a.fx),
                 .launch => |p| try a.launch(p),
                 .resume_game => try a.resumeGame(t),
                 .install => try a.startInstall(),
@@ -458,11 +462,8 @@ const App = struct {
         if (l.was_running) a.game.engine.apply(.pause, t);
         a.game.engine.apply(.{ .set_input = @splat(false) }, t);
         log.info("to the browser: game paused{s}", .{if (l.was_running) "" else " (it already was)"});
-        a.game.@"suspend"() catch |e| {
-            a.diag.set("drawing failed: {t}", .{e});
-            return e;
-        };
         l.shown = false;
+        a.backdrop_stale = true;
         a.view.cfg.flag = a.modes.view().flag;
         a.dirty = true;
 
@@ -702,6 +703,18 @@ const App = struct {
     }
 
     fn draw(a: *App) !void {
+        // Over a loaded game the browser is a panel, with the game dimmed
+        // around it; in a window too small for one, the whole window.
+        const panel = if (a.loaded != null) View.panelFor(a.view.cfg.cols, a.view.cfg.rows) else null;
+        if (a.loaded != null and (a.backdrop_stale or !std.meta.eql(panel, a.view.cfg.panel))) {
+            const drawn = if (panel) |p| a.game.backdrop(p, a.term.window()) else a.game.@"suspend"();
+            drawn catch |e| {
+                a.diag.set("drawing failed: {t}", .{e});
+                return e;
+            };
+        }
+        a.backdrop_stale = false;
+        a.view.cfg.panel = panel;
         a.out.clearRetainingCapacity();
         try a.view.draw(&a.out.writer, &a.browser);
         session.writeOut(a.out.written()) catch |err| {

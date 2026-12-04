@@ -1,20 +1,18 @@
 //! The path prompt's text handling (`:`): expanding what was typed into a
 //! logical path, Tab completion of the last component, cycling through
-//! several candidates, Ctrl-W, and classifying the path Enter is pressed on.
+//! several candidates and Ctrl-W.
 //!
 //! Completion is split in two so no directory is read on the main loop:
 //! `completionDir` names the directory to read, the app reads it through
 //! the `Reader` (with `include_hidden`), and `complete` matches the typed
-//! prefix against that `Listing`. Everything but `classify` is pure and
-//! parametrized by OS.
+//! prefix against that `Listing`. Enter is read through the `Reader` too
+//! (see `Browser`). Everything here is pure and parametrized by OS.
 
 const std = @import("std");
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
 const path = @import("path.zig");
 const Listing = @import("Listing.zig");
-const catalog = @import("../cores/catalog.zig");
 
 /// The logical path `text` names: `~` expanded, resolved against
 /// `current_dir` (normalized, absolute), then normalized. Empty text is
@@ -195,26 +193,6 @@ pub fn deleteWord(text: []const u8, os: Os) usize {
     var end = text.len;
     while (end > 0 and path.isSeparator(text[end - 1], os)) end -= 1;
     return componentStart(text[0..end], os);
-}
-
-pub const Kind = enum { rom_file, other_file, directory, missing };
-
-/// What Enter on `expanded` (absolute, from `expand`) acts on. Symlinks are
-/// followed; a broken one is `missing`. Other errors (permission denied)
-/// are returned for the prompt to show.
-///
-/// This stats on the calling thread. It runs once per Enter, not per key,
-/// and a directory is then read through the `Reader`.
-pub fn classify(io: Io, expanded: []const u8) Io.Dir.StatFileError!Kind {
-    const st = Io.Dir.cwd().statFile(io, expanded, .{}) catch |err| return switch (err) {
-        error.FileNotFound, error.NotDir => .missing,
-        else => err,
-    };
-    return switch (st.kind) {
-        .directory => .directory,
-        .file => if (catalog.systemForRom(expanded) != null) .rom_file else .other_file,
-        else => .other_file,
-    };
 }
 
 // ---- Tests -------------------------------------------------------------
@@ -448,29 +426,3 @@ test "cycling forward and back" {
     try testing.expectEqualStrings("Metroid.gb", try back.step(testing.allocator, .back));
 }
 
-test "classify" {
-    var t = try Tree.init();
-    defer t.deinit();
-    try t.dirs(&.{"dir"});
-    try t.files(&.{ "game.GB", "notes.txt" });
-    const cases = [_]struct { []const u8, Kind }{
-        .{ "dir", .directory },
-        .{ "game.GB", .rom_file },
-        .{ "notes.txt", .other_file },
-        .{ "nope", .missing },
-        .{ "notes.txt/x", .missing },
-    };
-    for (cases) |c| {
-        const p = try t.sub(c[0]);
-        defer testing.allocator.free(p);
-        try testing.expectEqual(c[1], try classify(testing.io, p));
-    }
-    if (native == .windows) return;
-    try t.tmp.dir.symLink(testing.io, "dir", "linkdir", .{ .is_directory = true });
-    try t.tmp.dir.symLink(testing.io, "missing.gb", "broken.gb", .{});
-    for ([_]struct { []const u8, Kind }{ .{ "linkdir", .directory }, .{ "broken.gb", .missing } }) |c| {
-        const p = try t.sub(c[0]);
-        defer testing.allocator.free(p);
-        try testing.expectEqual(c[1], try classify(testing.io, p));
-    }
-}

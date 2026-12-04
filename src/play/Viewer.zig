@@ -2,7 +2,9 @@
 //! frame through the `Renderer`, at most `present_fps` times a second, in
 //! the window minus its bottom row, which holds the status line. Over the
 //! image it draws the layers `Modes` asks for: the leader menu (anchored at
-//! the bottom of the image box) and then the centered box. It knows nothing
+//! the bottom of the image box) and then the centered box. In TUI mode the
+//! picture is drawn dimmed, so it reads as not being controlled; in game
+//! mode at full brightness. It knows nothing
 //! of the libretro host: the loop hands it a `Source` each iteration.
 //!
 //! Everything for one update goes into one buffer and reaches the terminal
@@ -28,6 +30,13 @@ const log = std.log.scoped(.play);
 /// The status line's text is checked at most this often (and at once when
 /// the layers change).
 pub const status_period_ns: i96 = 250 * std.time.ns_per_ms;
+
+/// TUI mode draws the picture at this brightness, out of 256 (about 40 %).
+pub const dim_level = 102;
+
+/// Under the browser's panel the dimmed picture is darker still: this, out
+/// of 256, of it (about 14 % overall).
+pub const panel_dim_level = 92;
 
 /// Where finished updates go: the terminal (`session.writeOut`) in play,
 /// a buffer in tests.
@@ -108,6 +117,7 @@ const Layers = struct {
 
 const menu_line_len = 48;
 
+gpa: std.mem.Allocator,
 renderer: Renderer,
 clock: Engine.Clock,
 output: Output,
@@ -138,11 +148,17 @@ menu_text: [Modes.max_menu_items][menu_line_len]u8 = undefined,
 menu_lines: [Modes.max_menu_items][]const u8,
 /// What the last present cost: encoding plus writing (0 before the first).
 present_cost_ns: i96 = 0,
+/// Whether the picture on screen is dimmed (TUI mode); null before the
+/// first present.
+dimmed: ?bool = null,
+/// The dimmed copy of the frame being presented.
+dim_buf: std.ArrayList(u8) = .empty,
 buf: std.Io.Writer.Allocating,
 
 pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: Engine.Clock, output: Output, cfg: Config) !Viewer {
     std.debug.assert(cfg.present_fps > 0);
     var v: Viewer = .{
+        .gpa = gpa,
         .renderer = try .init(gpa, io, choice, .{}),
         .clock = clock,
         .output = output,
@@ -188,6 +204,7 @@ pub fn deinit(v: *Viewer, stats: *Stats) void {
         v.flush(stats) catch |err| log.warn("final clear failed: {t}", .{err});
     }
     v.renderer.deinit();
+    v.dim_buf.deinit(v.gpa);
     v.buf.deinit();
     v.* = undefined;
 }
@@ -302,13 +319,16 @@ fn place(v: *Viewer, view: Modes.View, image: Rect) Layers {
 /// due. Writes nothing when none is.
 pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
     const new_frame = src.seq != v.presented_seq;
+    const dim_wanted = src.view.mode == .tui;
+    // A mode switch redraws the picture, even a paused one.
+    const dim_changed = if (v.dimmed) |d| d != dim_wanted else false;
     var present = shouldPresent(.{
         .now = now,
         .next_present_ns = v.next_present_ns,
         .period_ns = v.period_ns,
         .new_frame = new_frame,
         .on_schedule = src.on_schedule,
-        .forced = v.force,
+        .forced = v.force or dim_changed,
     });
     const image = v.renderer.fitted(src.frame, v.rect, src.aspect);
     const want = v.place(src.view, image);
@@ -338,7 +358,9 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
 
     const t0 = v.clock.now();
     if (present) {
-        try v.renderer.present(w, src.frame, v.rect, .{ .aspect = src.aspect, .occlude = want_rects });
+        const frame = if (dim_wanted) try v.dimmedFrame(src.frame) else src.frame;
+        try v.renderer.present(w, frame, v.rect, .{ .aspect = src.aspect, .occlude = want_rects });
+        v.dimmed = dim_wanted;
         // A window too small for the picture draws nothing: not a present.
         if (!image.isEmpty()) {
             const t1 = v.clock.now();
@@ -359,6 +381,55 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
     if (status_due) try v.drawStatus(w, src, want.overflow, now);
     try v.flush(stats);
     if (present) v.present_cost_ns = @max(v.clock.now() - t0, 0);
+}
+
+/// Clears the screen, then draws `frame`, dimmed, as the backdrop of the
+/// panel the browser draws over a paused game, in `ws` (null: the window
+/// as it was). Under `panel` it is darker still: kitty shows that through
+/// the panel's blank cells, and half-block and ASCII leave the panel's
+/// cells alone for the browser to draw. No layers and no status line.
+pub fn backdrop(v: *Viewer, frame: Renderer.Frame, aspect: ?f32, panel: Rect, ws: ?caps.WinSize, stats: *Stats) !void {
+    try v.resize(ws, stats);
+    if (frame.isEmpty()) return;
+    v.buf.clearRetainingCapacity();
+    const image = v.renderer.fitted(frame, v.rect, aspect);
+    const f = try v.dimmedFrame(frame);
+    darkenUnder(v.dim_buf.items, frame.width, frame.height, image, panel);
+    try v.renderer.present(&v.buf.writer, f, v.rect, .{ .aspect = aspect, .occlude = &.{panel} });
+    v.dimmed = true;
+    try v.flush(stats);
+}
+
+/// Scales the pixels of `rgb` (`width`×`height`, drawn in the cells
+/// `image`) that lie under the cells `panel` by `panel_dim_level`/256.
+fn darkenUnder(rgb: []u8, width: usize, height: usize, image: Rect, panel: Rect) void {
+    if (image.isEmpty() or width == 0 or height == 0) return;
+    const c0: usize = @max(panel.col, image.col);
+    const c1: usize = @min(panel.col + panel.cols, image.col + image.cols);
+    const r0: usize = @max(panel.row, image.row);
+    const r1: usize = @min(panel.row + panel.rows, image.row + image.rows);
+    if (c0 >= c1 or r0 >= r1) return;
+    const ic: usize = image.cols;
+    const ir: usize = image.rows;
+    const x0 = (c0 - image.col) * width / ic;
+    const x1 = @min(width, ((c1 - image.col) * width + ic - 1) / ic);
+    const y0 = (r0 - image.row) * height / ir;
+    const y1 = @min(height, ((r1 - image.row) * height + ir - 1) / ir);
+    for (y0..y1) |y| {
+        for (rgb[(y * width + x0) * 3 .. (y * width + x1) * 3]) |*b| b.* = @intCast((@as(u16, b.*) * panel_dim_level) >> 8);
+    }
+}
+
+/// `f` at `dim_level` brightness, in `dim_buf` until the next call.
+fn dimmedFrame(v: *Viewer, f: Renderer.Frame) !Renderer.Frame {
+    try v.dim_buf.resize(v.gpa, f.rgb.len);
+    dim(v.dim_buf.items, f.rgb);
+    return .{ .width = f.width, .height = f.height, .rgb = v.dim_buf.items };
+}
+
+/// Each byte of `src` scaled to `dim_level`/256, into `dst` (same length).
+pub fn dim(dst: []u8, src: []const u8) void {
+    for (dst, src) |*d, x| d.* = @intCast((@as(u16, x) * dim_level) >> 8);
 }
 
 /// Rewrites the status line when its text changed.
@@ -581,6 +652,71 @@ test "the first update presents; an unchanged frame is not re-sent" {
     try testing.expectEqual(2, h.stats.totals.presented);
     // Every byte written is counted.
     try testing.expect(h.stats.totals.bytes > 0);
+}
+
+test "darkenUnder darkens only the pixels under the panel" {
+    // A 4×2 frame drawn in 4×2 cells at (1,1); the panel covers cells
+    // (2..3, 1).
+    var rgb: [4 * 2 * 3]u8 = @splat(200);
+    darkenUnder(&rgb, 4, 2, .{ .col = 1, .row = 1, .cols = 4, .rows = 2 }, .{ .col = 2, .row = 1, .cols = 2, .rows = 1 });
+    const d: u8 = (200 * panel_dim_level) >> 8;
+    for (0..4) |x| {
+        const want: u8 = if (x == 1 or x == 2) d else 200;
+        try testing.expectEqual(want, rgb[x * 3]);
+        try testing.expectEqual(@as(u8, 200), rgb[(4 + x) * 3]);
+    }
+    // A panel off the image changes nothing.
+    var rgb2: [4 * 2 * 3]u8 = @splat(200);
+    darkenUnder(&rgb2, 4, 2, .{ .col = 1, .row = 1, .cols = 4, .rows = 2 }, .{ .col = 9, .row = 9, .cols = 2, .rows = 2 });
+    try testing.expectEqualSlices(u8, &@as([24]u8, @splat(200)), &rgb2);
+}
+
+test "the backdrop presents the dimmed frame and leaves the panel's cells alone" {
+    var h: Harness = .{};
+    defer h.deinit();
+    var v = try h.viewer(false);
+    defer v.deinit(&h.stats);
+    const panel: Rect = .{ .col = 10, .row = 3, .cols = 20, .rows = 5 };
+    try v.backdrop(testSource(1).frame, null, panel, null, &h.stats);
+    try testing.expect(h.take().len > 0);
+    try testing.expectEqual(@as(?bool, true), v.dimmed);
+    const image = v.renderer.fitted(testSource(1).frame, v.rect, null);
+    // A cell of the image outside the panel is drawn; one inside isn't.
+    try testing.expect(h.screen.at(image.row, image.col).cp != ' ');
+    try testing.expectEqual(@as(u21, ' '), h.screen.at(panel.row + 1, panel.col + 1).cp);
+}
+
+test "dim scales every channel to about 40 %" {
+    var out: [5]u8 = undefined;
+    dim(&out, &.{ 0, 1, 128, 200, 255 });
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 51, 79, 101 }, &out);
+    dim(out[0..0], &.{});
+}
+
+test "TUI mode dims the picture, game mode restores it; a switch redraws a paused frame" {
+    var h: Harness = .{};
+    defer h.deinit();
+    var v = try h.viewer(false);
+    defer v.deinit(&h.stats);
+    try v.update(testSource(1), &h.stats, 0);
+    _ = h.take();
+    try testing.expectEqual(@as(?bool, false), v.dimmed);
+    const bright = h.screen.at(5, 20);
+    // The same frame (paused), now in TUI mode: presented again, dimmed.
+    try v.update(viewSource(1, tui_view), &h.stats, 1 * ms);
+    try testing.expect(h.take().len > 0);
+    try testing.expectEqual(2, h.stats.totals.presented);
+    try testing.expectEqual(@as(?bool, true), v.dimmed);
+    const dimmed = h.screen.at(5, 20);
+    try testing.expect(!std.meta.eql(bright, dimmed));
+    // Nothing changed: nothing re-sent.
+    try v.update(viewSource(1, tui_view), &h.stats, 2 * ms);
+    try testing.expectEqual(2, h.stats.totals.presented);
+    // Back to game mode: full brightness again.
+    try v.update(testSource(1), &h.stats, 3 * ms);
+    try testing.expectEqual(3, h.stats.totals.presented);
+    try testing.expectEqual(@as(?bool, false), v.dimmed);
+    try testing.expect(std.meta.eql(bright, h.screen.at(5, 20)));
 }
 
 test "the bottom row is the status line's" {

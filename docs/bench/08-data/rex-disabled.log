@@ -1,0 +1,26 @@
+2026-12-04T03:06:37.484Z info(term): detect: terminal=? TERM=screen.xterm-256color TERM_PROGRAM=rex COLORTERM=truecolor da1=true kitty_graphics=false transports_ok={shm=false,file=false,zlib=false} kitty_keyboard=null truecolor=true cell_px=8x16 (winsize) winsize=.{ .cols = 80, .rows = 24, .px_w = 640, .px_h = 384 }
+2026-12-04T03:06:37.484Z info(play): renderer: halfblock (auto) transports={  } kitty_z=0 cell_px=8x16
+2026-12-04T03:06:37.484Z info(play): keyboard: disabled (no kitty keyboard protocol detected)
+2026-12-04T03:06:37.484Z warning(input): game input disabled: the terminal doesn't report key releases (no kitty keyboard protocol detected); if it has the protocol, try --keyboard kitty
+2026-12-04T03:06:37.484Z info(app): starting in the saved directory ~/games/roms/gb
+2026-12-04T03:06:37.584Z info(app): read ~/games/roms/gb: 1 entries in 100 ms
+2026-12-04T03:06:39.586Z info(browse): launch ~/games/roms/gb/Metroid II - Return of Samus (W).gb
+2026-12-04T03:06:39.588Z info(cores): --core gb: gambatte (~/Library/Application Support/temui/cores/gambatte_libretro.dylib)
+2026-12-04T03:06:39.589Z info(core): [Gambatte] MBC1 ROM+RAM+BATTERY loaded.
+2026-12-04T03:06:39.589Z info(core): [Gambatte] rambanks: 1
+2026-12-04T03:06:39.589Z info(core): [Gambatte] rombanks: 16
+2026-12-04T03:06:39.589Z info(core): [Gambatte] Got internal game name: METROID2.
+2026-12-04T03:06:39.589Z info(libretro): loaded Gambatte v0.5.0-netlink b14881d with ~/games/roms/gb/Metroid II - Return of Samus (W).gb: 160x144 at 59.728 fps, 32768 Hz, RGB565
+2026-12-04T03:06:39.589Z info(play): play: core 59.728 fps, speed 1x, present at most 59.728 fps
+2026-12-04T03:06:39.589Z info(app): launched ~/games/roms/gb/Metroid II - Return of Samus (W).gb with ~/Library/Application Support/temui/cores/gambatte_libretro.dylib
+2026-12-04T03:06:39.589Z info(input): new game: tui mode
+2026-12-04T03:06:39.590Z info(browse): saved the launch directory ~/games/roms/gb
+2026-12-04T03:06:42.806Z info(input): game mode asked for: asking the terminal for the kitty keyboard protocol again
+2026-12-04T03:06:43.173Z info(app): to the browser: game paused
+2026-12-04T03:06:43.273Z info(app): read ~/games/roms/gb: 1 entries in 100 ms
+2026-12-04T03:06:44.395Z info(browse): back to the loaded game
+2026-12-04T03:06:44.395Z info(app): back to the game, running
+2026-12-04T03:06:45.619Z info(input): menu opened
+2026-12-04T03:06:45.641Z info(input): box: quit_prompt
+2026-12-04T03:06:45.665Z info(input): quit confirmed
+2026-12-04T03:06:45.741Z info(app): stopping ~/games/roms/gb/Metroid II - Return of Samus (W).gb

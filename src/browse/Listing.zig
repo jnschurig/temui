@@ -372,12 +372,17 @@ test "a missing directory or a file fails with a reason" {
     const missing = try std.mem.concat(testing.allocator, u8, &.{ t.path, std.fs.path.sep_str, "nope" });
     defer testing.allocator.free(missing);
     const out = Listing.read(testing.io, testing.allocator, missing, .{}, &progress, &cancel);
+    // The path prompt's Enter tells a missing path and a file apart by
+    // these two errors.
+    try testing.expectEqual(error.FileNotFound, out.failed);
     try testing.expectEqualStrings("no such directory", reason(out.failed));
 
     try t.file("file.gb");
     const file = try std.mem.concat(testing.allocator, u8, &.{ t.path, std.fs.path.sep_str, "file.gb" });
     defer testing.allocator.free(file);
-    try testing.expectEqualStrings("not a directory", reason(Listing.read(testing.io, testing.allocator, file, .{}, &progress, &cancel).failed));
+    const out2 = Listing.read(testing.io, testing.allocator, file, .{}, &progress, &cancel);
+    try testing.expectEqual(error.NotDir, out2.failed);
+    try testing.expectEqualStrings("not a directory", reason(out2.failed));
 }
 
 test "an unreadable directory fails with a reason" {

@@ -41,6 +41,51 @@ pub const Config = struct {
     basic_color: bool = false,
     /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
     flag: Modes.Flag = .none,
+    /// Over a loaded game: the panel the browser draws in, border included
+    /// (`panelFor`), leaving the dimmed game around it alone. Null: the
+    /// whole window.
+    panel: ?Rect = null,
+};
+
+/// The smallest panel inside: a usable list and prompt.
+const min_panel_cols = 30;
+const min_panel_rows = 6;
+
+/// The panel for a `cols`×`rows` window over a game: the window above the
+/// status line, inset by an eighth of each side (at least 2 columns and 1
+/// row), or null when that leaves too little room (then the browser takes
+/// the whole window).
+pub fn panelFor(cols: u32, rows: u32) ?Rect {
+    if (rows < 2) return null;
+    const area_rows = rows - 1;
+    const mx = @max(2, cols / 8);
+    const my = @max(1, area_rows / 8);
+    if (cols < 2 * mx + min_panel_cols or area_rows < 2 * my + min_panel_rows) return null;
+    return .{ .col = 1 + mx, .row = 1 + my, .cols = cols - 2 * mx, .rows = area_rows - 2 * my };
+}
+
+/// Where the header, the list and the prompt go: the window above the
+/// status line, or the panel with its border.
+const Geom = struct {
+    framed: bool,
+    outer: Rect,
+
+    fn col(g: Geom) u32 {
+        return if (g.framed) g.outer.col + 1 else g.outer.col;
+    }
+
+    fn inner(g: Geom) u32 {
+        return if (g.framed) g.outer.cols -| 2 else g.outer.cols;
+    }
+
+    fn firstRow(g: Geom) u32 {
+        return g.outer.row + 1;
+    }
+
+    /// Rows below the header: the list and the prompt.
+    fn bodyRows(g: Geom) u32 {
+        return if (g.framed) g.outer.rows -| 2 else g.outer.rows -| 1;
+    }
 };
 
 pub const too_small_text = "terminal too small";
@@ -75,14 +120,20 @@ pub fn resize(v: *View, cols: u32, rows: u32) void {
 }
 
 pub fn tooSmall(v: *const View) bool {
+    if (v.cfg.panel != null) return false;
     return v.cfg.rows < min_rows or v.cfg.cols == 0;
 }
 
-/// The list area's height for `b`: the window minus the header, the status
-/// line and an open prompt's row.
+fn geom(v: *const View) Geom {
+    if (v.cfg.panel) |p| return .{ .framed = true, .outer = p };
+    return .{ .framed = false, .outer = .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows -| 1 } };
+}
+
+/// The list area's height for `b`: the window (or panel) minus the header,
+/// the status line (or bottom border) and an open prompt's row.
 pub fn listRows(v: *const View, b: *const Browser) u32 {
     const prompt: u32 = if (b.context() != .browse) 1 else 0;
-    return v.cfg.rows -| (2 + prompt);
+    return v.geom().bodyRows() -| prompt;
 }
 
 /// Writes the whole window for `b`. Sets `b`'s page size to the list
@@ -96,11 +147,18 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
         }
         return;
     }
+    const g = v.geom();
     const list_rows = v.listRows(b);
     b.setListRows(list_rows);
     try v.drawHeader(w, b);
     try v.drawList(w, b, list_rows);
-    if (b.context() != .browse) try v.drawPrompt(w, b, v.cfg.rows - 1);
+    if (b.context() != .browse) try v.drawPrompt(w, b, g.firstRow() + g.bodyRows() - 1);
+    if (g.framed) {
+        try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
+        try w.writeAll(sgr.reset ++ "└");
+        for (0..g.inner()) |_| try w.writeAll("─");
+        try w.writeAll("┘");
+    }
     const overflow = try v.drawLayers(w, b);
     try v.drawStatus(w, b, overflow);
 }
@@ -112,11 +170,23 @@ const Line = struct {
     w: *Writer,
     cols: usize,
     at: usize = 0,
+    /// What padding is made of: a space, or the border's `─`.
+    pad: []const u8 = " ",
+    /// Write `│` after the row: it is inside the panel's border.
+    framed: bool = false,
 
     fn begin(w: *Writer, row: u32, cols: u32) Writer.Error!Line {
         try sgr.cup(w, row, 1);
         try w.writeAll(sgr.reset);
         return .{ .w = w, .cols = cols };
+    }
+
+    /// A row of the list or the prompt: inside the border when framed.
+    fn body(w: *Writer, g: Geom, row: u32) Writer.Error!Line {
+        try sgr.cup(w, row, g.outer.col);
+        try w.writeAll(sgr.reset);
+        if (g.framed) try w.writeAll("│");
+        return .{ .w = w, .cols = g.inner(), .framed = g.framed };
     }
 
     /// Text from the filesystem (or holding it): escaped, at most `max`
@@ -131,19 +201,22 @@ const Line = struct {
     }
 
     fn padTo(l: *Line, to: usize) Writer.Error!void {
-        while (l.at < @min(to, l.cols)) : (l.at += 1) try l.w.writeByte(' ');
+        while (l.at < @min(to, l.cols)) : (l.at += 1) try l.w.writeAll(l.pad);
     }
 
-    /// Pads to the window's edge and resets SGR.
+    /// Pads to the window's (or panel's) edge and resets SGR.
     fn end(l: *Line) Writer.Error!void {
         try l.padTo(l.cols);
         try l.w.writeAll(sgr.reset);
+        if (l.framed) try l.w.writeAll("│");
     }
 };
 
 /// The path, cut from the left so its end shows, and a kept filter on the
 /// right (at most half the row).
 fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
+    const g = v.geom();
+    if (g.framed) return drawTopBorder(w, g, b);
     var l: Line = try .begin(w, 1, v.cfg.cols);
     try l.plain(" ");
     const inner = v.cfg.cols -| 2;
@@ -157,6 +230,32 @@ fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
         try l.escaped(filter.?, q_cells - 1, false);
     }
     try l.end();
+}
+
+/// The panel's top border, with the path as its title and a kept filter
+/// near its right end: `┌─ ~/roms ──── /mario ─┐`.
+fn drawTopBorder(w: *Writer, g: Geom, b: *const Browser) Writer.Error!void {
+    try sgr.cup(w, g.outer.row, g.outer.col);
+    try w.writeAll(sgr.reset ++ "┌");
+    const inner: usize = g.inner();
+    var l: Line = .{ .w = w, .cols = inner, .pad = "─" };
+    try l.plain("─ ");
+    const filter = b.keptFilter();
+    // ` /query ─`: the filter, a space each side and a closing `─`.
+    const q_cells: usize = if (filter) |f| @min(1 + text.escapedWidth(f, .{}), inner / 3) else 0;
+    const q_room: usize = if (q_cells > 0) q_cells + 3 else 0;
+    if (b.headerDir()) |d| {
+        try l.escaped(d, inner -| (2 + 2 + q_room), true);
+        try l.plain(" ");
+    }
+    if (q_cells > 0) {
+        try l.padTo(inner -| q_room);
+        try l.plain(" /");
+        try l.escaped(filter.?, q_cells - 1, false);
+        try l.plain(" ");
+    }
+    try l.end();
+    try w.writeAll("┐");
 }
 
 /// What the list area shows.
@@ -186,9 +285,10 @@ fn listFill(b: *const Browser) Fill {
 }
 
 fn drawList(v: *View, w: *Writer, b: *const Browser, rows: u32) Writer.Error!void {
+    const g = v.geom();
     const fill = listFill(b);
     for (0..rows) |r| {
-        var l: Line = try .begin(w, 2 + @as(u32, @intCast(r)), v.cfg.cols);
+        var l: Line = try .body(w, g, g.firstRow() + @as(u32, @intCast(r)));
         try listRow(&l, b, fill, r, rows);
         try l.end();
     }
@@ -271,9 +371,9 @@ fn systemLabel(s: catalog.System) []const u8 {
 /// `/query█` or `:path█`, the text cut from the left to keep the cursor's
 /// end in view, then the path prompt's message (at most half the row).
 fn drawPrompt(v: *View, w: *Writer, b: *const Browser, row: u32) Writer.Error!void {
-    var l: Line = try .begin(w, row, v.cfg.cols);
+    var l: Line = try .body(w, v.geom(), row);
     try l.plain(if (b.context() == .search) "/" else ":");
-    const room = v.cfg.cols -| 2; // the prefix and the cursor
+    const room = l.cols -| 2; // the prefix and the cursor
     const msg = b.promptMessage();
     const msg_cells: usize = if (msg) |m| @min(text.escapedWidth(m, .{}) + 2, room / 2) else 0;
     try l.escaped(b.promptText().?, room - msg_cells, true);
@@ -290,8 +390,11 @@ fn drawPrompt(v: *View, w: *Writer, b: *const Browser, row: u32) Writer.Error!vo
 
 // ---- Boxes and the status line -----------------------------------------
 
-/// The area boxes go in: everything above the status line.
+/// The area boxes go in: everything above the status line, or the
+/// panel's inside, so nothing is drawn over the game around it.
 fn boxArea(v: *const View) Rect {
+    const g = v.geom();
+    if (g.framed) return .{ .col = g.col(), .row = g.firstRow(), .cols = g.inner(), .rows = g.bodyRows() };
     return .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows - 1 };
 }
 
@@ -786,4 +889,52 @@ test "status line: the loaded game, a notice, and the flag" {
     h.b.setNotice("saved dir /gone is missing", 0);
     try h.render();
     try testing.expect(std.mem.startsWith(u8, h.line(6), " BROWSE  LEGACY  saved dir /gone is missing"));
+}
+
+test "panelFor insets the window above the status line, or gives up when small" {
+    try testing.expectEqual(Rect{ .col = 11, .row = 3, .cols = 60, .rows = 19 }, panelFor(80, 24).?);
+    try testing.expectEqual(Rect{ .col = 5, .row = 2, .cols = 30, .rows = 6 }, panelFor(38, 9).?);
+    try testing.expectEqual(@as(?Rect, null), panelFor(33, 24));
+    try testing.expectEqual(@as(?Rect, null), panelFor(80, 8));
+    try testing.expectEqual(@as(?Rect, null), panelFor(80, 1));
+}
+
+test "over a game: a bordered panel, the path in its top border, nothing drawn outside it" {
+    const hashes: [80]u8 = @splat('#');
+    var h: Harness = .init(80, 24);
+    defer h.deinit();
+    h.view.cfg.panel = panelFor(80, 24).?;
+    try h.start("/home/u/roms", &tree);
+    try h.b.setLoaded("/home/u/roms/Tetris.gb", "Tetris");
+    // Something on screen already, standing for the dimmed game.
+    for (1..24) |r| {
+        var buf: [16]u8 = undefined;
+        try h.screen.feed(try std.fmt.bufPrint(&buf, "\x1b[{d};1H", .{r}));
+        try h.screen.feed(&hashes);
+    }
+    try h.render();
+    const p = h.view.cfg.panel.?;
+    try testing.expectEqual(@as(u32, p.rows - 2), h.b.list_rows);
+    try testing.expectEqualStrings(&hashes, h.line(1));
+    try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));
+    // Top border: `┌─ /home/u/roms ───…┐`, framed by the game.
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row), hashes[0..10] ++ "┌─ /home/u/roms ──"));
+    try testing.expect(std.mem.endsWith(u8, h.line(p.row), "──┐" ++ hashes[0..10]));
+    try h.expectLine(p.row + 1, hashes[0..10] ++ "│ Hacks/" ++ sp(51) ++ "│" ++ hashes[0..10]);
+    try h.expectLine(p.row + 3, hashes[0..10] ++ "│ Super Mario Kart" ++ sp(36) ++ "SNES │" ++ hashes[0..10]);
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
+    try testing.expect(std.mem.indexOf(u8, h.line(24), "Tetris · paused") != null);
+    // A kept filter shows near the border's right end; the prompt is the
+    // panel's last inside row.
+    try h.key(.char('/'));
+    try h.typeStr("mar");
+    try h.render();
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 2), hashes[0..10] ++ "│/mar"));
+    try h.key(.named(.enter));
+    try h.render();
+    try testing.expect(std.mem.endsWith(u8, h.line(p.row), " /mar ─┐" ++ hashes[0..10]));
+    // Boxes stay inside the panel.
+    try h.key(.char(' '));
+    try h.render();
+    try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));
 }

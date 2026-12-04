@@ -94,9 +94,9 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 08 · TUI shell and ROM browser
 - **Goal:** `temui` with no arguments opens a browser and launches games.
-- **Scope:** the TUI shell; vim-style navigation; the `?` help overlay; `/` search; browsing the configured ROM directories; launching a ROM with its mapped core (installing the core if missing).
-- **Decisions:** D15, D4.
-- **Acceptance sketch:** pick a ROM with `j`/`k` and Enter, play it, press the leader key, and return to the browser. Search filters the list as you type. `?` lists the key bindings.
+- **Scope:** the TUI shell; a one-directory-at-a-time browser starting in the last launch directory; vim-style navigation; the `?` help overlay; `/` search; the `:` path prompt; launching a ROM with its mapped core (installing the core after asking); `e` back to the browser with the game paused; Space `r` reset.
+- **Decisions:** D15, D4, D11.
+- **Acceptance sketch:** pick a ROM with `j`/`k` and Enter, play it, press `e` in TUI mode, and return to the browser with the game paused. Search filters the list as you type. `?` lists the key bindings.
 - **Seed:** [roadmap/08-tui-shell-and-rom-browser.md](roadmap/08-tui-shell-and-rom-browser.md)
 
 ### 09 · Audio

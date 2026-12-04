@@ -184,6 +184,18 @@ pub fn @"suspend"(g: *Game) !void {
     try g.viewer.resize(null, g.engine.stats());
 }
 
+/// Clears the screen and draws the paused game, dimmed, around the
+/// browser's `panel` (see `Viewer.backdrop`), in `ws`.
+pub fn backdrop(g: *Game, panel: Renderer.Rect, ws: ?caps.WinSize) !void {
+    try g.viewer.backdrop(
+        Renderer.frameFrom(g.engine.frame()),
+        if (g.engine.aspect()) |a| @floatCast(a) else null,
+        panel,
+        ws,
+        g.engine.stats(),
+    );
+}
+
 /// Shows the game again in `ws`: a full repaint on the next tick.
 pub fn resumeView(g: *Game, ws: ?caps.WinSize) !void {
     try g.viewer.resize(ws, g.engine.stats());
