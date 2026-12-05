@@ -1,0 +1,13 @@
+2026-12-05T05:48:35.344Z info(term): detect: terminal=rex 0.1.0-preview.19 TERM=xterm-256color TERM_PROGRAM=rex COLORTERM=truecolor da1=true kitty_graphics=true transports_ok={shm=true,file=true,zlib=true} kitty_keyboard=0 truecolor=true cell_px=8x16 (reply) winsize=.{ .cols = 80, .rows = 24, .px_w = 640, .px_h = 384 }
+2026-12-05T05:48:35.344Z info(play): renderer: kitty (auto) transports={ .zlib, .shm, .file } kitty_z=-1073741825 cell_px=8x16
+2026-12-05T05:48:35.344Z info(play): keyboard: kitty (detected), pushing flags 15
+2026-12-05T05:48:35.345Z info(core): temui test core: loaded 72 bytes, crc32 ec8c6999, format xrgb8888
+2026-12-05T05:48:35.345Z info(libretro): loaded temui test core 1 with testdata/testcore.rom: 256x224 at 60.000 fps, 48000 Hz, XRGB8888
+2026-12-05T05:48:35.345Z info(play): audio: off (--no-audio)
+2026-12-05T05:48:35.345Z info(play): play: core 60.000 fps, speed 1x, present at most 60.000 fps
+2026-12-05T05:48:36.348Z info(play): stats: emu 60.1 · pres 60.1 · 1× · 459.0 kB/s · enc 88 ms/s · wr 10 ms/s
+2026-12-05T05:48:37.348Z info(play): stats: emu 60.0 · pres 60.0 · 1× · 434.3 kB/s · enc 112 ms/s · wr 23 ms/s
+2026-12-05T05:48:38.345Z info(play): --duration reached
+2026-12-05T05:48:38.345Z info(play): final stats: emu 60.0 · pres 60.0 · 1× · 450.3 kB/s · enc 101 ms/s · wr 16 ms/s
+2026-12-05T05:48:38.345Z info(play): summary: 180 frames in 3.0 s: emu 59.99 fps, presented 59.99 fps
+2026-12-05T05:48:38.345Z info(play): summary: audio: none (turned off with --no-audio)

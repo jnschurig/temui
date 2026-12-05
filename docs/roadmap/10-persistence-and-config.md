@@ -16,6 +16,10 @@ Game saves survive restarts, save states work, and settings live in a config fil
 - Platform paths: XDG on Linux, Application Support on macOS, AppData on Windows; for config, saves, and states.
 - Choose the config format and write the loader with validation and clear error messages.
 - Config keys: ROM directories, the mode key (06's `--mode-key`), renderer override, default speed and presentation fps, log level, and the status line's segment layout (06 builds it from component lists for this).
+- Status line icons: an option for Nerd Font glyphs in place of 09's ASCII text. The first use is the audio item: `vol 80%` / `mute 80%` (the number struck through) become 󰕾 `80%` / 󰖁 `80%`, using Material Design `volume-high` U+F057E and `volume-off` U+F0581 (check the code points against the Nerd Fonts cheat sheet). No terminal reports its font, so an `auto` value can only go by the terminal's identity (XTVERSION, then `TERM_PROGRAM`). Ghostty, Rex (Ghostty's renderer, which ships `SymbolsNerdFont-Regular.ttf`), kitty 0.36+ and WezTerm bundle the Nerd Font symbols, so the glyphs show there whatever the user's font. Elsewhere they show as tofu unless the font is a Nerd Font, so ASCII stays the default there. Whether `auto` is the default is a question for this cycle.
+- Audio volume and mute (09 keeps them for the process only).
+- Status line truncation, cut from the center outward. Today the center is cut first, then the right segment from its end, then the left, so the outermost text (fps and speed) goes early. Instead the center (the game's name) should be cut first. Then the left and right segments lose text from their inner edges, so the outermost text, at each end of the line, goes last.
+- The leader key becomes configurable, and it always wins. No other action, and no game binding (item 11), can take it. If the configured leader is also bound to something else, temui warns at startup and names the conflicting bindings. Until this item, keys are hard-coded and can't conflict: Space is the leader in both modes and is reserved from game bindings.
 
 ## Out of scope
 - Control mappings in config (item 11, which builds on this loader).

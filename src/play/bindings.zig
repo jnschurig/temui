@@ -70,11 +70,12 @@ pub fn lookup(table: []const Binding, e: keys.Event) ?Button {
 }
 
 /// Keys that can never be game bindings, on any path: Esc, the mode-key
-/// chord (Ctrl + `mode_key`) and Ctrl-C.
+/// chord (Ctrl + `mode_key`), Ctrl-C, and Space with no chord (the leader,
+/// which opens the menu in game mode too).
 pub fn reserved(e: keys.Event, mode_key: u21) bool {
     return switch (e.key) {
         .named => |n| n == .escape,
-        .char => e.isCtrlC() or e.isChord(mode_key),
+        .char => |c| e.isCtrlC() or e.isChord(mode_key) or (c == ' ' and !e.mods.chord()),
     };
 }
 
@@ -127,6 +128,10 @@ test "validate rejects reserved, duplicate and missing" {
     try testing.expectError(error.ReservedKey, validate(&t, ']'));
 
     t = default;
+    t[0] = char(' ', .up);
+    try testing.expectError(error.ReservedKey, validate(&t, ']'));
+
+    t = default;
     t[1] = char('E', .left); // same key as `e`, case-insensitively
     try testing.expectError(error.DuplicateKey, validate(&t, ']'));
 
@@ -157,5 +162,5 @@ test "reserved keys" {
     try testing.expect(!reserved(.{ .key = .{ .char = 'a' }, .mods = ctrl }, ']'));
     try testing.expect(!reserved(keys.Event.char(']'), ']'));
     try testing.expect(!reserved(keys.Event.named(.enter), ']'));
-    try testing.expect(!reserved(keys.Event.char(' '), ']'));
+    try testing.expect(reserved(keys.Event.char(' '), ']'));
 }

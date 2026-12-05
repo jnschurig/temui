@@ -4,7 +4,10 @@
 //! - Video: 256×224 at 60 fps in the pixel format chosen by the core option
 //!   `temui_test_pixel_format` (xrgb8888 | rgb565 | 0rgb1555). Integer math
 //!   only, so frames are byte-identical on every target.
-//! - Audio: a 440 Hz sine, 48 kHz stereo, 800 frames per video frame.
+//! - Audio: a 440 Hz sine, 48 kHz stereo, 800 frames per video frame. With
+//!   the core option `temui_test_tone=off` (default on) the samples are
+//!   zero: the same rate and count, but inaudible, for tests that open a
+//!   real audio device.
 //! - Input: one indicator box per RetroPad button on port 0.
 //! - SRAM: 8 KiB; the frame counter (u32 LE) at 0, the input bitmask (u16 LE) at 4.
 //! - Stdout: with the core option `temui_test_stdout_marker=on` (default off),
@@ -33,6 +36,7 @@ pub const option_key = "temui_test_pixel_format";
 pub const marker_key = "temui_test_stdout_marker";
 pub const stdout_marker = "temui test core: stdout marker";
 pub const hang_key = "temui_test_hang_after";
+pub const tone_key = "temui_test_tone";
 
 extern "c" fn puts(s: [*:0]const u8) c_int;
 extern "c" fn usleep(us: c_uint) c_int;
@@ -83,6 +87,8 @@ const Game = struct {
     frame: u32,
     /// 0: never hang.
     hang_after: u32,
+    /// `temui_test_tone=off`: zero samples.
+    silent: bool,
     phase: u32,
     sram: [sram_size]u8,
 };
@@ -95,7 +101,7 @@ const save_version: u8 = 1;
 const save_size = 1 + 4 + 4 + 4 + sram_size;
 
 fn resetGame() void {
-    game = .{ .loaded = false, .format = .xrgb8888, .seed = 0, .frame = 0, .hang_after = 0, .phase = 0, .sram = @splat(0) };
+    game = .{ .loaded = false, .format = .xrgb8888, .seed = 0, .frame = 0, .hang_after = 0, .silent = false, .phase = 0, .sram = @splat(0) };
 }
 
 fn env(cmd: c_int, data: ?*anyopaque) bool {
@@ -121,6 +127,7 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
         .{ .key = option_key, .value = "Pixel format; xrgb8888|rgb565|0rgb1555" },
         .{ .key = marker_key, .value = "Print a marker on stdout at load; off|on" },
         .{ .key = hang_key, .value = "Hang forever after N frames (0 = never); 0|1|30|60|300" },
+        .{ .key = tone_key, .value = "Play the 440 Hz tone (off: silent samples); on|off" },
         .{ .key = null, .value = null },
     };
     _ = env(c.RETRO_ENVIRONMENT_SET_VARIABLES, @ptrCast(@constCast(&vars)));
@@ -229,6 +236,10 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     if (env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &h) and h.value != null) {
         game.hang_after = std.fmt.parseInt(u32, std.mem.span(h.value), 10) catch 0;
     }
+    var t: c.struct_retro_variable = .{ .key = tone_key, .value = null };
+    if (env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &t) and t.value != null) {
+        game.silent = std.mem.eql(u8, std.mem.span(t.value), "off");
+    }
     game.loaded = true;
     log(c.RETRO_LOG_INFO, "temui test core: loaded %u bytes, crc32 %08x, format %s\n", .{
         @as(c_uint, @intCast(data.len)),
@@ -272,7 +283,7 @@ export fn retro_run() void {
     if (cb.video) |f| f(&video_buf, width, height, pitch);
 
     for (0..audio_frames) |i| {
-        const s = sine_table[game.phase >> 24];
+        const s = if (game.silent) 0 else sine_table[game.phase >> 24];
         audio_buf[i * 2] = s;
         audio_buf[i * 2 + 1] = s;
         game.phase +%= phase_step;

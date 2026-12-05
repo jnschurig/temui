@@ -1,7 +1,9 @@
 //! The stats overlay's text (D13): one line, e.g.
-//! `emu 60.0 · pres 60.0 · 1× · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · lag 2`.
+//! `emu 60.0 · pres 60.0 · 1× · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s ·
+//! audio 64 ms · 0 underruns · 0 overruns · lag 2`.
 //! `enc` is the time spent encoding frames and `wr` the time spent writing
-//! them, both per second of wall time.
+//! them, both per second of wall time; `audio` is the buffered audio, shown
+//! when the game has an output.
 //! Drawing it is the viewer's job; this only builds the string.
 //!
 //! The status line uses the two halves: `writeDetailed` (everything but
@@ -17,10 +19,19 @@ pub const State = struct {
     paused: bool,
     /// Schedule re-bases so far; the lag part shows only when > 0.
     rebases: u64,
+    /// Null when the game has no audio output.
+    audio: ?Audio = null,
+};
+
+pub const Audio = struct {
+    /// Buffered audio that will still play.
+    fill_ms: u32,
+    underruns: u64,
+    overruns: u64,
 };
 
 /// Large enough for any line `format` builds before truncation.
-pub const max_len = 192;
+pub const max_len = 256;
 
 /// Builds the line in `buf` and returns it, cut to at most `max_cols`
 /// cells. Every character in it is one cell wide.
@@ -41,7 +52,8 @@ fn write(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     try writeRest(w, st);
 }
 
-/// `pres 60.0 · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · lag 2`, at most
+/// `pres 60.0 · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · audio 64 ms ·
+/// 0 underruns · 0 overruns · lag 2`, at most
 /// `max_len` bytes.
 pub fn writeDetailed(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     try w.print("pres {d:.1}" ++ sep, .{clampRate(st.rates.presented_fps)});
@@ -61,6 +73,9 @@ fn writeRest(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     try writeMs(w, st.rates.encode_ns_per_s);
     try w.writeAll(sep ++ "wr ");
     try writeMs(w, st.rates.write_ns_per_s);
+    if (st.audio) |a| try w.print(sep ++ "audio {d} ms" ++ sep ++ "{d} underruns" ++ sep ++ "{d} overruns", .{
+        a.fill_ms, a.underruns, a.overruns,
+    });
     if (st.rebases > 0) try w.print(sep ++ "lag {d}", .{st.rebases});
 }
 
@@ -164,6 +179,19 @@ test "lag shows only after a re-base" {
     );
 }
 
+test "audio shows only with an output, before the lag" {
+    try expectLine(
+        "emu 60.0 · pres 60.0 · 1× · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · audio 64 ms · 0 underruns · 3 overruns · lag 2",
+        .{ .rates = steady, .speed = .normal, .paused = false, .rebases = 2, .audio = .{ .fill_ms = 64, .underruns = 0, .overruns = 3 } },
+        200,
+    );
+    try expectWith(
+        writeDetailed,
+        "pres 60.0 · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · audio 12 ms · 5 underruns · 0 overruns",
+        .{ .rates = steady, .speed = .normal, .paused = false, .rebases = 0, .audio = .{ .fill_ms = 12, .underruns = 5, .overruns = 0 } },
+    );
+}
+
 test "units" {
     const cases = [_]struct { f64, f64, f64, []const u8 }{
         .{ 0, 0, 0, "0 B/s · enc 0.0 ms/s · wr 0.0 ms/s" },
@@ -211,6 +239,8 @@ test "detailed and basic halves" {
 test "extreme values still fit" {
     var buf: [max_len]u8 = undefined;
     const huge: Stats.Rates = .{ .emulated_fps = 1e300, .presented_fps = 1e300, .bytes_per_s = 1e300, .encode_ns_per_s = 1e300, .write_ns_per_s = 1e300 };
-    const line = format(&buf, .{ .rates = huge, .speed = .{ .x = 1e300 }, .paused = false, .rebases = std.math.maxInt(u64) }, 1000);
+    const max = std.math.maxInt(u64);
+    const audio: Audio = .{ .fill_ms = std.math.maxInt(u32), .underruns = max, .overruns = max };
+    const line = format(&buf, .{ .rates = huge, .speed = .{ .x = 1e300 }, .paused = false, .rebases = max, .audio = audio }, 1000);
     try testing.expect(line.len > 0);
 }

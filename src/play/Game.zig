@@ -24,6 +24,7 @@ const Viewer = @import("Viewer.zig");
 const Modes = @import("Modes.zig");
 const overlay = @import("overlay.zig");
 const stdio = @import("stdio.zig");
+const Output = @import("../audio/Output.zig");
 
 const Game = @This();
 
@@ -43,6 +44,8 @@ pub const Config = struct {
     /// Default: the core's frame rate.
     present_fps: ?f64 = null,
     detailed_stats: bool = false,
+    /// False: `--no-audio`, no device is opened.
+    audio: bool = true,
     choice: caps.Choice,
     window: caps.WinSize,
     /// The session's stdio drain, if any: drained each tick and on stop.
@@ -73,6 +76,30 @@ label: []u8,
 gpa: std.mem.Allocator,
 /// The next per-second stats log line.
 next_log: i96,
+/// The game's sound, attached to the engine; null when there is none, and
+/// `no_audio` says why.
+audio: ?*Output,
+no_audio: NoAudio,
+/// `no_audio`, formatted for the audio menu.
+no_audio_buf: [160]u8,
+no_audio_text: []const u8,
+
+/// Why a game has no audio output.
+pub const NoAudio = union(enum) {
+    /// It has one.
+    none,
+    /// `--no-audio`.
+    off,
+    failed: Output.Reason,
+
+    pub fn format(n: NoAudio, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (n) {
+            .none => {},
+            .off => try w.writeAll("turned off with --no-audio"),
+            .failed => |r| try r.format(w),
+        }
+    }
+};
 
 /// Loads the core and ROM, then sets up the engine and viewer, in place.
 /// On failure `diag` says why and nothing stays loaded.
@@ -94,6 +121,8 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.drain = cfg.drain;
     const clk = g.clock();
     g.engine = .init(clk, .{ .speed = cfg.speed, .paused = cfg.paused });
+    try g.openAudio(cfg.audio, clk.now());
+    errdefer g.closeAudio();
     const core_fps = g.engine.pacer.fps;
     const present_fps = cfg.present_fps orelse core_fps;
     log.info("play: core {d:.3} fps, speed {f}, present at most {d:.3} fps{s}", .{
@@ -118,16 +147,58 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.next_log = clk.now() + ns_per_s;
 }
 
-/// Removes the image, unloads the core (cores print in `retro_deinit`
-/// too), then flushes C stdio and drains the pipe into the log. The caller
-/// stops the watchdog first.
+/// Removes the image, fades the audio out and closes its device, unloads
+/// the core (cores print in `retro_deinit` too), then flushes C stdio and
+/// drains the pipe into the log. The caller stops the watchdog first.
 pub fn stop(g: *Game) void {
     g.viewer.deinit(g.engine.stats());
+    g.closeAudio();
     host.unload();
     session.flushContained();
     if (g.drain) |d| d.drain(stdio.LogSink{});
     g.gpa.free(g.label);
     g.* = undefined;
+}
+
+/// Opens the default output device at the loaded core's sample rate and
+/// attaches it to the engine, unless `enabled` is false. Without a device
+/// the game runs silently on the wall clock; `no_audio` says why.
+fn openAudio(g: *Game, enabled: bool, now: i96) error{OutOfMemory}!void {
+    g.audio = null;
+    // Set on every path out, OutOfMemory included, before the defer reads it.
+    g.no_audio = .none;
+    g.no_audio_text = "";
+    defer if (g.audio == null) {
+        // Cut to the buffer if long; it is only for the menu.
+        var w: std.Io.Writer = .fixed(&g.no_audio_buf);
+        g.no_audio.format(&w) catch {};
+        g.no_audio_text = w.buffered();
+    };
+    if (!enabled) {
+        g.no_audio = .off;
+        log.info("audio: off (--no-audio)", .{});
+        return;
+    }
+    var why: Output.Reason = undefined;
+    const o = Output.open(g.gpa, host.avInfo().timing.sample_rate, &why) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoAudio => {
+            g.no_audio = .{ .failed = why };
+            log.warn("audio: none: {f}; playing silently with wall-clock pacing", .{why});
+            return;
+        },
+    };
+    g.audio = o;
+    g.no_audio = .none;
+    g.engine.setAudio(o, now);
+}
+
+/// Fades out and closes the device, if there is one.
+fn closeAudio(g: *Game) void {
+    const o = g.audio orelse return;
+    g.engine.setAudio(null, g.clock().now());
+    o.close(g.gpa, g.io);
+    g.audio = null;
 }
 
 pub fn clock(g: *Game) Engine.Clock {
@@ -151,6 +222,7 @@ pub fn tick(g: *Game, now_in: i96, view: Modes.View, diag: *host.Diagnostic) !vo
         .status = g.status(now),
         .view = view,
         .game = g.label,
+        .audio = g.audioStatus(),
     }, g.engine.stats(), now) catch |err| {
         diag.set("drawing failed: {t}", .{err});
         return err;
@@ -166,7 +238,7 @@ pub fn tick(g: *Game, now_in: i96, view: Modes.View, diag: *host.Diagnostic) !vo
 /// When the game next needs a tick: a frame, a present, the status line or
 /// the stats log. Unthrottled and running, frames are always due.
 pub fn deadline(g: *const Game, now: i96) ?i96 {
-    var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline();
+    var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline(now);
     d = earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
     return earliest(d, g.next_log);
 }
@@ -221,6 +293,16 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         .layers_changed => g.viewer.statusChanged(),
         .toggle_stats => g.viewer.toggleStats(),
         .force_present => g.viewer.forcePresent(),
+        .audio => |cmd| if (g.audio) |o| {
+            switch (cmd) {
+                .toggle_mute => log.info("audio: {s}", .{if (o.toggleMute()) "muted" else "unmuted"}),
+                .volume_up, .volume_down => {
+                    const unmuted = if (cmd == .volume_up) o.volumeUp() else o.volumeDown();
+                    log.info("audio: {s}volume {d} %", .{ if (unmuted) "unmuted, " else "", o.volumePercent() });
+                },
+            }
+            g.viewer.statusChanged();
+        },
         // Never on Windows: the console path always has releases.
         .recheck_keyboard => if (builtin.os.tag != .windows) out.merge(.{ .recheck_keyboard = true }),
         .quit => out.quit = true,
@@ -229,12 +311,47 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
     return out;
 }
 
+/// For the audio menu and the status line.
+pub fn audioStatus(g: *const Game) Viewer.AudioStatus {
+    const o = g.audio orelse return .{ .none = g.no_audio_text };
+    if (o.lost.load(.acquire)) return .{ .none = "the audio device stopped" };
+    return .{ .on = .{ .volume = o.volumePercent(), .muted = o.isMuted() } };
+}
+
+/// The exit summary's audio line: `audio: 48000 Hz, 0 underruns, 0
+/// overruns`, or why there was none.
+pub fn audioSummary(g: *const Game, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (g.audio) |o| return writeAudioSummary(w, .{ .on = .{
+        .rate = o.rate,
+        .underruns = o.underruns.load(.monotonic),
+        .overruns = o.overruns.load(.monotonic),
+    } });
+    try writeAudioSummary(w, .{ .off = g.no_audio });
+}
+
+const AudioSummary = union(enum) {
+    on: struct { rate: u32, underruns: u64, overruns: u64 },
+    off: NoAudio,
+};
+
+fn writeAudioSummary(w: *std.Io.Writer, a: AudioSummary) std.Io.Writer.Error!void {
+    switch (a) {
+        .on => |s| try w.print("audio: {d} Hz, {d} underruns, {d} overruns\n", .{ s.rate, s.underruns, s.overruns }),
+        .off => |n| try w.print("audio: none ({f})\n", .{n}),
+    }
+}
+
 pub fn status(g: *Game, now: i96) overlay.State {
     return .{
         .rates = g.engine.stats().rates(now),
         .speed = g.engine.speed(),
         .paused = g.engine.paused(),
         .rebases = g.engine.stats().rebases,
+        .audio = if (g.audio) |o| .{
+            .fill_ms = @intCast(@min(o.fillNs() / std.time.ns_per_ms, std.math.maxInt(u32))),
+            .underruns = o.underruns.load(.monotonic),
+            .overruns = o.overruns.load(.monotonic),
+        } else null,
     };
 }
 
@@ -284,6 +401,20 @@ const SpeedFmt = struct {
         }
     }
 };
+
+test "the exit summary's audio line" {
+    var buf: [128]u8 = undefined;
+    const cases = [_]struct { AudioSummary, []const u8 }{
+        .{ .{ .on = .{ .rate = 48000, .underruns = 0, .overruns = 2 } }, "audio: 48000 Hz, 0 underruns, 2 overruns\n" },
+        .{ .{ .off = .off }, "audio: none (turned off with --no-audio)\n" },
+        .{ .{ .off = .{ .failed = .{ .bad_rate = 0 } } }, "audio: none (the core's sample rate (0) isn't usable)\n" },
+    };
+    for (cases) |c| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeAudioSummary(&w, c[0]);
+        try std.testing.expectEqualStrings(c[1], w.buffered());
+    }
+}
 
 test "engine budget: up to the next present, never less than the last present took" {
     const ms = std.time.ns_per_ms;
