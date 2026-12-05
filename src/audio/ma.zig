@@ -110,8 +110,13 @@ pub const Device = struct {
         return .{ .handle = handle.?, .info = info };
     }
 
-    pub fn start(d: *Device) error{AudioDevice}!void {
-        try check(temui_audio_start(d.handle));
+    /// Starts the callbacks. On failure `failure` holds the reason.
+    pub fn start(d: *Device, failure: *Failure) error{AudioDevice}!void {
+        const r = temui_audio_start(d.handle);
+        if (r != 0) {
+            failure.* = .{ .code = r };
+            return error.AudioDevice;
+        }
     }
 
     pub fn stop(d: *Device) error{AudioDevice}!void {
