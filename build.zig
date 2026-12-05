@@ -58,23 +58,39 @@ pub fn build(b: *std.Build) !void {
     if (update_goldens) run_tests.has_side_effects = true;
     b.step("test", "Run unit tests").dependOn(&run_tests.step);
 
-    // Cross build: zig-out/<os>-<arch>/temui[.exe]
+    // Cross build: zig-out/<os>-<arch>/temui[.exe]. macOS targets need the
+    // macOS SDK (miniaudio's Core Audio backend), so they build only on a
+    // macOS host; CI builds them on a macOS runner (`cross-macos`).
     const cross_step = b.step("cross", "Build all six release targets");
+    const cross_os_steps = [_]*std.Build.Step{
+        b.step("cross-linux", "Build both Linux release targets"),
+        b.step("cross-windows", "Build both Windows release targets"),
+        b.step("cross-macos", "Build both macOS release targets (needs a macOS host)"),
+    };
+    for (cross_os_steps) |s| cross_step.dependOn(s);
     for (cross_targets) |ct| {
         const query = try std.Target.Query.parse(.{ .arch_os_abi = ct.triple });
-        const cross_exe = makeExe(b, b.resolveTargetQuery(query), optimize);
+        const cross_target = b.resolveTargetQuery(query);
+        const os_step = cross_os_steps[
+            switch (cross_target.result.os.tag) {
+                .linux => 0,
+                .windows => 1,
+                .macos => 2,
+                else => unreachable,
+            }
+        ];
+        const cross_exe = makeExe(b, cross_target, optimize);
         const install = b.addInstallArtifact(cross_exe, .{
             .dest_dir = .{ .override = .{ .custom = ct.name } },
         });
-        cross_step.dependOn(&install.step);
-        const cross_target = b.resolveTargetQuery(query);
+        os_step.dependOn(&install.step);
         const install_core = b.addInstallArtifact(makeTestCore(b, cross_target, optimize), .{
             .dest_dir = .{ .override = .{ .custom = ct.name } },
             .dest_sub_path = testCoreFileName(b, cross_target),
             .implib_dir = .disabled,
             .pdb_dir = .disabled,
         });
-        cross_step.dependOn(&install_core.step);
+        os_step.dependOn(&install_core.step);
     }
 
     addTermbench(b, target);
@@ -235,7 +251,61 @@ fn makeModule(
     // Core log formatting (src/libretro/core_log.c): see vendor/stb_sprintf.
     mod.addIncludePath(b.path("vendor/stb_sprintf"));
     mod.addCSourceFile(.{ .file = b.path("src/libretro/core_log.c"), .flags = &.{"-std=c99"} });
+    mod.linkLibrary(miniaudio(b, target, optimize));
     return mod;
+}
+
+/// miniaudio libraries already made, by target triple and optimize mode.
+var miniaudio_libs: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
+
+/// miniaudio and its shim (src/audio/ma_shim.c, see vendor/miniaudio) as a
+/// static library, made once per target and optimize mode: the ~97k-line
+/// implementation is compiled once however many modules link it.
+fn miniaudio(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    const key = b.fmt("{s}/{s}", .{ triple, @tagName(optimize) });
+    if (miniaudio_libs.get(key)) |lib| return lib;
+
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        // miniaudio needs the C runtime everywhere, Windows included (Zig's
+        // bundled mingw-w64 against the UCRT, which ships with Windows 10).
+        .link_libc = true,
+    });
+    mod.addIncludePath(b.path("vendor/miniaudio"));
+    mod.addCSourceFile(.{ .file = b.path("src/audio/ma_shim.c"), .flags = &.{"-std=c99"} });
+    const lib = b.addLibrary(.{ .name = "miniaudio", .linkage = .static, .root_module = mod });
+    if (target.result.os.tag == .macos) addMacSdk(b, lib, target);
+    miniaudio_libs.put(b.allocator, key, lib) catch @panic("OOM");
+    return lib;
+}
+
+/// Core Audio's headers come from the macOS SDK, which Zig doesn't ship.
+/// A native build finds it by itself, but an explicit `-Dtarget=*-macos` does
+/// not, so the SDK's include and framework dirs are added as system paths.
+/// The frameworks are loaded at run time, so nothing is linked from them.
+/// On another host (or with no SDK installed) the build fails with a message
+/// rather than a missing-header error.
+fn addMacSdk(b: *std.Build, lib: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
+    const sdk = if (b.graph.host.result.os.tag == .macos)
+        std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result)
+    else
+        null;
+    const root = sdk orelse {
+        const msg = if (b.graph.host.result.os.tag == .macos)
+            "macOS targets need the macOS SDK (for Core Audio's headers): run `xcode-select --install`"
+        else
+            "macOS targets need a macOS host (the macOS SDK, for Core Audio's headers)";
+        lib.step.dependOn(&b.addFail(msg).step);
+        return;
+    };
+    lib.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/include" }) });
+    lib.root_module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
 }
 
 /// Makes the test run depend on every `testdata/golden/render-*` file, so

@@ -72,11 +72,12 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer log.deinit();
 
-    std.log.debug("temui {s} ({t}-{t}-{t}) args: {f}", .{
+    std.log.debug("temui {s} ({t}-{t}-{t}) miniaudio {s} args: {f}", .{
         build_options.version,
         builtin.cpu.arch,
         builtin.os.tag,
         builtin.abi,
+        @import("audio/ma.zig").version(),
         std.json.fmt(args[1..], .{}),
     });
 
@@ -238,6 +239,7 @@ test {
     _ = log;
     _ = @import("log_files.zig");
     _ = @import("libretro/core_log.zig");
+    _ = @import("audio/ma.zig");
     _ = @import("libretro/pixels.zig");
     _ = @import("libretro/env.zig");
     _ = @import("libretro/host.zig");
