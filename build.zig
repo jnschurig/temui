@@ -255,7 +255,9 @@ fn makeModule(
     return mod;
 }
 
-/// miniaudio libraries already made, by target triple and optimize mode.
+/// miniaudio libraries already made, by target triple, CPU model and
+/// optimize mode. The CPU model keeps a native (`-mcpu=native`) library out
+/// of a cross build with the same triple.
 var miniaudio_libs: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
 
 /// miniaudio and its shim (src/audio/ma_shim.c, see vendor/miniaudio) as a
@@ -267,7 +269,7 @@ fn miniaudio(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
-    const key = b.fmt("{s}/{s}", .{ triple, @tagName(optimize) });
+    const key = b.fmt("{s}/{s}/{s}", .{ triple, target.result.cpu.model.name, @tagName(optimize) });
     if (miniaudio_libs.get(key)) |lib| return lib;
 
     const mod = b.createModule(.{

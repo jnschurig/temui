@@ -101,12 +101,18 @@ pub fn open(gpa: std.mem.Allocator, core_rate: f64, why: *Reason) error{ NoAudio
     errdefer gpa.destroy(o);
 
     var failure: ma.Failure = undefined;
-    // Opened stopped: no callback reaches `o` before `start` below.
+    // Opened stopped: no data callback reaches `o` before `start` below, but
+    // a backend thread may call `onEvent` as soon as the device exists, so
+    // its fields are set first and kept when the rest is filled in.
+    o.stopping = .init(false);
+    o.lost = .init(false);
+    o.reroutes = .init(0);
     var device = ma.Device.open(.{ .on_data = onData, .on_event = onEvent, .user = o }, &failure) catch {
         why.* = .{ .device = failure };
         return error.NoAudio;
     };
-    o.* = init(gpa, core_rate, device.info.sample_rate, &failure) catch |e| {
+    const fresh = init(gpa, core_rate, device.info.sample_rate, &failure) catch |e| {
+        o.stopping.store(true, .release);
         device.close();
         switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -116,14 +122,23 @@ pub fn open(gpa: std.mem.Allocator, core_rate: f64, why: *Reason) error{ NoAudio
             },
         }
     };
+    inline for (@typeInfo(Output).@"struct".field_names) |name| {
+        if (comptime !isEventField(name)) @field(o, name) = @field(fresh, name);
+    }
     o.device = device;
     o.logOpened();
     o.device.?.start(&failure) catch {
         why.* = .{ .start = failure };
-        o.teardown(gpa);
+        // Not `teardown`: the errdefer above frees `o`.
+        o.shutdown(gpa);
         return error.NoAudio;
     };
     return o;
+}
+
+/// The fields `onEvent` writes, from a backend thread.
+fn isEventField(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "stopping") or std.mem.eql(u8, name, "lost") or std.mem.eql(u8, name, "reroutes");
 }
 
 /// Fades out (waiting up to `close_wait_ms`), stops and closes the device,
@@ -140,11 +155,16 @@ pub fn close(o: *Output, gpa: std.mem.Allocator, io: std.Io) void {
 }
 
 fn teardown(o: *Output, gpa: std.mem.Allocator) void {
+    o.shutdown(gpa);
+    gpa.destroy(o);
+}
+
+/// Stops and closes the device and frees what `init` made, but not `o`.
+fn shutdown(o: *Output, gpa: std.mem.Allocator) void {
     o.stopping.store(true, .release);
     if (o.device) |*d| d.close();
     o.device = null;
     o.deinit(gpa);
-    gpa.destroy(o);
 }
 
 fn logOpened(o: *const Output) void {

@@ -165,6 +165,8 @@ pub fn stop(g: *Game) void {
 /// the game runs silently on the wall clock; `no_audio` says why.
 fn openAudio(g: *Game, enabled: bool, now: i96) error{OutOfMemory}!void {
     g.audio = null;
+    // Set on every path out, OutOfMemory included, before the defer reads it.
+    g.no_audio = .none;
     g.no_audio_text = "";
     defer if (g.audio == null) {
         // Cut to the buffer if long; it is only for the menu.

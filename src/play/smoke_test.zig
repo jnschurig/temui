@@ -243,7 +243,7 @@ test "play with audio exits cleanly, with or without a device, and says which" {
     _ = try summaryFrames(r.out.items, leave);
     // CI runners usually have no device; a desktop does.
     const opened = std.mem.indexOf(u8, r.log_text, "info(audio): opened ") != null;
-    const none = std.mem.indexOf(u8, r.log_text, "warn(play): audio: none: ") != null;
+    const none = std.mem.indexOf(u8, r.log_text, "warning(play): audio: none: ") != null;
     if (opened == none) {
         r.dump();
         return error.TestUnexpectedResult;
