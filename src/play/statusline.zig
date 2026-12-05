@@ -2,13 +2,14 @@
 //! a center and a right segment, each built from a list of components so
 //! item 10's config can rearrange them.
 //!
-//!   ` TUI  LEGACY  Space: menu      Super Metroid · Snes9x 1.63      60.0 fps · 1× `
+//!   ` TUI  LEGACY  Space: menu    Super Metroid · Snes9x 1.63    vol 80%  60.0 fps · 1× `
 //!   ` BROWSE  ?: help  Space: menu        Super Metroid · paused         12/40 `
 //!
 //! On a narrow window the center is cut first, then the right; the left is
 //! cut only by the window's edge. Drawing it is the viewer's job; this only
 //! builds the row, padded to exactly the window's width, and says which
-//! bytes of it are an alert (`GAME MODE DISABLED`, drawn white on red).
+//! bytes of it are an alert (`GAME MODE DISABLED`, drawn white on red) and
+//! which are struck through (the kept volume in `mute 60%`).
 
 const std = @import("std");
 const sgr = @import("../render/sgr.zig");
@@ -39,7 +40,8 @@ pub const Component = enum {
     /// `LEGACY` on the fixed-hold path, or `GAME MODE DISABLED` (an alert)
     /// with game input disabled.
     flags,
-    /// `MUTED`, or `NO AUDIO` when the game has no audio output.
+    /// `vol 60%`; `mute 60%` with the `60%` struck through; or `no audio`
+    /// when the game has no audio output. Nothing in the browser.
     audio,
     /// A box's text when the window is too small for the box, or a
     /// notice; else `Space: menu` in TUI mode, `?: help  Space: menu` in
@@ -63,9 +65,9 @@ pub const Layout = struct {
 };
 
 pub const default_layout: Layout = .{
-    .left = &.{ .mode, .flags, .audio, .hint },
+    .left = &.{ .mode, .flags, .hint },
     .center = &.{ .game, .detailed_stats },
-    .right = &.{.basic_stats},
+    .right = &.{ .audio, .basic_stats },
 };
 
 /// The browse layout: no stats, the entry counts on the right.
@@ -77,7 +79,15 @@ pub const browser_layout: Layout = .{
 
 pub const Counts = struct { shown: usize, total: usize };
 
-pub const AudioFlag = enum { none, muted, no_audio };
+/// The audio setting, not what is audible: paused or fast, it still
+/// reads `vol 60%`.
+pub const Audio = union(enum) {
+    /// No item (the browser).
+    hidden,
+    /// No audio output: `no audio`.
+    none,
+    on: struct { volume: u8, muted: bool },
+};
 
 pub const State = struct {
     mode: Label,
@@ -90,7 +100,7 @@ pub const State = struct {
     detailed: bool = false,
     /// The game's stats; null in the browser.
     stats: ?overlay.State = null,
-    audio: AudioFlag = .none,
+    audio: Audio = .hidden,
     counts: ?Counts = null,
 };
 
@@ -109,6 +119,8 @@ pub const Row = struct {
     text: []const u8,
     /// The bytes of `text` to draw as an alert, if any show.
     alert: ?Range = null,
+    /// The bytes of `text` to draw struck through, if any show.
+    strike: ?Range = null,
 };
 
 /// Builds the row in `buf`: exactly `@min(cols, max_cols)` cells.
@@ -119,21 +131,24 @@ pub fn format(buf: *[max_len]u8, st: State, layout: Layout, cols: u32) Row {
     const right = segment(&segs[2], st, layout.right);
 
     var w: std.Io.Writer = .fixed(buf);
-    var alert: ?Range = null;
-    compose(&w, left, center, right, @min(cols, max_cols), &alert) catch unreachable; // max_len fits
-    return .{ .text = w.buffered(), .alert = alert };
+    var row: Row = .{ .text = "" };
+    compose(&w, left, center, right, @min(cols, max_cols), &row) catch unreachable; // max_len fits
+    row.text = w.buffered();
+    return row;
 }
 
 const Segment = struct {
     text: []const u8,
     /// Within `text`.
     alert: ?Range = null,
+    strike: ?Range = null,
 };
 
 /// The segment's components that show, joined and cleaned.
 fn segment(buf: *[seg_cap]u8, st: State, list: []const Component) Segment {
     var w: std.Io.Writer = .fixed(buf);
     var alert: ?Range = null;
+    var strike: ?Range = null;
     for (list) |c| {
         var tmp: [seg_cap]u8 = undefined;
         var tw: std.Io.Writer = .fixed(&tmp);
@@ -144,8 +159,11 @@ fn segment(buf: *[seg_cap]u8, st: State, list: []const Component) Segment {
         const start = w.end;
         _ = text.writeCleanFit(&w, tw.buffered(), seg_cap);
         if (c == .flags and st.flag == .game_disabled and w.end > start) alert = .{ .start = start, .end = w.end };
+        // The kept volume, after `mute `.
+        if (c == .audio and st.audio == .on and st.audio.on.muted and w.end > start + mute_word.len)
+            strike = .{ .start = start + mute_word.len, .end = w.end };
     }
-    return .{ .text = w.buffered(), .alert = alert };
+    return .{ .text = w.buffered(), .alert = alert, .strike = strike };
 }
 
 fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Error!void {
@@ -162,11 +180,11 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
             .legacy => "LEGACY",
             .game_disabled => "GAME MODE DISABLED",
         }),
-        .audio => try w.writeAll(switch (st.audio) {
-            .none => "",
-            .muted => "MUTED",
-            .no_audio => "NO AUDIO",
-        }),
+        .audio => switch (st.audio) {
+            .hidden => {},
+            .none => try w.writeAll("no audio"),
+            .on => |a| try w.print("{s}{d}%", .{ if (a.muted) mute_word else "vol ", a.volume }),
+        },
         .hint => if (st.message.len > 0) {
             var first = true;
             for (st.message) |line| {
@@ -189,35 +207,60 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
     }
 }
 
-/// Draws `row` (from `format`) on screen row `at`, in the boxes' colours
-/// with its alert white on red. Ends with SGR reset.
+const mute_word = "mute ";
+
+/// Draws `row` (from `format`) on screen row `at`, in the boxes' colours,
+/// with its alert white on red and its strike range struck through. Ends
+/// with SGR reset.
 pub fn draw(w: *std.Io.Writer, at: u32, row: Row, basic_color: bool) std.Io.Writer.Error!void {
     const line = row.text;
     try sgr.cup(w, at, 1);
     const style = boxes.style(basic_color);
     try w.writeAll(style);
-    if (row.alert) |a| {
-        try w.writeAll(line[0..a.start]);
-        try w.writeAll(sgr.reset ++ alert_style);
-        try w.writeAll(line[a.start..a.end]);
-        try w.writeAll(sgr.reset);
-        try w.writeAll(style);
-        try w.writeAll(line[a.end..]);
-    } else try w.writeAll(line);
+    // The two ranges never overlap: they come from different components.
+    // `restyle`: the off sequence is a reset, so the line's style is set
+    // again after it.
+    const Span = struct { r: Range, on: []const u8, off: []const u8, restyle: bool };
+    var spans: [2]Span = undefined;
+    var n: usize = 0;
+    if (row.alert) |r| {
+        spans[n] = .{ .r = r, .on = sgr.reset ++ alert_style, .off = sgr.reset, .restyle = true };
+        n += 1;
+    }
+    if (row.strike) |r| {
+        spans[n] = .{ .r = r, .on = strike_on, .off = strike_off, .restyle = false };
+        n += 1;
+    }
+    if (n == 2 and spans[1].r.start < spans[0].r.start) std.mem.swap(Span, &spans[0], &spans[1]);
+    var pos: usize = 0;
+    for (spans[0..n]) |s| {
+        std.debug.assert(pos <= s.r.start);
+        try w.writeAll(line[pos..s.r.start]);
+        try w.writeAll(s.on);
+        try w.writeAll(line[s.r.start..s.r.end]);
+        try w.writeAll(s.off);
+        if (s.restyle) try w.writeAll(style);
+        pos = s.r.end;
+    }
+    try w.writeAll(line[pos..]);
     try w.writeAll(sgr.reset);
 }
 
 /// White on red, from the basic 16 colours, so every terminal shows it.
 pub const alert_style = "\x1b[97;41m";
+/// Strikethrough on and off (SGR 9, 29), which keep the line's colours. A
+/// terminal without them shows plain text.
+pub const strike_on = "\x1b[9m";
+pub const strike_off = "\x1b[29m";
 
 /// ` L  ..  C  ..  R `: one space at each edge and at least two between
 /// segments. `cols` cells exactly.
-fn compose(w: *std.Io.Writer, left: Segment, center: Segment, right: Segment, cols: u32, alert: *?Range) !void {
+fn compose(w: *std.Io.Writer, left: Segment, center: Segment, right: Segment, cols: u32, row: *Row) !void {
     if (cols == 0) return;
     var at: usize = 0;
     try w.writeByte(' ');
     at += 1;
-    at += try put(w, left, cols - at, alert);
+    at += try put(w, left, cols - at, row);
     if (at >= cols) return;
 
     const gap = 2;
@@ -239,25 +282,31 @@ fn compose(w: *std.Io.Writer, left: Segment, center: Segment, right: Segment, co
         const lo = at + gap;
         const hi = cols - r_total - after - c_cells;
         try pad(w, &at, std.math.clamp(ideal, lo, hi));
-        at += try put(w, center, c_cells, alert);
+        at += try put(w, center, c_cells, row);
     }
     if (r_cells > 0) {
         try pad(w, &at, cols - r_total + gap);
-        at += try put(w, right, r_cells, alert);
+        at += try put(w, right, r_cells, row);
     }
     try pad(w, &at, cols);
 }
 
-/// Writes `seg` cut to `max_cells`, and moves its alert, or what is left
-/// of it, into the row's byte offsets. Returns the cells written.
-fn put(w: *std.Io.Writer, seg: Segment, max_cells: usize, alert: *?Range) !usize {
+/// Writes `seg` cut to `max_cells`, and moves its alert and strike ranges,
+/// or what is left of them, into the row's byte offsets (`row`'s). Returns
+/// the cells written.
+fn put(w: *std.Io.Writer, seg: Segment, max_cells: usize, row: *Row) !usize {
     const base = w.end;
     const cells = try text.writeClean(w, seg.text, max_cells);
-    if (seg.alert) |a| {
-        const end = @min(base + a.end, w.end);
-        if (base + a.start < end) alert.* = .{ .start = base + a.start, .end = end };
-    }
+    if (shift(seg.alert, base, w.end)) |r| row.alert = r;
+    if (shift(seg.strike, base, w.end)) |r| row.strike = r;
     return cells;
+}
+
+/// `r` moved by `base` and cut at `end`; null if nothing is left.
+fn shift(r: ?Range, base: usize, end: usize) ?Range {
+    const a = r orelse return null;
+    const e = @min(base + a.end, end);
+    return if (base + a.start < e) .{ .start = base + a.start, .end = e } else null;
 }
 
 fn pad(w: *std.Io.Writer, at: *usize, to: usize) !void {
@@ -289,11 +338,25 @@ fn expectRow(want: []const u8, st: State, cols: u32) !void {
     try testing.expectEqualStrings(want, got.text);
     try testing.expectEqual(@min(cols, max_cols), text.width(got.text));
     if (st.flag != .game_disabled) try testing.expectEqual(@as(?Range, null), got.alert);
+    if (!muted(st.audio)) try testing.expectEqual(@as(?Range, null), got.strike);
+}
+
+fn muted(a: Audio) bool {
+    return a == .on and a.on.muted;
+}
+
+fn audioOn(volume: u8, is_muted: bool) Audio {
+    return .{ .on = .{ .volume = volume, .muted = is_muted } };
 }
 
 fn alertText(row: Row) ?[]const u8 {
     const a = row.alert orelse return null;
     return row.text[a.start..a.end];
+}
+
+fn strikeText(row: Row) ?[]const u8 {
+    const r = row.strike orelse return null;
+    return row.text[r.start..r.end];
 }
 
 test "game mode, wide" {
@@ -312,22 +375,106 @@ test "TUI mode with the legacy flag and the hint" {
     );
 }
 
-test "audio flags: MUTED and NO AUDIO after the mode's flag, never an alert" {
-    try expectRow(
-        " TUI  LEGACY  MUTED  Space: menu  Super Metroid · Snes9x 1.63       60.0 fps · 1× ",
-        .{ .mode = .tui, .flag = .legacy, .audio = .muted, .game = game, .stats = steady },
-        82,
-    );
-    try expectRow(
-        " GAME  NO AUDIO            Super Metroid · Snes9x 1.63              60.0 fps · 1× ",
-        .{ .mode = .game, .audio = .no_audio, .game = game, .stats = steady },
-        82,
-    );
-    // With game input disabled, only `GAME MODE DISABLED` is the alert.
+test "the audio item: its four states, just before the stats" {
+    const Case = struct { audio: Audio, item: []const u8, struck: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .audio = audioOn(60, false), .item = "vol 60%", .struck = null },
+        .{ .audio = audioOn(0, false), .item = "vol 0%", .struck = null },
+        .{ .audio = audioOn(60, true), .item = "mute 60%", .struck = "60%" },
+        .{ .audio = .none, .item = "no audio", .struck = null },
+    };
     var buf: [max_len]u8 = undefined;
-    const row = format(&buf, .{ .mode = .tui, .flag = .game_disabled, .audio = .muted, .stats = steady }, default_layout, 82);
+    for (cases) |c| {
+        const row = format(&buf, .{ .mode = .game, .audio = c.audio, .game = game, .stats = steady }, default_layout, 82);
+        try testing.expectEqual(82, text.width(row.text));
+        var tail_buf: [64]u8 = undefined;
+        const tail = try std.fmt.bufPrint(&tail_buf, "  {s}  60.0 fps · 1× ", .{c.item});
+        try testing.expect(std.mem.endsWith(u8, row.text, tail));
+        // Not in the left segment any more.
+        try testing.expect(std.mem.startsWith(u8, row.text, " GAME    "));
+        try testing.expectEqual(@as(?Range, null), row.alert);
+        if (c.struck) |want| {
+            // Only the number and `%`, right after `mute `.
+            const at = row.text.len - tail.len + 2 + "mute ".len;
+            try testing.expectEqual(@as(?Range, .{ .start = at, .end = at + want.len }), row.strike);
+            try testing.expectEqualStrings(want, strikeText(row).?);
+        } else try testing.expectEqual(@as(?Range, null), row.strike);
+    }
+    try expectRow(
+        " TUI  LEGACY  Space: menu  Super Metroid · Snes9x 1.63    mute 80%  60.0 fps · 1× ",
+        .{ .mode = .tui, .flag = .legacy, .audio = audioOn(80, true), .game = game, .stats = steady },
+        82,
+    );
+}
+
+test "the audio item beside the GAME MODE DISABLED alert" {
+    var buf: [max_len]u8 = undefined;
+    const row = format(&buf, .{ .mode = .tui, .flag = .game_disabled, .audio = audioOn(60, true), .game = game, .stats = steady }, default_layout, 100);
     try testing.expectEqualStrings("GAME MODE DISABLED", alertText(row).?);
-    try testing.expect(std.mem.indexOf(u8, row.text, "GAME MODE DISABLED  MUTED  Space: menu") != null);
+    try testing.expectEqual(@as(?Range, .{ .start = 6, .end = 24 }), row.alert);
+    try testing.expectEqualStrings("60%", strikeText(row).?);
+    try testing.expect(row.alert.?.end < row.strike.?.start);
+}
+
+test "the audio item on narrow windows: the stats go first, then the item, cutting its strike" {
+    const st: State = .{ .mode = .game, .audio = audioOn(60, true), .stats = steady };
+    var buf: [max_len]u8 = undefined;
+    var row = format(&buf, st, default_layout, 20);
+    try testing.expectEqualStrings(" GAME  mute 60%  60 ", row.text);
+    try testing.expectEqualStrings("60%", strikeText(row).?);
+    row = format(&buf, st, default_layout, 16);
+    try testing.expectEqualStrings(" GAME  mute 60% ", row.text);
+    try testing.expectEqualStrings("60%", strikeText(row).?);
+    // A cut through the number shortens the range.
+    row = format(&buf, st, default_layout, 14);
+    try testing.expectEqualStrings(" GAME  mute 6 ", row.text);
+    try testing.expectEqualStrings("6", strikeText(row).?);
+    // A cut before it drops it.
+    row = format(&buf, st, default_layout, 13);
+    try testing.expectEqualStrings(" GAME  mute  ", row.text);
+    try testing.expectEqual(@as(?Range, null), row.strike);
+    row = format(&buf, st, default_layout, 8);
+    try testing.expectEqualStrings(" GAME   ", row.text);
+    try testing.expectEqual(@as(?Range, null), row.strike);
+}
+
+test "the browser's layout never shows the audio item" {
+    var buf: [max_len]u8 = undefined;
+    for ([_]Audio{ .hidden, .none, audioOn(60, false), audioOn(60, true) }) |a| {
+        const row = format(&buf, .{ .mode = .browse, .audio = a, .counts = .{ .shown = 12, .total = 40 } }, browser_layout, 40);
+        try testing.expectEqualStrings(" BROWSE  ?: help  Space: menu     12/40 ", row.text);
+        try testing.expectEqual(@as(?Range, null), row.strike);
+    }
+}
+
+test "draw: the strike keeps the line's style; with the alert, both in order" {
+    const style = boxes.style(false);
+    var out: [2 * max_len]u8 = undefined;
+    var buf: [max_len]u8 = undefined;
+
+    var row = format(&buf, .{ .mode = .game, .audio = audioOn(60, true), .stats = steady }, default_layout, 40);
+    var w: std.Io.Writer = .fixed(&out);
+    try draw(&w, 12, row, false);
+    var bytes = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, bytes, "mute " ++ strike_on ++ "60%" ++ strike_off ++ "  60.0 fps") != null);
+    try testing.expect(std.mem.endsWith(u8, bytes, " " ++ sgr.reset));
+
+    row = format(&buf, .{ .mode = .tui, .flag = .game_disabled, .audio = audioOn(60, true), .stats = steady }, default_layout, 80);
+    w = .fixed(&out);
+    try draw(&w, 12, row, false);
+    bytes = w.buffered();
+    var want_buf: [128]u8 = undefined;
+    const want_alert = try std.fmt.bufPrint(&want_buf, sgr.reset ++ alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ "{s}  Space: menu", .{style});
+    const alert_at = std.mem.indexOf(u8, bytes, want_alert).?;
+    const strike_at = std.mem.indexOf(u8, bytes, "mute " ++ strike_on ++ "60%" ++ strike_off).?;
+    try testing.expect(alert_at < strike_at);
+    try testing.expect(std.mem.endsWith(u8, bytes, " " ++ sgr.reset));
+
+    // Unmuted: no strike sequence at all.
+    row = format(&buf, .{ .mode = .game, .audio = audioOn(60, false), .stats = steady }, default_layout, 40);
+    w = .fixed(&out);
+    try draw(&w, 12, row, false);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), strike_on) == null);
 }
 
 test "detailed stats replace the game" {

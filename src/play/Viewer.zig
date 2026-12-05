@@ -73,7 +73,7 @@ pub const Source = struct {
     view: Modes.View,
     /// The status line's game information, e.g. `Super Metroid · Snes9x 1.63`.
     game: []const u8 = "",
-    /// For the audio menu's header and the status line's flags.
+    /// For the audio menu's header and the status line's audio item.
     audio: AudioStatus = .{ .on = .{ .volume = 100, .muted = false } },
 };
 
@@ -488,13 +488,13 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
         .detailed = v.detailed_stats,
         .stats = src.status,
         .audio = switch (src.audio) {
-            .none => .no_audio,
-            .on => |a| if (a.muted) .muted else .none,
+            .none => .none,
+            .on => |a| .{ .on = .{ .volume = a.volume, .muted = a.muted } },
         },
     }, statusline.default_layout, v.window_cols);
     const line = row_text.text;
-    // The alert's place follows from the text, so comparing the text is
-    // enough.
+    // The alert's and the strike's places follow from the text (`mute`
+    // vs `vol`), so comparing the text is enough.
     if (!v.status_stale and std.mem.eql(u8, line, v.status_buf[0..v.status_len])) return;
     @memcpy(v.status_buf[0..line.len], line);
     v.status_len = line.len;
@@ -769,18 +769,19 @@ test "TUI mode dims the picture, game mode restores it; a switch redraws a pause
 test "the bottom row is the status line's" {
     var h: Harness = .{};
     defer h.deinit();
-    var v = try h.viewer(false);
+    // Wide enough for the game's name beside the audio item and the stats.
+    var v = try h.viewerSized(false, 70, 12);
     defer v.deinit(&h.stats);
     try v.update(testSource(1), &h.stats, 0);
-    try testing.expectEqual(Rect{ .col = 1, .row = 1, .cols = 40, .rows = 11 }, v.rect);
+    try testing.expectEqual(Rect{ .col = 1, .row = 1, .cols = 70, .rows = 11 }, v.rect);
     const image = v.renderer.fitted(testSource(1).frame, v.rect, null);
     try testing.expect(image.row + image.rows - 1 <= 11);
     var buf: [512]u8 = undefined;
     const status = h.row(&buf, 12);
     try testing.expect(std.mem.startsWith(u8, status, " GAME "));
     try testing.expect(contains(status, "Test · core 1"));
-    try testing.expect(std.mem.endsWith(u8, status, " 60.0 fps · 1× "));
-    try testing.expect(h.screen.at(12, 1).bg and h.screen.at(12, 40).bg);
+    try testing.expect(std.mem.endsWith(u8, status, "  vol 100%  60.0 fps · 1× "));
+    try testing.expect(h.screen.at(12, 1).bg and h.screen.at(12, 70).bg);
     for (1..12) |r| try testing.expect(!contains(h.row(&buf, @intCast(r)), "GAME"));
 }
 
@@ -829,7 +830,7 @@ test "the status line is rewritten only when its text changes" {
 test "detailed stats toggle in the status line" {
     var h: Harness = .{};
     defer h.deinit();
-    var v = try h.viewer(true);
+    var v = try h.viewerSized(true, 70, 12);
     defer v.deinit(&h.stats);
     try v.update(testSource(1), &h.stats, 0);
     var buf: [512]u8 = undefined;
@@ -916,12 +917,12 @@ test "the audio menu: its header, redrawn when the volume changes; the reason wi
     src.audio = .{ .on = .{ .volume = 80, .muted = true } };
     try v.update(src, &h.stats, 2);
     try testing.expect(contains(h.row(&buf, v.drawn.?.menu.?.rect.row + 1), "volume 80 % · muted"));
-    try testing.expect(contains(h.row(&buf, 12), "MUTED"));
+    try testing.expect(contains(h.row(&buf, 12), "mute 80%"));
 
     src.audio = .{ .none = "no audio device" };
     try v.update(src, &h.stats, 3);
     try testing.expect(contains(h.row(&buf, v.drawn.?.menu.?.rect.row + 1), "no audio: no audio device"));
-    try testing.expect(contains(h.row(&buf, 12), "NO AUDIO"));
+    try testing.expect(contains(h.row(&buf, 12), "no audio"));
 
     // The leader menu has no header.
     try v.update(viewSource(1, menu_view), &h.stats, 4);
