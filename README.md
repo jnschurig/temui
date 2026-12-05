@@ -147,7 +147,7 @@ The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY
 
 ### Keys
 
-temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first.
+temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first. Space opens the leader menu in either mode; in game mode the game stays bright and in game mode, its buttons released until the menu closes.
 
 Game mode, one RetroPad for SNES, NES and Game Boy alike (remapping arrives in roadmap 11):
 
@@ -159,6 +159,7 @@ Game mode, one RetroPad for SNES, NES and Game Boy alike (remapping arrives in r
 | `h` | Start |
 | `g` | Select |
 | `+` or `=`, `-`, `0` | Faster, slower, normal speed, as in TUI mode (not RetroPad buttons) |
+| Space | The leader menu, staying in game mode (not a RetroPad button) |
 
 Keys are matched by the character they type, with Shift ignored, and never with Ctrl, Alt or Super held. On a non-US layout, Ctrl-] may be awkward to type or not reach the terminal at all: pick another chord with `--mode-key`.
 
