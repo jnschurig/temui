@@ -80,6 +80,9 @@ next_log: i96,
 /// `no_audio` says why.
 audio: ?*Output,
 no_audio: NoAudio,
+/// `no_audio`, formatted for the audio menu.
+no_audio_buf: [160]u8,
+no_audio_text: []const u8,
 
 /// Why a game has no audio output.
 pub const NoAudio = union(enum) {
@@ -162,6 +165,13 @@ pub fn stop(g: *Game) void {
 /// the game runs silently on the wall clock; `no_audio` says why.
 fn openAudio(g: *Game, enabled: bool, now: i96) error{OutOfMemory}!void {
     g.audio = null;
+    g.no_audio_text = "";
+    defer if (g.audio == null) {
+        // Cut to the buffer if long; it is only for the menu.
+        var w: std.Io.Writer = .fixed(&g.no_audio_buf);
+        g.no_audio.format(&w) catch {};
+        g.no_audio_text = w.buffered();
+    };
     if (!enabled) {
         g.no_audio = .off;
         log.info("audio: off (--no-audio)", .{});
@@ -210,6 +220,7 @@ pub fn tick(g: *Game, now_in: i96, view: Modes.View, diag: *host.Diagnostic) !vo
         .status = g.status(now),
         .view = view,
         .game = g.label,
+        .audio = g.audioStatus(),
     }, g.engine.stats(), now) catch |err| {
         diag.set("drawing failed: {t}", .{err});
         return err;
@@ -280,12 +291,29 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         .layers_changed => g.viewer.statusChanged(),
         .toggle_stats => g.viewer.toggleStats(),
         .force_present => g.viewer.forcePresent(),
+        .audio => |cmd| if (g.audio) |o| {
+            switch (cmd) {
+                .toggle_mute => log.info("audio: {s}", .{if (o.toggleMute()) "muted" else "unmuted"}),
+                .volume_up, .volume_down => {
+                    if (cmd == .volume_up) o.volumeUp() else o.volumeDown();
+                    log.info("audio: volume {d} %", .{o.volumePercent()});
+                },
+            }
+            g.viewer.statusChanged();
+        },
         // Never on Windows: the console path always has releases.
         .recheck_keyboard => if (builtin.os.tag != .windows) out.merge(.{ .recheck_keyboard = true }),
         .quit => out.quit = true,
         .open_browser => out.open_browser = true,
     };
     return out;
+}
+
+/// For the audio menu and the status line.
+pub fn audioStatus(g: *const Game) Viewer.AudioStatus {
+    const o = g.audio orelse return .{ .none = g.no_audio_text };
+    if (o.lost.load(.acquire)) return .{ .none = "the audio device stopped" };
+    return .{ .on = .{ .volume = o.volumePercent(), .muted = o.isMuted() } };
 }
 
 /// The exit summary's audio line: `audio: 48000 Hz, 0 underruns, 0

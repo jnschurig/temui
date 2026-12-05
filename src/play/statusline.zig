@@ -39,6 +39,8 @@ pub const Component = enum {
     /// `LEGACY` on the fixed-hold path, or `GAME MODE DISABLED` (an alert)
     /// with game input disabled.
     flags,
+    /// `MUTED`, or `NO AUDIO` when the game has no audio output.
+    audio,
     /// A box's text when the window is too small for the box, or a
     /// notice; else `Space: menu` in TUI mode, `?: help  Space: menu` in
     /// the browser.
@@ -61,7 +63,7 @@ pub const Layout = struct {
 };
 
 pub const default_layout: Layout = .{
-    .left = &.{ .mode, .flags, .hint },
+    .left = &.{ .mode, .flags, .audio, .hint },
     .center = &.{ .game, .detailed_stats },
     .right = &.{.basic_stats},
 };
@@ -75,6 +77,8 @@ pub const browser_layout: Layout = .{
 
 pub const Counts = struct { shown: usize, total: usize };
 
+pub const AudioFlag = enum { none, muted, no_audio };
+
 pub const State = struct {
     mode: Label,
     flag: Modes.Flag = .none,
@@ -86,6 +90,7 @@ pub const State = struct {
     detailed: bool = false,
     /// The game's stats; null in the browser.
     stats: ?overlay.State = null,
+    audio: AudioFlag = .none,
     counts: ?Counts = null,
 };
 
@@ -156,6 +161,11 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
             .none => "",
             .legacy => "LEGACY",
             .game_disabled => "GAME MODE DISABLED",
+        }),
+        .audio => try w.writeAll(switch (st.audio) {
+            .none => "",
+            .muted => "MUTED",
+            .no_audio => "NO AUDIO",
         }),
         .hint => if (st.message.len > 0) {
             var first = true;
@@ -300,6 +310,24 @@ test "TUI mode with the legacy flag and the hint" {
         .{ .mode = .tui, .flag = .legacy, .game = game, .stats = steady },
         82,
     );
+}
+
+test "audio flags: MUTED and NO AUDIO after the mode's flag, never an alert" {
+    try expectRow(
+        " TUI  LEGACY  MUTED  Space: menu  Super Metroid · Snes9x 1.63       60.0 fps · 1× ",
+        .{ .mode = .tui, .flag = .legacy, .audio = .muted, .game = game, .stats = steady },
+        82,
+    );
+    try expectRow(
+        " GAME  NO AUDIO            Super Metroid · Snes9x 1.63              60.0 fps · 1× ",
+        .{ .mode = .game, .audio = .no_audio, .game = game, .stats = steady },
+        82,
+    );
+    // With game input disabled, only `GAME MODE DISABLED` is the alert.
+    var buf: [max_len]u8 = undefined;
+    const row = format(&buf, .{ .mode = .tui, .flag = .game_disabled, .audio = .muted, .stats = steady }, default_layout, 82);
+    try testing.expectEqualStrings("GAME MODE DISABLED", alertText(row).?);
+    try testing.expect(std.mem.indexOf(u8, row.text, "GAME MODE DISABLED  MUTED  Space: menu") != null);
 }
 
 test "detailed stats replace the game" {

@@ -624,6 +624,7 @@ const testcore = struct {
     const width = 256;
     const height = 224;
     const audio_frames = 800;
+    const tone_key = "temui_test_tone";
 };
 
 fn testConfig(options: []const env.Override) Config {
@@ -758,6 +759,20 @@ test "save at 30, restore: frames 31-60 match" {
     try testing.expectEqualSlices(u64, first.video[30..], second.video[30..]);
     try testing.expectEqualSlices(u64, first.audio[30..], second.audio[30..]);
     try testing.expectError(error.UnserializeFailed, unserialize(buf[1..]));
+}
+
+test "the test core's tone: a sine by default, silent samples with temui_test_tone=off" {
+    for ([_]bool{ false, true }) |silent| {
+        try loadTestCore(if (silent) &.{.{ .key = testcore.tone_key, .value = "off" }} else &.{});
+        defer unload();
+        try runFrame();
+        const a = drainAudio();
+        // The same count either way, so audio pacing runs unchanged.
+        try testing.expectEqual(testcore.audio_frames * 2, a.len);
+        var peak: i16 = 0;
+        for (a) |s| peak = @max(peak, s);
+        if (silent) try testing.expectEqual(0, peak) else try testing.expect(peak > 4000);
+    }
 }
 
 test "held button lights its box and appears in SRAM" {

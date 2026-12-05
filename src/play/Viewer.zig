@@ -73,19 +73,37 @@ pub const Source = struct {
     view: Modes.View,
     /// The status line's game information, e.g. `Super Metroid · Snes9x 1.63`.
     game: []const u8 = "",
+    /// For the audio menu's header and the status line's flags.
+    audio: AudioStatus = .{ .on = .{ .volume = 100, .muted = false } },
 };
 
-/// One box on screen: where, and what it says. The lines are static
-/// (`Modes`' texts, or the viewer's menu lines), so comparing slices tells
-/// whether the content changed.
+pub const AudioStatus = union(enum) {
+    /// No output: why (`--no-audio`, no device, the device stopped).
+    none: []const u8,
+    on: struct { volume: u8, muted: bool },
+};
+
+/// One box on screen: where, and what it says. The menu's lines are
+/// rebuilt in the same buffers each update, so the content is compared by
+/// a hash taken when the layer is placed.
 const Layer = struct {
     rect: Rect,
     lines: []const []const u8,
+    hash: u64,
+
+    fn init(rect: Rect, lines: []const []const u8) Layer {
+        var h: std.hash.Wyhash = .init(0);
+        for (lines) |line| {
+            h.update(line);
+            h.update("\n");
+        }
+        return .{ .rect = rect, .lines = lines, .hash = h.final() };
+    }
 
     fn eql(a: ?Layer, b: ?Layer) bool {
         const x = a orelse return b == null;
         const y = b orelse return false;
-        return rectEql(x.rect, y.rect) and x.lines.ptr == y.lines.ptr and x.lines.len == y.lines.len;
+        return rectEql(x.rect, y.rect) and x.lines.len == y.lines.len and x.hash == y.hash;
     }
 };
 
@@ -116,6 +134,7 @@ const Layers = struct {
 };
 
 const menu_line_len = 48;
+const menu_header_len = 160;
 
 gpa: std.mem.Allocator,
 renderer: Renderer,
@@ -145,7 +164,9 @@ next_status_ns: i96 = 0,
 /// The layers on screen; null after a clear, so they're drawn again.
 drawn: ?Layers = null,
 menu_text: [Modes.max_menu_items][menu_line_len]u8 = undefined,
-menu_lines: [Modes.max_menu_items][]const u8,
+/// One more than the items: the audio menu's header.
+menu_lines: [Modes.max_menu_items + 1][]const u8,
+menu_header: [menu_header_len]u8 = undefined,
 /// What the last present cost: encoding plus writing (0 before the first).
 present_cost_ns: i96 = 0,
 /// Whether the picture on screen is dimmed (TUI mode); null before the
@@ -178,14 +199,35 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: Engi
 }
 
 /// The lines for `items` (the menu `Modes.view` shows), `p  pause /
-/// resume`. Done once `v` is at its final address, since the slices point
-/// into it.
-fn menuLines(v: *Viewer, items: []const Modes.MenuItem) []const []const u8 {
-    std.debug.assert(items.len <= v.menu_lines.len);
-    for (items, 0..) |item, i| {
-        v.menu_lines[i] = std.fmt.bufPrint(&v.menu_text[i], "{c}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
+/// resume`, after the audio menu's header (`volume 80 %`, `volume 80 % ·
+/// muted`, `no audio: <why>`) if `audio` is given. Done once `v` is at its
+/// final address, since the slices point into it.
+fn menuLines(v: *Viewer, items: []const Modes.MenuItem, audio: ?AudioStatus) []const []const u8 {
+    std.debug.assert(items.len < v.menu_lines.len);
+    var n: usize = 0;
+    if (audio) |a| {
+        v.menu_lines[0] = audioHeader(&v.menu_header, a);
+        n = 1;
     }
-    return v.menu_lines[0..items.len];
+    for (items) |item| {
+        v.menu_lines[n] = std.fmt.bufPrint(&v.menu_text[n - @intFromBool(audio != null)], "{c}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
+        n += 1;
+    }
+    return v.menu_lines[0..n];
+}
+
+fn audioHeader(buf: *[menu_header_len]u8, a: AudioStatus) []const u8 {
+    return switch (a) {
+        .on => |s| std.fmt.bufPrint(buf, "volume {d} %{s}", .{ s.volume, if (s.muted) " · muted" else "" }) catch unreachable,
+        // A long reason is cut; the box truncates to the screen anyway.
+        .none => |why| blk: {
+            const prefix = "no audio: ";
+            const n = @min(why.len, buf.len - prefix.len);
+            @memcpy(buf[0..prefix.len], prefix);
+            @memcpy(buf[prefix.len..][0..n], why[0..n]);
+            break :blk buf[0 .. prefix.len + n];
+        },
+    };
 }
 
 /// Removes what was drawn (kitty images, the frame's cells, the boxes and
@@ -303,14 +345,15 @@ pub fn resize(v: *Viewer, ws: ?caps.WinSize, stats: *Stats) !void {
 }
 
 /// Where the layers go over `image` (the fitted image box).
-fn place(v: *Viewer, view: Modes.View, image: Rect) Layers {
+fn place(v: *Viewer, src: Source, image: Rect) Layers {
+    const view = src.view;
     var l: Layers = .{};
     if (view.menu) |items| {
-        const lines = v.menuLines(items);
-        if (boxes.layout(lines, .bottom, image)) |r| l.menu = .{ .rect = r, .lines = lines };
+        const lines = v.menuLines(items, if (view.audio_menu) src.audio else null);
+        if (boxes.layout(lines, .bottom, image)) |r| l.menu = .init(r, lines);
     }
     if (view.box) |b| {
-        if (boxes.layout(b.lines, .center, image)) |r| l.box = .{ .rect = r, .lines = b.lines } else l.overflow = b.lines;
+        if (boxes.layout(b.lines, .center, image)) |r| l.box = .init(r, b.lines) else l.overflow = b.lines;
     }
     return l;
 }
@@ -331,7 +374,7 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
         .forced = v.force or dim_changed,
     });
     const image = v.renderer.fitted(src.frame, v.rect, src.aspect);
-    const want = v.place(src.view, image);
+    const want = v.place(src, image);
     const layers_changed = if (v.drawn) |d| !d.eql(want) else true;
     const status_due = v.status_row != null and (layers_changed or v.status_stale or now >= v.next_status_ns);
     if (!present and !layers_changed and !status_due) return;
@@ -444,6 +487,10 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
         .game = src.game,
         .detailed = v.detailed_stats,
         .stats = src.status,
+        .audio = switch (src.audio) {
+            .none => .no_audio,
+            .on => |a| if (a.muted) .muted else .none,
+        },
     }, statusline.default_layout, v.window_cols);
     const line = row_text.text;
     // The alert's place follows from the text, so comparing the text is
@@ -795,16 +842,20 @@ test "detailed stats toggle in the status line" {
     try testing.expectEqual(1, h.stats.totals.presented);
 }
 
+/// Tall enough for the leader menu (11 items and its border) over the
+/// image, above the status line.
+const menu_rows = 14;
+
 test "the menu is drawn, then closed with its cells repainted" {
     var ref: Harness = .{};
     defer ref.deinit();
-    var rv = try ref.viewer(false);
+    var rv = try ref.viewerSized(false, 40, menu_rows);
     defer rv.deinit(&ref.stats);
     try rv.update(viewSource(1, tui_view), &ref.stats, 0);
 
     var h: Harness = .{};
     defer h.deinit();
-    var v = try h.viewer(false);
+    var v = try h.viewerSized(false, 40, menu_rows);
     defer v.deinit(&h.stats);
     try v.update(viewSource(1, tui_view), &h.stats, 0);
     try v.update(viewSource(1, menu_view), &h.stats, 1);
@@ -815,18 +866,18 @@ test "the menu is drawn, then closed with its cells repainted" {
     try testing.expectEqual('┌', h.screen.at(m.row, m.col).cp);
     var buf: [512]u8 = undefined;
     try testing.expect(contains(h.row(&buf, m.row + 1), "p  pause / resume"));
-    try testing.expect(contains(h.row(&buf, m.row + 8), "r  reset"));
-    try testing.expect(contains(h.row(&buf, m.row + 9), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.row + 9), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.row + 10), "q  quit"));
 
     try v.update(viewSource(1, tui_view), &h.stats, 2);
     try testing.expectEqual(null, v.drawn.?.menu);
-    try expectSameScreen(&ref.screen, &h.screen, 40, 12);
+    try expectSameScreen(&ref.screen, &h.screen, 40, menu_rows);
 }
 
 test "the menu draws the items the view gives: no way back to the game when disabled" {
     var h: Harness = .{};
     defer h.deinit();
-    var v = try h.viewer(false);
+    var v = try h.viewerSized(false, 40, menu_rows);
     defer v.deinit(&h.stats);
     var disabled = menu_view;
     disabled.menu = &Modes.menu_items_disabled;
@@ -837,20 +888,56 @@ test "the menu draws the items the view gives: no way back to the game when disa
     var r = m.rect.row + 1;
     while (r < m.rect.row + m.rect.rows - 1) : (r += 1)
         try testing.expect(!contains(h.row(&buf, r), "back to game"));
-    try testing.expect(contains(h.row(&buf, m.rect.row + 7), "r  reset"));
-    try testing.expect(contains(h.row(&buf, m.rect.row + 8), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 8), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 9), "q  quit"));
+}
+
+test "the audio menu: its header, redrawn when the volume changes; the reason with no audio" {
+    var h: Harness = .{};
+    defer h.deinit();
+    var v = try h.viewer(false);
+    defer v.deinit(&h.stats);
+    const audio_view: Modes.View = .{ .mode = .tui, .menu = &Modes.audio_items, .audio_menu = true, .box = null };
+    var src = viewSource(1, audio_view);
+    try v.update(src, &h.stats, 0);
+    const m = v.drawn.?.menu.?;
+    try testing.expectEqual(Modes.audio_items.len + 1, m.lines.len);
+    var buf: [512]u8 = undefined;
+    try testing.expect(contains(h.row(&buf, m.rect.row + 1), "volume 100 %"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 2), "m  mute / unmute"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 4), "j  volume down (or ↓)"));
+
+    // Same frame, same layers: nothing to write.
+    _ = h.take();
+    try v.update(src, &h.stats, 1);
+    try testing.expectEqual(0, h.take().len);
+
+    // The header changes in the same line buffers: redrawn.
+    src.audio = .{ .on = .{ .volume = 80, .muted = true } };
+    try v.update(src, &h.stats, 2);
+    try testing.expect(contains(h.row(&buf, v.drawn.?.menu.?.rect.row + 1), "volume 80 % · muted"));
+    try testing.expect(contains(h.row(&buf, 12), "MUTED"));
+
+    src.audio = .{ .none = "no audio device" };
+    try v.update(src, &h.stats, 3);
+    try testing.expect(contains(h.row(&buf, v.drawn.?.menu.?.rect.row + 1), "no audio: no audio device"));
+    try testing.expect(contains(h.row(&buf, 12), "NO AUDIO"));
+
+    // The leader menu has no header.
+    try v.update(viewSource(1, menu_view), &h.stats, 4);
+    try testing.expectEqual(Modes.menu_items.len, v.drawn.?.menu.?.lines.len);
 }
 
 test "a centered box over the menu; new frames keep clear of both" {
     var ref: Harness = .{};
     defer ref.deinit();
-    var rv = try ref.viewer(false);
+    var rv = try ref.viewerSized(false, 40, menu_rows);
     defer rv.deinit(&ref.stats);
     try rv.update(viewSource(2, tui_view), &ref.stats, 0);
 
     var h: Harness = .{};
     defer h.deinit();
-    var v = try h.viewer(false);
+    var v = try h.viewerSized(false, 40, menu_rows);
     defer v.deinit(&h.stats);
     var both = menu_view;
     both.box = quit_box;
@@ -858,7 +945,7 @@ test "a centered box over the menu; new frames keep clear of both" {
     const m = v.drawn.?.menu.?.rect;
     const b = v.drawn.?.box.?.rect;
     var buf: [512]u8 = undefined;
-    try testing.expect(contains(h.row(&buf, b.row + 1), "│ Quit? Enter to confirm, … │"));
+    try testing.expect(contains(h.row(&buf, b.row + 1), "│ Quit? Enter to confirm, any ot… │"));
 
     // A new frame: the renderer leaves both boxes alone.
     try v.update(viewSource(2, both), &h.stats, 17 * ms);
@@ -875,7 +962,7 @@ test "a centered box over the menu; new frames keep clear of both" {
 
     // Both close: no stale cells.
     try v.update(viewSource(2, tui_view), &h.stats, 19 * ms);
-    try expectSameScreen(&ref.screen, &h.screen, 40, 12);
+    try expectSameScreen(&ref.screen, &h.screen, 40, menu_rows);
 }
 
 test "resize re-centers and redraws an open box" {

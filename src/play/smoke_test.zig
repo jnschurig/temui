@@ -231,7 +231,9 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
 test "play with audio exits cleanly, with or without a device, and says which" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    var r = try runPlayWith(gpa, true, &.{ "--duration", "1.5", "--keyboard", "kitty" }, &.{});
+    // A real device where there is one, but silent samples: the same
+    // pacing and device path, without the tone on every test run.
+    var r = try runPlayWith(gpa, true, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", "temui_test_tone=off" }, &.{});
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
         r.dump();
