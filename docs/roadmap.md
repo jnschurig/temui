@@ -38,6 +38,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 21 | [More systems](roadmap/21-more-systems.md) | later | 03, 07, 11 | ☐ |
 | 22 | [Multi-instance input broadcast](roadmap/22-multi-instance-input-broadcast.md) | later | 12, 13, 14 | ☐ |
 | 23 | [Zipped ROMs](roadmap/23-zipped-roms.md) | later | 08 | ☐ |
+| 24 | [Crisp scaling](roadmap/24-crisp-scaling.md) | next | 04 | ☐ |
 
 ---
 
@@ -156,6 +157,13 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Decisions:** D12, D2, D4.
 - **Acceptance sketch:** pushing `v0.1.0` produces a release whose checksums verify, and the downloaded binary runs on macOS and Linux.
 - **Seed:** [roadmap/16-release-pipeline.md](roadmap/16-release-pipeline.md)
+
+### 24 · Crisp scaling
+- **Goal:** pixel-sharp kitty-graphics frames at any window size, instead of the blur from the terminal's linear scaling.
+- **Scope:** temui upscales frames itself with `--scale sharp|nearest|smooth`; whole-number pixel copies plus a small terminal stretch by default; an upload-size cap that steps the factor down; fullscreen benchmarks per transport in Ghostty and Rex.
+- **Decisions:** D7 (revisits "scaling in temui").
+- **Acceptance sketch:** hard pixel edges fullscreen in Ghostty and Rex; 60 fps at 4K, or a cap that keeps it; smooth mode unchanged; D7 amended with the measured costs.
+- **Seed:** [roadmap/24-crisp-scaling.md](roadmap/24-crisp-scaling.md)
 
 ## Later
 

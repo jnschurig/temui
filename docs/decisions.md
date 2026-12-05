@@ -180,7 +180,7 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 **Alternatives rejected.**
 - *Sixel first:* palette-limited, and encoding is CPU-heavy at 60 fps. Deferred to 17.
-- *Scaling in temui:* wastes bandwidth when the terminal can scale.
+- *Scaling in temui:* wastes bandwidth when the terminal can scale. Under review in [24](roadmap/24-crisp-scaling.md): terminals scale with linear filtering, which blurs large windows.
 - *Kitty Unicode placeholders:* unnecessary for full-pane rendering.
 - *One global transport order* (rejected after 02): the cheapest transport differs by terminal (Ghostty shm, Rex inline zlib).
 - *One image id per instance* (rejected after 02): flickers in Ghostty.
@@ -191,7 +191,7 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 - tmux needs passthrough for kitty graphics (best-effort; half-block works).
 - Boxes over a kitty image (05, extended in 06): each placement carries a z-index, keyed by XTVERSION like the transport order. The default is `-1073741825`, which puts the image below cells with a non-default background, so a box whose every cell has a non-default background (the leader menu and the centered boxes since 06, the stats overlay in 05) draws solidly on top. Half-block and ASCII keep clear of up to four rects at once, and repaint each one's cells when it closes. Verified in Ghostty 1.4.0 and Rex ([results](bench/05-play-loop.md)). A terminal that ignores the negative z gets `-1` as its per-terminal value; none needs it yet.
 
-**Roadmap.** [02-spike-terminal-graphics](roadmap/02-spike-terminal-graphics.md), [04-renderers](roadmap/04-renderers.md), [17-sixel-renderer](roadmap/17-sixel-renderer.md).
+**Roadmap.** [02-spike-terminal-graphics](roadmap/02-spike-terminal-graphics.md), [04-renderers](roadmap/04-renderers.md), [17-sixel-renderer](roadmap/17-sixel-renderer.md), [24-crisp-scaling](roadmap/24-crisp-scaling.md).
 
 ---
 
