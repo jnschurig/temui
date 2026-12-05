@@ -166,7 +166,7 @@ pub fn tick(g: *Game, now_in: i96, view: Modes.View, diag: *host.Diagnostic) !vo
 /// When the game next needs a tick: a frame, a present, the status line or
 /// the stats log. Unthrottled and running, frames are always due.
 pub fn deadline(g: *const Game, now: i96) ?i96 {
-    var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline();
+    var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline(now);
     d = earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
     return earliest(d, g.next_log);
 }

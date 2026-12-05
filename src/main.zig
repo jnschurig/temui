@@ -243,6 +243,7 @@ test {
     _ = @import("audio/Ring.zig");
     _ = @import("audio/Gain.zig");
     _ = @import("audio/Output.zig");
+    _ = @import("audio/pace.zig");
     _ = @import("libretro/pixels.zig");
     _ = @import("libretro/env.zig");
     _ = @import("libretro/host.zig");
