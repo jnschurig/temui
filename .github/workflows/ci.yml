@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   cross:
-    name: cross-compile (6 targets)
+    name: cross-compile (Linux, Windows)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -22,8 +22,10 @@ jobs:
         with:
           cache: true
 
-      - name: Build all targets
-        run: zig build cross -Doptimize=ReleaseSafe
+      # macOS targets need the macOS SDK (miniaudio's Core Audio backend), so
+      # they are built by the cross-macos job.
+      - name: Build Linux and Windows targets
+        run: zig build cross-linux cross-windows -Doptimize=ReleaseSafe
 
       - name: Check binary formats
         run: |
@@ -39,8 +41,6 @@ jobs:
           }
           check zig-out/linux-x86_64/temui      '^ELF 64-bit LSB .*x86-64.*dynamically linked'
           check zig-out/linux-aarch64/temui     '^ELF 64-bit LSB .*ARM aarch64.*dynamically linked'
-          check zig-out/macos-x86_64/temui      '^Mach-O 64-bit (executable x86_64|x86_64 executable)'
-          check zig-out/macos-aarch64/temui     '^Mach-O 64-bit (executable arm64|arm64 executable)'
           check zig-out/windows-x86_64/temui.exe  '^PE32\+ executable .*x86-64'
           check zig-out/windows-aarch64/temui.exe '^PE32\+ executable .*Aarch64'
 
@@ -54,6 +54,21 @@ jobs:
             echo "$bin: max GLIBC_$max"
             if [ "$(printf '%s\n2.28\n' "$max" | sort -V | tail -1)" != "2.28" ]; then
               echo "::error file=$bin::requires GLIBC_$max (> 2.28)"
+              exit 1
+            fi
+          done
+
+      # Audio backends (ALSA, PulseAudio, …) are loaded at run time (D10), so
+      # only glibc's own libraries may be linked. Before glibc 2.34, dlopen and
+      # threads live in libdl and libpthread.
+      - name: Check linked libraries (glibc only)
+        run: |
+          set -euo pipefail
+          for bin in zig-out/linux-x86_64/temui zig-out/linux-aarch64/temui; do
+            readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tee "$RUNNER_TEMP/needed.txt"
+            bad=$(grep -Ev '^(libc|libm|libdl|libpthread|librt)\.so\.[0-9]+$|^ld-linux-[a-z0-9_-]+\.so\.[0-9]+$' "$RUNNER_TEMP/needed.txt" || true)
+            if [ -n "$bad" ]; then
+              echo "::error file=$bin::links non-glibc libraries: $bad"
               exit 1
             fi
           done
@@ -72,18 +87,6 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
-          name: temui-macos-x86_64
-          path: zig-out/macos-x86_64/temui
-          retention-days: 14
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
-          name: temui-macos-aarch64
-          path: zig-out/macos-aarch64/temui
-          retention-days: 14
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v7
-        with:
           name: temui-windows-x86_64
           path: zig-out/windows-x86_64/temui.exe
           retention-days: 14
@@ -92,6 +95,58 @@ jobs:
         with:
           name: temui-windows-aarch64
           path: zig-out/windows-aarch64/temui.exe
+          retention-days: 14
+          if-no-files-found: error
+
+  cross-macos:
+    name: cross-compile (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Build macOS targets
+        run: zig build cross-macos -Doptimize=ReleaseSafe
+
+      - name: Check binary formats
+        run: |
+          set -euo pipefail
+          check() {
+            local out
+            out=$(file -b "$1")
+            echo "$1: $out"
+            if ! grep -Eq "$2" <<<"$out"; then
+              echo "::error file=$1::expected /$2/"
+              return 1
+            fi
+          }
+          check zig-out/macos-x86_64/temui  '^Mach-O 64-bit (executable x86_64|x86_64 executable)'
+          check zig-out/macos-aarch64/temui '^Mach-O 64-bit (executable arm64|arm64 executable)'
+
+      # Core Audio's frameworks are loaded at run time (D10): only libSystem.
+      - name: Check linked libraries (no frameworks)
+        run: |
+          set -euo pipefail
+          for bin in zig-out/macos-x86_64/temui zig-out/macos-aarch64/temui; do
+            otool -L "$bin"
+            if otool -L "$bin" | tail -n +2 | grep -q '\.framework/'; then
+              echo "::error file=$bin::links a framework"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: temui-macos-x86_64
+          path: zig-out/macos-x86_64/temui
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: temui-macos-aarch64
+          path: zig-out/macos-aarch64/temui
           retention-days: 14
           if-no-files-found: error
 

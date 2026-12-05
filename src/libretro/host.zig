@@ -145,6 +145,8 @@ const State = struct {
     buttons: Buttons = @splat(false),
     /// Set by a callback that could not allocate; returned by `runFrame`.
     oom: bool = false,
+    /// A mid-game sample-rate change has been logged (it isn't followed).
+    rate_change_logged: bool = false,
 
     fn deinit(s: *State) void {
         const gpa = s.gpa;
@@ -537,6 +539,12 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
         },
         c.RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO => {
             const av: *const c.struct_retro_system_av_info = @ptrCast(@alignCast(data orelse return false));
+            if (av.timing.sample_rate != s.av.timing.sample_rate and !s.rate_change_logged) {
+                log.warn("core changed its sample rate from {d} to {d} Hz; audio keeps the rate it started with", .{
+                    s.av.timing.sample_rate, av.timing.sample_rate,
+                });
+                s.rate_change_logged = true;
+            }
             s.av = av.*;
             log.info("core changed AV info: {d}x{d} at {d:.3} fps, {d} Hz", .{
                 av.geometry.base_width, av.geometry.base_height, av.timing.fps, av.timing.sample_rate,
@@ -616,6 +624,7 @@ const testcore = struct {
     const width = 256;
     const height = 224;
     const audio_frames = 800;
+    const tone_key = "temui_test_tone";
 };
 
 fn testConfig(options: []const env.Override) Config {
@@ -750,6 +759,20 @@ test "save at 30, restore: frames 31-60 match" {
     try testing.expectEqualSlices(u64, first.video[30..], second.video[30..]);
     try testing.expectEqualSlices(u64, first.audio[30..], second.audio[30..]);
     try testing.expectError(error.UnserializeFailed, unserialize(buf[1..]));
+}
+
+test "the test core's tone: a sine by default, silent samples with temui_test_tone=off" {
+    for ([_]bool{ false, true }) |silent| {
+        try loadTestCore(if (silent) &.{.{ .key = testcore.tone_key, .value = "off" }} else &.{});
+        defer unload();
+        try runFrame();
+        const a = drainAudio();
+        // The same count either way, so audio pacing runs unchanged.
+        try testing.expectEqual(testcore.audio_frames * 2, a.len);
+        var peak: i16 = 0;
+        for (a) |s| peak = @max(peak, s);
+        if (silent) try testing.expectEqual(0, peak) else try testing.expect(peak > 4000);
+    }
 }
 
 test "held button lights its box and appears in SRAM" {

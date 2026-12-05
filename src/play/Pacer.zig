@@ -151,6 +151,12 @@ pub fn resumeAt(p: *Pacer, now_ns: i96) void {
     p.rebase(now_ns);
 }
 
+/// Restarts the schedule at `now_ns` (next frame due then), without counting
+/// a re-base: for when another clock (audio) was pacing until now.
+pub fn rebaseAt(p: *Pacer, now_ns: i96) void {
+    p.rebase(now_ns);
+}
+
 /// While paused, grants exactly one more frame; otherwise ignored.
 pub fn step(p: *Pacer) void {
     if (p.paused) p.step_credit += 1;

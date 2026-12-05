@@ -1,0 +1,10 @@
+== rex (600 s, tone off) rc=0
+opened Core Audio device MacBook Pro Speakers: 48000 Hz, period 480 frames (10.0 ms) x 3 (buffer 30.0 ms)
+summary: 35992 frames in 600.0 s: emu 59.98 fps, presented 59.98 fps
+summary: audio: 48000 Hz, 0 underruns, 0 overruns
+per-second (598 samples after the first): emu 55.0..61.0 fps, audio 66..76 ms (mean 70.2), underruns 0 after the first second (0 total), overruns 0
+== ghostty (600 s, tone on) rc=0
+opened Core Audio device MacBook Pro Speakers: 48000 Hz, period 480 frames (10.0 ms) x 3 (buffer 30.0 ms)
+summary: 35991 frames in 600.1 s: emu 59.98 fps, presented 59.97 fps
+summary: audio: 48000 Hz, 0 underruns, 0 overruns
+per-second (598 samples after the first): emu 54.0..61.0 fps, audio 66..80 ms (mean 76.9), underruns 0 after the first second (0 total), overruns 0

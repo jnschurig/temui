@@ -42,6 +42,8 @@ pub const Browse = struct {
     /// `--core` as given (empty if not): used for every launch.
     core: []const u8 = "",
     overlay: bool = false,
+    /// False with `--no-audio`.
+    audio: bool = true,
     keyboard: Keyboard = .auto,
     mode_key: u8 = ']',
 };
@@ -119,6 +121,8 @@ pub const Play = struct {
     /// `--overlay`: start with the detailed stats in the status line.
     overlay: bool = false,
     paused: bool = false,
+    /// False with `--no-audio`: no device is opened.
+    audio: bool = true,
     keyboard: Keyboard = .auto,
     /// `--mode-key ctrl-<key>`: the chord's key, lowercase.
     mode_key: u8 = ']',
@@ -296,6 +300,7 @@ fn whereOf(name: []const u8) ?Where {
         .{ "--speed", .play },                  .{ "--present-fps", .play },       .{ "--duration", .play },
         .{ "--overlay", .play_browse },         .{ "--paused", .play },            .{ "--json", .detect },
         .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },   .{ "--mode-key", .play_browse },
+        .{ "--no-audio", .play_browse },
         .{ "--allow-unsigned", .core_install_update },
         .{ "--allow-downgrade", .core_update },
         .{ "--check", .core_update },
@@ -350,6 +355,8 @@ pub fn parse(args: []const [:0]const u8) Result {
             opts.play.overlay = true;
         } else if (eql(arg, "--paused")) {
             opts.play.paused = true;
+        } else if (eql(arg, "--no-audio")) {
+            opts.play.audio = false;
         } else if (eql(arg, "--allow-unsigned")) {
             opts.core.allow_unsigned = true;
         } else if (eql(arg, "--allow-downgrade")) {
@@ -446,6 +453,7 @@ pub fn parse(args: []const [:0]const u8) Result {
             opts.browse = .{
                 .core = opts.run.core,
                 .overlay = opts.play.overlay,
+                .audio = opts.play.audio,
                 .keyboard = opts.play.keyboard,
                 .mode_key = opts.play.mode_key,
             };
@@ -565,7 +573,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\was last launched from, else the working directory. Press ? for its keys.
         \\      --core <name|path>  The core for every launch (default: the system for
         \\                          the ROM's extension; offers to install a missing one)
-        \\      --overlay, --keyboard, --mode-key   As for 'play'
+        \\      --overlay, --no-audio, --keyboard, --mode-key   As for 'play'
         \\
         \\Play options (run a game in this terminal):
         \\      --core <name|path>  The core: a library path, or an installed core or system
@@ -573,6 +581,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\      --speed <x>         Starting speed: a multiple such as 0.25 or 4, or max (default 1)
         \\      --present-fps <f>   Draw at most <f> frames per second (default: the core's fps)
         \\      --overlay           Start with the detailed stats in the status line
+        \\      --no-audio          Don't open an audio device (play silently)
         \\      --keyboard <mode>   auto (default), kitty or legacy; ignored on Windows
         \\      --mode-key <chord>  The chord that leaves game mode (default ctrl-]);
         \\                          ctrl-a to ctrl-z, ctrl-], ctrl-\ or ctrl-^
@@ -970,6 +979,16 @@ test "play: usage errors" {
     try expectOk(&.{ "play", "g", "--version" }, .{ .command = .version });
 }
 
+test "--no-audio: play and the browser take it, run and detect refuse it" {
+    try testing.expect((try expectPlay(&.{ "play", "g" })).play.audio);
+    try testing.expect(!(try expectPlay(&.{ "play", "g", "--no-audio" })).play.audio);
+    try testing.expect(!(try expectPlay(&.{ "--no-audio", "play", "g" })).play.audio);
+    try testing.expect((try expectBrowse(&.{})).browse.audio);
+    try testing.expect(!(try expectBrowse(&.{"--no-audio"})).browse.audio);
+    try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g", "--frames", "1", "--no-audio" }, .play_only, "--no-audio");
+    try expectErr(&.{ "detect", "--no-audio" }, .play_only, "--no-audio");
+}
+
 test "play: error messages" {
     const cases = [_]struct { Error, []const u8 }{
         .{ .{ .kind = .missing_required, .arg = "<rom>", .value = "play" }, "temui: play requires '<rom>'\n" },
@@ -999,7 +1018,7 @@ test "usage documents play" {
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores");
-    for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
+    for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--no-audio", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;

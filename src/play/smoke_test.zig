@@ -47,9 +47,15 @@ pub const Run = struct {
     }
 };
 
-/// Runs `temui play` on the test core on a pty, with `extra` arguments,
-/// writing `script` once the alternate screen is entered.
+/// Runs `temui play --no-audio` on the test core on a pty, with `extra`
+/// arguments, writing `script` once the alternate screen is entered.
+/// `--no-audio` keeps pacing on the wall clock, so frame counts are
+/// deterministic whether or not the machine has an audio device.
 fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !Run {
+    return runPlayWith(gpa, false, extra, script);
+}
+
+fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8, script: []const Step) !Run {
     const o = @import("test_options");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -64,6 +70,7 @@ fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const 
     var args: std.ArrayList([:0]const u8) = .empty;
     defer args.deinit(gpa);
     try args.appendSlice(gpa, &.{ "play", rom, "--core", core, "--renderer", "ascii", "--log-file", log_path });
+    if (!audio) try args.append(gpa, "--no-audio");
     try args.appendSlice(gpa, extra);
     return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, script);
 }
@@ -219,6 +226,45 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     try expectContains(r.log_text, "info(core): stdio: " ++ marker);
     try expectContains(r.log_text, "info(play): keyboard: kitty (--keyboard), pushing flags 15");
     try expectContains(r.log_text, "info(play): summary: ");
+}
+
+test "play with audio exits cleanly, with or without a device, and says which" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    // A real device where there is one, but silent samples: the same
+    // pacing and device path, without the tone on every test run.
+    var r = try runPlayWith(gpa, true, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", "temui_test_tone=off" }, &.{});
+    defer r.deinit(gpa);
+    if (r.exitCode() != 0) {
+        r.dump();
+        return error.TestUnexpectedResult;
+    }
+    const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    _ = try summaryFrames(r.out.items, leave);
+    // CI runners usually have no device; a desktop does.
+    const opened = std.mem.indexOf(u8, r.log_text, "info(audio): opened ") != null;
+    const none = std.mem.indexOf(u8, r.log_text, "warning(play): audio: none: ") != null;
+    if (opened == none) {
+        r.dump();
+        return error.TestUnexpectedResult;
+    }
+    try expectBetween(r.out.items, leave, r.out.items.len, if (opened) " underruns, " else "audio: none (");
+    try expectContains(r.log_text, "info(play): stats: emu ");
+}
+
+test "play --no-audio opens no device and says so" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var r = try runPlay(gpa, &.{ "--duration", "0.5" }, &.{});
+    defer r.deinit(gpa);
+    if (r.exitCode() != 0) {
+        r.dump();
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(r.log_text, "info(play): audio: off (--no-audio)");
+    if (std.mem.indexOf(u8, r.log_text, "(audio):") != null) return error.DeviceOpened;
+    const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    try expectBetween(r.out.items, leave, r.out.items.len, "audio: none (turned off with --no-audio)");
 }
 
 test "play: the leader menu's quit, confirmed with Enter, quits normally" {

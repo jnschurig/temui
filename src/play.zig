@@ -59,6 +59,7 @@ pub fn run(
         .paused = p.paused,
         .present_fps = p.present_fps,
         .detailed_stats = p.overlay,
+        .audio = p.audio,
         .choice = term.choice,
         .window = term.window(),
         .drain = term.drainPtr(),
@@ -127,7 +128,9 @@ pub fn run(
     var buf: [overlay.max_len]u8 = undefined;
     log.info("final stats: {s}", .{overlay.format(&buf, game.status(now), overlay.max_len)});
     try game.engine.stats().summary(summary, now);
-    log.info("summary: {s}", .{std.mem.trimEnd(u8, summary.buffered(), "\n")});
+    try game.audioSummary(summary);
+    var lines = std.mem.tokenizeScalar(u8, summary.buffered(), '\n');
+    while (lines.next()) |line| log.info("summary: {s}", .{line});
 }
 
 /// Acts on what applying `Modes`' effects asked for. Returns true to quit.
