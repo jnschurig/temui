@@ -30,6 +30,7 @@ left out, which also keeps the compiled code (and its attack surface) small:
 | `MA_NO_GENERATION` | No waveform or noise generators. |
 | `MA_NO_RESOURCE_MANAGER` | No asynchronous file loading. |
 | `MA_NO_NODE_GRAPH`, `MA_NO_ENGINE` | No mixing graph or high-level engine. |
+| `MA_NO_NULL` | No null backend. It is last in the default list, so without this a machine with no audio device would "open" a silent fake one; with it, opening fails and temui falls back to wall-clock pacing with the reason logged. |
 
 Runtime linking (the default) stays on: backends are `dlopen`ed /
 `LoadLibrary`ed, never linked (`MA_NO_RUNTIME_LINKING` is not set).
