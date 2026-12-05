@@ -434,6 +434,7 @@ const App = struct {
             .core_path = core,
             .rom_path = rom,
             .detailed_stats = a.opts.overlay,
+            .audio = a.opts.audio,
             .choice = a.term.choice,
             .window = a.term.window(),
             .drain = a.term.drainPtr(),

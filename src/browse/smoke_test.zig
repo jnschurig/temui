@@ -74,7 +74,8 @@ const Tree = struct {
 
     /// Runs bare `temui` in `roms/`.
     fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
-        const args = [_][:0]const u8{ "--renderer", "ascii", "--verbose", "--log-file", t.log_path };
+        // `--no-audio`: deterministic pacing, and silent test runs.
+        const args = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--verbose", "--log-file", t.log_path };
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
@@ -87,7 +88,7 @@ const Tree = struct {
         defer gpa.free(real);
         const core = try gpa.dupeSentinel(u8, real, 0);
         defer gpa.free(core);
-        const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--verbose", "--log-file", t.log_path };
+        const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--no-audio", "--verbose", "--log-file", t.log_path };
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
