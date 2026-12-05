@@ -12,7 +12,7 @@ Status: accepted 2026-11-23. Facts marked *verified* were checked on that date (
 
 **Decision.** Write temui in Zig. Pin the Zig version in a committed `mise.toml` at the repo root (currently `zig = "0.17.1"`). That file is the single source of truth: local development and CI (`jdx/mise-action`) both install from it. `minimum_zig_version` in `build.zig.zon` is kept in sync only as a guard. `zig build` compiles in the C dependencies: `libretro.h` (header only), stb_sprintf (formats the variadic core-log callback, which Zig 0.17.1 cannot define on aarch64-linux or x86_64-windows; added in 03), miniaudio, and SDL3 (gamepad subsystem only). TLS and zip extraction come from Zig's std, so there is no OpenSSL or zlib.
 
-**Rationale.** Zig cross-compiles C and Zig code for all six targets from a single host, with no per-target sysroots. It interoperates with C headers directly (translated to Zig by the build system's translate-C), so the libretro ABI is used without bindings. It has no GC and no runtime, which suits frame-paced emulation. The author already knows it.
+**Rationale.** Zig cross-compiles C and Zig code for all six targets from a single host, with no per-target sysroots (except the macOS SDK for miniaudio since 09, below). It interoperates with C headers directly (translated to Zig by the build system's translate-C), so the libretro ABI is used without bindings. It has no GC and no runtime, which suits frame-paced emulation. The author already knows it.
 
 **Alternatives rejected.**
 - *Rust:* slow compiles, and cross-building C dependencies (SDL3, miniaudio) per target is more work.
@@ -21,6 +21,7 @@ Status: accepted 2026-11-23. Facts marked *verified* were checked on that date (
 
 **Risks / open questions.**
 - Zig is pre-1.0. std APIs change between minor versions (0.16 → 0.17 reworked I/O around `std.Io`). Mitigation: pin with mise and upgrade deliberately in a dedicated cycle.
+- **macOS targets are built on macOS (09).** miniaudio's Core Audio backend needs Apple's SDK headers at compile time, even though it loads the frameworks at run time. Zig doesn't ship those headers, and they can't be vendored. So the four Linux and Windows targets still cross-compile from any host, but the two macOS targets need a macOS host: `build.zig` adds the SDK's include and framework directories (found with `std.zig.system.darwin.getSdk`, which a native build finds by itself but an explicit `-Dtarget=*-macos` does not). On another host, `zig build cross-macos` (and `cross`) fails with "macOS targets need a macOS host" instead of a missing-header error. The macOS binaries still link only `libSystem`.
 
 **Roadmap.** [01-scaffold](roadmap/01-scaffold.md) (mise, build); [09-audio](roadmap/09-audio.md) (miniaudio); [15-gamepad](roadmap/15-gamepad.md) (SDL3).
 
@@ -212,6 +213,7 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 **Risks / open questions.**
 - Timer precision on Windows (default 15.6 ms tick). **Implemented in 05:** the wait uses a high-resolution waitable timer (`CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`), and a unit test on the Windows CI runners checks that it wakes within tolerance. Not yet measured in a real Windows console.
 - The wall-clock pacer (05) keeps an absolute schedule, so jitter doesn't accumulate: 18000 frames in 300.0 s in Ghostty and Rex ([results](bench/05-play-loop.md)). When it falls more than 100 ms behind (a stall, a slow present), it re-bases to now instead of bursting to catch up. Under unthrottled speed, emulation gets at least the last present's cost per loop, so slow presents don't starve it.
+- **Implemented in 09 (audio pacing):** the engine paces on audio only when an output is open and hasn't failed, the game is running, and the speed is exactly 1×. Otherwise (paused, stepping, any other speed, `--no-audio`, no device, a failed device) the wall-clock pacer runs. Audio pacing runs a frame while less than **64 ms** is buffered (measured at the device rate, from the ring's cut point) and otherwise waits until the buffer will drop below it, at least 1 ms ahead. It counts the samples the core actually produces, so emulation follows the device's clock; there is no dynamic rate control. Entering audio pacing refills the empty buffer first (about 4 frames back to back) and then fades in; leaving it fades out, discards what is buffered and re-bases the wall-clock schedule at now, so there is neither a burst nor a stall. A core that produces no samples for 8 frames in a row is paced on the wall clock until it does, so a silent core can't run unthrottled. Measured over 600 s at 1×: 59.98 fps (0.03 % under the test core's 60), the buffer between 66 and 80 ms, 0 underruns ([results](bench/09-audio.md)).
 
 **Roadmap.** [05-play-loop](roadmap/05-play-loop.md), [09-audio](roadmap/09-audio.md), [13-attach-detach-viewer](roadmap/13-attach-detach-viewer.md).
 
@@ -259,6 +261,14 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 - *cubeb / PortAudio:* heavier builds.
 - *Pitch-shifting audio at non-1× speeds:* unneeded complexity.
 
+**Implemented in 09:**
+- **Build:** miniaudio 0.11.26 is vendored in `vendor/miniaudio/` and compiled once per target through a small C shim (`src/audio/ma_shim.c`) that exposes a narrow C ABI to Zig, so its header is never translated. Decoding, encoding, generation, the resource manager, the node graph, the engine and the null backend are compiled out. Backends are loaded at run time: the Linux binary starts and plays silently in a container with no audio libraries, and the macOS binaries link only `libSystem`.
+- **Output:** the system's default device, opened when a game starts in `play` or the browser (never by `run`), as `f32` stereo at the device's native rate, asking for a 10 ms period (Core Audio granted 480 frames × 3 at 48 kHz). The core's `i16` samples are converted to `f32` and resampled to the device rate with miniaudio's linear resampler and its low-pass filter. A fractional core rate (snes9x's 32040.5 Hz) is passed as integer rates scaled by 1000, because miniaudio's float ratio is truncated to 1e-6. The samples go through a lock-free single-producer, single-consumer ring (at least 250 ms) to the device callback, which never allocates, locks or logs. Launching another ROM closes the device and opens a new one at the new core's rate. A mid-game sample-rate change (`SET_SYSTEM_AV_INFO`) is logged once and not followed.
+- **Silence without pops:** the callback applies a gain that fades in and out over 5 ms (pause, other speeds, the browser, quitting) and ramps mute and volume over 10 ms. On fade-out the ring is cut at the producer's write position, so stale audio never plays later and a refill written after the cut is kept. Stepping is silent. An underrun plays silence.
+- **Controls:** `--no-audio` (`play` and bare `temui`; `run` rejects it), and the audio menu (D15). Volume starts at 100 % unmuted, in 20 % steps, and lasts for the process (persisting it is 10's).
+- **Failure:** no device, or one that can't be opened, plays silently with wall-clock pacing, and the reason goes to the log and the status line (`NO AUDIO`). A device that stops without temui asking (unplugged with nothing to follow, a backend error) switches to wall-clock pacing without a stall, logged once; a lost device isn't reopened. Where the backend follows the default device itself (Core Audio), it does.
+- **Observability:** the open logs the backend, device, rate, period and buffer. The per-second stats and `o`'s detailed stats show the buffered milliseconds and the underrun and overrun counts, and the exit summary adds an audio line.
+
 **Risks / open questions.** None blocking.
 
 **Roadmap.** [09-audio](roadmap/09-audio.md), [13-attach-detach-viewer](roadmap/13-attach-detach-viewer.md) (`--audio` handoff).
@@ -289,13 +299,14 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 **Decision.** Publish GitHub Releases built by a CI cross-compile matrix, with checksums. Release binaries are built with `ReleaseSafe` (D4). Homebrew and Scoop come later, as do macOS signing and notarization.
 
-**Rationale.** One CI host can cross-compile all six targets with Zig. Releases with checksums are the minimum trustworthy channel.
+**Rationale.** Zig cross-compiles every target from one host type: a Linux runner builds Linux and Windows, and a macOS runner builds macOS (which needs the SDK since 09). Releases with checksums are the minimum trustworthy channel.
 
 **Alternatives rejected.**
 - *Package managers first:* each needs its own maintenance. They come after the release pipeline is stable.
 
 **Risks / open questions.**
 - Unsigned macOS binaries are quarantined by Gatekeeper. Document `xattr -d com.apple.quarantine` until 20.
+- **macOS binaries are built on a macOS runner (09).** Since miniaudio needs the macOS SDK's headers (D1), one Linux host can no longer build all six targets: CI's `cross` job builds the four Linux and Windows targets, and a `cross-macos` job on a macOS runner builds both macOS targets. The release pipeline (16) inherits this split.
 
 **Roadmap.** [01-scaffold](roadmap/01-scaffold.md) (CI), [16-release-pipeline](roadmap/16-release-pipeline.md), [20-packaging](roadmap/20-packaging.md).
 
@@ -355,6 +366,7 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
   - `?` shows help generated from the dispatch tables; in a text prompt `?` is typed like any other character.
   - Space opens the browser's leader menu (its actions, "back to game" when a game is loaded, and `q`).
 - **Returning to the browser (08):** in TUI mode over a game launched from the browser, `e` (and Space `e`, "ROM browser") **pauses the game**, releases every button and shows the browser in the ROM's directory with the ROM selected. The game stays loaded (one per process, D5). `i`, the menu's "back to game", or Enter on the loaded ROM return to it, resuming only if it was running before `e`. Enter on another ROM asks first, then unloads the game and launches the new one. Esc, once nothing is left to back out of, returns to the game as `i` does. With a game loaded the browser is a bordered panel over it, the game dimmed around it as in TUI mode and darker still behind the panel's text (kitty graphics; half-block and ASCII give the panel a plain background); a window too small for the panel shows the browser full-screen. `temui play` has no browser, and `e` is unbound there.
+- **Audio menu (09):** Space `a` ("audio", in `play` and over a browser game) opens a second menu layer: `m` mutes or unmutes, `k` (or ↑) raises the volume 20 points, `j` (or ↓) lowers it, and it stays open after each until Esc or Space closes it (one layer). Its header shows the volume and whether audio is muted, or why there is no audio, in which case its keys do nothing. Its key list comes from its own dispatch table, as the leader menu's does. The status line shows `MUTED`, or `NO AUDIO` when there is no output.
 - **Speed keys in game mode (08):** `+` (or `=`), `-` and `0` change the speed in game mode as in TUI mode, once per press. They are reserved for this, never RetroPad buttons, since a game is unlikely to need them.
 - **Game control mapping** (keyboard/gamepad → RetroPad, per-system defaults, remapping) is its own roadmap item.
 
@@ -406,6 +418,7 @@ tmux is best-effort: kitty graphics needs `allow-passthrough`, and half-block wo
 | SDL3 gamepad-only static build on all six targets | open | [15](roadmap/15-gamepad.md) |
 | Cores writing to stdout corrupt the display (snes9x does; D13) | **retired on POSIX in 05**: fds 1 and 2 go to a pipe drained into the log; verified with snes9x in Ghostty and Rex ([results](bench/05-play-loop.md)); **open on Windows** (containment is a no-op there) | [05](roadmap/05-play-loop.md) |
 | Timer precision on Windows | **implemented in 05**: high-resolution waitable timer, wake tolerance unit-tested on the Windows CI runners; not measured in a real console | [05](roadmap/05-play-loop.md) |
+| Audio pacing holds the core's frame rate without drift or crackle | **retired in 09**: 600 s at 1× in Ghostty and Rex, 59.98 fps (0.03 % from 60), buffer 66–80 ms, 0 underruns, no crackle by ear ([results](bench/09-audio.md)) | [09](roadmap/09-audio.md) |
 | Buildbot coverage of the six targets | **verified** — see below | — |
 
 ## Verified facts (2026-11-23)

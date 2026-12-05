@@ -25,7 +25,7 @@ It ships as one binary for Linux, macOS and Windows on x86_64 and aarch64, with 
 
 ## Status
 
-Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard (see [Playing a game](#playing-a-game)). There is no audio or saving yet. The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
+Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard and sound (see [Playing a game](#playing-a-game)). There is no saving yet. The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
 
 - [Architecture decisions](docs/decisions.md): what was chosen and why (D1–D15).
 - [Roadmap](docs/roadmap.md): ordered work items, each with a seed prompt in [`docs/roadmap/`](docs/roadmap/).
@@ -38,9 +38,12 @@ The Zig version is pinned in [`mise.toml`](mise.toml); install it with [mise](ht
 mise install                              # install the pinned Zig
 zig build                                 # native binary: zig-out/bin/temui
 zig build test                            # unit tests
-zig build cross -Doptimize=ReleaseSafe    # all six targets: zig-out/<os>-<arch>/
+zig build cross -Doptimize=ReleaseSafe    # all six targets: zig-out/<os>-<arch>/ (macOS host)
+zig build cross-linux cross-windows -Doptimize=ReleaseSafe   # the four that build on any host
 zig build bench                           # renderer benchmarks: zig-out/bin/temui-bench
 ```
+
+The two macOS targets need the macOS SDK (for Core Audio's headers, used by miniaudio), so they build only on a Mac; `cross-macos` builds just those. Linux and Windows build from any host.
 
 `temui-bench encode` times each renderer backend without a terminal; `temui-bench live` draws in the current terminal at a paced 60 fps and reports frame rate, frame-interval p99 and CPU (`temui-bench --help`).
 
@@ -90,7 +93,7 @@ temui --core ./snes9x_libretro.dylib      # use this core for every launch
 temui --renderer halfblock --mode-key ctrl-g
 ```
 
-It takes `--core`, `--renderer`, `--keyboard`, `--mode-key` and `--overlay` as `play` does. Options for one ROM (`--speed`, `--paused`, `--duration`, …) belong to `play`.
+It takes `--core`, `--renderer`, `--keyboard`, `--mode-key`, `--overlay` and `--no-audio` as `play` does. Options for one ROM (`--speed`, `--paused`, `--duration`, …) belong to `play`.
 
 | Key | |
 | --- | --- |
@@ -117,7 +120,7 @@ Browsing, launching, switching between snes9x and gambatte in one process, insta
 
 ## Playing a game
 
-`temui play` loads a core and a ROM and draws the game in the current terminal, using the renderer `temui detect` would pick. Emulation is paced to the core's frame rate by a wall-clock timer; drawing is decoupled from it, so at high speed temui emulates every frame but draws at most `--present-fps` of them.
+`temui play` loads a core and a ROM and draws the game in the current terminal, using the renderer `temui detect` would pick, and plays its sound on the system's default output device. At 1× emulation is paced by the audio buffer (about 64 ms of it), so it follows the sound card's clock and never crackles from drift; paused, at other speeds, or with no audio, a wall-clock timer paces it. Drawing is decoupled from emulation, so at high speed temui emulates every frame but draws at most `--present-fps` of them.
 
 ```sh
 temui play game.sfc                       # the installed core for .sfc (snes)
@@ -131,7 +134,8 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--core <name\|path>` | The core: an installed core or system (`snes9x`, `snes`), or a library path (anything containing `/` or `\`, or ending in `.so`, `.dylib` or `.dll`), used as is. Default: the system for the ROM's extension (`.sfc`/`.smc`, `.nes`, `.gb`, `.gbc`). An installed core is checked against its pinned hash before it loads |
 | `--speed <x>` | Starting speed: a multiple such as `0.25` or `4`, or `max` for unthrottled (default 1) |
 | `--present-fps <f>` | Draw at most `<f>` frames per second (default: the core's fps) |
-| `--overlay` | Start with the detailed stats in the status line: presented fps, bytes/s, encode and write time per second, and lag |
+| `--overlay` | Start with the detailed stats in the status line: presented fps, bytes/s, encode and write time per second, lag, and buffered audio with its underrun and overrun counts |
+| `--no-audio` | Don't open an audio device: play silently, paced by the wall clock |
 | `--paused` | Start paused, showing the first frame |
 | `--duration <s>` | Quit after `<s>` seconds |
 | `--renderer <name>` | `kitty`, `halfblock`, `ascii` or `auto` (default) |
@@ -139,7 +143,7 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--mode-key <chord>` | The chord that leaves game mode (default `ctrl-]`): `ctrl-a`…`ctrl-z`, `ctrl-]`, `ctrl-\` or `ctrl-^`, except `ctrl-c`, `ctrl-h`, `ctrl-i`, `ctrl-j` and `ctrl-m` |
 | `--option`, `--system-dir`, `--save-dir` | As for `run` |
 
-The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY` with `--keyboard legacy`, or `GAME MODE DISABLED` in white on red), the ROM and core (or the detailed stats, toggled with `o`), and the emulated fps and speed.
+The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY` with `--keyboard legacy`, or `GAME MODE DISABLED` in white on red; then `MUTED`, or `NO AUDIO` when there is no sound), the ROM and core (or the detailed stats, toggled with `o`), and the emulated fps and speed.
 
 ### Keys
 
@@ -168,7 +172,9 @@ TUI mode:
 | `o` | Show / hide the detailed stats |
 | `i`, Enter, the mode key | Back to the game |
 | `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
-| Space | The leader menu: lists these keys, `r` reset and `q` quit; Space or Esc closes it |
+| Space | The leader menu: lists these keys, `a` audio, `r` reset and `q` quit; Space or Esc closes it |
+
+**Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 %, `j` (or ↓) lowers it, and Esc or Space closes it. Volume starts at 100 % and isn't remembered between runs yet. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
 
 Space `r` presses the console's reset button, after a confirmation (progress since the last in-game save is lost). The game keeps its paused or running state.
 
@@ -182,7 +188,7 @@ Quitting always asks first, because nothing is saved yet: Space `q` then Enter, 
 
 Holding and releasing keys was verified in Ghostty and Rex, and game input disabled in Terminal.app and under GNU screen ([results](docs/bench/06-keyboard.md)). kitty and WezTerm are covered by the protocol tests only.
 
-On exit temui prints one summary line (`N frames in S s: emu X fps, presented Y fps`). Resizing the terminal refits the picture. Anything a core prints to stdout or stderr goes to the log (as `core: stdio: …`), never to the screen; snes9x, for example, prints `Map_HiROMMap` while loading a HiROM game. Pacing and decoupling were measured in Ghostty and Rex: see [the verification results](docs/bench/05-play-loop.md).
+On exit temui prints a summary (`N frames in S s: emu X fps, presented Y fps`, then an audio line with the device rate and the underrun and overrun counts). Resizing the terminal refits the picture. Anything a core prints to stdout or stderr goes to the log (as `core: stdio: …`), never to the screen; snes9x, for example, prints `Map_HiROMMap` while loading a HiROM game. Pacing and decoupling were measured in Ghostty and Rex: see [the verification results](docs/bench/05-play-loop.md).
 
 **Windows:** `play` is built and tested in CI only, not run in a real console. Pacing uses a high-resolution waitable timer, resizes come from console window events, and keys are read as console key events with real releases. Output that a core writes to stdout or stderr is **not** contained on Windows yet and can corrupt the display.
 

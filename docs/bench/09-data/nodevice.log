@@ -1,0 +1,14 @@
+2026-12-05T05:49:32.874Z info(term): detect: terminal=? TERM=- TERM_PROGRAM=- COLORTERM=- da1=false kitty_graphics=false transports_ok={shm=false,file=false,zlib=false} kitty_keyboard=null truecolor=false cell_px=10x20 (assumed) winsize=.{ .cols = 0, .rows = 0, .px_w = 0, .px_h = 0 }
+2026-12-05T05:49:32.875Z info(play): renderer: ascii (--renderer) transports={  } kitty_z=0 cell_px=10x20
+2026-12-05T05:49:32.875Z info(play): keyboard: disabled (no kitty keyboard protocol detected)
+2026-12-05T05:49:32.877Z info(core): temui test core: loaded 72 bytes, crc32 ec8c6999, format xrgb8888
+2026-12-05T05:49:32.877Z info(libretro): loaded temui test core 1 with /d/testcore.rom: 256x224 at 60.000 fps, 48000 Hz, XRGB8888
+2026-12-05T05:49:32.878Z warning(play): audio: none: no audio device; playing silently with wall-clock pacing
+2026-12-05T05:49:32.878Z info(play): play: core 60.000 fps, speed 1x, present at most 60.000 fps
+2026-12-05T05:49:32.878Z warning(input): game input disabled: the terminal doesn't report key releases (no kitty keyboard protocol detected); if it has the protocol, try --keyboard kitty
+2026-12-05T05:49:33.880Z info(play): stats: emu 60.0 · pres 60.0 · 1× · 5.3 kB/s · enc 34 ms/s · wr 0.7 ms/s
+2026-12-05T05:49:34.880Z info(play): stats: emu 60.0 · pres 60.0 · 1× · 165 B/s · enc 35 ms/s · wr 0.1 ms/s
+2026-12-05T05:49:35.879Z info(play): --duration reached
+2026-12-05T05:49:35.879Z info(play): final stats: emu 60.0 · pres 60.0 · 1× · 1.6 kB/s · enc 36 ms/s · wr 0.4 ms/s
+2026-12-05T05:49:35.879Z info(play): summary: 180 frames in 3.0 s: emu 59.95 fps, presented 59.95 fps
+2026-12-05T05:49:35.879Z info(play): summary: audio: none (no audio device)
