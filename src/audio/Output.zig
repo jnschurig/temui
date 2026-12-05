@@ -237,12 +237,22 @@ pub fn volumePercent(o: *const Output) u8 {
     return o.volume_step.load(.monotonic) * (100 / Gain.max_volume_step);
 }
 
-pub fn volumeUp(o: *Output) void {
-    o.volume_step.store(Gain.volumeAfter(o.volume_step.load(.monotonic), true), .monotonic);
+/// Steps the volume up and unmutes: muted at 60 %, it plays at 80 %.
+/// Returns whether it unmuted.
+pub fn volumeUp(o: *Output) bool {
+    return o.stepVolume(true);
 }
 
-pub fn volumeDown(o: *Output) void {
-    o.volume_step.store(Gain.volumeAfter(o.volume_step.load(.monotonic), false), .monotonic);
+/// Steps the volume down and unmutes: muted at 60 %, it plays at 40 %.
+/// Returns whether it unmuted.
+pub fn volumeDown(o: *Output) bool {
+    return o.stepVolume(false);
+}
+
+fn stepVolume(o: *Output, up: bool) bool {
+    // The volume first, so the audio thread never ramps toward the old one.
+    o.volume_step.store(Gain.volumeAfter(o.volume_step.load(.monotonic), up), .monotonic);
+    return o.muted.swap(false, .monotonic);
 }
 
 /// Frames that will still play, at the device rate: stale frames waiting for
@@ -512,6 +522,32 @@ test "mute and volume change the gain, not how fast the ring drains" {
     try testing.expectEqual(0, o.underruns.load(.monotonic));
 }
 
+test "the volume keys unmute, stepping from the volume kept while muted" {
+    var o = try testOutput(48000);
+    defer o.deinit(testing.allocator);
+    const Case = struct { pct: u8, up: bool, want: u8 };
+    for ([_]Case{
+        .{ .pct = 60, .up = true, .want = 80 },
+        .{ .pct = 60, .up = false, .want = 40 },
+        .{ .pct = 100, .up = true, .want = 100 },
+        .{ .pct = 0, .up = false, .want = 0 },
+    }) |c| {
+        o.volume_step.store(c.pct / 20, .monotonic);
+        o.muted.store(true, .monotonic);
+        const unmuted = if (c.up) o.volumeUp() else o.volumeDown();
+        try testing.expect(unmuted);
+        try testing.expect(!o.isMuted());
+        try testing.expectEqual(c.want, o.volumePercent());
+    }
+    // Unmuted, a step only changes the volume.
+    o.volume_step.store(3, .monotonic);
+    try testing.expect(!o.volumeUp());
+    try testing.expect(!o.isMuted());
+    try testing.expectEqual(80, o.volumePercent());
+    try testing.expect(!o.volumeDown());
+    try testing.expectEqual(60, o.volumePercent());
+}
+
 test "open rejects an unusable sample rate before touching the device" {
     for ([_]f64{ 0, -48000, std.math.nan(f64), std.math.inf(f64) }) |hz| {
         var why: Reason = undefined;
@@ -653,11 +689,11 @@ test "mute toggles; volume steps by 20 % and clamps" {
     var o = try testOutput(48000);
     defer o.deinit(testing.allocator);
     try testing.expectEqual(100, o.volumePercent());
-    o.volumeUp();
+    _ = o.volumeUp();
     try testing.expectEqual(100, o.volumePercent());
-    for (0..6) |_| o.volumeDown();
+    for (0..6) |_| _ = o.volumeDown();
     try testing.expectEqual(0, o.volumePercent());
-    o.volumeUp();
+    _ = o.volumeUp();
     try testing.expectEqual(20, o.volumePercent());
     try testing.expect(o.toggleMute());
     try testing.expect(o.isMuted());

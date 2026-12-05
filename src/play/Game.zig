@@ -295,8 +295,8 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
             switch (cmd) {
                 .toggle_mute => log.info("audio: {s}", .{if (o.toggleMute()) "muted" else "unmuted"}),
                 .volume_up, .volume_down => {
-                    if (cmd == .volume_up) o.volumeUp() else o.volumeDown();
-                    log.info("audio: volume {d} %", .{o.volumePercent()});
+                    const unmuted = if (cmd == .volume_up) o.volumeUp() else o.volumeDown();
+                    log.info("audio: {s}volume {d} %", .{ if (unmuted) "unmuted, " else "", o.volumePercent() });
                 },
             }
             g.viewer.statusChanged();
