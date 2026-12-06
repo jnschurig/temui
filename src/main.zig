@@ -15,6 +15,9 @@ const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
+const startup = @import("config/startup.zig");
+const config_load = @import("config/load.zig");
+const config_command = @import("config/command.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -61,8 +64,21 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
 
+    // Before logging and the terminal: a config error lands on a normal
+    // screen and stops the run.
+    var started = switch (try startup.resolve(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env })) {
+        .ok => |s| s,
+        .err => |f| {
+            try f.write(stderr);
+            try stderr.flush();
+            return 2;
+        },
+    };
+    defer started.deinit();
+    const cfg = &started.cfg;
+
     log.init(init.gpa, io, .{
-        .verbose = opts.verbose,
+        .level = cfg.log.level,
         .log_file = opts.log_file,
         .log_dir = log_dir,
     }) catch |err| {
@@ -80,14 +96,23 @@ pub fn main(init: std.process.Init) !u8 {
         @import("audio/ma.zig").version(),
         std.json.fmt(args[1..], .{}),
     });
+    startup.logStartup(&started);
 
+    // The play and browser options the config sets (flags included).
+    if (opts.command == .play or opts.command == .browse) opts.renderer = cfg.video.renderer.default;
+    opts.play.speed = cfg.emulation.speed;
+    opts.play.present_fps = cfg.video.present_fps;
+    opts.play.mode_key = cfg.input.mode_key.ctrl;
+    opts.browse.mode_key = cfg.input.mode_key.ctrl;
+
+    const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
     switch (opts.command) {
         // `parse` never returns `.none`.
-        .none, .help => try printUsage(stdout, log_dir, cores_dir),
+        .none, .help => try printUsage(stdout, log_dir, cores_dir, config_path),
         .browse => {
             // Not in a terminal (a pipe, a script): show usage instead.
             if (!(try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io))) {
-                try printUsage(stdout, log_dir, cores_dir);
+                try printUsage(stdout, log_dir, cores_dir, config_path);
                 try stdout.flush();
                 return 0;
             }
@@ -135,6 +160,12 @@ pub fn main(init: std.process.Init) !u8 {
             };
             try stdout.writeAll(summary.buffered());
         },
+        .config => {
+            const code = try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env }, stdout, stderr);
+            try stdout.flush();
+            try stderr.flush();
+            return code;
+        },
         .core => {
             const code = try coreCommand(init, &opts.core, cores_dir, stdout, stderr);
             try stdout.flush();
@@ -158,11 +189,12 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const u8) !void {
+fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const u8, config_path: ?[]const u8) !void {
     try cli.usage(
         stdout,
         log_dir orelse "(unavailable: home directory not set)",
         cores_dir orelse "(unavailable: home directory not set)",
+        config_path orelse "(unavailable: home directory not set)",
     );
 }
 
@@ -240,6 +272,14 @@ test {
     _ = @import("log_files.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
+    _ = @import("config/lua.zig");
+    _ = @import("config/load.zig");
+    _ = @import("config/keyname.zig");
+    _ = @import("config/Config.zig");
+    _ = @import("config/schema.zig");
+    _ = @import("config/suggest.zig");
+    _ = startup;
+    _ = config_command;
     _ = @import("audio/Ring.zig");
     _ = @import("audio/Gain.zig");
     _ = @import("audio/Output.zig");

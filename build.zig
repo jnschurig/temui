@@ -252,7 +252,52 @@ fn makeModule(
     mod.addIncludePath(b.path("vendor/stb_sprintf"));
     mod.addCSourceFile(.{ .file = b.path("src/libretro/core_log.c"), .flags = &.{"-std=c99"} });
     mod.linkLibrary(miniaudio(b, target, optimize));
+    mod.linkLibrary(lua(b, target, optimize));
     return mod;
+}
+
+/// Lua's library sources (vendor/lua): everything but the stand-alone
+/// interpreter and compiler (`lua.c`, `luac.c`, not vendored).
+const lua_sources = [_][]const u8{
+    "lapi.c",    "lauxlib.c",  "lbaselib.c", "lcode.c",    "lcorolib.c", "lctype.c",
+    "ldblib.c",  "ldebug.c",   "ldo.c",      "ldump.c",    "lfunc.c",    "lgc.c",
+    "linit.c",   "liolib.c",   "llex.c",     "lmathlib.c", "lmem.c",     "loadlib.c",
+    "lobject.c", "lopcodes.c", "loslib.c",   "lparser.c",  "lstate.c",   "lstring.c",
+    "lstrlib.c", "ltable.c",   "ltablib.c",  "ltm.c",      "lundump.c",  "lutf8lib.c",
+    "lvm.c",     "lzio.c",
+};
+
+/// Lua libraries already made, keyed as `miniaudio_libs` is.
+var lua_libs: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
+
+/// Lua and its shim (src/config/lua_shim.c, see vendor/lua) as a static
+/// library, made once per target and optimize mode.
+fn lua(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    const key = b.fmt("{s}/{s}/{s}", .{ triple, target.result.cpu.model.name, @tagName(optimize) });
+    if (lua_libs.get(key)) |lib| return lib;
+
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    // POSIX extras (mkstemp, popen) on Linux and macOS; Windows gets its own
+    // from luaconf.h. Never LUA_USE_DLOPEN: config loads no C modules.
+    const flags: []const []const u8 = switch (target.result.os.tag) {
+        .linux, .macos => &.{ "-std=c99", "-DLUA_USE_POSIX" },
+        else => &.{"-std=c99"},
+    };
+    mod.addIncludePath(b.path("vendor/lua"));
+    mod.addCSourceFiles(.{ .root = b.path("vendor/lua"), .files = &lua_sources, .flags = flags });
+    mod.addCSourceFile(.{ .file = b.path("src/config/lua_shim.c"), .flags = flags });
+    const lib = b.addLibrary(.{ .name = "lua", .linkage = .static, .root_module = mod });
+    lua_libs.put(b.allocator, key, lib) catch @panic("OOM");
+    return lib;
 }
 
 /// miniaudio libraries already made, by target triple, CPU model and

@@ -212,7 +212,7 @@ var global_active: bool = false;
 var global_dir: ?Io.Dir = null;
 
 pub const Options = struct {
-    verbose: bool = false,
+    level: std.log.Level = .info,
     /// `--log-file`: append to this path instead of the managed directory.
     log_file: ?[]const u8 = null,
     /// The managed directory; null when it couldn't be determined.
@@ -222,7 +222,7 @@ pub const Options = struct {
 /// Starts process-wide logging. On error logging stays disabled; the caller
 /// reports it (once, on stderr).
 pub fn init(gpa: std.mem.Allocator, io: Io, opts: Options) !void {
-    const level: std.log.Level = if (opts.verbose) .debug else .info;
+    const level = opts.level;
     if (opts.log_file) |path| {
         try global.openExplicit(io, level, .cwd(), path);
     } else {

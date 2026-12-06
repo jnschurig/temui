@@ -71,6 +71,12 @@ fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8,
     defer args.deinit(gpa);
     try args.appendSlice(gpa, &.{ "play", rom, "--core", core, "--renderer", "ascii", "--log-file", log_path });
     if (!audio) try args.append(gpa, "--no-audio");
+    // A developer's own config can't change results; a test that wants one
+    // names it.
+    const names_config = for (extra) |a| {
+        if (std.mem.eql(u8, a, "--config")) break true;
+    } else false;
+    if (!names_config) try args.append(gpa, "--no-config");
     try args.appendSlice(gpa, extra);
     return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, script);
 }
@@ -185,7 +191,11 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
         return error.ScriptNotFinished;
     }
 
-    const log_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, spawn.log_path, gpa, .limited(1 << 20));
+    // No log file when temui stops before logging starts (a config error).
+    const log_text = std.Io.Dir.cwd().readFileAlloc(testing.io, spawn.log_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => try gpa.alloc(u8, 0),
+        else => return err,
+    };
     return .{ .status = @bitCast(status), .out = out, .log_text = log_text };
 }
 
@@ -402,4 +412,52 @@ pub fn expectContains(log_text: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, log_text, needle) != null) return;
     std.debug.print("log lacks \"{s}\":\n{s}\n", .{ needle, log_text });
     return error.TestUnexpectedResult;
+}
+
+test "play reads a config file, a dotted flag beats it, and a broken one stops before the terminal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "good.lua", .data = "print('from config')\nreturn { emulation = { speed = 2 } }" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.lua", .data = "local x = 1\nerror('broken on purpose')" });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(dir);
+    const good = try std.fs.path.joinZ(gpa, &.{ dir, "good.lua" });
+    defer gpa.free(good);
+    const bad = try std.fs.path.joinZ(gpa, &.{ dir, "bad.lua" });
+    defer gpa.free(bad);
+
+    {
+        var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", good }, &.{});
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.log_text, "info(config): emulation.speed = 2 (config)");
+        try expectContains(r.log_text, "info(config): output: from config");
+        try expectContains(r.log_text, ", speed 2x, ");
+    }
+    {
+        var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", good, "--emulation.speed", "4" }, &.{});
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.log_text, "info(config): emulation.speed = 4 (flag)");
+        try expectContains(r.log_text, ", speed 4x, ");
+    }
+    {
+        var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", bad }, &.{});
+        defer r.deinit(gpa);
+        if (r.exitCode() != 2) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.out.items, "bad.lua:2: broken on purpose");
+        // The terminal was never touched: no escape sequence at all.
+        try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
+    }
 }

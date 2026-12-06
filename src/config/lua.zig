@@ -1,0 +1,648 @@
+//! Runs a Lua chunk (a config file) and returns the value it returns, as a
+//! plain tree. Bindings to `lua_shim.c` (vendor/lua): Zig never calls the Lua
+//! API itself, so a Lua error can never `longjmp` past a Zig frame. The shim
+//! reaches Zig only through the callbacks below, which never call Lua.
+//!
+//! What the chunk gets: a fresh state with the standard libraries; `print`,
+//! `io.write`, `io.stdout` and `warn` captured as `Result.output` (never
+//! stdout, D13); `require` that finds `<mod>.lua` or `<mod>/init.lua` in
+//! `Options.module_dir` only, read by Zig (so any path works), and no C
+//! modules; and a wall-clock budget, checked every 1000 instructions.
+//!
+//! Chunk names are relative to the config directory (`config.lua`,
+//! `theme/init.lua`), so messages read `config.lua:3: …`: Lua cuts names
+//! longer than 60 bytes down to their tail.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+/// A value returned by the chunk.
+pub const Value = union(enum) {
+    nil,
+    boolean: bool,
+    integer: i64,
+    float: f64,
+    string: []const u8,
+    /// Entries sorted: integer keys ascending, then floats, strings (by
+    /// bytes), booleans and others, so a list reads in order and messages
+    /// about a map come out the same every run.
+    table: []const Entry,
+    /// A value that can't be config (`function`, `userdata`, `thread`), or a
+    /// table used as a key (`table`): its Lua type name.
+    other: []const u8,
+
+    /// The Lua type name, for messages.
+    pub fn typeName(v: Value) []const u8 {
+        return switch (v) {
+            .nil => "nil",
+            .boolean => "boolean",
+            .integer, .float => "number",
+            .string => "string",
+            .table => "table",
+            .other => |t| t,
+        };
+    }
+
+    /// The entry with string key `name`, if any.
+    pub fn get(v: Value, name: []const u8) ?Value {
+        if (v != .table) return null;
+        for (v.table) |e| {
+            if (e.key == .string and std.mem.eql(u8, e.key.string, name)) return e.value;
+        }
+        return null;
+    }
+};
+
+pub const Entry = struct {
+    /// Never a `.table`: a table key is `.other` ("table").
+    key: Value,
+    value: Value,
+};
+
+// ---- Writing Lua ----------------------------------------------------------------
+
+/// A Lua string literal: `"…"` with `\\`, `\"` and control bytes escaped.
+pub fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (s) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\t' => try w.writeAll("\\t"),
+        0...8, 11...31, 127 => try w.print("\\{d:0>3}", .{c}),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+/// A table key: `name` when it is an identifier, else `["name"]`.
+pub fn writeKey(w: *Io.Writer, name: []const u8) Io.Writer.Error!void {
+    if (isIdentifier(name)) return w.writeAll(name);
+    try w.writeByte('[');
+    try writeString(w, name);
+    try w.writeByte(']');
+}
+
+const reserved = [_][]const u8{ "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while" };
+
+fn isIdentifier(s: []const u8) bool {
+    if (s.len == 0 or std.ascii.isDigit(s[0])) return false;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    for (reserved) |r| if (std.mem.eql(u8, r, s)) return false;
+    return true;
+}
+
+/// A value as a message shows it, with `{f}`: `42`, `0.5`, `"fast"` (cut at
+/// 40 bytes), `true`, `a table`, `a function`.
+pub fn described(v: Value) Described {
+    return .{ .v = v };
+}
+
+pub const Described = struct {
+    v: Value,
+
+    pub fn format(d: Described, w: *Io.Writer) Io.Writer.Error!void {
+        switch (d.v) {
+            .nil => try w.writeAll("nil"),
+            .boolean => |b| try w.writeAll(if (b) "true" else "false"),
+            .integer => |i| try w.print("{d}", .{i}),
+            .float => |f| if (std.math.isNan(f)) try w.writeAll("nan") else if (@abs(f) < 1e15) try w.print("{d}", .{f}) else try w.print("{e}", .{f}),
+            .string => |s| {
+                const max = 40;
+                try writeString(w, s[0..@min(s.len, max)]);
+                if (s.len > max) try w.writeAll("...");
+            },
+            .table => try w.writeAll("a table"),
+            .other => |t| try w.print("a {s}", .{t}),
+        }
+    }
+};
+
+pub const Options = struct {
+    /// The chunk's source.
+    source: []const u8,
+    /// Its name in messages, relative to `module_dir` (`config.lua`).
+    name: []const u8,
+    /// The directory `require` looks in; null: `require` finds nothing.
+    module_dir: ?[]const u8 = null,
+    /// Wall-clock time allowed, from the start of the run.
+    budget: Io.Duration = .fromSeconds(1),
+};
+
+pub const Result = struct {
+    /// Text from `print`, `io.write`, `io.stdout:write` and `warn`.
+    output: []const u8,
+    outcome: union(enum) {
+        value: Value,
+        /// `file:line: message` for errors Lua places; the time limit and
+        /// unreadable modules included.
+        failed: []const u8,
+    },
+};
+
+/// The biggest module file `require` reads.
+pub const max_module_bytes = 1024 * 1024;
+
+/// Runs `opts.source`. Everything returned is allocated in `arena`.
+pub fn run(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
+    var r: Run = .{
+        .io = io,
+        .arena = arena,
+        .module_dir = opts.module_dir,
+        .deadline = Io.Timestamp.now(io, .awake).addDuration(opts.budget),
+    };
+    const name_z = try std.fmt.allocPrintSentinel(arena, "@{s}", .{opts.name}, 0);
+    const cfg: CConfig = .{
+        .user = &r,
+        .chunk = opts.source.ptr,
+        .chunk_len = opts.source.len,
+        .chunk_name = name_z,
+        .budget_ms = @intCast(std.math.clamp(opts.budget.toMilliseconds(), 0, std.math.maxInt(c_int))),
+        .expired = Run.expired,
+        .output = Run.output,
+        .module = Run.module,
+        .event = Run.event,
+        .@"error" = Run.failed,
+    };
+    const status = temui_lua_run(&cfg);
+    if (r.oom) return error.OutOfMemory;
+    return .{
+        .output = r.out.items,
+        .outcome = switch (status) {
+            0 => .{ .value = r.result orelse unreachable },
+            1 => .{ .failed = r.err orelse unreachable },
+            else => return error.OutOfMemory,
+        },
+    };
+}
+
+/// "Lua 5.5.1"
+pub fn version() []const u8 {
+    return std.mem.span(temui_lua_version());
+}
+
+// ---- The shim's ABI (lua_shim.c) --------------------------------------------
+
+const Kind = enum(c_int) {
+    nil = 0,
+    boolean = 1,
+    integer = 2,
+    float = 3,
+    string = 4,
+    table_begin = 5,
+    table_end = 6,
+    other = 7,
+    _,
+};
+
+const CEvent = extern struct {
+    kind: Kind,
+    is_key: c_int,
+    boolean: c_int,
+    integer: c_longlong,
+    number: f64,
+    str: ?[*]const u8,
+    len: usize,
+};
+
+const CConfig = extern struct {
+    user: *Run,
+    chunk: [*]const u8,
+    chunk_len: usize,
+    chunk_name: [*:0]const u8,
+    budget_ms: c_int,
+    expired: *const fn (*Run) callconv(.c) c_int,
+    output: *const fn (*Run, [*]const u8, usize) callconv(.c) c_int,
+    module: *const fn (*Run, [*]const u8, usize, *[*]const u8, *usize, *[*:0]const u8) callconv(.c) c_int,
+    event: *const fn (*Run, *const CEvent) callconv(.c) c_int,
+    @"error": *const fn (*Run, [*]const u8, usize) callconv(.c) void,
+};
+
+extern fn temui_lua_run(cfg: *const CConfig) callconv(.c) c_int;
+extern fn temui_lua_version() callconv(.c) [*:0]const u8;
+
+// ---- Callbacks ----------------------------------------------------------------
+
+const Run = struct {
+    io: Io,
+    arena: Allocator,
+    module_dir: ?[]const u8,
+    deadline: Io.Timestamp,
+    out: std.ArrayList(u8) = .empty,
+    /// Open tables, innermost last.
+    stack: std.ArrayList(Frame) = .empty,
+    result: ?Value = null,
+    err: ?[]const u8 = null,
+    /// Set when a callback ran out of memory (the shim reports it as a Lua
+    /// error; `run` returns error.OutOfMemory instead).
+    oom: bool = false,
+
+    const Frame = struct {
+        entries: std.ArrayList(Entry) = .empty,
+        key: ?Value = null,
+    };
+
+    fn fail(r: *Run) c_int {
+        r.oom = true;
+        return 1;
+    }
+
+    fn expired(r: *Run) callconv(.c) c_int {
+        return @intFromBool(Io.Timestamp.now(r.io, .awake).compare(.gte, r.deadline));
+    }
+
+    fn output(r: *Run, s: [*]const u8, len: usize) callconv(.c) c_int {
+        r.out.appendSlice(r.arena, s[0..len]) catch return r.fail();
+        return 0;
+    }
+
+    fn failed(r: *Run, s: [*]const u8, len: usize) callconv(.c) void {
+        r.err = r.arena.dupe(u8, s[0..len]) catch {
+            r.oom = true;
+            return;
+        };
+    }
+
+    fn module(
+        r: *Run,
+        name_ptr: [*]const u8,
+        name_len: usize,
+        bytes: *[*]const u8,
+        len: *usize,
+        chunk_name: *[*:0]const u8,
+    ) callconv(.c) c_int {
+        const found = findModule(r, name_ptr[0..name_len]) catch return r.fail();
+        switch (found) {
+            .source => |s| {
+                bytes.* = s.bytes.ptr;
+                len.* = s.bytes.len;
+                chunk_name.* = s.name;
+                return 0;
+            },
+            .not_found => |m| {
+                bytes.* = m.ptr;
+                len.* = m.len;
+                return 1;
+            },
+            .unreadable => |m| {
+                bytes.* = m.ptr;
+                len.* = m.len;
+                return 2;
+            },
+        }
+    }
+
+    fn event(r: *Run, ev: *const CEvent) callconv(.c) c_int {
+        r.onEvent(ev) catch return r.fail();
+        return 0;
+    }
+
+    fn onEvent(r: *Run, ev: *const CEvent) !void {
+        const v: Value = switch (ev.kind) {
+            .nil => .nil,
+            .boolean => .{ .boolean = ev.boolean != 0 },
+            .integer => .{ .integer = ev.integer },
+            .float => .{ .float = ev.number },
+            .string => .{ .string = try r.arena.dupe(u8, if (ev.str) |p| p[0..ev.len] else "") },
+            .other => .{ .other = try r.arena.dupe(u8, if (ev.str) |p| p[0..ev.len] else "?") },
+            .table_begin => {
+                try r.stack.append(r.arena, .{});
+                return;
+            },
+            .table_end => blk: {
+                const f = r.stack.pop() orelse unreachable;
+                std.mem.sort(Entry, f.entries.items, {}, entryLess);
+                break :blk .{ .table = f.entries.items };
+            },
+            _ => unreachable,
+        };
+        if (ev.is_key != 0) {
+            r.stack.items[r.stack.items.len - 1].key = v;
+            return;
+        }
+        if (r.stack.items.len == 0) {
+            r.result = v;
+            return;
+        }
+        const top = &r.stack.items[r.stack.items.len - 1];
+        try top.entries.append(r.arena, .{ .key = top.key orelse unreachable, .value = v });
+        top.key = null;
+    }
+};
+
+fn keyRank(v: Value) u8 {
+    return switch (v) {
+        .integer => 0,
+        .float => 1,
+        .string => 2,
+        .boolean => 3,
+        else => 4,
+    };
+}
+
+fn entryLess(_: void, a: Entry, b: Entry) bool {
+    const ra = keyRank(a.key);
+    const rb = keyRank(b.key);
+    if (ra != rb) return ra < rb;
+    return switch (a.key) {
+        .integer => |x| x < b.key.integer,
+        .float => |x| x < b.key.float,
+        .string => |x| std.mem.order(u8, x, b.key.string) == .lt,
+        .boolean => |x| !x and b.key.boolean,
+        else => std.mem.order(u8, a.key.typeName(), b.key.typeName()) == .lt,
+    };
+}
+
+const Found = union(enum) {
+    source: struct { bytes: []const u8, name: [*:0]const u8 },
+    not_found: []const u8,
+    unreadable: []const u8,
+};
+
+/// `a.b` is `a/b.lua`, else `a/b/init.lua`, in the module directory.
+fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
+    const dir = r.module_dir orelse return .{ .not_found = "no module directory" };
+    if (!validModuleName(name)) return .{
+        .not_found = try std.fmt.allocPrint(r.arena, "not a module name temui can look up (dot-separated names of letters, digits, '_' and '-')", .{}),
+    };
+    // The name with '/' between parts: the chunk name, and on POSIX the path.
+    const rel = try r.arena.dupe(u8, name);
+    std.mem.replaceScalar(u8, rel, '.', '/');
+    const candidates = [_][]const u8{
+        try std.fmt.allocPrint(r.arena, "{s}.lua", .{rel}),
+        try std.fmt.allocPrint(r.arena, "{s}/init.lua", .{rel}),
+    };
+    for (candidates) |c| {
+        const native = try r.arena.dupe(u8, c);
+        if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, native, '/', std.fs.path.sep);
+        const path = try std.fs.path.join(r.arena, &.{ dir, native });
+        const bytes = Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .limited(max_module_bytes)) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: module is larger than {d} KiB", .{ c, max_module_bytes / 1024 }) },
+            else => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: cannot read it: {t}", .{ c, err }) },
+        };
+        return .{ .source = .{ .bytes = bytes, .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{c}, 0) } };
+    }
+    return .{ .not_found = try std.fmt.allocPrint(r.arena, "no file '{s}' or '{s}' in the config directory", .{ candidates[0], candidates[1] }) };
+}
+
+/// Dot-separated parts, each non-empty, of ASCII letters, digits, `_`, `-`:
+/// nothing that could leave the module directory.
+fn validModuleName(name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, name, '.');
+    while (it.next()) |part| {
+        if (part.len == 0) return false;
+        for (part) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '-' => {},
+            else => return false,
+        };
+    }
+    return true;
+}
+
+// ---- Tests --------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn runSource(arena: Allocator, source: []const u8) !Result {
+    return run(testing.io, arena, .{ .source = source, .name = "config.lua" });
+}
+
+fn expectValue(res: Result) !Value {
+    return switch (res.outcome) {
+        .value => |v| v,
+        .failed => |m| {
+            std.debug.print("unexpected failure: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+fn expectFailed(res: Result) ![]const u8 {
+    return switch (res.outcome) {
+        .value => error.TestUnexpectedResult,
+        .failed => |m| m,
+    };
+}
+
+test "writeString and writeKey" {
+    var buf: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try writeString(&w, "a\"b\\c\nd\x01é");
+    try testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\001é\"", w.buffered());
+    w = .fixed(&buf);
+    try writeKey(&w, "wezterm");
+    try writeKey(&w, "my term");
+    try writeKey(&w, "end");
+    try testing.expectEqualStrings("wezterm[\"my term\"][\"end\"]", w.buffered());
+}
+
+test "version is 5.5.1" {
+    try testing.expectEqualStrings("Lua 5.5.1", version());
+}
+
+test "a returned table round-trips" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const v = try expectValue(try runSource(arena.allocator(),
+        \\return {
+        \\  yes = true, no = false, n = 42, neg = -7, f = 1.5, s = "héllo\0x",
+        \\  list = { "a", "b", "c" },
+        \\  nested = { inner = { deep = 1 } },
+        \\  [10] = "ten", [1] = "one",
+        \\}
+    ));
+    try testing.expect(v == .table);
+    try testing.expectEqual(true, v.get("yes").?.boolean);
+    try testing.expectEqual(false, v.get("no").?.boolean);
+    try testing.expectEqual(@as(i64, 42), v.get("n").?.integer);
+    try testing.expectEqual(@as(i64, -7), v.get("neg").?.integer);
+    try testing.expectEqual(@as(f64, 1.5), v.get("f").?.float);
+    try testing.expectEqualStrings("héllo\x00x", v.get("s").?.string);
+    const list = v.get("list").?.table;
+    try testing.expectEqual(@as(usize, 3), list.len);
+    for (list, [_][]const u8{ "a", "b", "c" }, 1..) |e, want, i| {
+        try testing.expectEqual(@as(i64, @intCast(i)), e.key.integer);
+        try testing.expectEqualStrings(want, e.value.string);
+    }
+    try testing.expectEqual(@as(i64, 1), v.get("nested").?.get("inner").?.get("deep").?.integer);
+    // Integer keys first, ascending; then strings in byte order.
+    try testing.expectEqual(@as(i64, 1), v.table[0].key.integer);
+    try testing.expectEqual(@as(i64, 10), v.table[1].key.integer);
+    try testing.expectEqualStrings("f", v.table[2].key.string);
+}
+
+test "integers and floats stay apart" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const v = try expectValue(try runSource(arena.allocator(), "return { a = 2, b = 2.0, c = 2^53 }"));
+    try testing.expect(v.get("a").? == .integer);
+    try testing.expect(v.get("b").? == .float);
+    try testing.expect(v.get("c").? == .float);
+}
+
+test "a chunk returning nothing or a scalar" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect(try expectValue(try runSource(arena.allocator(), "local x = 1")) == .nil);
+    try testing.expectEqualStrings("hi", (try expectValue(try runSource(arena.allocator(), "return 'hi'"))).string);
+}
+
+test "syntax and runtime errors carry file:line" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syntax = try expectFailed(try runSource(a, "return {\n  a = ,\n}"));
+    try testing.expect(std.mem.startsWith(u8, syntax, "config.lua:2: "));
+    const runtime = try expectFailed(try runSource(a, "local t = nil\n\nreturn t.x"));
+    try testing.expect(std.mem.startsWith(u8, runtime, "config.lua:3: "));
+    try testing.expect(std.mem.indexOf(u8, runtime, "attempt to index") != null);
+    const thrown = try expectFailed(try runSource(a, "error('nope')"));
+    try testing.expectEqualStrings("config.lua:1: nope", thrown);
+    const table_err = try expectFailed(try runSource(a, "error({})"));
+    try testing.expectEqualStrings("(error object is a table value)", table_err);
+}
+
+test "precompiled chunks are refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const msg = try expectFailed(try runSource(arena.allocator(), "\x1bLua\x55\x00"));
+    try testing.expect(std.mem.indexOf(u8, msg, "binary") != null);
+}
+
+test "an endless loop stops at the budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][]const u8{
+        "while true do end",
+        // pcall can't catch the limit and carry on.
+        "while true do pcall(function() while true do end end) end",
+        "local co = coroutine.create(function() while true do end end)\nwhile true do coroutine.resume(co) end",
+    };
+    for (cases) |src| {
+        const start = Io.Timestamp.now(testing.io, .awake);
+        const res = try run(testing.io, a, .{ .source = src, .name = "config.lua", .budget = .fromMilliseconds(100) });
+        const elapsed = start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
+        const msg = try expectFailed(res);
+        try testing.expect(std.mem.startsWith(u8, msg, "config.lua:"));
+        try testing.expect(std.mem.indexOf(u8, msg, "100 ms limit") != null);
+        try testing.expect(elapsed < 2000);
+    }
+}
+
+test "print, io.write and io.stdout land in the output" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const res = try runSource(arena.allocator(),
+        \\print("a", 1, nil, true)
+        \\io.write("b", 2, "\n")
+        \\io.stdout:write("c\n"):write("d\n")
+        \\io.write("e"):write("\n")
+        \\io.output():write("f\n")
+        \\io.stdout:flush()
+        \\warn("w", "x")
+        \\warn("@off")
+        \\warn("hidden")
+        \\return {}
+    );
+    _ = try expectValue(res);
+    try testing.expectEqualStrings("a\t1\tnil\ttrue\nb2\nc\nd\ne\nf\nLua warning: wx\n", res.output);
+}
+
+test "functions, userdata and table keys are reported, not crashed on" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const v = try expectValue(try runSource(arena.allocator(),
+        \\return { f = print, u = io.stdin, co = coroutine.create(print), [{}] = 1 }
+    ));
+    try testing.expectEqualStrings("function", v.get("f").?.other);
+    try testing.expectEqualStrings("userdata", v.get("u").?.other);
+    try testing.expectEqualStrings("thread", v.get("co").?.other);
+    try testing.expectEqualStrings("table", v.table[v.table.len - 1].key.other);
+}
+
+test "a table that contains itself is an error" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const msg = try expectFailed(try runSource(arena.allocator(), "local t = {}\nt.self = t\nreturn t"));
+    try testing.expect(std.mem.indexOf(u8, msg, "nested more than 64 levels") != null);
+}
+
+test "require finds sibling modules and nothing else" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "keys.lua", .data = "return { leader = 'space' }" });
+    try tmp.dir.createDirPath(testing.io, "theme");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "theme/init.lua", .data = "return 'dark'" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "theme/bad.lua", .data = "return {\n\n x = = 1 }" });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+
+    const ok = try run(testing.io, a, .{
+        .source = "return { k = require('keys').leader, t = require('theme'), same = require('keys') == require('keys') }",
+        .name = "config.lua",
+        .module_dir = dir,
+    });
+    const v = try expectValue(ok);
+    try testing.expectEqualStrings("space", v.get("k").?.string);
+    try testing.expectEqualStrings("dark", v.get("t").?.string);
+    try testing.expectEqual(true, v.get("same").?.boolean);
+
+    const missing = try expectFailed(try run(testing.io, a, .{ .source = "require('nope')", .name = "config.lua", .module_dir = dir }));
+    try testing.expect(std.mem.indexOf(u8, missing, "module 'nope' not found") != null);
+    try testing.expect(std.mem.indexOf(u8, missing, "nope.lua") != null);
+
+    const bad = try expectFailed(try run(testing.io, a, .{ .source = "require('theme.bad')", .name = "config.lua", .module_dir = dir }));
+    try testing.expect(std.mem.startsWith(u8, bad, "theme/bad.lua:3: "));
+
+    // Nothing outside the directory, and no C modules.
+    for ([_][]const u8{ "require('..keys')", "require('/etc/passwd')", "require('a\\\\b')" }) |src| {
+        const m = try expectFailed(try run(testing.io, a, .{ .source = src, .name = "config.lua", .module_dir = dir }));
+        try testing.expect(std.mem.indexOf(u8, m, "not a module name") != null);
+    }
+    const loadlib = try expectValue(try run(testing.io, a, .{
+        .source = "return { loadlib = package.loadlib == nil, cpath = package.cpath, n = #package.searchers }",
+        .name = "config.lua",
+        .module_dir = dir,
+    }));
+    try testing.expectEqual(true, loadlib.get("loadlib").?.boolean);
+    try testing.expectEqualStrings("", loadlib.get("cpath").?.string);
+    try testing.expectEqual(@as(i64, 1), loadlib.get("n").?.integer);
+}
+
+test "a config dir with non-ASCII characters and ';' works" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sub = "José; 日本?";
+    // '?' isn't allowed in Windows file names.
+    const name = if (@import("builtin").os.tag == .windows) "José; 日本" else sub;
+    try tmp.dir.createDirPath(testing.io, name);
+    var d = try tmp.dir.openDir(testing.io, name, .{});
+    defer d.close(testing.io);
+    const src = "return { m = require('mod').x }";
+    try d.writeFile(testing.io, .{ .sub_path = "config.lua", .data = src });
+    try d.writeFile(testing.io, .{ .sub_path = "mod.lua", .data = "return { x = 'é' }" });
+    const dir = try d.realPathFileAlloc(testing.io, ".", a);
+    const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ dir, "config.lua" }), a, .limited(1024));
+    const v = try expectValue(try run(testing.io, a, .{ .source = bytes, .name = "config.lua", .module_dir = dir }));
+    try testing.expectEqualStrings("é", v.get("m").?.string);
+}
+
+test "validModuleName" {
+    try testing.expect(validModuleName("keys"));
+    try testing.expect(validModuleName("theme.dark-mode_2"));
+    try testing.expect(!validModuleName(""));
+    try testing.expect(!validModuleName("a..b"));
+    try testing.expect(!validModuleName(".a"));
+    try testing.expect(!validModuleName("a/b"));
+    try testing.expect(!validModuleName("a\\b"));
+    try testing.expect(!validModuleName("C:x"));
+}
