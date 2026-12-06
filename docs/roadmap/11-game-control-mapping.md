@@ -8,14 +8,14 @@ Every supported system has sensible keyboard controls out of the box, and users 
 ## Context
 - D9 — bindings are configurable; input can also come from the control socket later.
 - D15 — game control mapping is its own item; remapping happens in TUI mode.
-- D11 — mappings are stored in config.
+- D11 — mappings are stored in config; values temui writes itself go in the state directory, never in `config.lua`.
 - Item 06 shipped hardcoded default bindings; **this item replaces them** with the configurable mapping system.
 
 ## In scope
 - Mapping model: physical input → RetroPad button/axis, per system, with per-ROM overrides if cheap.
 - Per-system defaults for SNES, NES, and GB/GBC.
 - A remapping screen in TUI mode: select a button, press a key, conflict detection.
-- Persist mappings in the config file from item 10.
+- Persist mappings. `config.lua` is the user's code and temui never writes it (10), so a remap made in the UI needs a file temui writes (in the state or data directory), layered over the mappings in `config.lua`.
 - Design the model so gamepad inputs (item 15) can be added without changing its shape.
 
 ## Out of scope
@@ -31,7 +31,7 @@ Every supported system has sensible keyboard controls out of the box, and users 
 
 ## Depends on
 - [06](./06-keyboard-input-and-modes.md) — keyboard input.
-- [10](./10-persistence-and-config.md) — config loader.
+- [10](./10-config.md) — config loader.
 
 ## Open questions for the cycle's interview
 - Default layouts per system (e.g. Z/X/A/S vs. J/K/U/I)?

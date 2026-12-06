@@ -29,4 +29,4 @@
 
 ## Open questions for the cycle's interview
 - Extract to a temp file, or hand the zip to cores that read zips themselves (`valid_extensions` lists `zip`)?
-- Where SRAM goes for a zipped ROM once 10 has saves: beside the zip, under its stem?
+- Where SRAM goes for a zipped ROM once 25 has saves: beside the zip, under its stem?

@@ -289,9 +289,9 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 **Risks / open questions.**
 - Config format (candidates: ZON, TOML, JSON); Zig std parses ZON and JSON natively. → 10.
-- SRAM write safety: write to a temp file and rename atomically, so a crash can't corrupt a save. → 10.
+- SRAM write safety: write to a temp file and rename atomically, so a crash can't corrupt a save. → 25.
 
-**Roadmap.** [10-persistence-and-config](roadmap/10-persistence-and-config.md).
+**Roadmap.** [10-config](roadmap/10-config.md), [25-persistence](roadmap/25-persistence.md).
 
 ---
 
@@ -379,7 +379,7 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 **Risks / open questions.**
 - ~~The default fallback leader key must not clash with common terminal or tmux bindings (Ctrl-B, Ctrl-A).~~ **Closed in 06:** Ctrl-] (telnet's escape, unbound in tmux and common terminals), changeable with `--mode-key`. On some non-US layouts it is awkward to type; the README says so.
-- Quit prompts guard against losing progress. If 10 adds a resume save state on quit, they could be relaxed.
+- Quit prompts guard against losing progress. If 25 adds a resume save state on quit, they could be relaxed.
 
 **Roadmap.** [06-keyboard-input-and-modes](roadmap/06-keyboard-input-and-modes.md), [08-tui-shell-and-rom-browser](roadmap/08-tui-shell-and-rom-browser.md), [11-game-control-mapping](roadmap/11-game-control-mapping.md), [14-grid-and-command-palette](roadmap/14-grid-and-command-palette.md), [22-multi-instance-input-broadcast](roadmap/22-multi-instance-input-broadcast.md).
 
