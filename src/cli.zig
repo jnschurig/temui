@@ -3,6 +3,7 @@
 const std = @import("std");
 const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
+const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
@@ -294,15 +295,13 @@ const Where = enum {
 /// Null for global options (and unknown names).
 fn whereOf(name: []const u8) ?Where {
     const table = [_]struct { []const u8, Where }{
-        .{ "--headless", .run },                .{ "--rom", .run },                .{ "--frames", .run },
-        .{ "--dump-ppm", .run },                .{ "--dump-every", .run },         .{ "--core", .run_play_browse },
-        .{ "--option", .run_play },             .{ "--system-dir", .run_play },    .{ "--save-dir", .run_play },
-        .{ "--speed", .play },                  .{ "--present-fps", .play },       .{ "--duration", .play },
-        .{ "--overlay", .play_browse },         .{ "--paused", .play },            .{ "--json", .detect },
-        .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },   .{ "--mode-key", .play_browse },
-        .{ "--no-audio", .play_browse },
-        .{ "--allow-unsigned", .core_install_update },
-        .{ "--allow-downgrade", .core_update },
+        .{ "--headless", .run },                .{ "--rom", .run },                            .{ "--frames", .run },
+        .{ "--dump-ppm", .run },                .{ "--dump-every", .run },                     .{ "--core", .run_play_browse },
+        .{ "--option", .run_play },             .{ "--system-dir", .run_play },                .{ "--save-dir", .run_play },
+        .{ "--speed", .play },                  .{ "--present-fps", .play },                   .{ "--duration", .play },
+        .{ "--overlay", .play_browse },         .{ "--paused", .play },                        .{ "--json", .detect },
+        .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
+        .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
         .{ "--check", .core_update },
     };
     for (table) |e| if (eql(e[0], name)) return e[1];
@@ -507,30 +506,17 @@ fn missingRequired(arg: []const u8, command: []const u8) Result {
 }
 
 /// A decimal number from `min_number` to `max_number`: digits with at most
-/// one '.', so no signs, exponents, `inf` or `nan`.
+/// one '.', so no signs, exponents, `inf` or `nan`. The config's parser.
 fn parsePositive(value: []const u8) ?f64 {
-    var dots: usize = 0;
-    var digits: usize = 0;
-    for (value) |ch| {
-        if (ch == '.') dots += 1 else if (std.ascii.isDigit(ch)) digits += 1 else return null;
-    }
-    if (dots > 1 or digits == 0) return null;
-    const x = std.fmt.parseFloat(f64, value) catch return null;
-    if (!(x >= min_number) or x > max_number) return null;
-    return x;
+    return schema.positiveText(value);
 }
 
 /// `ctrl-<key>` (any case) → the key, lowercase. Refuses Ctrl-C (quit) and
 /// the chords legacy terminals send as other keys: Ctrl-H (Backspace),
-/// Ctrl-I (Tab), Ctrl-J and Ctrl-M (Enter) and Ctrl-[ (Esc).
+/// Ctrl-I (Tab), Ctrl-J and Ctrl-M (Enter) and Ctrl-[ (Esc). The config's
+/// parser for `input.mode_key`.
 pub fn parseModeKey(value: []const u8) ?u8 {
-    if (value.len != "ctrl-x".len or !std.ascii.startsWithIgnoreCase(value, "ctrl-")) return null;
-    const k = std.ascii.toLower(value[5]);
-    return switch (k) {
-        'c', 'h', 'i', 'j', 'm' => null,
-        'a'...'b', 'd'...'g', 'k'...'l', 'n'...'z', ']', '\\', '^' => k,
-        else => null,
-    };
+    return (schema.modeKey(value) orelse return null).ctrl;
 }
 
 const Match = struct { which: Valued, inline_value: ?[]const u8 };
@@ -1068,7 +1054,7 @@ test "browse: defaults and every allowed option" {
 
 test "browse: play-only and run-only options are refused, naming the command" {
     for ([_][]const [:0]const u8{
-        &.{ "--speed", "2" },      &.{"--paused"},             &.{ "--duration", "5" },
+        &.{ "--speed", "2" },   &.{"--paused"}, &.{ "--duration", "5" },
         &.{"--present-fps=30"},
     }) |args| try expectErr(args, .play_only, args[0][0 .. std.mem.indexOfScalar(u8, args[0], '=') orelse args[0].len]);
     for ([_][]const [:0]const u8{

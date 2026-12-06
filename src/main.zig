@@ -242,6 +242,9 @@ test {
     _ = @import("audio/ma.zig");
     _ = @import("config/lua.zig");
     _ = @import("config/load.zig");
+    _ = @import("config/keyname.zig");
+    _ = @import("config/Config.zig");
+    _ = @import("config/schema.zig");
     _ = @import("audio/Ring.zig");
     _ = @import("audio/Gain.zig");
     _ = @import("audio/Output.zig");
