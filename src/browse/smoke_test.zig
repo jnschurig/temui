@@ -16,13 +16,14 @@ const expectContains = smoke.expectContains;
 /// A tmp tree:
 ///   roms/alpha/        roms/beta/inner.sfc
 ///   roms/mario.nes     roms/zelda.sfc     roms/readme.txt
-/// plus `home/` and `state/` for the child's `HOME` and `XDG_STATE_HOME`.
+/// plus `home/`, `state/` and `config/` for the child's `HOME`,
+/// `XDG_STATE_HOME` and `XDG_CONFIG_HOME` (unused: runs pass `--no-config`).
 const Tree = struct {
     tmp: testing.TmpDir,
     root: [:0]u8,
     roms: [:0]u8,
     log_path: [:0]u8,
-    env: [3][:0]u8,
+    env: [4][:0]u8,
 
     fn init(gpa: std.mem.Allocator) !Tree {
         var tmp = testing.tmpDir(.{});
@@ -46,6 +47,7 @@ const Tree = struct {
                 try std.fmt.allocPrintSentinel(gpa, "HOME={s}/home", .{root}, 0),
                 try std.fmt.allocPrintSentinel(gpa, "XDG_STATE_HOME={s}/state", .{root}, 0),
                 try std.fmt.allocPrintSentinel(gpa, "PWD={s}/roms", .{root}, 0),
+                try std.fmt.allocPrintSentinel(gpa, "XDG_CONFIG_HOME={s}/config", .{root}, 0),
             },
         };
     }
@@ -75,8 +77,8 @@ const Tree = struct {
     /// Runs bare `temui` in `roms/`.
     fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
         // `--no-audio`: deterministic pacing, and silent test runs.
-        const args = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--verbose", "--log-file", t.log_path };
-        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
+        const args = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
@@ -88,8 +90,8 @@ const Tree = struct {
         defer gpa.free(real);
         const core = try gpa.dupeSentinel(u8, real, 0);
         defer gpa.free(core);
-        const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--no-audio", "--verbose", "--log-file", t.log_path };
-        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
+        const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 

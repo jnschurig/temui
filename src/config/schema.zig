@@ -249,16 +249,26 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
     return .{ .errors = errors.items, .warnings = warnings.items };
 }
 
-/// Applies `--<keys[i].path> text`, marking the key as `.flag`. Returns
-/// null, or the message: `--emulation.speed: expected …, got "fast"`. Call
-/// `crossCheck` once every flag is applied.
-pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, opts: Options) Allocator.Error!?[]const u8 {
+/// Applies `<flag> text` to `keys[i]`, marking the key as `.flag`. `flag`
+/// is the option as typed: `--emulation.speed` or an alias such as
+/// `--speed`. Returns null, or the message: `--speed: expected …, got
+/// "fast"`. Call `crossCheck` once every flag is applied.
+pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, flag: []const u8, opts: Options) Allocator.Error!?[]const u8 {
     std.debug.assert(keys[i].flag);
     var warnings: std.ArrayList([]const u8) = .empty;
-    const prefix = try std.fmt.allocPrint(scratch, "--{s}", .{keys[i].path});
-    if (try applyOne(cfg, scratch, i, fromText(keys[i].text, text), opts, &warnings, prefix)) |m| return m;
+    if (try applyOne(cfg, scratch, i, fromText(keys[i].text, text), opts, &warnings, flag)) |m| return m;
     cfg.source[i] = .flag;
     return null;
+}
+
+/// Resets every key that isn't `all_commands` to its default: what `run`
+/// keeps of a config file.
+pub fn keepAllCommandKeys(cfg: *Config) void {
+    const defaults: Config = .{};
+    inline for (keys, 0..) |k, i| if (!k.all_commands) {
+        field(k.path, cfg).* = get(k.path, &defaults);
+        cfg.source[i] = .default;
+    };
 }
 
 /// Checks across keys, once every key is applied: null, or the message.
@@ -957,7 +967,8 @@ test "every flag key: valid and invalid text" {
         var cfg: Config = try .init(testing.allocator);
         defer cfg.deinit();
         const i = find(cs[0]).?;
-        const msg = try applyText(&cfg, arena.allocator(), i, cs[1], .{ .home = "/h", .os = .linux });
+        const flag = try std.fmt.allocPrint(arena.allocator(), "--{s}", .{cs[0]});
+        const msg = try applyText(&cfg, arena.allocator(), i, cs[1], flag, .{ .home = "/h", .os = .linux });
         if (cs[2]) |want| {
             if (msg) |m| std.debug.print("{s}\n", .{m});
             try testing.expectEqual(null, msg);
@@ -976,7 +987,7 @@ test "every flag key: valid and invalid text" {
     defer cfg.deinit();
     try testing.expectEqualStrings(
         "--emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got \"fast\"",
-        (try applyText(&cfg, arena.allocator(), find("emulation.speed").?, "fast", .{})).?,
+        (try applyText(&cfg, arena.allocator(), find("emulation.speed").?, "fast", "--emulation.speed", .{})).?,
     );
 }
 
@@ -1049,7 +1060,7 @@ test "the leader and the mode key must differ" {
     // Checked again after flags.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqual(null, try applyText(&d.cfg, arena.allocator(), find("input.mode_key").?, "ctrl-g", .{}));
+    try testing.expectEqual(null, try applyText(&d.cfg, arena.allocator(), find("input.mode_key").?, "ctrl-g", "--input.mode_key", .{}));
     try testing.expect(try crossCheck(&d.cfg, arena.allocator()) != null);
 }
 
