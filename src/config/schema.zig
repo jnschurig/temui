@@ -740,7 +740,7 @@ const Described = struct {
             .nil => try w.writeAll("nil"),
             .boolean => |b| try w.writeAll(if (b) "true" else "false"),
             .integer => |i| try w.print("{d}", .{i}),
-            .float => |f| if (@abs(f) < 1e15) try w.print("{d}", .{f}) else try w.print("{e}", .{f}),
+            .float => |f| if (std.math.isNan(f)) try w.writeAll("nan") else if (@abs(f) < 1e15) try w.print("{d}", .{f}) else try w.print("{e}", .{f}),
             .string => |s| {
                 const max = 40;
                 try writeLuaString(w, s[0..@min(s.len, max)]);
