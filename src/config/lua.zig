@@ -60,6 +60,65 @@ pub const Entry = struct {
     value: Value,
 };
 
+// ---- Writing Lua ----------------------------------------------------------------
+
+/// A Lua string literal: `"…"` with `\\`, `\"` and control bytes escaped.
+pub fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (s) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\t' => try w.writeAll("\\t"),
+        0...8, 11...31, 127 => try w.print("\\{d:0>3}", .{c}),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+/// A table key: `name` when it is an identifier, else `["name"]`.
+pub fn writeKey(w: *Io.Writer, name: []const u8) Io.Writer.Error!void {
+    if (isIdentifier(name)) return w.writeAll(name);
+    try w.writeByte('[');
+    try writeString(w, name);
+    try w.writeByte(']');
+}
+
+const reserved = [_][]const u8{ "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while" };
+
+fn isIdentifier(s: []const u8) bool {
+    if (s.len == 0 or std.ascii.isDigit(s[0])) return false;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    for (reserved) |r| if (std.mem.eql(u8, r, s)) return false;
+    return true;
+}
+
+/// A value as a message shows it, with `{f}`: `42`, `0.5`, `"fast"` (cut at
+/// 40 bytes), `true`, `a table`, `a function`.
+pub fn described(v: Value) Described {
+    return .{ .v = v };
+}
+
+pub const Described = struct {
+    v: Value,
+
+    pub fn format(d: Described, w: *Io.Writer) Io.Writer.Error!void {
+        switch (d.v) {
+            .nil => try w.writeAll("nil"),
+            .boolean => |b| try w.writeAll(if (b) "true" else "false"),
+            .integer => |i| try w.print("{d}", .{i}),
+            .float => |f| if (std.math.isNan(f)) try w.writeAll("nan") else if (@abs(f) < 1e15) try w.print("{d}", .{f}) else try w.print("{e}", .{f}),
+            .string => |s| {
+                const max = 40;
+                try writeString(w, s[0..@min(s.len, max)]);
+                if (s.len > max) try w.writeAll("...");
+            },
+            .table => try w.writeAll("a table"),
+            .other => |t| try w.print("a {s}", .{t}),
+        }
+    }
+};
+
 pub const Options = struct {
     /// The chunk's source.
     source: []const u8,
@@ -366,6 +425,18 @@ fn expectFailed(res: Result) ![]const u8 {
         .value => error.TestUnexpectedResult,
         .failed => |m| m,
     };
+}
+
+test "writeString and writeKey" {
+    var buf: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try writeString(&w, "a\"b\\c\nd\x01é");
+    try testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\001é\"", w.buffered());
+    w = .fixed(&buf);
+    try writeKey(&w, "wezterm");
+    try writeKey(&w, "my term");
+    try writeKey(&w, "end");
+    try testing.expectEqualStrings("wezterm[\"my term\"][\"end\"]", w.buffered());
 }
 
 test "version is 5.5.1" {

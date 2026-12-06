@@ -277,6 +277,7 @@ test {
     _ = @import("config/keyname.zig");
     _ = @import("config/Config.zig");
     _ = @import("config/schema.zig");
+    _ = @import("config/suggest.zig");
     _ = startup;
     _ = config_command;
     _ = @import("audio/Ring.zig");

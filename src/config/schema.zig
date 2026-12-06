@@ -1,8 +1,9 @@
 //! The config's keys, declared once: each key's path, doc line, what it
-//! accepts, how to read it (from `config.lua`'s value tree or from a
-//! dotted-key flag's text) and how to print it as Lua. Validation, the
-//! `--a.b` flags, the startup log of resolved values and the `config init`
-//! template all come from this table, so they can't drift apart.
+//! accepts and how to read it (from `config.lua`'s value tree or from a
+//! dotted-key flag's text); `show` writes any key's value as Lua, by its
+//! type. Validation, the `--a.b` flags, the startup log of resolved values
+//! and the `config init` template all come from this table, so they can't
+//! drift apart.
 //!
 //! Validation is strict about types and values (all errors are collected,
 //! not only the first) and lenient about unknown keys, which are warnings
@@ -22,8 +23,10 @@ const fetch = @import("../cores/fetch.zig");
 const cli = @import("../cli.zig");
 const Config = @import("Config.zig");
 const keyname = @import("keyname.zig");
+const suggest = @import("suggest.zig");
 const lua = @import("lua.zig");
 const Value = lua.Value;
+const described = lua.described;
 
 /// How a flag's text becomes a value for `Key.apply`.
 pub const Text = enum {
@@ -51,8 +54,6 @@ pub const Key = struct {
     /// Sets the key in `ctx.cfg` from `v`, or returns `error.Invalid`
     /// (with `ctx.detail` set for a problem inside a table).
     apply: *const fn (ctx: *Ctx, v: Value) Fail!void,
-    /// Writes the key's value in `c` as Lua.
-    show: *const fn (c: *const Config, w: *Writer) Writer.Error!void,
 
     pub fn section(k: Key) []const u8 {
         return k.path[0..std.mem.indexOfScalar(u8, k.path, '.').?];
@@ -102,7 +103,6 @@ pub const keys = [_]Key{
         .doc = "The browser's home directory (~ jumps there); nil: none",
         .expected = "a path",
         .apply = applyRomsDir,
-        .show = showString("roms.dir"),
     },
     boolKey("roms.open_last", "Bare temui opens the last ROM played"),
     .{
@@ -110,14 +110,12 @@ pub const keys = [_]Key{
         .doc = "Opens the menu; always wins over other bindings",
         .expected = keyname.expected,
         .apply = applyLeader,
-        .show = showKeyName("input.leader"),
     },
     .{
         .path = "input.mode_key",
         .doc = "Switches between game mode and TUI mode",
         .expected = mode_key_expected,
         .apply = applyModeKey,
-        .show = showKeyName("input.mode_key"),
     },
     .{
         .path = "audio.volume",
@@ -125,7 +123,6 @@ pub const keys = [_]Key{
         .expected = "\"last\" or an integer from 0 to 100",
         .text = .number,
         .apply = applyVolume,
-        .show = showVolume,
     },
     .{
         .path = "audio.step",
@@ -133,14 +130,12 @@ pub const keys = [_]Key{
         .expected = "an integer from 1 to 100",
         .text = .number,
         .apply = applyStep,
-        .show = showStep,
     },
     .{
         .path = "video.renderer",
         .doc = "A renderer, or a table of terminal = renderer with an optional default",
         .expected = renderer_names ++ ", or a table of terminal = renderer",
         .apply = applyRenderer,
-        .show = showRenderer,
     },
     .{
         .path = "video.present_fps",
@@ -148,7 +143,6 @@ pub const keys = [_]Key{
         .expected = std.fmt.comptimePrint("a number from {d} to {d}", .{ cli.min_number, cli.max_number }),
         .text = .number,
         .apply = applyPresentFps,
-        .show = showPresentFps,
     },
     .{
         .path = "emulation.speed",
@@ -156,7 +150,6 @@ pub const keys = [_]Key{
         .expected = std.fmt.comptimePrint("a number from {d} to {d}, or \"max\"", .{ cli.min_number, cli.max_number }),
         .text = .number,
         .apply = applySpeed,
-        .show = showSpeed,
     },
     enumKey("status_line.icons", Config.Icons, "\"nerdfont\": Nerd Font symbols; \"auto\": where the terminal ships them", false),
     layoutKey("status_line.game", "The status line while playing"),
@@ -168,7 +161,6 @@ pub const keys = [_]Key{
         .expected = "a URL (" ++ fetch.url_rule ++ ")",
         .all_commands = true,
         .apply = applyBuildbotUrl,
-        .show = showString("cores.buildbot_url"),
     },
 };
 
@@ -280,23 +272,14 @@ pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error!?[]con
 
 /// Writes `keys[i]`'s value in `cfg` as Lua.
 pub fn show(cfg: *const Config, i: usize, w: *Writer) Writer.Error!void {
-    return keys[i].show(cfg, w);
+    inline for (keys, 0..) |k, j| if (i == j) return writeValue(w, get(k.path, cfg));
+    unreachable;
 }
 
 /// The key path nearest `name` among the flag keys, for an unknown
 /// `--name` (without the dashes).
 pub fn suggestFlag(name: []const u8) ?[]const u8 {
-    var best: ?[]const u8 = null;
-    var best_d: usize = max_suggest_distance + 1;
-    for (keys) |k| {
-        if (!k.flag) continue;
-        const d = distance(name, k.path);
-        if (d < best_d) {
-            best = k.path;
-            best_d = d;
-        }
-    }
-    return best;
+    return suggest.nearest(name, &flag_paths);
 }
 
 /// A flag's text as the value `Key.apply` takes, so a flag goes through the
@@ -343,44 +326,17 @@ const key_paths = blk: {
     break :blk out;
 };
 
+const flag_paths = blk: {
+    var out: []const []const u8 = &.{};
+    for (keys) |k| if (k.flag) {
+        out = out ++ &[_][]const u8{k.path};
+    };
+    break :blk out[0..].*;
+};
+
 fn unknownKey(scratch: Allocator, shown: []const u8, name: []const u8, candidates: []const []const u8) Allocator.Error![]const u8 {
-    if (nearest(name, candidates)) |s| return std.fmt.allocPrint(scratch, "{s}: unknown key, ignored (did you mean {s}?)", .{ shown, s });
+    if (suggest.nearest(name, candidates)) |s| return std.fmt.allocPrint(scratch, "{s}: unknown key, ignored (did you mean {s}?)", .{ shown, s });
     return std.fmt.allocPrint(scratch, "{s}: unknown key, ignored", .{shown});
-}
-
-/// Suggestions are at most this many edits away.
-const max_suggest_distance = 2;
-
-fn nearest(name: []const u8, candidates: []const []const u8) ?[]const u8 {
-    var best: ?[]const u8 = null;
-    var best_d: usize = max_suggest_distance + 1;
-    for (candidates) |c| {
-        const d = distance(name, c);
-        if (d < best_d) {
-            best = c;
-            best_d = d;
-        }
-    }
-    return best;
-}
-
-/// Levenshtein distance, ignoring ASCII case; names over 64 bytes are
-/// never near anything.
-fn distance(a: []const u8, b: []const u8) usize {
-    const max = 64;
-    if (a.len > max or b.len > max) return std.math.maxInt(usize);
-    var row: [max + 1]usize = undefined;
-    for (0..b.len + 1) |j| row[j] = j;
-    for (a, 1..) |ca, i| {
-        var diag = row[0];
-        row[0] = i;
-        for (b, 1..) |cb, j| {
-            const sub = diag + @intFromBool(std.ascii.toLower(ca) != std.ascii.toLower(cb));
-            diag = row[j];
-            row[j] = @min(sub, row[j] + 1, row[j - 1] + 1);
-        }
-    }
-    return row[b.len];
 }
 
 // ---- Field access by path ------------------------------------------------------
@@ -567,11 +523,8 @@ fn boolKey(comptime p: []const u8, comptime doc: []const u8) Key {
             if (v != .boolean) return error.Invalid;
             field(p, ctx.cfg).* = v.boolean;
         }
-        fn show(c: *const Config, w: *Writer) Writer.Error!void {
-            try w.writeAll(if (get(p, c)) "true" else "false");
-        }
     };
-    return .{ .path = p, .doc = doc, .expected = "true or false", .text = .boolean, .apply = S.apply, .show = S.show };
+    return .{ .path = p, .doc = doc, .expected = "true or false", .text = .boolean, .apply = S.apply };
 }
 
 fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, comptime all_commands: bool) Key {
@@ -580,11 +533,8 @@ fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, c
             if (v != .string) return error.Invalid;
             field(p, ctx.cfg).* = std.meta.stringToEnum(E, v.string) orelse return error.Invalid;
         }
-        fn show(c: *const Config, w: *Writer) Writer.Error!void {
-            try w.print("\"{t}\"", .{get(p, c)});
-        }
     };
-    return .{ .path = p, .doc = doc, .expected = choices(E), .all_commands = all_commands, .apply = S.apply, .show = S.show };
+    return .{ .path = p, .doc = doc, .expected = choices(E), .all_commands = all_commands, .apply = S.apply };
 }
 
 const component_expected = "a component: " ++ choices(statusline.Component);
@@ -615,17 +565,6 @@ fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
             }
             field(p, ctx.cfg).* = lay;
         }
-        fn show(c: *const Config, w: *Writer) Writer.Error!void {
-            const lay = get(p, c);
-            try w.writeAll("{ ");
-            inline for (.{ "left", "center", "right" }, 0..) |seg, i| {
-                if (i > 0) try w.writeAll(", ");
-                try w.writeAll(seg ++ " = {");
-                for (@field(lay, seg), 0..) |comp, j| try w.print("{s} \"{t}\"", .{ if (j == 0) "" else ",", comp });
-                try w.writeAll(if (@field(lay, seg).len == 0) "}" else " }");
-            }
-            try w.writeAll(" }");
-        }
     };
     return .{
         .path = p,
@@ -633,7 +572,6 @@ fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
         .expected = "a table of left, center and right component lists",
         .flag = false,
         .apply = S.apply,
-        .show = S.show,
     };
 }
 
@@ -650,117 +588,52 @@ fn components(ctx: *Ctx, seg: []const u8, v: Value) Fail![]const statusline.Comp
     return out;
 }
 
-fn showString(comptime p: []const u8) fn (*const Config, *Writer) Writer.Error!void {
-    return struct {
-        fn show(c: *const Config, w: *Writer) Writer.Error!void {
-            if (get(p, c)) |s| try writeLuaString(w, s) else try w.writeAll("nil");
-        }
-    }.show;
-}
+// ---- Writing values as Lua ---------------------------------------------------
 
-fn showKeyName(comptime p: []const u8) fn (*const Config, *Writer) Writer.Error!void {
-    return struct {
-        fn show(c: *const Config, w: *Writer) Writer.Error!void {
-            var buf: [16]u8 = undefined;
-            try writeLuaString(w, std.fmt.bufPrint(&buf, "{f}", .{get(p, c)}) catch unreachable);
+/// Writes a config value as Lua, by its type: the template, the startup log
+/// and tests use it. A union writes its payload, or its tag as a string when
+/// it has none (`emulation.speed`: `2` or `"max"`).
+fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
+    const T = @TypeOf(v);
+    if (T == keyname.Key) {
+        var buf: [16]u8 = undefined;
+        return lua.writeString(w, std.fmt.bufPrint(&buf, "{f}", .{v}) catch unreachable);
+    }
+    if (T == ?Backend) return w.print("\"{s}\"", .{if (v) |b| @tagName(b) else "auto"});
+    if (T == []const u8) return lua.writeString(w, v);
+    if (T == Config.Renderer) {
+        if (v.terminals.len == 0) return writeValue(w, v.default);
+        try w.writeAll("{ default = ");
+        try writeValue(w, v.default);
+        for (v.terminals) |t| {
+            try w.writeAll(", ");
+            try lua.writeKey(w, t.name);
+            try w.writeAll(" = ");
+            try writeValue(w, t.backend);
         }
-    }.show;
-}
-
-fn showVolume(c: *const Config, w: *Writer) Writer.Error!void {
-    switch (c.audio.volume) {
-        .last => try w.writeAll("\"last\""),
-        .pct => |n| try w.print("{d}", .{n}),
+        return w.writeAll(" }");
+    }
+    if (T == statusline.Layout) {
+        try w.writeAll("{ ");
+        inline for (.{ "left", "center", "right" }, 0..) |seg, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.writeAll(seg ++ " = {");
+            for (@field(v, seg), 0..) |comp, j| try w.print("{s} \"{t}\"", .{ if (j == 0) "" else ",", comp });
+            try w.writeAll(if (@field(v, seg).len == 0) "}" else " }");
+        }
+        return w.writeAll(" }");
+    }
+    switch (@typeInfo(T)) {
+        .bool => return w.writeAll(if (v) "true" else "false"),
+        .int, .float => return w.print("{d}", .{v}),
+        .@"enum" => return w.print("\"{t}\"", .{v}),
+        .optional => return if (v) |x| writeValue(w, x) else w.writeAll("nil"),
+        .@"union" => switch (v) {
+            inline else => |payload, tag| return if (@TypeOf(payload) == void) w.print("\"{t}\"", .{tag}) else writeValue(w, payload),
+        },
+        else => @compileError("no Lua form for " ++ @typeName(T)),
     }
 }
-
-fn showStep(c: *const Config, w: *Writer) Writer.Error!void {
-    try w.print("{d}", .{c.audio.step});
-}
-
-fn writeRendererName(w: *Writer, b: ?Backend) Writer.Error!void {
-    try w.print("\"{s}\"", .{if (b) |x| @tagName(x) else "auto"});
-}
-
-fn showRenderer(c: *const Config, w: *Writer) Writer.Error!void {
-    const r = c.video.renderer;
-    if (r.terminals.len == 0) return writeRendererName(w, r.default);
-    try w.writeAll("{ default = ");
-    try writeRendererName(w, r.default);
-    for (r.terminals) |t| {
-        try w.writeAll(", ");
-        if (isIdentifier(t.name)) try w.writeAll(t.name) else {
-            try w.writeByte('[');
-            try writeLuaString(w, t.name);
-            try w.writeByte(']');
-        }
-        try w.writeAll(" = ");
-        try writeRendererName(w, t.backend);
-    }
-    try w.writeAll(" }");
-}
-
-fn showPresentFps(c: *const Config, w: *Writer) Writer.Error!void {
-    if (c.video.present_fps) |x| try w.print("{d}", .{x}) else try w.writeAll("nil");
-}
-
-fn showSpeed(c: *const Config, w: *Writer) Writer.Error!void {
-    switch (c.emulation.speed) {
-        .max => try w.writeAll("\"max\""),
-        .x => |x| try w.print("{d}", .{x}),
-    }
-}
-
-// ---- Writing values ------------------------------------------------------------
-
-/// A Lua string literal: `"…"` with `\\`, `\"` and control bytes escaped.
-pub fn writeLuaString(w: *Writer, s: []const u8) Writer.Error!void {
-    try w.writeByte('"');
-    for (s) |c| switch (c) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\t' => try w.writeAll("\\t"),
-        0...8, 11...31, 127 => try w.print("\\{d:0>3}", .{c}),
-        else => try w.writeByte(c),
-    };
-    try w.writeByte('"');
-}
-
-const lua_reserved = [_][]const u8{ "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "global", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while" };
-
-fn isIdentifier(s: []const u8) bool {
-    if (s.len == 0 or std.ascii.isDigit(s[0])) return false;
-    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-    for (lua_reserved) |r| if (std.mem.eql(u8, r, s)) return false;
-    return true;
-}
-
-/// A value as a message shows it: `42`, `0.5`, `"fast"` (cut at 40
-/// bytes), `true`, `a table`, `a function`.
-fn described(v: Value) Described {
-    return .{ .v = v };
-}
-
-const Described = struct {
-    v: Value,
-
-    pub fn format(d: Described, w: *Writer) Writer.Error!void {
-        switch (d.v) {
-            .nil => try w.writeAll("nil"),
-            .boolean => |b| try w.writeAll(if (b) "true" else "false"),
-            .integer => |i| try w.print("{d}", .{i}),
-            .float => |f| if (std.math.isNan(f)) try w.writeAll("nan") else if (@abs(f) < 1e15) try w.print("{d}", .{f}) else try w.print("{e}", .{f}),
-            .string => |s| {
-                const max = 40;
-                try writeLuaString(w, s[0..@min(s.len, max)]);
-                if (s.len > max) try w.writeAll("...");
-            },
-            .table => try w.writeAll("a table"),
-            .other => |t| try w.print("a {s}", .{t}),
-        }
-    }
-};
 
 // ---- Tests ---------------------------------------------------------------------
 
@@ -1079,18 +952,4 @@ test "numeric" {
     for ([_][]const u8{ "", "-", ".", "+1", "1e3", "inf", "nan", "1.2.3", " 1", "1_0", "0x10" }) |bad| {
         try testing.expectEqual(null, numeric(bad));
     }
-}
-
-test "distance" {
-    try testing.expectEqual(@as(usize, 0), distance("audio", "AUDIO"));
-    try testing.expectEqual(@as(usize, 1), distance("audo", "audio"));
-    try testing.expectEqual(@as(usize, 2), distance("levle", "level"));
-    try testing.expectEqual(@as(usize, 3), distance("", "abc"));
-}
-
-test "writeLuaString" {
-    var buf: [64]u8 = undefined;
-    var w: Writer = .fixed(&buf);
-    try writeLuaString(&w, "a\"b\\c\nd\x01é");
-    try testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\001é\"", w.buffered());
 }

@@ -377,7 +377,7 @@ fn whereOf(name: []const u8) ?Where {
         .{ "--overlay", .play_browse },         .{ "--paused", .play },                        .{ "--json", .detect },
         .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
         .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
-        .{ "--check", .core_update },          .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
+        .{ "--check", .core_update },           .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
     };
     for (table) |e| if (eql(e[0], name)) return e[1];
     return null;
