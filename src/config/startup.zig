@@ -97,8 +97,10 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
     errdefer cfg.deinit();
     const schema_opts: schema.Options = .{ .home = paths.homeDir(o.os, o.env), .os = o.os };
     var s: Startup = .{ .cfg = undefined, .file = .not_read };
-    // Help and version win over everything, bad flags included.
+    // Help and version win over everything, bad flags included; the good
+    // ones still apply (`--verbose --version` logs at debug).
     if (opts.command == .help or opts.command == .version) {
+        for (opts.sets()) |st| _ = try schema.applyText(&cfg, arena, st.key, st.text, st.flag, schema_opts);
         s.cfg = cfg;
         return .{ .ok = s };
     }
@@ -348,4 +350,16 @@ test "the leader and mode key clash: in the file, or through a flag" {
     try f.writeConfig("return { input = { leader = 'ctrl-]' } }");
     const r = try f.run(&.{ "play", "g" });
     try testing.expectEqual(Failure.Kind.invalid, r.err.kind);
+}
+
+test "help and version: valid flags apply, bad ones don't stop them" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    var r = (try f.run(&.{ "--verbose", "--version", "--speed", "fast" })).ok;
+    defer r.deinit();
+    try testing.expect(r.file == .not_read);
+    try testing.expectEqualStrings("\"debug\"", try showOf(&r.cfg, "log.level"));
+    var h = (try f.run(&.{ "--help", "--emulation.speed=fast" })).ok;
+    defer h.deinit();
+    try testing.expectEqualStrings("1", try showOf(&h.cfg, "emulation.speed"));
 }
