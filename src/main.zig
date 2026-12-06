@@ -240,6 +240,7 @@ test {
     _ = @import("log_files.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
+    _ = @import("config/lua.zig");
     _ = @import("audio/Ring.zig");
     _ = @import("audio/Gain.zig");
     _ = @import("audio/Output.zig");
