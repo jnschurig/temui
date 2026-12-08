@@ -292,7 +292,8 @@ test {
     _ = @import("cores/pin.zig");
     _ = @import("atomic_file.zig");
     _ = @import("cores/store.zig");
-    _ = @import("browse/state.zig");
+    _ = @import("state.zig");
+    _ = @import("cwd.zig");
     _ = @import("browse/path.zig");
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");

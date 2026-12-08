@@ -189,6 +189,7 @@ pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
     b.volume = start_volume;
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
+    b.open_last = cfg.roms.open_last;
 }
 
 /// The status-line notice `play` and the browser show once at startup: the
@@ -436,14 +437,14 @@ test "help and version: valid flags apply, bad ones don't stop them" {
     try testing.expectEqualStrings("1", try showOf(&h.cfg, "emulation.speed"));
 }
 
-test "applyTo: play and the browser get speed, present fps, mode key, renderer, buildbot URL and roms.dir" {
+test "applyTo: play and the browser get speed, present fps, mode key, renderer, buildbot URL and the roms keys" {
     var f: Fixture = try .init();
     defer f.deinit();
     try f.writeConfig(
         \\return {
         \\  emulation = { speed = 2 }, video = { present_fps = 30, renderer = { wezterm = 'halfblock', default = 'ascii' } },
         \\  input = { mode_key = 'ctrl-g' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
-        \\  roms = { dir = '/r/roms' },
+        \\  roms = { dir = '/r/roms', open_last = true },
         \\}
     );
     for ([_][]const [:0]const u8{ &.{ "play", "g" }, &.{} }) |args| {
@@ -458,6 +459,7 @@ test "applyTo: play and the browser get speed, present fps, mode key, renderer, 
         try testing.expectEqual(@as(u8, 'g'), opts.browse.mode_key);
         try testing.expectEqualStrings("https://mirror.example/nightly", opts.browse.buildbot_url.?);
         try testing.expectEqualStrings("/r/roms", opts.browse.roms_dir.?);
+        try testing.expect(opts.browse.open_last);
         try testing.expect(!opts.renderer_flag);
         try testing.expectEqual(@as(?caps.Backend, .halfblock), opts.video_renderer.pick("WezTerm", null).backend);
         try testing.expectEqual(@as(?caps.Backend, .ascii), opts.video_renderer.pick("ghostty", null).backend);

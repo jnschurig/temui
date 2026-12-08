@@ -26,6 +26,7 @@ const Modes = @import("Modes.zig");
 const overlay = @import("overlay.zig");
 const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
+const state = @import("../state.zig");
 
 const Game = @This();
 
@@ -49,9 +50,9 @@ pub const Config = struct {
     audio: bool = true,
     /// Percent per volume key press (`audio.step`).
     volume_step: u8 = 20,
-    /// The start level in percent, unmuted; null: full volume (until the
-    /// remembered level exists).
-    volume: ?u8 = null,
+    /// The start level in percent (`state.Store.startAudio`).
+    volume: u8 = 100,
+    muted: bool = false,
     choice: caps.Choice,
     window: caps.WinSize,
     /// `status_line.game`.
@@ -69,11 +70,14 @@ pub const Outcome = struct {
     open_browser: bool = false,
     /// Ask the terminal for the kitty keyboard protocol again (POSIX).
     recheck_keyboard: bool = false,
+    /// The volume or mute changed: `audioLevel` has the new one, to save.
+    audio_changed: bool = false,
 
     fn merge(a: *Outcome, b: Outcome) void {
         a.quit = a.quit or b.quit;
         a.open_browser = a.open_browser or b.open_browser;
         a.recheck_keyboard = a.recheck_keyboard or b.recheck_keyboard;
+        a.audio_changed = a.audio_changed or b.audio_changed;
     }
 };
 
@@ -202,8 +206,9 @@ fn openAudio(g: *Game, cfg: Config, now: i96) error{OutOfMemory}!void {
         },
     };
     o.volume_step = cfg.volume_step;
-    if (cfg.volume) |pct| o.setVolume(pct);
-    log.info("audio: volume {d} %, step {d}", .{ o.volumePercent(), o.volume_step });
+    o.setVolume(cfg.volume);
+    o.muted.store(cfg.muted, .monotonic);
+    log.info("audio: volume {d} %{s}, step {d}", .{ o.volumePercent(), if (cfg.muted) " (muted)" else "", o.volume_step });
     g.audio = o;
     g.no_audio = .none;
     g.engine.setAudio(o, now);
@@ -318,6 +323,7 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
                 },
             }
             g.viewer.statusChanged();
+            out.audio_changed = true;
         },
         // Never on Windows: the console path always has releases.
         .recheck_keyboard => if (builtin.os.tag != .windows) out.merge(.{ .recheck_keyboard = true }),
@@ -325,6 +331,13 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         .open_browser => out.open_browser = true,
     };
     return out;
+}
+
+/// The level to remember, or null without an audio output (nothing to
+/// change).
+pub fn audioLevel(g: *const Game) ?state.Audio {
+    const o = g.audio orelse return null;
+    return .{ .volume_pct = o.volumePercent(), .muted = o.isMuted() };
 }
 
 /// For the audio menu and the status line.

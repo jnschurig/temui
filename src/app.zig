@@ -7,10 +7,17 @@
 //! hand results back through `poll`; while a read is pending the loop
 //! wakes every 100 ms to poll it.
 //!
-//! Startup opens the directory a ROM was last launched from (the state
-//! file), else `roms.dir`, else the working directory. A first choice that
-//! can't be read, or isn't read within 3 s, is dropped for the working
-//! directory, under the same 3 s rule (`Startup`).
+//! Startup opens the directory a ROM was last launched from (`state.json`),
+//! else `roms.dir`, else the working directory. A first choice that can't
+//! be read, or isn't read within 3 s, is dropped for the working
+//! directory, under the same 3 s rule (`Startup`). With `roms.open_last`,
+//! the last ROM played is launched at once, as if picked, while its
+//! directory is read behind it; if the ROM or its core is missing, the
+//! browser opens there with a notice instead.
+//!
+//! Each launch is remembered (the directory, the ROM and its core), and so
+//! is the audio level: it carries over to the next game in this process,
+//! and is saved a second after a change and on exit (`state.zig`).
 //!
 //! Quitting never waits for a stuck read: while one is still running, `run`
 //! restores the terminal, closes the log and exits the process instead of
@@ -40,7 +47,8 @@ const Reader = @import("browse/Reader.zig");
 const Listing = @import("browse/Listing.zig");
 const Installer = @import("browse/Installer.zig");
 const path = @import("browse/path.zig");
-const state = @import("browse/state.zig");
+const state = @import("state.zig");
+const working = @import("cwd.zig");
 const resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
@@ -77,15 +85,16 @@ pub fn run(
     var term_up = true;
     defer if (term_up) term.leave();
 
-    var state_dir = openStateDir(gpa, io, env);
-    defer if (state_dir) |*d| d.close(io);
-    const saved = loadSaved(io, gpa, state_dir);
-    defer if (saved) |s| gpa.free(s);
-    const cwd = try workingDir(gpa, io, env);
+    var store: state.Store = .open(gpa, io, env);
+    defer store.deinit();
+    const cwd = try working.workingDir(gpa, io, env);
     defer gpa.free(cwd);
     const roms_dir: ?[]u8 = if (b.roms_dir) |d| try path.join(gpa, cwd, d, os) else null;
     defer if (roms_dir) |d| gpa.free(d);
-    const first: ?StartDir = if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
+    // Copies: a launch replaces what the store holds.
+    const last: ?OpenLast = if (b.open_last) try openLast(arena, io, store.state.last_rom, b.core.len > 0) else null;
+    const saved: ?[]u8 = if (store.state.dir) |d| try arena.dupe(u8, d) else null;
+    const first: ?StartDir = if (last) |l| .{ .path = l.dir, .what = .last_rom } else if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
     const cores_path: ?[]const u8 = paths.coresDir(arena, os, paths.envFromProcess(env)) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
@@ -105,7 +114,7 @@ pub fn run(
         .browser = .init(gpa, .{ .home = home(env), .leader = b.leader, .roms_dir = roms_dir }),
         .view = undefined,
         .out = .init(gpa),
-        .state_dir = state_dir,
+        .store = &store,
         .cores_path = cores_path,
         .first = first,
         .cwd = cwd,
@@ -126,7 +135,8 @@ pub fn run(
     });
 
     const now = a.now();
-    if (opts.startup_notice.len > 0) a.browser.setNoticeFor(opts.startup_notice, now, Modes.status_notice_ns);
+    const notice = if (last) |l| try joinNotices(arena, opts.startup_notice, l.notice) else opts.startup_notice;
+    if (notice.len > 0) a.browser.setNoticeFor(notice, now, Modes.status_notice_ns);
     a.startup = .init(first != null, now);
     const start_dir = if (first) |f| f.path else cwd;
     if (first) |f| {
@@ -134,6 +144,20 @@ pub fn run(
     } else log.info("no saved directory or roms.dir: starting in the working directory {f}", .{text.escaped(start_dir)});
     try a.browser.open(start_dir, .first, now, &a.fx);
     a.dirty = true;
+    if (last) |l| if (l.launch) {
+        log.info("roms.open_last: launching {f}", .{text.escaped(l.rom)});
+        if (b.core.len > 0) {
+            try a.launch(l.rom);
+        } else {
+            const rom = try gpa.dupe(u8, l.rom);
+            const core = gpa.dupe(u8, l.core) catch |e| {
+                gpa.free(rom);
+                return e;
+            };
+            try a.switchTo(rom, core, false);
+        }
+        if (a.gameShown() and notice.len > 0) a.modes.showNotice(notice, a.now());
+    };
 
     a.loop() catch |e| {
         if (!a.reader.pending()) return e;
@@ -164,15 +188,63 @@ pub fn run(
 /// Startup's first choice, ahead of the working directory.
 const StartDir = struct {
     path: []const u8,
-    what: enum { saved, roms_dir },
+    what: enum { last_rom, saved, roms_dir },
 
     fn label(s: StartDir) []const u8 {
         return switch (s.what) {
+            .last_rom => "the last ROM's directory",
             .saved => "the saved directory",
             .roms_dir => "roms.dir",
         };
     }
 };
+
+/// `roms.open_last` at startup: what to launch, or why not.
+const OpenLast = struct {
+    /// The ROM's directory: the browser starts there.
+    dir: []const u8,
+    rom: []const u8,
+    core: []const u8,
+    /// Both are there: launch it. Else `notice` says why not.
+    launch: bool,
+    notice: []const u8 = "",
+};
+
+/// What `roms.open_last` does with the remembered ROM, if any (copied into
+/// `arena`). Its core is checked only without `--core`, which wins.
+fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Allocator.Error!?OpenLast {
+    const lr = saved orelse {
+        log.info("roms.open_last: no ROM played yet", .{});
+        return null;
+    };
+    const dir = (path.parent(lr.path, os) orelse return null).dir;
+    var l: OpenLast = .{ .dir = try arena.dupe(u8, dir), .rom = try arena.dupe(u8, lr.path), .core = try arena.dupe(u8, lr.core), .launch = false };
+    const name = std.fs.path.basename(lr.path);
+    if (missing(io, lr.path)) |why| {
+        log.warn("roms.open_last: the last ROM {f} {s}; opening its directory", .{ text.escaped(lr.path), why });
+        l.notice = try std.fmt.allocPrint(arena, "Last ROM {s} {s}; showing its directory", .{ name, why });
+    } else if (if (core_flag) null else missing(io, lr.core)) |why| {
+        log.warn("roms.open_last: the core {f} of {f} {s}; opening its directory", .{ text.escaped(lr.core), text.escaped(lr.path), why });
+        l.notice = try std.fmt.allocPrint(arena, "Last ROM {s}: its core {s} {s}; showing its directory", .{ name, std.fs.path.basename(lr.core), why });
+    } else l.launch = true;
+    return l;
+}
+
+/// Why the file `p` can't be loaded, or null if it is there.
+fn missing(io: Io, p: []const u8) ?[]const u8 {
+    const st = Io.Dir.cwd().statFile(io, p, .{}) catch |err| return switch (err) {
+        error.FileNotFound => "is missing",
+        error.AccessDenied, error.PermissionDenied => "can't be opened (permission denied)",
+        else => "can't be opened",
+    };
+    return if (st.kind == .directory) "is a directory" else null;
+}
+
+fn joinNotices(arena: Allocator, a: []const u8, b: []const u8) Allocator.Error![]const u8 {
+    if (a.len == 0) return b;
+    if (b.len == 0) return a;
+    return std.mem.concat(arena, u8, &.{ b, "; ", a });
+}
 
 /// The loaded game, if any (D5: at most one).
 const Loaded = struct {
@@ -224,7 +296,11 @@ const App = struct {
     /// just opened over it, or the window changed size).
     backdrop_stale: bool = false,
     quit: bool = false,
-    state_dir: ?Io.Dir,
+    /// `state.json`.
+    store: *state.Store,
+    /// The level the last game ended at, for the next launch in this
+    /// process; null until the volume or mute changes.
+    audio_level: ?state.Audio = null,
     /// Null without a home directory.
     cores_path: ?[]const u8,
     /// Created by the first install.
@@ -234,7 +310,8 @@ const App = struct {
     loaded: ?Loaded = null,
     /// Valid while `loaded` is set. Never moves: `App` doesn't.
     game: Game = undefined,
-    /// The saved directory, else `roms.dir`, if any.
+    /// The last ROM's directory (`roms.open_last`), else the saved
+    /// directory, else `roms.dir`, if any.
     first: ?StartDir,
     /// The working directory (logical).
     cwd: []const u8,
@@ -260,6 +337,7 @@ const App = struct {
         const decoder = &a.term.decoder;
         while (true) {
             const now_ns = a.now();
+            a.store.tick(now_ns);
             try a.pollReader(now_ns);
             if (a.startup.active()) _ = try a.startupEvent(.tick, now_ns);
             if (a.installing()) try a.pollInstaller();
@@ -279,6 +357,7 @@ const App = struct {
             }
             if (a.reader.current != null or a.installing()) deadline = earliest(deadline, now_ns + poll_ns);
             if (a.startup.active()) deadline = earliest(deadline, a.startup.deadline);
+            deadline = earliest(deadline, a.store.deadline());
             if (!is_windows) deadline = earliest(deadline, decoder.deadline());
 
             try a.term.armWatchdog(a.diag);
@@ -338,6 +417,10 @@ const App = struct {
     /// Acts on what the game's effects asked for. Returns true to quit.
     fn gameOutcome(a: *App, o: Game.Outcome, t: i96) !bool {
         if (o.recheck_keyboard) a.term.recheckKeyboard(t);
+        if (o.audio_changed) if (a.game.audioLevel()) |l| {
+            a.audio_level = l;
+            a.store.setAudio(l, t);
+        };
         if (o.quit) {
             a.quit = true;
             return true;
@@ -453,6 +536,7 @@ const App = struct {
             a.gpa.free(rom);
         };
         var diag: host.Diagnostic = .{};
+        const level = a.audio_level orelse a.store.startAudio(a.opts.volume);
         a.game.start(a.gpa, a.io, .{
             .core_path = core,
             .rom_path = rom,
@@ -461,7 +545,8 @@ const App = struct {
             .detailed_stats = a.opts.overlay,
             .audio = a.opts.audio,
             .volume_step = a.opts.volume_step,
-            .volume = a.opts.volume,
+            .volume = level.volume_pct,
+            .muted = level.muted,
             .choice = a.term.choice,
             .window = a.term.window(),
             .layout = a.game_layout,
@@ -487,9 +572,11 @@ const App = struct {
             return e;
         };
 
-        const dir = (path.parent(rom, os) orelse return).dir;
-        if (a.state_dir) |d| state.save(a.io, a.gpa, d, dir) catch |e|
-            log.warn("cannot save the launch directory {f}: {t}", .{ text.escaped(dir), e });
+        const dir = if (path.parent(rom, os)) |p| p.dir else null;
+        // `--core` may be relative.
+        const abs_core = try path.join(a.gpa, a.cwd, core, os);
+        defer a.gpa.free(abs_core);
+        a.store.launched(dir, rom, abs_core);
     }
 
     /// Unloads the game. The browser is on screen, or about to be.
@@ -684,6 +771,7 @@ const App = struct {
         }
         a.dropPendingLaunch();
         a.stopGame();
+        a.store.flush();
     }
 
     // ---- Reading -----------------------------------------------------------
@@ -887,64 +975,6 @@ pub const Startup = struct {
     }
 };
 
-/// The per-user state directory, created if needed and opened for
-/// iteration, or null (logged) when there is none.
-fn openStateDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) ?Io.Dir {
-    const p = paths.stateDir(gpa, os, paths.envFromProcess(env)) catch |err| {
-        log.warn("no state directory: {t}; the launch directory won't be remembered", .{err});
-        return null;
-    };
-    defer gpa.free(p);
-    Io.Dir.cwd().createDirPath(io, p) catch |err| {
-        log.warn("cannot create the state directory {f}: {t}", .{ text.escaped(p), err });
-        return null;
-    };
-    return Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) catch |err| {
-        log.warn("cannot open the state directory {f}: {t}", .{ text.escaped(p), err });
-        return null;
-    };
-}
-
-/// Sweeps stale temporary files, then loads the saved directory, if usable.
-fn loadSaved(io: Io, gpa: Allocator, dir: ?Io.Dir) ?[]u8 {
-    const d = dir orelse return null;
-    if (state.sweep(io, d, Io.Clock.real.now(io))) |n| {
-        if (n > 0) log.info("removed {d} stale temporary file(s) from the state directory", .{n});
-    } else |err| log.warn("sweeping the state directory: {t}", .{err});
-    const saved = state.load(io, gpa, d) orelse return null;
-    if (!path.isAbsolute(saved, os)) {
-        log.warn("ignoring {s}: its directory is not absolute", .{state.file_name});
-        gpa.free(saved);
-        return null;
-    }
-    return saved;
-}
-
-/// The working directory, logical where the shell says so: `$PWD` when it
-/// is absolute and names the working directory, else the real path. If
-/// neither works (the directory was deleted), `$PWD` as given, else the root.
-fn workingDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
-    const pwd: ?[]const u8 = if (is_windows) null else if (env.get("PWD")) |p| (if (path.isAbsolute(p, os)) p else null) else null;
-    if (pwd) |p| if (sameAsCwd(io, p)) return path.normalize(gpa, p, os);
-    const real = std.process.currentPathAlloc(io, gpa) catch |err| {
-        log.warn("cannot get the working directory: {t}", .{err});
-        if (pwd) |p| return path.normalize(gpa, p, os);
-        return gpa.dupe(u8, if (is_windows) "C:\\" else "/");
-    };
-    defer gpa.free(real);
-    return path.normalize(gpa, real, os);
-}
-
-/// Whether `p` (absolute) names the working directory. Real paths, not
-/// inode numbers: those repeat across filesystems.
-fn sameAsCwd(io: Io, p: []const u8) bool {
-    var p_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const p_len = Io.Dir.realPathFileAbsolute(io, p, &p_buf) catch return false;
-    const cwd_len = Io.Dir.cwd().realPath(io, &cwd_buf) catch return false;
-    return std.mem.eql(u8, p_buf[0..p_len], cwd_buf[0..cwd_len]);
-}
-
 /// `~` in the path prompt.
 fn home(env: *const std.process.Environ.Map) ?[]const u8 {
     return env.get(if (is_windows) "USERPROFILE" else "HOME");
@@ -960,16 +990,6 @@ fn earliest(a: ?i96, b: ?i96) ?i96 {
 
 const testing = std.testing;
 const s_ns = std.time.ns_per_s;
-
-test "sameAsCwd compares real paths" {
-    if (is_windows) return error.SkipZigTest;
-    const cwd = try std.process.currentPathAlloc(testing.io, testing.allocator);
-    defer testing.allocator.free(cwd);
-    try testing.expect(sameAsCwd(testing.io, cwd));
-    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
-    try testing.expect(!sameAsCwd(testing.io, parent));
-    try testing.expect(!sameAsCwd(testing.io, "/no/such/dir/for/temui"));
-}
 
 test "startup: the saved directory read in time is used" {
     var s: Startup = .init(true, 0);
@@ -1018,4 +1038,53 @@ test "startup: Esc falls back from the saved directory; the path prompt takes ov
     s = .init(true, 0);
     try testing.expectEqual(Startup.Action.stop, s.step(.took_over, s_ns));
     try testing.expectEqual(Startup.Action.wait, s.step(.tick, 10 * startup_timeout_ns));
+}
+
+test "openLast: nothing played; the ROM or its core missing; --core skips the core check" {
+    if (is_windows) return error.SkipZigTest;
+    const prev = testing.log_level;
+    testing.log_level = .err; // the warnings are expected
+    defer testing.log_level = prev;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "game.sfc", .data = "rom" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "core.so", .data = "core" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const rom = try std.fs.path.join(arena, &.{ root, "game.sfc" });
+    const core = try std.fs.path.join(arena, &.{ root, "core.so" });
+    const gone = try std.fs.path.join(arena, &.{ root, "gone.sfc" });
+
+    try testing.expectEqual(null, try openLast(arena, testing.io, null, false));
+
+    const ok = (try openLast(arena, testing.io, .{ .path = rom, .core = core }, false)).?;
+    try testing.expect(ok.launch);
+    try testing.expectEqualStrings(root, ok.dir);
+    try testing.expectEqualStrings("", ok.notice);
+
+    const no_rom = (try openLast(arena, testing.io, .{ .path = gone, .core = core }, false)).?;
+    try testing.expect(!no_rom.launch);
+    try testing.expectEqualStrings(root, no_rom.dir);
+    try testing.expectEqualStrings("Last ROM gone.sfc is missing; showing its directory", no_rom.notice);
+
+    const no_core = (try openLast(arena, testing.io, .{ .path = rom, .core = gone }, false)).?;
+    try testing.expect(!no_core.launch);
+    try testing.expectEqualStrings("Last ROM game.sfc: its core gone.sfc is missing; showing its directory", no_core.notice);
+    // `--core` wins over the saved core, so a missing one doesn't matter.
+    try testing.expect((try openLast(arena, testing.io, .{ .path = rom, .core = gone }, true)).?.launch);
+
+    const dir = (try openLast(arena, testing.io, .{ .path = root, .core = core }, false)).?;
+    try testing.expect(!dir.launch);
+    try testing.expect(std.mem.endsWith(u8, dir.notice, " is a directory; showing its directory"));
+}
+
+test "joinNotices: the open-last notice first" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualStrings("x", try joinNotices(a, "", "x"));
+    try testing.expectEqualStrings("y", try joinNotices(a, "y", ""));
+    try testing.expectEqualStrings("x; y", try joinNotices(a, "y", "x"));
 }

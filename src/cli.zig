@@ -126,6 +126,9 @@ pub const Browse = struct {
     /// From the config's `roms.dir`, set by `main`, `~` expanded; may be
     /// relative (to the working directory). Null: not set.
     roms_dir: ?[]const u8 = null,
+    /// From the config's `roms.open_last`, set by `main`: launch the last
+    /// ROM played at startup.
+    open_last: bool = false,
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least
