@@ -99,6 +99,8 @@ pub fn main(init: std.process.Init) !u8 {
     startup.logStartup(&started);
 
     startup.applyTo(cfg, &opts);
+    if (opts.command == .play or opts.command == .browse)
+        opts.startup_notice = try startup.startupNotice(init.arena.allocator(), &started);
 
     const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
     switch (opts.command) {
@@ -290,7 +292,8 @@ test {
     _ = @import("cores/pin.zig");
     _ = @import("atomic_file.zig");
     _ = @import("cores/store.zig");
-    _ = @import("browse/state.zig");
+    _ = @import("state.zig");
+    _ = @import("cwd.zig");
     _ = @import("browse/path.zig");
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");
@@ -324,6 +327,7 @@ test {
     _ = @import("play/Pacer.zig");
     _ = @import("play/Stats.zig");
     _ = @import("play/overlay.zig");
+    _ = @import("play/leader.zig");
     _ = @import("play/text.zig");
     _ = @import("play/statusline.zig");
     _ = @import("play/boxes.zig");

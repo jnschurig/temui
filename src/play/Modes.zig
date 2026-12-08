@@ -6,9 +6,11 @@
 //! The model is vim's. Game mode is insert mode: keys go to the bindings.
 //! The *mode key* (Esc where it is unambiguous, and a Ctrl chord, Ctrl-]
 //! by default, everywhere) leaves it for TUI mode, which is normal mode:
-//! direct keys. Space opens the leader menu in both modes; in game mode it
+//! direct keys. The leader (`input.leader`, Space by default) opens the
+//! leader menu in both modes, ahead of every other binding; in game mode it
 //! stays game mode, with every button released while the menu is open.
-//! Esc only ever backs out one layer.
+//! Esc only ever backs out one layer. A status-line notice (`showNotice`)
+//! shows for a while and lets every key through.
 //!
 //! Layers, bottom to top: the mode, the menu (the leader menu or the audio
 //! menu it opens, which replaces it), then at most one
@@ -34,6 +36,7 @@ const host = @import("../libretro/host.zig");
 const bindings = @import("bindings.zig");
 const Engine = @import("Engine.zig");
 const FixedHold = @import("FixedHold.zig");
+const leader = @import("leader.zig");
 
 const log = std.log.scoped(.input);
 
@@ -55,8 +58,11 @@ pub const Path = enum {
 
 pub const Config = struct {
     path: Path,
-    /// The mode-key chord: Ctrl + this character.
-    mode_key: u21 = ']',
+    /// The mode key (`input.mode_key`): a Ctrl chord.
+    mode_key: leader.Key = .ctrl_bracket,
+    /// The leader (`input.leader`): opens and closes the menus, ahead of
+    /// every other binding.
+    leader: leader.Key = .space,
     table: []const bindings.Binding = &bindings.default,
     /// The game's name, for the reset prompt.
     game_name: []const u8 = "",
@@ -76,6 +82,8 @@ pub const Transient = struct {
 pub const ctrl_c_window_ns: i96 = 3 * std.time.ns_per_s;
 /// How long the game-input-disabled notice shows.
 pub const notice_ns: i96 = 3 * std.time.ns_per_s;
+/// How long a status-line notice (`showNotice`) shows.
+pub const status_notice_ns: i96 = 8 * std.time.ns_per_s;
 
 pub const Effect = union(enum) {
     engine: Engine.Command,
@@ -131,7 +139,7 @@ pub const MenuItem = struct {
 };
 
 /// Every item; `menuFor` picks the ones a run shows.
-const all_items = [_]MenuItem{
+pub const all_items = [_]MenuItem{
     .{ .key = 'p', .label = "pause / resume", .action = .toggle_pause },
     .{ .key = '.', .label = "step one frame", .action = .step },
     .{ .key = '+', .label = "faster", .action = .faster },
@@ -172,7 +180,7 @@ pub const menu_items_disabled = menuFor(false, true)[0..].*;
 pub const menu_items_browser = menuFor(true, false)[0..].*;
 pub const menu_items_browser_disabled = menuFor(true, true)[0..].*;
 /// The audio menu (leader `a`): it stays open after each key, until Esc or
-/// Space. ↑ and ↓ work as `k` and `j`.
+/// the leader. ↑ and ↓ work as `k` and `j`.
 pub const audio_items = [_]MenuItem{
     .{ .key = 'm', .label = "mute / unmute", .action = .mute, .direct = false },
     .{ .key = 'k', .label = "volume up (or ↑)", .action = .volume_up, .direct = false },
@@ -182,7 +190,17 @@ pub const audio_items = [_]MenuItem{
 pub const max_menu_items = @max(all_items.len, audio_items.len);
 
 pub const confirm_hint = "Enter to confirm, any other key cancels";
-pub const quit_prompt_text = [_][]const u8{"Quit? " ++ confirm_hint};
+pub const quit_prompt_text = [_][]const u8{"Quit? Enter or q to confirm, any other key cancels"};
+
+/// The quit prompt's yes: Enter, or `q` again (the key that opened it from
+/// the leader menu, so `q` `q` quits), without Ctrl or Alt.
+pub fn confirmsQuit(e: keys.Event) bool {
+    if (e.mods.chord()) return false;
+    return switch (e.key) {
+        .named => |n| n == .enter,
+        .char => if (e.produced()) |c| keys.lower(c) == 'q' else false,
+    };
+}
 pub const ctrl_c_text = [_][]const u8{"Press Ctrl-C again to quit"};
 pub const game_disabled_text = [_][]const u8{
     "Game input needs the kitty keyboard protocol",
@@ -213,6 +231,10 @@ pub const View = struct {
     audio_menu: bool = false,
     /// The centered box, if any.
     box: ?Box,
+    /// For the status line's hint.
+    leader: leader.Key = .space,
+    /// A status-line notice (`showNotice`), while it shows.
+    notice: ?[]const u8 = null,
 };
 
 const max_held = 16;
@@ -224,6 +246,9 @@ menu_open: ?Menu = null,
 modal: Modal = .none,
 /// The transient box, if one is showing. A modal box hides it.
 transient: ?Transient = null,
+/// The status-line notice, while it shows: its text (the caller's) and
+/// when it goes.
+notice: ?struct { text: []const u8, until: i96 } = null,
 /// Release-event paths: the keys pressed in game mode since it was last
 /// entered, still down. Keys not in here (held through a mode switch)
 /// are ignored until pressed again.
@@ -303,10 +328,21 @@ pub fn handle(m: *Modes, input: keys.Input, now: i96, paused: bool, out: *Effect
     m.syncButtons(out);
 }
 
-/// Expires the transient box and, on the legacy path, fixed holds.
+/// Shows `text` (kept by the caller) on the status line for
+/// `status_notice_ns` from `now`.
+pub fn showNotice(m: *Modes, text: []const u8, now: i96) void {
+    m.notice = .{ .text = text, .until = now + status_notice_ns };
+}
+
+/// Expires the transient box, the notice and, on the legacy path, fixed
+/// holds.
 pub fn tick(m: *Modes, now: i96, out: *Effects) void {
     if (m.transient) |t| if (now >= t.until) {
         m.transient = null;
+        out.push(.layers_changed);
+    };
+    if (m.notice) |n| if (now >= n.until) {
+        m.notice = null;
         out.push(.layers_changed);
     };
     if (m.path == .legacy and m.mode == .game) {
@@ -318,9 +354,11 @@ pub fn tick(m: *Modes, now: i96, out: *Effects) void {
 
 /// When `tick` next has work, if ever.
 pub fn nextDeadline(m: *const Modes) ?i96 {
-    const h = if (m.path == .legacy and m.mode == .game) m.hold.nextDeadline() else null;
-    const t = (m.transient orelse return h).until;
-    return if (h) |x| @min(x, t) else t;
+    var d = if (m.path == .legacy and m.mode == .game) m.hold.nextDeadline() else null;
+    for ([_]?i96{ if (m.transient) |t| t.until else null, if (m.notice) |n| n.until else null }) |t| {
+        if (t) |x| d = if (d) |y| @min(x, y) else x;
+    }
+    return d;
 }
 
 pub fn view(m: *const Modes) View {
@@ -349,6 +387,8 @@ pub fn view(m: *const Modes) View {
         } else null,
         .audio_menu = m.menu_open == .audio,
         .box = box,
+        .leader = m.config.leader,
+        .notice = if (m.notice) |n| n.text else null,
     };
 }
 
@@ -385,8 +425,10 @@ fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) vo
     }
 
     // A menu takes every press, in either mode; repeats and releases (of
-    // the Space that opened it, or of keys held through it) do nothing.
+    // the leader that opened it, or of keys held through it) do nothing.
+    // The leader closes it, ahead of the menu's own keys.
     if (m.menu_open) |k| {
+        if (e.kind == .press and m.isLeader(e)) return m.closeMenu(out);
         if (e.kind == .press) switch (k) {
             .leader => m.menuKey(e, paused, out),
             .audio => m.audioKey(e, paused, out),
@@ -423,7 +465,7 @@ fn dismissModal(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     const enter = e.key == .named and e.key.named == .enter and !e.mods.chord();
     switch (m.modal) {
         .none => unreachable,
-        .quit_prompt => if (enter) {
+        .quit_prompt => if (confirmsQuit(e)) {
             log.info("quit confirmed", .{});
             out.push(.quit);
         } else {
@@ -451,15 +493,15 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, out: *Effects) void {
     // timeout. ESC then a byte arrives as Alt+key: take it as the key, so a
     // stray Esc doesn't swallow the next key.
     if (m.path == .legacy and e.mods.alt and !e.mods.ctrl and !e.mods.super) e.mods.alt = false;
+    if (m.isLeader(e)) {
+        // The leader menu, over game mode, ahead of every binding. Its
+        // repeats and release are swallowed.
+        if (e.kind == .press) m.openMenu(out);
+        return;
+    }
     if (m.isModeKey(e)) {
         // Its repeats and release are swallowed.
         if (e.kind == .press) m.setMode(.tui, out);
-        return;
-    }
-    if (!e.mods.chord() and e.produced() == ' ') {
-        // The leader menu, over game mode. Its repeats and release are
-        // swallowed.
-        if (e.kind == .press) m.openMenu(out);
         return;
     }
     if (speedKey(e)) |a| {
@@ -505,7 +547,7 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, out: *Effects) void {
 
 /// `+` (or `=`, the same key unshifted), `-` and `0` with no Ctrl, Alt or
 /// Super: the speed keys, which work in game mode too.
-fn speedKey(e: keys.Event) ?Action {
+pub fn speedKey(e: keys.Event) ?Action {
     if (e.mods.chord()) return null;
     const c = e.produced() orelse return null;
     return switch (c) {
@@ -519,7 +561,8 @@ fn speedKey(e: keys.Event) ?Action {
 fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     // The mode key toggles: Esc where it is the mode key (nothing is open
     // to back out of here), and the chord everywhere. Elsewhere a lone Esc
-    // does nothing.
+    // does nothing. The leader comes first.
+    if (m.isLeader(e)) return m.openMenu(out);
     if (m.isModeKey(e)) return m.enterGame(out);
     if (e.mods.chord()) return;
     switch (e.key) {
@@ -529,7 +572,6 @@ fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
         },
         .char => {
             const c = keys.lower(e.produced().?);
-            if (c == ' ') return m.openMenu(out);
             const item = itemFor(m.directItems(), c) orelse return;
             if (item.direct) m.run(item.action, paused, out);
         },
@@ -542,7 +584,6 @@ fn menuKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
         .named => |n| if (n == .escape) m.closeMenu(out),
         .char => {
             const c = keys.lower(e.produced().?);
-            if (c == ' ') return m.closeMenu(out);
             const item = itemFor(m.menu(), c) orelse return;
             m.closeMenu(out);
             m.run(item.action, paused, out);
@@ -550,7 +591,8 @@ fn menuKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     }
 }
 
-/// The audio menu: its keys act and leave it open; Esc or Space closes it.
+/// The audio menu: its keys act and leave it open; Esc (or the leader,
+/// in `handleKey`) closes it.
 fn audioKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     if (e.mods.chord()) return;
     switch (e.key) {
@@ -562,7 +604,6 @@ fn audioKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
         },
         .char => {
             const c = keys.lower(e.produced().?);
-            if (c == ' ') return m.closeMenu(out);
             const item = itemFor(&audio_items, c) orelse return;
             m.run(item.action, paused, out);
         },
@@ -603,13 +644,27 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
 /// The entry in `items` for `c`, including `=` for `+` (the same key
 /// unshifted).
 fn itemFor(items: []const MenuItem, c: u21) ?MenuItem {
-    const k: u21 = if (c == '=') '+' else c;
-    for (items) |item| if (item.key == k) return item;
+    for (items) |item| if (itemMatches(item, c)) return item;
     return null;
 }
 
+/// Whether typing `c` picks `item` (`=` picks `+`).
+pub fn itemMatches(item: MenuItem, c: u21) bool {
+    return item.key == if (c == '=') '+' else c;
+}
+
+/// The menu label of action `a`.
+pub fn labelOf(a: Action) []const u8 {
+    for (all_items) |item| if (item.action == a) return item.label;
+    unreachable;
+}
+
+fn isLeader(m: *const Modes, e: keys.Event) bool {
+    return leader.matches(m.config.leader, e);
+}
+
 fn isModeKey(m: *const Modes, e: keys.Event) bool {
-    if (e.isChord(m.config.mode_key)) return true;
+    if (leader.matches(m.config.mode_key, e)) return true;
     return m.path.hasReleases() and e.key == .named and e.key.named == .escape and !e.mods.chord();
 }
 
@@ -723,7 +778,7 @@ fn syncButtons(m: *Modes, out: *Effects) void {
 }
 
 fn pressInto(m: *const Modes, b: *host.Buttons, k: keys.Key) void {
-    if (bindings.lookup(m.config.table, .{ .key = k })) |button| b[@intFromEnum(button)] = true;
+    if (bindings.lookup(m.config.table, .{ .key = k })) |button| b[@backingInt(button)] = true;
 }
 
 fn normalized(k: keys.Key) keys.Key {
@@ -732,7 +787,6 @@ fn normalized(k: keys.Key) keys.Key {
         .named => k,
     };
 }
-
 
 // ---------------------------------------------------------------- tests
 
@@ -791,7 +845,7 @@ const Harness = struct {
     }
 
     fn down(h: *const Harness, b: Button) bool {
-        return h.m.buttons()[@intFromEnum(b)];
+        return h.m.buttons()[@backingInt(b)];
     }
 
     fn anyDown(h: *const Harness) bool {
@@ -968,10 +1022,39 @@ test "+ (or =), - and 0 change the speed in game mode too, once per press" {
 }
 
 test "--mode-key changes the chord; Ctrl-] then is just unbound" {
-    var h: Harness = .init(.{ .path = .kitty, .mode_key = 'g' });
+    var h: Harness = .init(.{ .path = .kitty, .mode_key = .{ .ctrl = 'g' } });
     _ = h.key(ctrl(']'), 0);
     try testing.expectEqual(Mode.game, h.m.view().mode);
     _ = h.key(ctrl('g'), 1);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+}
+
+test "a named mode key: Ctrl-Tab and Ctrl-Enter toggle, plain Tab and Enter don't" {
+    const named_ctrl = struct {
+        fn ev(n: keys.Named) keys.Event {
+            return .{ .key = .{ .named = n }, .mods = .{ .ctrl = true } };
+        }
+    }.ev;
+    for ([_]struct { leader.Key, keys.Named }{ .{ .{ .ctrl_named = .tab }, .tab }, .{ .{ .ctrl_named = .enter }, .enter } }) |c| {
+        var h: Harness = .init(.{ .path = .kitty, .mode_key = c[0] });
+        // The plain key in game mode stays in game mode; Ctrl-] is unbound.
+        _ = h.key(named(c[1]), 0);
+        _ = h.key(ctrl(']'), 1);
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+        _ = h.key(named_ctrl(c[1]), 2);
+        try testing.expectEqual(Mode.tui, h.m.view().mode);
+        // Its release is swallowed; the chord toggles back.
+        var rel = named_ctrl(c[1]);
+        rel.kind = .release;
+        try testing.expectEqual(0, h.key(rel, 3).len);
+        _ = h.key(named_ctrl(c[1]), 4);
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+    }
+    // Plain Tab in TUI mode doesn't enter game mode.
+    var h: Harness = .init(.{ .path = .kitty, .mode_key = .{ .ctrl_named = .tab } });
+    _ = h.key(named(.escape), 0);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    _ = h.key(named(.tab), 1);
     try testing.expectEqual(Mode.tui, h.m.view().mode);
 }
 
@@ -1052,7 +1135,7 @@ test "leader menu: opens on Space, runs an entry and closes, ignores other keys"
     try testing.expect(h.m.view().menu == null);
 }
 
-test "quit prompt: q then Enter quits, q then another key cancels and is consumed" {
+test "quit prompt: q then Enter or q quits, q then another key cancels and is consumed" {
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(named(.escape), 0);
     _ = h.key(press(' '), 1);
@@ -1064,6 +1147,23 @@ test "quit prompt: q then Enter quits, q then another key cancels and is consume
     // No timeout.
     try testing.expectEqual(0, h.tickAt(60_000).len);
     try testing.expect(hasQuit(h.key(named(.enter), 60_001)));
+
+    // `q` again confirms, so `q` `q` quits; Ctrl-q and Alt-q don't.
+    for ([_]keys.Event{ ctrl('q'), .{ .key = .{ .char = 'q' }, .mods = .{ .alt = true } } }) |chord| {
+        h = .init(.{ .path = .kitty });
+        _ = h.key(named(.escape), 0);
+        _ = h.key(press(' '), 1);
+        _ = h.key(press('q'), 2);
+        try testing.expect(!hasQuit(h.key(chord, 3)));
+        try testing.expect(h.m.view().box == null);
+    }
+    h = .init(.{ .path = .kitty });
+    _ = h.key(named(.escape), 0);
+    _ = h.key(press(' '), 1);
+    _ = h.key(press('q'), 2);
+    // A repeat of the `q` that opened it doesn't confirm; a press does.
+    try testing.expectEqual(0, h.key(kind('q', .repeat), 3).len);
+    try testing.expect(hasQuit(h.key(press('q'), 4)));
 
     h = .init(.{ .path = .kitty });
     _ = h.key(named(.escape), 0);
@@ -1424,8 +1524,8 @@ test "audio menu: leader a opens it in place of the leader menu; m, k, j and the
     try testing.expectEqual(audio_items.len, v.menu.?.len);
 
     const cases = [_]struct { keys.Event, AudioCmd }{
-        .{ press('m'), .toggle_mute },   .{ press('k'), .volume_up },     .{ press('j'), .volume_down },
-        .{ named(.up), .volume_up },     .{ named(.down), .volume_down }, .{ press('M'), .toggle_mute },
+        .{ press('m'), .toggle_mute }, .{ press('k'), .volume_up },     .{ press('j'), .volume_down },
+        .{ named(.up), .volume_up },   .{ named(.down), .volume_down }, .{ press('M'), .toggle_mute },
     };
     for (cases, 4..) |c, t| {
         const fx = h.key(c[0], @intCast(t));
@@ -1827,4 +1927,69 @@ test "disabled: Space in TUI mode still opens the menu as before" {
     _ = h.key(press(' '), 0);
     try testing.expectEqual(menu_items_disabled.len, h.m.view().menu.?.len);
     try testing.expectEqual(Mode.tui, h.m.view().mode);
+}
+
+test "leader: a configured leader opens and closes the menus in both modes, and Space reaches the game" {
+    // Space on a button no default key presses.
+    const table = bindings.default ++ [_]bindings.Binding{.{ .key = .{ .char = ' ' }, .button = .l2 }};
+    for ([_]leader.Key{ .{ .char = ',' }, .{ .function = 1 }, .{ .ctrl = 'g' }, .{ .ctrl_named = .tab } }) |lead| {
+        var h: Harness = .init(.{ .path = .kitty, .leader = lead, .table = &table });
+        const press_l = leader.event(lead);
+        var release_l = press_l;
+        release_l.kind = .release;
+
+        // Game mode: the leader opens the menu and stays in game mode.
+        _ = h.key(press_l, 1);
+        try testing.expect(h.m.view().menu != null);
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+        try testing.expectEqual(0, h.key(release_l, 2).len);
+        _ = h.key(press_l, 3);
+        try testing.expect(h.m.view().menu == null);
+        _ = h.key(release_l, 4);
+        // Space is a game key now.
+        _ = h.key(press(' '), 5);
+        try testing.expect(h.down(.l2));
+        _ = h.key(kind(' ', .release), 6);
+        try testing.expect(!h.down(.l2));
+
+        // TUI mode: the same, and the audio menu closes on it too.
+        _ = h.key(ctrl(']'), 7);
+        try testing.expectEqual(Mode.tui, h.m.view().mode);
+        try testing.expectEqual(0, h.key(press(' '), 8).len);
+        try testing.expect(h.m.view().menu == null);
+        _ = h.key(press_l, 9);
+        try testing.expect(h.m.view().menu != null);
+        _ = h.key(press('a'), 10);
+        try testing.expect(h.m.view().audio_menu);
+        _ = h.key(press_l, 11);
+        try testing.expect(h.m.view().menu == null);
+        try testing.expectEqual(Mode.tui, h.m.view().mode);
+    }
+}
+
+test "leader: it wins over a binding it shadows" {
+    var h: Harness = .init(.{ .path = .kitty, .leader = .{ .char = 'k' } });
+    // `k` is B in game mode: it opens the menu instead.
+    _ = h.key(press('k'), 1);
+    try testing.expect(h.m.view().menu != null);
+    try testing.expect(!h.anyDown());
+    // In the audio menu it closes the menu, where `k` was volume up; ↑ still is.
+    _ = h.key(press('a'), 2);
+    try testing.expect(has(h.key(named(.up), 3), .{ .audio = .volume_up }));
+    const fx = h.key(press('k'), 4);
+    try testing.expect(!has(fx, .{ .audio = .volume_up }));
+    try testing.expect(h.m.view().menu == null);
+}
+
+test "notice: shows for its time and lets keys through" {
+    var h: Harness = .init(.{ .path = .kitty });
+    h.m.showNotice("Leader k shadows: b (game)", 0);
+    try testing.expectEqualStrings("Leader k shadows: b (game)", h.m.view().notice.?);
+    try testing.expectEqual(@as(?i96, status_notice_ns), h.m.nextDeadline());
+    _ = h.key(press('e'), 1);
+    try testing.expect(h.down(.up));
+    try testing.expect(h.m.view().notice != null);
+    try testing.expect(has(h.tickAt(@divExact(status_notice_ns, ms)), .layers_changed));
+    try testing.expect(h.m.view().notice == null);
+    try testing.expectEqual(@as(?i96, null), h.m.nextDeadline());
 }

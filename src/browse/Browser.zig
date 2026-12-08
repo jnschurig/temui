@@ -15,7 +15,9 @@
 //!   - the pending read, then a kept search filter;
 //!   - a prompt: search (`/`) or path (`:`), which takes every key but the
 //!     arrows, PgUp/PgDn and Ctrl-C;
-//!   - the leader menu (Space);
+//!   - the leader menu (`input.leader`, Space by default): the leader is
+//!     checked ahead of every table, but a printable leader is typed in
+//!     the prompts;
 //!   - at most one box (help, a confirmation, install progress, an error),
 //!     which consumes every key.
 //! A transient notice and the Ctrl-C prompt let keys through. Ctrl-C reaches
@@ -32,6 +34,7 @@ const Os = std.Target.Os.Tag;
 const keys = @import("../term/keys.zig");
 const text = @import("../play/text.zig");
 const Modes = @import("../play/Modes.zig");
+const leader = @import("../play/leader.zig");
 const path = @import("path.zig");
 const pathinput = @import("pathinput.zig");
 const Listing = @import("Listing.zig");
@@ -60,7 +63,13 @@ pub const Config = struct {
     os: Os = builtin.os.tag,
     /// For `~` in the path prompt: `$HOME`, or `%USERPROFILE%` on Windows.
     home: ?[]const u8 = null,
+    /// Opens and closes the menu (`input.leader`).
+    leader: leader.Key = .space,
+    /// `roms.dir`, absolute and logical: where `~` goes. Null: not set.
+    roms_dir: ?[]const u8 = null,
 };
+
+pub const no_roms_dir_text = "No ROM directory: set roms.dir in config.lua, or pass --roms.dir <path>";
 
 /// Which entry to select once a read is done.
 pub const Select = union(enum) {
@@ -132,6 +141,8 @@ pub const Action = enum {
     open,
     parent,
     reread,
+    /// `~`: the ROM directory (`roms.dir`).
+    roms_dir,
     back_to_game,
     // Layers.
     search,
@@ -168,9 +179,13 @@ pub const KeySpec = union(enum) {
     ctrl: u21,
     /// Any key that types a printable character, Space included.
     printable,
+    /// The configured leader: dispatched ahead of the tables (`handle`),
+    /// so it never matches here; listed for help.
+    leader,
 
     pub fn matches(k: KeySpec, e: keys.Event) bool {
         return switch (k) {
+            .leader => false,
             .char => |c| !e.mods.chord() and e.produced() == c,
             .named => |n| !e.mods.chord() and e.key == .named and e.key.named == n,
             .shift_named => |n| !e.mods.chord() and e.mods.shift and e.key == .named and e.key.named == n,
@@ -179,9 +194,10 @@ pub const KeySpec = union(enum) {
         };
     }
 
-    /// How help names the key.
-    pub fn format(k: KeySpec, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    /// How help names the key, with `lead` as the leader.
+    pub fn write(k: KeySpec, lead: leader.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (k) {
+            .leader => try leader.format(lead, w),
             .char => |c| if (c == ' ') try w.writeAll("Space") else try w.print("{u}", .{c}),
             .named => |n| try w.writeAll(namedLabel(n)),
             .shift_named => |n| try w.print("Shift-{s}", .{namedLabel(n)}),
@@ -209,6 +225,18 @@ fn namedLabel(n: keys.Named) []const u8 {
         .end => "End",
         .page_up => "PgUp",
         .page_down => "PgDn",
+        .f1 => "F1",
+        .f2 => "F2",
+        .f3 => "F3",
+        .f4 => "F4",
+        .f5 => "F5",
+        .f6 => "F6",
+        .f7 => "F7",
+        .f8 => "F8",
+        .f9 => "F9",
+        .f10 => "F10",
+        .f11 => "F11",
+        .f12 => "F12",
         else => @tagName(n),
     };
 }
@@ -219,10 +247,10 @@ pub const Binding = struct {
     action: Action,
 
     /// The keys, as help lists them: `j ↓`.
-    pub fn formatKeys(b: Binding, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn writeKeys(b: Binding, lead: leader.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
         for (b.keys, 0..) |k, i| {
             if (i > 0) try w.writeByte(' ');
-            try k.format(w);
+            try k.write(lead, w);
         }
     }
 };
@@ -244,11 +272,12 @@ pub const browse_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .enter }}, .label = "open directory / launch ROM", .action = .open },
     .{ .keys = &.{ .{ .char = 'h' }, .{ .named = .left } }, .label = "parent directory", .action = .parent },
     .{ .keys = &.{.{ .char = 'R' }}, .label = "re-read directory", .action = .reread },
+    .{ .keys = &.{.{ .char = '~' }}, .label = "ROM directory (roms.dir)", .action = .roms_dir },
     .{ .keys = &.{.{ .char = '/' }}, .label = "search", .action = .search },
     .{ .keys = &.{.{ .char = ':' }}, .label = "go to path", .action = .path },
     .{ .keys = &.{.{ .char = 'i' }}, .label = "back to the loaded game", .action = .back_to_game },
     .{ .keys = &.{.{ .char = '?' }}, .label = "help", .action = .help },
-    .{ .keys = &.{.{ .char = ' ' }}, .label = "menu", .action = .menu },
+    .{ .keys = &.{.leader}, .label = "menu", .action = .menu },
     .{ .keys = &.{.{ .named = .escape }}, .label = "clear the search / cancel a read / back to the game", .action = .back },
 };
 
@@ -293,7 +322,11 @@ pub const help_keys = [_]Binding{
 };
 
 pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
-    for (table) |b| for (b.keys) |k| if (k.matches(e)) return b.action;
+    return if (bindingFor(table, e)) |b| b.action else null;
+}
+
+pub fn bindingFor(table: []const Binding, e: keys.Event) ?Binding {
+    for (table) |b| for (b.keys) |k| if (k.matches(e)) return b;
     return null;
 }
 
@@ -320,6 +353,7 @@ const all_menu_items = [_]MenuItem{
     .{ .key = '/', .label = "search", .action = .search },
     .{ .key = ':', .label = "go to path", .action = .path },
     .{ .key = 'R', .label = "re-read directory", .action = .reread },
+    .{ .key = '~', .label = "ROM directory", .action = .roms_dir },
     .{ .key = '?', .label = "help", .action = .help },
     .{ .key = 'i', .label = "back to game", .action = .back_to_game },
     .{ .key = 'q', .label = "quit", .action = .quit },
@@ -452,7 +486,7 @@ list_rows: usize = 1,
 filter: std.ArrayList(u8) = .empty,
 pending: ?Pending = null,
 notice: ?Notice = null,
-notice_buf: [256]u8 = undefined,
+notice_buf: [512]u8 = undefined,
 loaded: ?Loaded = null,
 /// The path of the last `launch` effect.
 launch_path: ?[]u8 = null,
@@ -611,9 +645,14 @@ fn pathEnterFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!vo
 
 /// Shows `msg` as a notice for 3 s from `now` (cut to fit its buffer).
 pub fn setNotice(b: *Browser, msg: []const u8, now: i96) void {
+    b.setNoticeFor(msg, now, notice_ns);
+}
+
+/// Shows `msg` as a notice for `duration` from `now`.
+pub fn setNoticeFor(b: *Browser, msg: []const u8, now: i96, duration: i96) void {
     const n = utf8Cut(msg, b.notice_buf.len);
     @memcpy(b.notice_buf[0..n], msg[0..n]);
-    b.notice = .{ .len = n, .until = now + notice_ns };
+    b.notice = .{ .len = n, .until = now + duration };
 }
 
 /// Asks before installing `core` for a launch: Enter emits `install`, any
@@ -710,6 +749,13 @@ pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator
         if (e.kind == .press) try b.menuKey(e, now, out);
         return;
     }
+    // The leader, ahead of every table; in a prompt a printable leader is
+    // typed instead. Its repeats do nothing.
+    const lead = b.config.leader;
+    if (leader.matches(lead, e) and (b.context() == .browse or !leader.printable(lead))) {
+        if (e.kind == .press) try b.run(.menu, e, now, out);
+        return;
+    }
     const table: []const Binding = switch (b.context()) {
         .browse => &browse_keys,
         .search => &search_keys,
@@ -764,7 +810,7 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
         .last => b.moveTo(b.visible.items.len -| 1, out),
         .page_down => b.moveBy(@intCast(b.list_rows), out),
         .page_up => b.moveBy(-@as(isize, @intCast(b.list_rows)), out),
-        .enter_dir, .open, .parent, .reread => {
+        .enter_dir, .open, .parent, .reread, .roms_dir => {
             // One read at a time; a launch waits for the read too.
             if (b.pending != null) return;
             switch (a) {
@@ -772,6 +818,7 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
                 .open => try b.enterSelected(true, now, out),
                 .parent => try b.goParent(now, out),
                 .reread => try b.reread(now, out),
+                .roms_dir => try b.goRomsDir(now, out),
                 else => unreachable,
             }
         },
@@ -779,8 +826,12 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
             log.info("back to the loaded game", .{});
             out.push(.resume_game);
         },
-        .search => try b.openSearch(out),
-        .path => {
+        .search => if (b.context() != .search) {
+            b.leavePrompt(out);
+            try b.openSearch(out);
+        },
+        .path => if (b.context() != .path) {
+            b.leavePrompt(out);
             b.path_prompt = .{};
             log.debug("path prompt opened", .{});
             out.push(.redraw);
@@ -855,6 +906,20 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
     }
 }
 
+/// The menu (opened in a prompt by a leader that isn't printable) asked
+/// for the other prompt: the search keeps its filter, as Enter does, and
+/// the path prompt goes with its read.
+fn leavePrompt(b: *Browser, out: *Effects) void {
+    switch (b.context()) {
+        .browse => {},
+        .search => b.dropSearch(),
+        .path => {
+            if (b.pending) |p| if (p.forPrompt()) b.abandonPending(out);
+            b.dropPathPrompt();
+        },
+    }
+}
+
 fn abandonPending(b: *Browser, out: *Effects) void {
     log.info("read abandoned: {f}", .{text.escaped(b.pending.?.path)});
     b.dropPending();
@@ -899,7 +964,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
     const enter = named == .enter;
     switch (b.box.?) {
         .help => unreachable, // `helpKey`
-        .quit => if (enter) {
+        .quit => if (Modes.confirmsQuit(e)) {
             log.info("quit confirmed", .{});
             out.push(.quit);
         } else {
@@ -965,12 +1030,12 @@ pub fn clampHelpScroll(b: *Browser, max: usize) void {
 }
 
 fn menuKey(b: *Browser, e: keys.Event, now: i96, out: *Effects) Allocator.Error!void {
+    if (leader.matches(b.config.leader, e)) return b.closeMenu(out);
     if (e.mods.chord()) return;
     switch (e.key) {
         .named => |n| if (n == .escape) b.closeMenu(out),
         .char => {
             const c = e.produced().?;
-            if (c == ' ') return b.closeMenu(out);
             for (b.menu()) |item| if (item.key == c) {
                 b.closeMenu(out);
                 return b.run(item.action, e, now, out);
@@ -1039,6 +1104,19 @@ fn reread(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     errdefer b.gpa.free(again);
     const select: Select = if (b.selected()) |e| .{ .name = try b.gpa.dupe(u8, e.name) } else .first;
     try b.requestRead(again, select, now, out);
+}
+
+/// `~`: reads `roms.dir`; a missing one fails as any read does. Unset, a
+/// notice says how to set it.
+fn goRomsDir(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
+    const dir = b.config.roms_dir orelse {
+        log.info("~: no roms.dir set", .{});
+        b.setNotice(no_roms_dir_text, now);
+        out.push(.redraw);
+        return;
+    };
+    log.info("~: the ROM directory {f}", .{text.escaped(dir)});
+    try b.requestRead(try b.gpa.dupe(u8, dir), .first, now, out);
 }
 
 /// Takes ownership of `dir` and of `select`'s name.
@@ -1793,6 +1871,47 @@ test "R re-reads, keeping the selection by name" {
     try h.expectSelected("c.gb");
 }
 
+test "~ goes to roms.dir, from the keys and the menu; unset, a notice says how to set it; missing, the read fails" {
+    var h: Harness = .init();
+    defer h.deinit();
+    try h.start("/roms/gb", &.{"a.gb"});
+    const tilde = shifted('`', '~');
+
+    // Unset: no read, a notice.
+    const none = try h.key(tilde, 0);
+    try testing.expect(!has(none, .read_dir));
+    try testing.expectEqualStrings(no_roms_dir_text, h.b.noticeText().?);
+
+    h.b.config.roms_dir = "/home/u/roms";
+    try testing.expect(has(try h.key(tilde, 10), .read_dir));
+    try h.expectAsked("/home/u/roms");
+    try h.ready(&.{ "gb/", "snes/" });
+    try testing.expectEqualStrings("/home/u/roms", h.b.dir.?);
+    try h.expectSelected("gb");
+
+    // From the menu.
+    _ = try h.char('l');
+    try h.ready(&.{"a.gb"});
+    _ = try h.char(' ');
+    try testing.expect(has(try h.key(tilde, 20), .read_dir));
+    try testing.expect(!h.b.menu_open);
+    try h.expectAsked("/home/u/roms");
+
+    // Missing: shown as unreadable, as any failed read.
+    h.out.clear();
+    const prev = testing.log_level;
+    testing.log_level = .err;
+    try h.b.readFailed(error.FileNotFound, &h.out);
+    testing.log_level = prev;
+    try testing.expectEqualStrings("/home/u/roms", h.b.dir.?);
+    try testing.expectEqual(@as(anyerror, error.FileNotFound), h.b.content.failed);
+
+    // Typed in the prompts.
+    _ = try h.char(':');
+    _ = try h.key(tilde, 30);
+    try testing.expectEqualStrings("~", h.b.path_prompt.?.text.items);
+}
+
 test "a failed read shows the directory as unreadable; h still goes up" {
     var h: Harness = .init();
     defer h.deinit();
@@ -2280,7 +2399,7 @@ test "Esc backs out one layer: box, menu, prompt, filter, then the read" {
     try testing.expectEqual(@as(usize, 0), (try h.named(.escape)).len);
 }
 
-test "quit: Space q asks; Enter quits, any other key cancels" {
+test "quit: Space q asks; Enter or q quits, any other key cancels" {
     var h: Harness = .init();
     defer h.deinit();
     try h.start("/roms", &ten);
@@ -2296,6 +2415,15 @@ test "quit: Space q asks; Enter quits, any other key cancels" {
     _ = try h.char(' ');
     _ = try h.char('q');
     try testing.expect(has(try h.named(.enter), .quit));
+}
+
+test "quit: q in the quit prompt quits, so Space q q does" {
+    var h: Harness = .init();
+    defer h.deinit();
+    try h.start("/roms", &ten);
+    _ = try h.char(' ');
+    _ = try h.char('q');
+    try testing.expect(has(try h.char('q'), .quit));
 }
 
 test "Ctrl-C reaches the quit confirmation from every layer" {
@@ -2521,6 +2649,7 @@ fn eventFor(spec: KeySpec) keys.Event {
         .shift_named => |n| .{ .key = .{ .named = n }, .mods = .{ .shift = true } },
         .ctrl => |c| ctrl(c),
         .printable => .char('x'),
+        .leader => .char(' '),
     };
 }
 
@@ -2529,15 +2658,22 @@ test "key tables: each entry dispatches to its action, and help lists it" {
     for (tables, help_sections) |table, section| {
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();
-        for (section.bindings) |b| try buf.writer.print("{f}  {s}\n", .{ std.fmt.alt(b, .formatKeys), b.label });
+        for (section.bindings) |b| {
+            try b.writeKeys(.space, &buf.writer);
+            try buf.writer.print("  {s}\n", .{b.label});
+        }
         const help = buf.written();
         for (table) |b| {
             for (b.keys) |k| {
-                // Not shadowed by an earlier entry.
-                try testing.expectEqual(b.action, actionFor(table, eventFor(k)).?);
+                // Not shadowed by an earlier entry. The leader is
+                // dispatched ahead of the tables.
+                if (k == .leader)
+                    try testing.expectEqual(Action.menu, b.action)
+                else
+                    try testing.expectEqual(b.action, actionFor(table, eventFor(k)).?);
                 var name: [32]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&name);
-                try k.format(&w);
+                try k.write(.space, &w);
                 const is_common = actionFor(&common_keys, eventFor(k)) != null;
                 if (!is_common) try testing.expect(std.mem.indexOf(u8, help, w.buffered()) != null);
             }
@@ -2580,6 +2716,8 @@ test "key tables: a key no table has does nothing in any context" {
         if (ctx.open) |o| _ = try h.char(o);
         for (universe.items) |e| {
             if (actionFor(&common_keys, e) != null or actionFor(ctx.table, e) != null) continue;
+            // The leader goes ahead of the tables (Space, typed in a prompt).
+            if (ctx.open == null and leader.matches(h.b.config.leader, e)) continue;
             const fx = try h.key(e, 0);
             if (fx.len != 0) {
                 std.debug.print("{t}: {f} dispatched outside the table\n", .{ h.b.context(), e });
@@ -2588,4 +2726,81 @@ test "key tables: a key no table has does nothing in any context" {
         }
         if (ctx.open != null) _ = try h.named(.escape);
     }
+}
+
+test "leader: a configured leader opens and closes the menu; Space does nothing; a printable one is typed in the prompts" {
+    var h: Harness = .init();
+    defer h.deinit();
+    h.b.config.leader = .{ .char = ',' };
+    try h.start("/roms", &ten);
+
+    try testing.expectEqual(@as(usize, 0), (try h.char(' ')).len);
+    try testing.expect(!h.b.menu_open);
+    _ = try h.char(',');
+    try testing.expect(h.b.menu_open);
+    // A repeat of the leader neither closes it nor reaches anything.
+    try testing.expectEqual(@as(usize, 0), (try h.key(.{ .key = .{ .char = ',' }, .kind = .repeat }, 0)).len);
+    _ = try h.char(',');
+    try testing.expect(!h.b.menu_open);
+
+    // In the search prompt it is text, as Space is.
+    _ = try h.char('/');
+    _ = try h.char(',');
+    _ = try h.char(' ');
+    try testing.expect(!h.b.menu_open);
+    try testing.expectEqualStrings(", ", h.b.filter.items);
+}
+
+test "leader: a chord or function key opens the menu from a prompt too; its prompt items switch prompts" {
+    for ([_]leader.Key{ .{ .ctrl = 'g' }, .{ .function = 1 } }) |lead| {
+        var h: Harness = .init();
+        defer h.deinit();
+        h.b.config.leader = lead;
+        try h.start("/roms", &ten);
+        const press = leader.event(lead);
+
+        _ = try h.char('/');
+        _ = try h.char('b');
+        _ = try h.key(press, 0);
+        try testing.expect(h.b.menu_open);
+        try testing.expectEqual(Context.search, h.b.context());
+        // `/` again: already searching, the prompt stays as it was.
+        _ = try h.char('/');
+        try testing.expect(!h.b.menu_open);
+        try testing.expectEqualStrings("b", h.b.filter.items);
+        try testing.expectEqual(Context.search, h.b.context());
+
+        // `:` keeps the filter (as Enter does) and opens the path prompt.
+        _ = try h.key(press, 0);
+        _ = try h.char(':');
+        try testing.expectEqual(Context.path, h.b.context());
+        try testing.expectEqualStrings("b", h.b.filter.items);
+        try testing.expect(h.b.search == null);
+        _ = try h.char('x');
+
+        // `/` from the path prompt drops it for a new search.
+        _ = try h.key(press, 0);
+        try testing.expect(h.b.menu_open);
+        _ = try h.key(press, 0);
+        try testing.expect(!h.b.menu_open);
+        try testing.expectEqual(Context.path, h.b.context());
+        _ = try h.key(press, 0);
+        _ = try h.char('/');
+        try testing.expectEqual(Context.search, h.b.context());
+        try testing.expect(h.b.path_prompt == null);
+        _ = try h.named(.escape);
+        _ = try h.named(.escape);
+        try testing.expectEqual(Context.browse, h.b.context());
+    }
+}
+
+test "leader: help names the configured leader" {
+    var buf: [16]u8 = undefined;
+    for (browse_keys) |b| if (b.action == .menu) {
+        for ([_]struct { leader.Key, []const u8 }{ .{ .space, "Space" }, .{ .{ .char = ',' }, "," }, .{ .{ .function = 1 }, "F1" }, .{ .{ .ctrl = 'g' }, "Ctrl-G" } }) |c| {
+            var w: std.Io.Writer = .fixed(&buf);
+            try b.writeKeys(c[0], &w);
+            try testing.expectEqualStrings(c[1], w.buffered());
+        }
+    };
 }

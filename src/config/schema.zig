@@ -44,6 +44,8 @@ pub const Key = struct {
     path: []const u8,
     /// One line, for the template and `--help`.
     doc: []const u8,
+    /// More for the template only: lines printed as comments after `doc`.
+    note: ?[]const u8 = null,
     /// What the key accepts, for messages: `expected <this>, got …`.
     expected: []const u8,
     /// Settable as `--<path>`: false for keys whose value is a table.
@@ -87,7 +89,8 @@ pub const Ctx = struct {
     /// A problem inside the value, at `path ++ at`.
     detail: ?Detail = null,
 
-    pub const Detail = struct { at: []const u8, expected: []const u8, got: Value };
+    /// `why`: a reason added after the value, in parentheses.
+    pub const Detail = struct { at: []const u8, expected: []const u8, got: Value, why: ?[]const u8 = null };
 
     /// Records a problem at `path ++ at` and returns `error.Invalid`.
     fn invalid(ctx: *Ctx, at: []const u8, expected: []const u8, got: Value) Fail {
@@ -116,7 +119,12 @@ pub const keys = [_]Key{
     },
     .{
         .path = "input.mode_key",
-        .doc = "Switches between game mode and TUI mode",
+        .doc = "Ctrl chord that switches between TUI mode and game mode; Esc also does, in terminals with the kitty keyboard protocol",
+        .note =
+        \\Warning: a chord with i, h, j, m, [, tab, enter, backspace or esc may
+        \\already be a hotkey of your terminal or OS, or arrive as plain Tab,
+        \\Backspace, Enter or Esc in terminals without the kitty keyboard protocol
+        ,
         .expected = mode_key_expected,
         .apply = applyModeKey,
     },
@@ -312,6 +320,7 @@ fn applyOne(
         error.OutOfMemory => return error.OutOfMemory,
         error.Invalid => {
             const d = ctx.detail orelse Ctx.Detail{ .at = "", .expected = keys[i].expected, .got = v };
+            if (d.why) |why| return try std.fmt.allocPrint(scratch, "{s}{s}: expected {s}, got {f} ({s})", .{ prefix, d.at, d.expected, described(d.got), why });
             return try std.fmt.allocPrint(scratch, "{s}{s}: expected {s}, got {f}", .{ prefix, d.at, d.expected, described(d.got) });
         },
     };
@@ -420,12 +429,15 @@ fn renderer(v: Value) error{Invalid}!?Backend {
     return std.meta.stringToEnum(Backend, v.string) orelse error.Invalid;
 }
 
-const mode_key_expected = "a Ctrl chord: \"ctrl-a\" to \"ctrl-z\", \"ctrl-]\", \"ctrl-\\\\\" or \"ctrl-^\" (not ctrl-c, ctrl-h, ctrl-i, ctrl-j or ctrl-m)";
+const mode_key_expected = "a Ctrl chord: \"ctrl-a\" to \"ctrl-z\" (not \"ctrl-c\"), \"ctrl-[\", \"ctrl-]\", \"ctrl-\\\\\", \"ctrl-^\", \"ctrl-tab\", \"ctrl-enter\", \"ctrl-backspace\" or \"ctrl-esc\"";
 
 /// The mode key: a Ctrl chord `keyname` accepts.
 pub fn modeKey(text: []const u8) ?keyname.Key {
     const k = keyname.parse(text) orelse return null;
-    return if (k == .ctrl) k else null;
+    return switch (k) {
+        .ctrl, .ctrl_named => k,
+        .char, .function => null,
+    };
 }
 
 /// `"a", "b" or "c"`.
@@ -450,12 +462,19 @@ fn applyRomsDir(ctx: *Ctx, v: Value) Fail!void {
 
 fn applyLeader(ctx: *Ctx, v: Value) Fail!void {
     if (v != .string) return error.Invalid;
-    ctx.cfg.input.leader = keyname.parse(v.string) orelse return error.Invalid;
+    ctx.cfg.input.leader = keyname.parse(v.string) orelse return refusedKey(ctx, keyname.expected, v);
 }
 
 fn applyModeKey(ctx: *Ctx, v: Value) Fail!void {
     if (v != .string) return error.Invalid;
-    ctx.cfg.input.mode_key = modeKey(v.string) orelse return error.Invalid;
+    ctx.cfg.input.mode_key = modeKey(v.string) orelse return refusedKey(ctx, mode_key_expected, v);
+}
+
+/// `error.Invalid`, saying why when the key is a chord terminals can't
+/// tell apart from another key.
+fn refusedKey(ctx: *Ctx, expected: []const u8, v: Value) Fail {
+    ctx.detail = .{ .at = "", .expected = expected, .got = v, .why = keyname.refusedWhy(v.string) };
+    return error.Invalid;
 }
 
 fn applyVolume(ctx: *Ctx, v: Value) Fail!void {
@@ -783,9 +802,10 @@ test "every key: an invalid value in the config" {
         .{ "roms.open_last", "'yes'", "roms.open_last: expected true or false, got \"yes\"" },
         .{ "input.leader", "42", "input.leader: expected " ++ keyname.expected ++ ", got 42" },
         .{ "input.leader", "'esc'", "input.leader: expected " ++ keyname.expected ++ ", got \"esc\"" },
-        .{ "input.leader", "'ctrl-c'", "input.leader: expected " ++ keyname.expected ++ ", got \"ctrl-c\"" },
+        .{ "input.leader", "'ctrl-c'", "input.leader: expected " ++ keyname.expected ++ ", got \"ctrl-c\" (reserved for quitting; it can't be used)" },
         .{ "input.mode_key", "'f1'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"f1\"" },
-        .{ "input.mode_key", "'ctrl-m'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl-m\"" },
+        .{ "input.mode_key", "'ctrl+c'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl+c\" (reserved for quitting; it can't be used)" },
+        .{ "input.mode_key", "'ctrl-tabs'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl-tabs\"" },
         .{ "audio.volume", "101", "audio.volume: expected \"last\" or an integer from 0 to 100, got 101" },
         .{ "audio.volume", "50.5", "audio.volume: expected \"last\" or an integer from 0 to 100, got 50.5" },
         .{ "audio.volume", "'loud'", "audio.volume: expected \"last\" or an integer from 0 to 100, got \"loud\"" },
@@ -826,7 +846,11 @@ test "every flag key: valid and invalid text" {
         .{ "input.leader", ",", "\",\"" },
         .{ "input.leader", "enter", null },
         .{ "input.mode_key", "ctrl-a", "\"ctrl-a\"" },
+        .{ "input.mode_key", "Ctrl+Tab", "\"ctrl-tab\"" },
+        .{ "input.mode_key", "ctrl-enter", "\"ctrl-enter\"" },
+        .{ "input.mode_key", "ctrl-m", "\"ctrl-m\"" },
         .{ "input.mode_key", "a", null },
+        .{ "input.mode_key", "f1", null },
         .{ "audio.volume", "40", "40" },
         .{ "audio.volume", "last", "\"last\"" },
         .{ "audio.volume", "-5", null },

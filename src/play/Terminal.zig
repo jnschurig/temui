@@ -26,6 +26,7 @@ const Events = @import("events.zig");
 const Modes = @import("Modes.zig");
 const Watchdog = @import("Watchdog.zig");
 const stdio = @import("stdio.zig");
+const statusline = @import("statusline.zig");
 
 const Terminal = @This();
 
@@ -44,12 +45,16 @@ pub const Options = struct {
     renderer: Config.Renderer,
     /// `--renderer` or `--video.renderer` set it.
     renderer_flag: bool = false,
+    /// The config's `status_line.icons`.
+    icons: Config.Icons = .auto,
     keyboard: cli.Keyboard,
     /// For "<what> needs a terminal on stdin and stdout".
     what: []const u8,
 };
 
 choice: caps.Choice,
+/// `status_line.icons`, with `auto` resolved for this terminal.
+icons: statusline.Icons,
 path: Modes.Path,
 /// The window size detection saw.
 detected_window: ?caps.WinSize,
@@ -82,6 +87,7 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
         t.choice.transports.slice(), t.choice.kitty_z,
         t.choice.cell_px.w,          t.choice.cell_px.h,
     });
+    t.icons = resolveIcons(opts.icons, cs.xtversion, cs.term_program);
     t.detected_window = cs.winsize;
 
     t.path = inputPath(opts.keyboard, cs.kitty_keyboard_flags != null, is_windows);
@@ -227,6 +233,23 @@ fn keyboardAnswer(answer: key_decoder.Answer, decoder: *key_decoder.Decoder, mod
 /// The input path: Windows console input always; otherwise `--keyboard`,
 /// with `auto` following detection. Without the kitty protocol, `auto`
 /// disables game input (D9); only `--keyboard legacy` gives the fixed hold.
+/// `status_line.icons` for this terminal, logged with why.
+fn resolveIcons(setting: Config.Icons, xtversion: ?[]const u8, term_program: ?[]const u8) statusline.Icons {
+    switch (setting) {
+        .ascii, .nerdfont => {
+            log.info("status line icons: {t} (status_line.icons)", .{setting});
+            return if (setting == .ascii) .ascii else .nerdfont;
+        },
+        .auto => if (statusline.nerdFontTerminal(xtversion, term_program)) |name| {
+            log.info("status line icons: nerdfont ({s} ships Nerd Font symbols)", .{name});
+            return .nerdfont;
+        } else {
+            log.info("status line icons: ascii (no terminal known to ship Nerd Font symbols)", .{});
+            return .ascii;
+        },
+    }
+}
+
 fn inputPath(k: cli.Keyboard, detected: bool, windows: bool) Modes.Path {
     if (windows) return .console;
     return switch (k) {
@@ -286,4 +309,12 @@ test "the renderer's reason, as logged" {
         try w.print("{f}", .{c[0]});
         try std.testing.expectEqualStrings(c[1], w.buffered());
     }
+}
+
+test "resolveIcons: a set value wins; auto follows the terminal" {
+    const t = std.testing;
+    try t.expectEqual(statusline.Icons.ascii, resolveIcons(.ascii, "ghostty 1.2.3", "ghostty"));
+    try t.expectEqual(statusline.Icons.nerdfont, resolveIcons(.nerdfont, null, null));
+    try t.expectEqual(statusline.Icons.nerdfont, resolveIcons(.auto, "kitty(0.39.1)", null));
+    try t.expectEqual(statusline.Icons.ascii, resolveIcons(.auto, "XTerm(390)", null));
 }

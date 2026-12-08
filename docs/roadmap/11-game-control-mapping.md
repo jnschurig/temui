@@ -37,3 +37,4 @@ Every supported system has sensible keyboard controls out of the box, and users 
 - Default layouts per system (e.g. Z/X/A/S vs. J/K/U/I)?
 - Per-core or per-ROM overrides now, or only per system?
 - How should keys that terminals can't distinguish without the kitty protocol be handled in the remap UI?
+- A mode key that isn't a Ctrl chord (a function key, or a plain key in game mode)? Today `input.mode_key` takes only Ctrl chords (10, D15); a non-chord key would be taken from the game, so it belongs with the remap and its reserved-key checks.

@@ -24,7 +24,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 07 | [Core acquisition](roadmap/07-core-acquisition.md) | MVP | 01, 03 | ☑ 2026-11-29 |
 | 08 | [TUI shell and ROM browser](roadmap/08-tui-shell-and-rom-browser.md) | MVP | 05, 06, 07 | ☑ |
 | 09 | [Audio](roadmap/09-audio.md) | MVP | 05 | ☑ 2026-12-04 |
-| 10 | [Config (Lua)](roadmap/10-config.md) | MVP | 05, 06, 08 | ☐ |
+| 10 | [Config (Lua)](roadmap/10-config.md) | MVP | 05, 06, 08 | ☑ 2026-12-08 |
 | 11 | [Game control mapping](roadmap/11-game-control-mapping.md) | MVP | 06, 10 | ☐ |
 | 25 | [Persistence](roadmap/25-persistence.md) | MVP | 10 | ☐ |
 | 12 | [Control protocol and registry](roadmap/12-control-protocol-and-registry.md) | next | 05 | ☐ |

@@ -6,6 +6,8 @@ const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
+const StatusLine = @import("config/Config.zig").StatusLine;
+const KeyName = @import("config/keyname.zig").Key;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
@@ -52,6 +54,11 @@ pub const Options = struct {
     video_renderer: VideoRenderer = .{},
     /// `video.renderer` came from a flag.
     renderer_flag: bool = false,
+    /// The config's `status_line`, set by `main` for `play` and `browse`.
+    status_line: StatusLine = .{},
+    /// Set by `main` for `play` and `browse`: unknown config keys and what
+    /// the leader shadows, shown once on the status line; empty if none.
+    startup_notice: []const u8 = "",
     /// `detect --json`.
     json: bool = false,
     /// Set when `command == .run`.
@@ -105,7 +112,9 @@ pub const Browse = struct {
     volume: ?u8 = null,
     keyboard: Keyboard = .auto,
     /// From the config's `input.mode_key`, set by `main`.
-    mode_key: u8 = ']',
+    mode_key: KeyName = .ctrl_bracket,
+    /// From the config's `input.leader`, set by `main`.
+    leader: KeyName = .space,
     /// From the config's `emulation.speed`, set by `main`.
     speed: Speed = .normal,
     /// From the config's `video.present_fps`, set by `main`; null: the
@@ -114,6 +123,12 @@ pub const Browse = struct {
     /// From the config's `cores.buildbot_url`, set by `main`; null: the
     /// default. `TEMUI_BUILDBOT_URL` wins.
     buildbot_url: ?[]const u8 = null,
+    /// From the config's `roms.dir`, set by `main`, `~` expanded; may be
+    /// relative (to the working directory). Null: not set.
+    roms_dir: ?[]const u8 = null,
+    /// From the config's `roms.open_last`, set by `main`: launch the last
+    /// ROM played at startup.
+    open_last: bool = false,
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least
@@ -199,9 +214,11 @@ pub const Play = struct {
     /// percent, unmuted; null: `"last"`.
     volume: ?u8 = null,
     keyboard: Keyboard = .auto,
-    /// The chord's key, lowercase: from the config's `input.mode_key`
-    /// (`--mode-key` sets it), set by `main`.
-    mode_key: u8 = ']',
+    /// From the config's `input.mode_key` (`--mode-key` sets it), set by
+    /// `main`.
+    mode_key: KeyName = .ctrl_bracket,
+    /// From the config's `input.leader`, set by `main`.
+    leader: KeyName = .space,
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
     system_dir: ?[]const u8 = null,
@@ -734,7 +751,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\
         \\Browser (bare 'temui' in a terminal; prints this help elsewhere):
         \\Browse directories and launch a ROM. It starts in the directory a ROM
-        \\was last launched from, else the working directory. Press ? for its keys.
+        \\was last launched from, else roms.dir, else the working directory; ~ goes
+        \\to roms.dir. Press ? for its keys.
         \\      --core <name|path>  The core for every launch (default: the system for
         \\                          the ROM's extension; offers to install a missing one)
         \\      --speed, --present-fps, --overlay, --no-audio, --keyboard, --mode-key
@@ -750,8 +768,9 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --overlay           Start with the detailed stats in the status line
         \\      --no-audio          Don't open an audio device (play silently)
         \\      --keyboard <mode>   auto (default), kitty or legacy; ignored on Windows
-        \\      --mode-key <chord>  The chord that leaves game mode (default ctrl-]);
-        \\                          ctrl-a to ctrl-z, ctrl-], ctrl-\ or ctrl-^ (--input.mode_key)
+        \\      --mode-key <chord>  The Ctrl chord that switches modes (default ctrl-]): ctrl-<key>
+        \\                          or ctrl-tab, ctrl-enter, ctrl-backspace, ctrl-esc; not
+        \\                          ctrl-c (--input.mode_key)
         \\      --paused            Start paused, showing the first frame
         \\      --duration <s>      Quit after <s> seconds
         \\      --option, --system-dir, --save-dir   As for 'run'
@@ -764,7 +783,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\  TUI:   p  Pause / resume       .  Step one frame    o  Detailed stats
         \\         + or =  Faster          -  Slower            0  Normal speed
         \\         i, Enter  Back to game  Space  Menu (q: quit)   Esc  Back out
-        \\  Quit:  Space q Enter, or Ctrl-C twice. Stuck: Ctrl-C twice quits (exit 130).
+        \\  Quit:  Space q q (or Enter), or Ctrl-C twice. Stuck: Ctrl-C twice quits (exit 130).
+        \\  Space is the leader (--input.leader): it opens the menu in every mode.
         \\Game input needs key releases: the kitty keyboard protocol (Ghostty, kitty,
         \\WezTerm, Rex, foot) or Windows. Elsewhere (tmux, Terminal.app) it is
         \\disabled and play starts in TUI mode; try --keyboard kitty if detection
@@ -1077,7 +1097,7 @@ test "play: required arguments and defaults" {
     try testing.expect(!p.paused);
     try testing.expectEqual(null, p.duration_s);
     try testing.expectEqual(Keyboard.auto, p.keyboard);
-    try testing.expectEqual(@as(u8, ']'), p.mode_key);
+    try testing.expect(p.mode_key.eql(.ctrl_bracket));
     try testing.expectEqual(null, p.system_dir);
     try testing.expectEqual(null, p.save_dir);
     try testing.expectEqual(0, p.options().len);
@@ -1238,7 +1258,7 @@ test "browse: defaults and every allowed option" {
     try testing.expectEqualStrings("", d.browse.core);
     try testing.expect(!d.browse.overlay);
     try testing.expectEqual(Keyboard.auto, d.browse.keyboard);
-    try testing.expectEqual(@as(u8, ']'), d.browse.mode_key);
+    try testing.expect(d.browse.mode_key.eql(.ctrl_bracket));
     try testing.expectEqual(null, d.renderer);
 
     const o = try expectBrowse(&.{ "--renderer", "halfblock", "--keyboard=kitty", "--mode-key", "ctrl-g", "--overlay", "--core", "snes9x" });
@@ -1292,7 +1312,7 @@ test "usage documents the browser" {
     var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else the working directory", "Press ? for its keys" }) |want| {
+    for ([_][]const u8{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else roms.dir, else the working directory", "Press ? for its keys" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;

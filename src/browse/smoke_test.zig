@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const paths = @import("../paths.zig");
-const state = @import("state.zig");
+const state = @import("../state.zig");
 const smoke = @import("../play/smoke_test.zig");
 
 const Step = smoke.Step;
@@ -62,8 +62,8 @@ const Tree = struct {
         t.tmp.cleanup();
     }
 
-    /// Writes a state file naming `dir`, where the child will look for it.
-    fn saveState(t: *Tree, gpa: std.mem.Allocator, dir: []const u8) !void {
+    /// The child's state directory, created. Close it.
+    fn stateDir(t: *Tree, gpa: std.mem.Allocator) !std.Io.Dir {
         const home = try std.fmt.allocPrint(gpa, "{s}/home", .{t.root});
         defer gpa.free(home);
         const xdg = try std.fmt.allocPrint(gpa, "{s}/state", .{t.root});
@@ -71,17 +71,37 @@ const Tree = struct {
         const sd = try paths.stateDir(gpa, builtin.os.tag, .{ .home = home, .xdg_state_home = xdg });
         defer gpa.free(sd);
         try std.Io.Dir.cwd().createDirPath(testing.io, sd);
-        var d = try std.Io.Dir.cwd().openDir(testing.io, sd, .{});
+        return std.Io.Dir.cwd().openDir(testing.io, sd, .{});
+    }
+
+    /// Writes a state file, where the child will look for it.
+    fn saveState(t: *Tree, gpa: std.mem.Allocator, st: state.State) !void {
+        var d = try t.stateDir(gpa);
         defer d.close(testing.io);
-        try state.save(testing.io, gpa, d, dir);
+        try state.write(testing.io, gpa, d, st);
+    }
+
+    /// The child's state (free with `state.freeState`).
+    fn loadState(t: *Tree, gpa: std.mem.Allocator) !state.State {
+        var d = try t.stateDir(gpa);
+        defer d.close(testing.io);
+        return state.load(testing.io, gpa, d);
     }
 
     /// Runs bare `temui` in `roms/`.
     fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
+        return t.runWith(gpa, &.{}, script);
+    }
+
+    /// As `run`, with `extra` arguments (two at most) first.
+    fn runWith(t: *Tree, gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !smoke.Run {
         // `--no-audio`: deterministic pacing, and silent test runs.
-        const args = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        const base = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        var args: [base.len + 2][:0]const u8 = undefined;
+        @memcpy(args[0..extra.len], extra);
+        @memcpy(args[extra.len..][0..base.len], &base);
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
-        return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
+        return smoke.runTemui(gpa, .{ .args = args[0 .. extra.len + base.len], .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
     /// As `run`, launching every ROM with the test core (`--core <path>`).
@@ -95,19 +115,6 @@ const Tree = struct {
         const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
-    }
-
-    /// The saved launch directory, if any.
-    fn loadState(t: *Tree, gpa: std.mem.Allocator) !?[]u8 {
-        const home = try std.fmt.allocPrint(gpa, "{s}/home", .{t.root});
-        defer gpa.free(home);
-        const xdg = try std.fmt.allocPrint(gpa, "{s}/state", .{t.root});
-        defer gpa.free(xdg);
-        const sd = try paths.stateDir(gpa, builtin.os.tag, .{ .home = home, .xdg_state_home = xdg });
-        defer gpa.free(sd);
-        var d = try std.Io.Dir.cwd().openDir(testing.io, sd, .{});
-        defer d.close(testing.io);
-        return state.load(testing.io, gpa, d);
     }
 };
 
@@ -159,7 +166,7 @@ test "browser: lists dirs first, enters and leaves, filters, completes a path, q
 
     const log_text = r.log_text;
     var buf: [1024]u8 = undefined;
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): no saved directory: starting in the working directory {s}\n", .{t.roms}));
+    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): no saved directory or roms.dir: starting in the working directory {s}\n", .{t.roms}));
     try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     const beta = try std.fmt.bufPrint(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms});
     if (countOf(log_text, beta) != 2) {
@@ -180,7 +187,7 @@ test "browser: a saved directory that is gone opens the working directory with a
     defer t.deinit(gpa);
     const gone = try std.fmt.allocPrint(gpa, "{s}/gone", .{t.root});
     defer gpa.free(gone);
-    try t.saveState(gpa, gone);
+    try t.saveState(gpa, .{ .dir = gone });
 
     var r = try t.run(gpa, &.{
         .{ .bytes = " ", .log = read_done },
@@ -196,6 +203,47 @@ test "browser: a saved directory that is gone opens the working directory with a
     try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     // The notice, on the status line.
     try smoke.expectBetween(r.out.items, 0, r.out.items.len, "Cannot read ");
+}
+
+test "browser: roms.dir is the start directory without a saved one, and ~ goes back to it; a missing one falls back with a notice" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+    const beta = try std.fmt.allocPrintSentinel(gpa, "{s}/beta", .{t.roms}, 0);
+    defer gpa.free(beta);
+
+    // Starts in beta; `h` goes up to roms, `~` back to beta.
+    var r = try t.runWith(gpa, &.{ "--roms.dir", beta }, &.{
+        .{ .bytes = "h", .log = read_done },
+        .{ .bytes = "~", .log = read_done },
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
+    });
+    defer r.deinit(gpa);
+    try expectExit0(&r);
+    var buf: [1024]u8 = undefined;
+    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in roms.dir {s}\n", .{beta}));
+    if (countOf(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 1 entries", .{beta})) != 2) {
+        std.debug.print("expected two reads of beta:\n{s}\n", .{r.log_text});
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+
+    // Missing: the working directory, with a notice naming roms.dir.
+    const gone = try std.fmt.allocPrintSentinel(gpa, "{s}/gone", .{t.root}, 0);
+    defer gpa.free(gone);
+    var m = try t.runWith(gpa, &.{ "--roms.dir", gone }, &.{
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
+    });
+    defer m.deinit(gpa);
+    try expectExit0(&m);
+    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "warning(app): cannot read roms.dir {s}: no such directory; opening the working directory", .{gone}));
+    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+    try smoke.expectBetween(m.out.items, 0, m.out.items.len, "Cannot read roms.dir ");
 }
 
 test "browser: launches, returns with e, resumes with i, switches games, resets; the next run starts where it launched" {
@@ -258,11 +306,12 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try expectContains(log_text, "info(input): reset confirmed");
     try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): stopping {s}\n", .{inner}));
 
-    const saved = (try t.loadState(gpa)) orelse return error.NothingSaved;
-    defer gpa.free(saved);
+    const saved = try t.loadState(gpa);
+    defer state.freeState(gpa, saved);
     const beta = try std.fmt.allocPrint(gpa, "{s}/beta", .{t.roms});
     defer gpa.free(beta);
-    try testing.expectEqualStrings(beta, saved);
+    try testing.expectEqualStrings(beta, saved.dir orelse return error.NothingSaved);
+    try testing.expectEqualStrings(inner, (saved.last_rom orelse return error.NothingSaved).path);
 
     // The next run starts in the directory of the last launch.
     var again = try t.run(gpa, &.{
@@ -274,6 +323,53 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try expectExit0(&again);
     try expectContains(again.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in the saved directory {s}\n", .{beta}));
     try expectContains(again.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 1 entries", .{beta}));
+}
+
+test "browser: roms.open_last launches the last ROM played; a missing one opens its directory with a notice" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+    const core = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").test_core_path, gpa);
+    defer gpa.free(core);
+    const mario = try std.fmt.allocPrint(gpa, "{s}/mario.nes", .{t.roms});
+    defer gpa.free(mario);
+    try t.saveState(gpa, .{ .last_rom = .{ .path = mario, .core = core } });
+
+    // No `--core`: the saved one. Game input is disabled, so the game
+    // starts in TUI mode; Space q Enter quits.
+    var r = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
+        .{ .bytes = " ", .log = "info(input): new game: tui mode" },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+    });
+    defer r.deinit(gpa);
+    try expectExit0(&r);
+    var buf: [1024]u8 = undefined;
+    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in the last ROM's directory {s}\n", .{t.roms}));
+    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): roms.open_last: launching {s}\n", .{mario}));
+    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with {s}\n", .{ mario, core }));
+    const saved = try t.loadState(gpa);
+    defer state.freeState(gpa, saved);
+    try testing.expectEqualStrings(t.roms, saved.dir orelse return error.NothingSaved);
+    try testing.expectEqualStrings(core, (saved.last_rom orelse return error.NothingSaved).core);
+
+    // A ROM that is gone: the browser in its directory, with a notice.
+    const gone = try std.fmt.allocPrint(gpa, "{s}/beta/gone.sfc", .{t.roms});
+    defer gpa.free(gone);
+    try t.saveState(gpa, .{ .last_rom = .{ .path = gone, .core = core } });
+    var m = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
+    });
+    defer m.deinit(gpa);
+    try expectExit0(&m);
+    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "warning(app): roms.open_last: the last ROM {s} is missing; opening its directory", .{gone}));
+    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms}));
+    // The log is appended to: only the first run launched.
+    try testing.expectEqual(@as(usize, 1), countOf(m.log_text, "info(app): launched "));
+    try smoke.expectBetween(m.out.items, 0, m.out.items.len, "Last ROM gone.sfc is missing");
 }
 
 test "browser: a launch that fails shows why and loads nothing" {

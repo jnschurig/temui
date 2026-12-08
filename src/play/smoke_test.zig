@@ -494,3 +494,38 @@ test "play reads a config file, a dotted flag beats it, and a broken one stops b
         try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
     }
 }
+
+test "play: a configured leader opens the menu and names itself; one that shadows a binding says so" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    {
+        // Game input is disabled (nothing answers detection): TUI mode,
+        // whose hint names the leader. `,` q Enter quits.
+        var r = try runPlay(gpa, &.{ "--duration", "15", "--input.leader", "," }, &.{
+            .{ .bytes = " " },
+            .{ .bytes = ",", .out = ",: menu" },
+            .{ .bytes = "q", .log = "info(input): menu opened" },
+            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+        });
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        // Space opened nothing: the only menu is the leader's.
+        const first = std.mem.indexOf(u8, r.log_text, "info(input): menu opened").?;
+        try testing.expect(std.mem.indexOfPos(u8, r.log_text, first + 1, "info(input): menu opened") == null);
+        try expectContains(r.log_text, "info(input): quit confirmed");
+        if (std.mem.indexOf(u8, r.log_text, "shadows") != null) return error.TestUnexpectedResult;
+    }
+    {
+        var r = try runPlay(gpa, &.{ "--duration", "0.5", "--input.leader", "k" }, &.{});
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.log_text, "warning(config): input.leader k shadows b (game)");
+        try expectContains(r.out.items, "Leader k shadows");
+    }
+}
