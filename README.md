@@ -25,7 +25,7 @@ It ships as one binary for Linux, macOS and Windows on x86_64 and aarch64, with 
 
 ## Status
 
-Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard and sound (see [Playing a game](#playing-a-game)). There is no saving yet. The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
+Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard and sound (see [Playing a game](#playing-a-game)). There is no saving yet; temui remembers only the audio level, the last ROM and the last launch directory. Settings live in a Lua config file (see [Configuration](#configuration)). The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
 
 - [Architecture decisions](docs/decisions.md): what was chosen and why (D1–D15).
 - [Roadmap](docs/roadmap.md): ordered work items, each with a seed prompt in [`docs/roadmap/`](docs/roadmap/).
@@ -81,11 +81,11 @@ Cores live in the per-user data directory (`temui --help` shows it), beside one 
 | macOS | `~/Library/Application Support/temui/cores` |
 | Windows | `%LOCALAPPDATA%\temui\cores` |
 
-**Network.** HTTPS uses the system's certificate store, with no fallback to unverified TLS. `https_proxy`, `HTTPS_PROXY` and `all_proxy` are honored; `NO_PROXY` is not. `TEMUI_BUILDBOT_URL` replaces the base URL (default `https://buildbot.libretro.com/nightly`) for a mirror; it must be `https://`, and signatures are still checked. Connecting times out after 15 s, and a download stalled for 30 s fails. When stderr is a terminal, a progress line shows while downloading.
+**Network.** HTTPS uses the system's certificate store, with no fallback to unverified TLS. `https_proxy`, `HTTPS_PROXY` and `all_proxy` are honored; `NO_PROXY` is not. The config key `cores.buildbot_url` replaces the base URL (default `https://buildbot.libretro.com/nightly`) for a mirror, and `TEMUI_BUILDBOT_URL` overrides it; it must be `https://`, and signatures are still checked. Connecting times out after 15 s, and a download stalled for 30 s fails. When stderr is a terminal, a progress line shows while downloading.
 
 ## Browsing ROMs
 
-Run `temui` with no arguments in a terminal to open the ROM browser. It shows one directory at a time, its subdirectories and then its ROM files (`.sfc`/`.smc`, `.nes`, `.gb`, `.gbc`, each shown with its system), and starts in the directory you last launched a ROM from, or the working directory the first time.
+Run `temui` with no arguments in a terminal to open the ROM browser. It shows one directory at a time, its subdirectories and then its ROM files (`.sfc`/`.smc`, `.nes`, `.gb`, `.gbc`, each shown with its system), and starts in the directory you last launched a ROM from, else `roms.dir` from the [config](#configuration), else the working directory. With `roms.open_last = true` it launches the last ROM you played straight into game mode instead (a ROM or core that's gone opens its directory, with a notice saying why).
 
 ```sh
 temui                                     # browse, starting in the last launch directory
@@ -105,14 +105,15 @@ It takes `--core`, `--renderer`, `--keyboard`, `--mode-key`, `--overlay` and `--
 | Enter | Into the directory, or launch the ROM |
 | `/` | Search: type to filter (Space separates terms); Enter keeps the filter, Esc clears it |
 | `:` | Go to a path (absolute, relative or `~`): Tab and Shift-Tab complete, Enter goes there or launches the ROM |
+| `~` | Go to `roms.dir` (a notice says how to set one if it isn't) |
 | `R` | Re-read the directory |
 | `i` | Back to the loaded game (Esc too, once nothing is left to close) |
 | `?` | Help (in a prompt, `?` is typed instead) |
-| Space | The menu: these actions, "back to game" when a game is loaded, and `q` quit |
+| Space (the leader) | The menu: these actions, "back to game" when a game is loaded, and `q` quit |
 
 Enter on a ROM launches it with its system's core. If that core isn't installed, temui asks, then installs it as `temui core install` does (see [Cores](#cores)), showing progress; Esc cancels. Once a game is running, `e` in TUI mode goes back to the browser and pauses the game, which stays loaded. The browser then opens as a panel over the game, which shows dimmed around it (and, with kitty graphics, darker still behind the list). `i`, or Esc once nothing is left to close, returns to it, resuming it only if it was running. Launching a different ROM asks first, since its progress isn't saved. Quitting asks first, as in `play`.
 
-Directories are read in the background, so a slow network mount never freezes temui: after a moment a "Reading…" notice appears, and Esc gives up on it. If the remembered directory is gone or doesn't answer within 3 s, the browser opens the working directory instead and says so. The only thing remembered is the last launch directory, in `browser-state.json` in the per-user state directory (`$XDG_STATE_HOME/temui`, default `~/.local/state/temui`; `~/Library/Application Support/temui`; `%LOCALAPPDATA%\temui`).
+Directories are read in the background, so a slow network mount never freezes temui: after a moment a "Reading…" notice appears, and Esc gives up on it. If the remembered directory (or `roms.dir`) is gone or doesn't answer within 3 s, the browser opens the working directory instead and says so. The last launch directory is remembered in `state.json` (see [Configuration](#configuration)).
 
 Names are shown as they are, except that control characters, invalid UTF-8 and bidi overrides are shown escaped and dimmed (`\e`, `\x8f`, `\u{202E}`), so a file name can't disturb the screen. Hidden files and other file types (including `.zip`) aren't listed.
 
@@ -143,11 +144,11 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--mode-key <chord>` | The chord that leaves game mode (default `ctrl-]`): `ctrl-a`…`ctrl-z`, `ctrl-]`, `ctrl-\` or `ctrl-^`, except `ctrl-c`, `ctrl-h`, `ctrl-i`, `ctrl-j` and `ctrl-m` |
 | `--option`, `--system-dir`, `--save-dir` | As for `run` |
 
-The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY` with `--keyboard legacy`, or `GAME MODE DISABLED` in white on red), the ROM and core (or the detailed stats, toggled with `o`), then the audio (`vol 80%`; `mute 80%` with the kept volume struck through; or `no audio` when there is no sound) and the emulated fps and speed. The audio item shows the setting, so it still reads `vol 80%` while paused or fast-forwarding. A narrow window cuts the right end first, so the fps and speed go before the audio.
+The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY` with `--keyboard legacy`, or `GAME MODE DISABLED` in white on red), the ROM and core (or the detailed stats, toggled with `o`), then the audio (`vol 80%`; `mute 80%` with the kept volume struck through; or `no audio` when there is no sound; 󰕾 `80%` and 󰖁 `80%` with Nerd Font icons) and the emulated fps and speed. The audio item shows the setting, so it still reads `vol 80%` while paused or fast-forwarding. A narrow window cuts the right end first, so the fps and speed go before the audio.
 
 ### Keys
 
-temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first. Space opens the leader menu in either mode; in game mode the game stays bright and in game mode, its buttons released until the menu closes.
+temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first. Space (the leader, `input.leader` in the [config](#configuration)) opens the leader menu in either mode; in game mode the game stays bright and in game mode, its buttons released until the menu closes.
 
 Game mode, one RetroPad for SNES, NES and Game Boy alike (remapping arrives in roadmap 11):
 
@@ -161,7 +162,7 @@ Game mode, one RetroPad for SNES, NES and Game Boy alike (remapping arrives in r
 | `+` or `=`, `-`, `0` | Faster, slower, normal speed, as in TUI mode (not RetroPad buttons) |
 | Space | The leader menu, staying in game mode (not a RetroPad button) |
 
-Keys are matched by the character they type, with Shift ignored, and never with Ctrl, Alt or Super held. On a non-US layout, Ctrl-] may be awkward to type or not reach the terminal at all: pick another chord with `--mode-key`.
+Keys are matched by the character they type, with Shift ignored, and never with Ctrl, Alt or Super held. On a non-US layout, Ctrl-] may be awkward to type or not reach the terminal at all: pick another chord with `--mode-key` (`input.mode_key` in the config).
 
 TUI mode:
 
@@ -175,7 +176,7 @@ TUI mode:
 | `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
 | Space | The leader menu: lists these keys, `a` audio, `r` reset and `q` quit; Space or Esc closes it |
 
-**Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 %, `j` (or ↓) lowers it (either one also unmutes, stepping from the volume kept while muted), and Esc or Space closes it. Volume starts at 100 % and isn't remembered between runs yet. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
+**Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 points (`audio.step`), `j` (or ↓) lowers it (either one also unmutes, stepping from the volume kept while muted), and Esc or Space closes it. The volume and mute are remembered between runs (100 %, unmuted, the first time); `audio.volume = 60` starts at 60 % instead. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
 
 Space `r` presses the console's reset button, after a confirmation (progress since the last in-game save is lost). The game keeps its paused or running state.
 
@@ -192,6 +193,62 @@ Holding and releasing keys was verified in Ghostty and Rex, and game input disab
 On exit temui prints a summary (`N frames in S s: emu X fps, presented Y fps`, then an audio line with the device rate and the underrun and overrun counts). Resizing the terminal refits the picture. Anything a core prints to stdout or stderr goes to the log (as `core: stdio: …`), never to the screen; snes9x, for example, prints `Map_HiROMMap` while loading a HiROM game. Pacing and decoupling were measured in Ghostty and Rex: see [the verification results](docs/bench/05-play-loop.md).
 
 **Windows:** `play` is built and tested in CI only, not run in a real console. Pacing uses a high-resolution waitable timer, resizes come from console window events, and keys are read as console key events with real releases. Output that a core writes to stdout or stderr is **not** contained on Windows yet and can corrupt the display.
+
+## Configuration
+
+temui reads one config file when it starts, `config.lua`: a [Lua](https://www.lua.org/) file that returns a table. Every key is optional, and with no file temui uses its defaults. Changes apply at the next start.
+
+```sh
+temui config init                 # write a commented template with every key at its default
+temui config check                # validate it (exit 1 on errors); or check another file
+temui config path                 # print the path and whether it exists
+temui --no-config                 # ignore it for this run
+temui play game.sfc --config ~/temui-demo.lua
+```
+
+| OS | Path |
+| --- | --- |
+| Linux | `$XDG_CONFIG_HOME/temui/config.lua` (default `~/.config/temui/config.lua`) |
+| macOS | `$XDG_CONFIG_HOME/temui/config.lua` when `XDG_CONFIG_HOME` is set (to an absolute path), else `~/Library/Application Support/temui/config.lua` |
+| Windows | `%APPDATA%\temui\config.lua` |
+
+```lua
+return {
+  roms = { dir = "~/roms", open_last = true },
+  input = { leader = ",", mode_key = "ctrl-g" },
+  audio = { volume = "last", step = 10 },
+  video = { renderer = { default = "auto", wezterm = "halfblock" } },
+  status_line = {
+    icons = "nerdfont",
+    game = { right = { "audio", "basic_stats" } },
+  },
+  log = { level = os.getenv("TEMUI_DEBUG") and "debug" or "info" },
+}
+```
+
+| Key | Default | |
+| --- | --- | --- |
+| `roms.dir` | none | The browser's home: it starts there when no ROM has been launched yet, and `~` jumps there. `~` is expanded; a relative path is relative to the working directory |
+| `roms.open_last` | `false` | Bare `temui` launches the last ROM played (by the browser or `play`) in game mode. A ROM on the command line wins |
+| `input.leader` | `"space"` | The key that opens the menu, in every mode. It always wins over other bindings, and any binding it shadows is named in a notice at startup. A key name: `space`, one printable character (`,`), `f1`–`f12`, or `ctrl-<key>`; not Esc, Enter, Ctrl-C or the mode key |
+| `input.mode_key` | `"ctrl-]"` | The chord that switches between game mode and TUI mode: `ctrl-a`…`ctrl-z`, `ctrl-]`, `ctrl-\` or `ctrl-^`, except `ctrl-c`, `ctrl-h`, `ctrl-i`, `ctrl-j` and `ctrl-m` |
+| `audio.volume` | `"last"` | `"last"`: the volume and mute from the last run. A number 0–100: start there, unmuted (changes are still remembered, for `"last"`) |
+| `audio.step` | `20` | Percent per volume up or down press, 1–100; the volume stops at 0 and 100 |
+| `video.renderer` | `"auto"` | `kitty`, `halfblock`, `ascii` or `auto`; or a table of terminal = renderer with an optional `default`, matched case-insensitively on the terminal's name (XTVERSION, else `TERM_PROGRAM`) |
+| `video.present_fps` | the core's fps | Draw at most this many frames per second |
+| `emulation.speed` | `1` | Starting speed: a multiple such as `0.25` or `4`, or `"max"` |
+| `status_line.icons` | `"auto"` | `"nerdfont"` (󰕾/󰖁 for the audio), `"ascii"`, or `"auto"`: Nerd Font icons in Ghostty, Rex, kitty 0.36+ and WezTerm, which ship the symbols |
+| `status_line.game`, `status_line.browser` | the layouts shown by `config init` | Component lists for `left`, `center` and `right` (a segment left out keeps its default): `mode`, `flags`, `hint`, `game`, `audio`, `counts`, `detailed_stats`, `basic_stats` |
+| `log.level` | `"info"` | `debug`, `info`, `warn` or `err` |
+| `cores.buildbot_url` | the libretro nightly buildbot | Where cores are downloaded from (see [Cores](#cores)); `TEMUI_BUILDBOT_URL` overrides it |
+
+**On the command line,** every key with a simple value is also a flag named by its path, which beats the file for that run: `temui --emulation.speed 2`, `temui play game.sfc --audio.volume=40 --input.leader f1`. Booleans take a value (`--roms.open_last true`). `play` and bare `temui` take every key; `run` and `core` take only `--log.level` and `--cores.buildbot_url`. The older flags still work: `--speed`, `--present-fps`, `--renderer`, `--mode-key` and `--verbose` (`--log.level debug`). `temui --help` lists the keys. Order of precedence: flags, then the file, then the defaults; the log records each value and where it came from.
+
+**Errors.** A config with a syntax or runtime error (shown as `file:line: message`), or a value of the wrong type (`input.leader: expected a key name …, got 42`), stops temui before it touches the terminal, with every error listed on stderr and exit code 2. A key temui doesn't know is only a warning, with the nearest known key suggested: it goes to the log, `temui config check` and a notice in the status line, so a config written for a newer temui still loads. On the command line an unknown key is an error. `temui run` checks the whole file but uses only `log.level` and `cores.buildbot_url` from it, so your config can't change a scripted run.
+
+**Lua.** The standard libraries are available (it is your own code, as in Neovim or WezTerm), so a config can compute values and read the environment (`os.getenv`). `require("keys")` loads `keys.lua` or `keys/init.lua` from the config's own directory, and nowhere else; C modules can't be loaded. `print` and `io.write` go to the log, never the screen. A config that runs longer than 1 s is stopped with an error. Two limits: files a config opens itself (`io.open`, `dofile`) go through C's `fopen`, so a path with non-ASCII characters may fail on Windows; and a blocking call (`os.execute`, `io.popen`, reading stdin) isn't covered by the 1 s limit.
+
+**State.** What temui remembers by itself (the last launch directory, the last ROM played and its core, the audio level and mute) goes in `state.json`, never in `config.lua`, in the per-user state directory: `$XDG_STATE_HOME/temui` (default `~/.local/state/temui`), `~/Library/Application Support/temui`, or `%LOCALAPPDATA%\temui`. It is safe to delete. `temui run` never reads or writes it. An older `browser-state.json` there is still read for the directory, and left in place.
 
 ## Running a core headless
 
@@ -227,7 +284,7 @@ temui never logs to stdout (it carries the terminal graphics). Each process writ
 | macOS | `~/Library/Logs/temui` |
 | Windows | `%LOCALAPPDATA%\temui\logs` |
 
-Files roll over at 5 MB, and the newest 20 (up to 50 MB in total) are kept. `--verbose` logs at debug level; `--log-file <path>` appends to one file instead. `temui --help` shows the directory.
+Files roll over at 5 MB, and the newest 20 (up to 50 MB in total) are kept. The level is `log.level` in the [config](#configuration) (`info` by default); `--verbose` (`--log.level debug`) logs at debug level; `--log-file <path>` appends to one file instead. `temui --help` shows the directory.
 
 ## License
 

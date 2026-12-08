@@ -1,6 +1,6 @@
 # Item 08 — ROM browser verification
 
-Roadmap item [08](../roadmap/08-tui-shell-and-rom-browser.md). Decisions: [D4](../decisions.md#d4-core-acquisition--nightly-buildbot-pinned-on-first-download), [D11](../decisions.md#d11-persistence--sram-autosave-save-state-slots-platform-config-dirs), [D15](../decisions.md#d15-interaction-model--modal-game-mode--tui-mode). Raw data: [`08-data/`](08-data/).
+Roadmap item [08](../roadmap/08-tui-shell-and-rom-browser.md). Decisions: [D4](../decisions.md#d4-core-acquisition--nightly-buildbot-pinned-on-first-download), [D11](../decisions.md#d11-persistence-and-config--sram-autosave-save-state-slots-a-lua-config-a-json-state-file), [D15](../decisions.md#d15-interaction-model--modal-game-mode--tui-mode). Raw data: [`08-data/`](08-data/).
 
 ## Summary
 
