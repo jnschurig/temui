@@ -190,7 +190,17 @@ pub const audio_items = [_]MenuItem{
 pub const max_menu_items = @max(all_items.len, audio_items.len);
 
 pub const confirm_hint = "Enter to confirm, any other key cancels";
-pub const quit_prompt_text = [_][]const u8{"Quit? " ++ confirm_hint};
+pub const quit_prompt_text = [_][]const u8{"Quit? Enter or q to confirm, any other key cancels"};
+
+/// The quit prompt's yes: Enter, or `q` again (the key that opened it from
+/// the leader menu, so `q` `q` quits), without Ctrl or Alt.
+pub fn confirmsQuit(e: keys.Event) bool {
+    if (e.mods.chord()) return false;
+    return switch (e.key) {
+        .named => |n| n == .enter,
+        .char => if (e.produced()) |c| keys.lower(c) == 'q' else false,
+    };
+}
 pub const ctrl_c_text = [_][]const u8{"Press Ctrl-C again to quit"};
 pub const game_disabled_text = [_][]const u8{
     "Game input needs the kitty keyboard protocol",
@@ -455,7 +465,7 @@ fn dismissModal(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     const enter = e.key == .named and e.key.named == .enter and !e.mods.chord();
     switch (m.modal) {
         .none => unreachable,
-        .quit_prompt => if (enter) {
+        .quit_prompt => if (confirmsQuit(e)) {
             log.info("quit confirmed", .{});
             out.push(.quit);
         } else {
@@ -1097,7 +1107,7 @@ test "leader menu: opens on Space, runs an entry and closes, ignores other keys"
     try testing.expect(h.m.view().menu == null);
 }
 
-test "quit prompt: q then Enter quits, q then another key cancels and is consumed" {
+test "quit prompt: q then Enter or q quits, q then another key cancels and is consumed" {
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(named(.escape), 0);
     _ = h.key(press(' '), 1);
@@ -1109,6 +1119,23 @@ test "quit prompt: q then Enter quits, q then another key cancels and is consume
     // No timeout.
     try testing.expectEqual(0, h.tickAt(60_000).len);
     try testing.expect(hasQuit(h.key(named(.enter), 60_001)));
+
+    // `q` again confirms, so `q` `q` quits; Ctrl-q and Alt-q don't.
+    for ([_]keys.Event{ ctrl('q'), .{ .key = .{ .char = 'q' }, .mods = .{ .alt = true } } }) |chord| {
+        h = .init(.{ .path = .kitty });
+        _ = h.key(named(.escape), 0);
+        _ = h.key(press(' '), 1);
+        _ = h.key(press('q'), 2);
+        try testing.expect(!hasQuit(h.key(chord, 3)));
+        try testing.expect(h.m.view().box == null);
+    }
+    h = .init(.{ .path = .kitty });
+    _ = h.key(named(.escape), 0);
+    _ = h.key(press(' '), 1);
+    _ = h.key(press('q'), 2);
+    // A repeat of the `q` that opened it doesn't confirm; a press does.
+    try testing.expectEqual(0, h.key(kind('q', .repeat), 3).len);
+    try testing.expect(hasQuit(h.key(press('q'), 4)));
 
     h = .init(.{ .path = .kitty });
     _ = h.key(named(.escape), 0);

@@ -964,7 +964,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
     const enter = named == .enter;
     switch (b.box.?) {
         .help => unreachable, // `helpKey`
-        .quit => if (enter) {
+        .quit => if (Modes.confirmsQuit(e)) {
             log.info("quit confirmed", .{});
             out.push(.quit);
         } else {
@@ -2399,7 +2399,7 @@ test "Esc backs out one layer: box, menu, prompt, filter, then the read" {
     try testing.expectEqual(@as(usize, 0), (try h.named(.escape)).len);
 }
 
-test "quit: Space q asks; Enter quits, any other key cancels" {
+test "quit: Space q asks; Enter or q quits, any other key cancels" {
     var h: Harness = .init();
     defer h.deinit();
     try h.start("/roms", &ten);
@@ -2415,6 +2415,15 @@ test "quit: Space q asks; Enter quits, any other key cancels" {
     _ = try h.char(' ');
     _ = try h.char('q');
     try testing.expect(has(try h.named(.enter), .quit));
+}
+
+test "quit: q in the quit prompt quits, so Space q q does" {
+    var h: Harness = .init();
+    defer h.deinit();
+    try h.start("/roms", &ten);
+    _ = try h.char(' ');
+    _ = try h.char('q');
+    try testing.expect(has(try h.char('q'), .quit));
 }
 
 test "Ctrl-C reaches the quit confirmation from every layer" {

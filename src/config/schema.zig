@@ -87,7 +87,8 @@ pub const Ctx = struct {
     /// A problem inside the value, at `path ++ at`.
     detail: ?Detail = null,
 
-    pub const Detail = struct { at: []const u8, expected: []const u8, got: Value };
+    /// `why`: a reason added after the value, in parentheses.
+    pub const Detail = struct { at: []const u8, expected: []const u8, got: Value, why: ?[]const u8 = null };
 
     /// Records a problem at `path ++ at` and returns `error.Invalid`.
     fn invalid(ctx: *Ctx, at: []const u8, expected: []const u8, got: Value) Fail {
@@ -312,6 +313,7 @@ fn applyOne(
         error.OutOfMemory => return error.OutOfMemory,
         error.Invalid => {
             const d = ctx.detail orelse Ctx.Detail{ .at = "", .expected = keys[i].expected, .got = v };
+            if (d.why) |why| return try std.fmt.allocPrint(scratch, "{s}{s}: expected {s}, got {f} ({s})", .{ prefix, d.at, d.expected, described(d.got), why });
             return try std.fmt.allocPrint(scratch, "{s}{s}: expected {s}, got {f}", .{ prefix, d.at, d.expected, described(d.got) });
         },
     };
@@ -450,12 +452,19 @@ fn applyRomsDir(ctx: *Ctx, v: Value) Fail!void {
 
 fn applyLeader(ctx: *Ctx, v: Value) Fail!void {
     if (v != .string) return error.Invalid;
-    ctx.cfg.input.leader = keyname.parse(v.string) orelse return error.Invalid;
+    ctx.cfg.input.leader = keyname.parse(v.string) orelse return refusedKey(ctx, keyname.expected, v);
 }
 
 fn applyModeKey(ctx: *Ctx, v: Value) Fail!void {
     if (v != .string) return error.Invalid;
-    ctx.cfg.input.mode_key = modeKey(v.string) orelse return error.Invalid;
+    ctx.cfg.input.mode_key = modeKey(v.string) orelse return refusedKey(ctx, mode_key_expected, v);
+}
+
+/// `error.Invalid`, saying why when the key is a chord terminals can't
+/// tell apart from another key.
+fn refusedKey(ctx: *Ctx, expected: []const u8, v: Value) Fail {
+    ctx.detail = .{ .at = "", .expected = expected, .got = v, .why = keyname.refusedWhy(v.string) };
+    return error.Invalid;
 }
 
 fn applyVolume(ctx: *Ctx, v: Value) Fail!void {
@@ -783,9 +792,10 @@ test "every key: an invalid value in the config" {
         .{ "roms.open_last", "'yes'", "roms.open_last: expected true or false, got \"yes\"" },
         .{ "input.leader", "42", "input.leader: expected " ++ keyname.expected ++ ", got 42" },
         .{ "input.leader", "'esc'", "input.leader: expected " ++ keyname.expected ++ ", got \"esc\"" },
-        .{ "input.leader", "'ctrl-c'", "input.leader: expected " ++ keyname.expected ++ ", got \"ctrl-c\"" },
+        .{ "input.leader", "'ctrl-c'", "input.leader: expected " ++ keyname.expected ++ ", got \"ctrl-c\" (Ctrl-C quits)" },
         .{ "input.mode_key", "'f1'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"f1\"" },
-        .{ "input.mode_key", "'ctrl-m'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl-m\"" },
+        .{ "input.mode_key", "'ctrl-m'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl-m\" (terminals send it as Enter)" },
+        .{ "input.mode_key", "'ctrl-tab'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl-tab\" (most terminals send it as Tab, and many use Ctrl-Tab to switch tabs)" },
         .{ "audio.volume", "101", "audio.volume: expected \"last\" or an integer from 0 to 100, got 101" },
         .{ "audio.volume", "50.5", "audio.volume: expected \"last\" or an integer from 0 to 100, got 50.5" },
         .{ "audio.volume", "'loud'", "audio.volume: expected \"last\" or an integer from 0 to 100, got \"loud\"" },

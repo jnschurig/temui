@@ -782,7 +782,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\  TUI:   p  Pause / resume       .  Step one frame    o  Detailed stats
         \\         + or =  Faster          -  Slower            0  Normal speed
         \\         i, Enter  Back to game  Space  Menu (q: quit)   Esc  Back out
-        \\  Quit:  Space q Enter, or Ctrl-C twice. Stuck: Ctrl-C twice quits (exit 130).
+        \\  Quit:  Space q q (or Enter), or Ctrl-C twice. Stuck: Ctrl-C twice quits (exit 130).
         \\  Space is the leader (--input.leader): it opens the menu in every mode.
         \\Game input needs key releases: the kitty keyboard protocol (Ghostty, kitty,
         \\WezTerm, Rex, foot) or Windows. Elsewhere (tmux, Terminal.app) it is

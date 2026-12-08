@@ -37,6 +37,23 @@ pub const Key = union(enum) {
 /// (Enter), Ctrl-[ (Esc).
 pub const ctrl_refused = "chijm[";
 
+/// Why a Ctrl chord `parse` refuses can't be used, for messages: null when
+/// `text` isn't one (`ctrl-c`, `ctrl-tab`, …). Named keys are refused with
+/// their letters, since legacy terminals send the same bytes for both.
+pub fn refusedWhy(text: []const u8) ?[]const u8 {
+    if (text.len <= "ctrl-".len or !std.ascii.startsWithIgnoreCase(text, "ctrl-")) return null;
+    const k = text["ctrl-".len..];
+    const reasons = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{"c"}, "Ctrl-C quits" },
+        .{ &.{ "h", "backspace" }, "terminals send it as Backspace" },
+        .{ &.{ "i", "tab" }, "most terminals send it as Tab, and many use Ctrl-Tab to switch tabs" },
+        .{ &.{ "j", "m", "enter", "return" }, "terminals send it as Enter" },
+        .{ &.{ "[", "esc", "escape" }, "terminals send it as Esc" },
+    };
+    for (reasons) |r| for (r[0]) |name| if (std.ascii.eqlIgnoreCase(k, name)) return r[1];
+    return null;
+}
+
 /// What `parse` accepts, for messages.
 pub const expected = "a key name: \"space\", one printable character, \"f1\" to \"f12\", or \"ctrl-<key>\"";
 
@@ -82,6 +99,16 @@ test "parse and format round-trip" {
         var buf: [16]u8 = undefined;
         try testing.expectEqualStrings(c[2], try std.fmt.bufPrint(&buf, "{f}", .{k}));
     }
+}
+
+test "refusedWhy names the reason for the chords terminals can't tell apart" {
+    try testing.expectEqualStrings("most terminals send it as Tab, and many use Ctrl-Tab to switch tabs", refusedWhy("ctrl-tab").?);
+    try testing.expectEqualStrings("most terminals send it as Tab, and many use Ctrl-Tab to switch tabs", refusedWhy("Ctrl-I").?);
+    try testing.expectEqualStrings("Ctrl-C quits", refusedWhy("ctrl-c").?);
+    try testing.expectEqualStrings("terminals send it as Enter", refusedWhy("ctrl-enter").?);
+    try testing.expectEqualStrings("terminals send it as Esc", refusedWhy("ctrl-[").?);
+    for ([_][]const u8{ "ctrl-g", "ctrl-]", "tab", "ctrl-", "f1", "ctrl-tabs" }) |t| try testing.expect(refusedWhy(t) == null);
+    for ([_][]const u8{ "ctrl-tab", "ctrl-backspace", "ctrl-esc", "ctrl-return" }) |t| try testing.expect(parse(t) == null);
 }
 
 test "parse refuses" {
