@@ -58,8 +58,8 @@ pub const Path = enum {
 
 pub const Config = struct {
     path: Path,
-    /// The mode-key chord: Ctrl + this character.
-    mode_key: u21 = ']',
+    /// The mode key (`input.mode_key`): a Ctrl chord.
+    mode_key: leader.Key = .ctrl_bracket,
     /// The leader (`input.leader`): opens and closes the menus, ahead of
     /// every other binding.
     leader: leader.Key = .space,
@@ -664,7 +664,7 @@ fn isLeader(m: *const Modes, e: keys.Event) bool {
 }
 
 fn isModeKey(m: *const Modes, e: keys.Event) bool {
-    if (e.isChord(m.config.mode_key)) return true;
+    if (leader.matches(m.config.mode_key, e)) return true;
     return m.path.hasReleases() and e.key == .named and e.key.named == .escape and !e.mods.chord();
 }
 
@@ -778,7 +778,7 @@ fn syncButtons(m: *Modes, out: *Effects) void {
 }
 
 fn pressInto(m: *const Modes, b: *host.Buttons, k: keys.Key) void {
-    if (bindings.lookup(m.config.table, .{ .key = k })) |button| b[@intFromEnum(button)] = true;
+    if (bindings.lookup(m.config.table, .{ .key = k })) |button| b[@backingInt(button)] = true;
 }
 
 fn normalized(k: keys.Key) keys.Key {
@@ -787,7 +787,6 @@ fn normalized(k: keys.Key) keys.Key {
         .named => k,
     };
 }
-
 
 // ---------------------------------------------------------------- tests
 
@@ -846,7 +845,7 @@ const Harness = struct {
     }
 
     fn down(h: *const Harness, b: Button) bool {
-        return h.m.buttons()[@intFromEnum(b)];
+        return h.m.buttons()[@backingInt(b)];
     }
 
     fn anyDown(h: *const Harness) bool {
@@ -1023,10 +1022,39 @@ test "+ (or =), - and 0 change the speed in game mode too, once per press" {
 }
 
 test "--mode-key changes the chord; Ctrl-] then is just unbound" {
-    var h: Harness = .init(.{ .path = .kitty, .mode_key = 'g' });
+    var h: Harness = .init(.{ .path = .kitty, .mode_key = .{ .ctrl = 'g' } });
     _ = h.key(ctrl(']'), 0);
     try testing.expectEqual(Mode.game, h.m.view().mode);
     _ = h.key(ctrl('g'), 1);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+}
+
+test "a named mode key: Ctrl-Tab and Ctrl-Enter toggle, plain Tab and Enter don't" {
+    const named_ctrl = struct {
+        fn ev(n: keys.Named) keys.Event {
+            return .{ .key = .{ .named = n }, .mods = .{ .ctrl = true } };
+        }
+    }.ev;
+    for ([_]struct { leader.Key, keys.Named }{ .{ .{ .ctrl_named = .tab }, .tab }, .{ .{ .ctrl_named = .enter }, .enter } }) |c| {
+        var h: Harness = .init(.{ .path = .kitty, .mode_key = c[0] });
+        // The plain key in game mode stays in game mode; Ctrl-] is unbound.
+        _ = h.key(named(c[1]), 0);
+        _ = h.key(ctrl(']'), 1);
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+        _ = h.key(named_ctrl(c[1]), 2);
+        try testing.expectEqual(Mode.tui, h.m.view().mode);
+        // Its release is swallowed; the chord toggles back.
+        var rel = named_ctrl(c[1]);
+        rel.kind = .release;
+        try testing.expectEqual(0, h.key(rel, 3).len);
+        _ = h.key(named_ctrl(c[1]), 4);
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+    }
+    // Plain Tab in TUI mode doesn't enter game mode.
+    var h: Harness = .init(.{ .path = .kitty, .mode_key = .{ .ctrl_named = .tab } });
+    _ = h.key(named(.escape), 0);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    _ = h.key(named(.tab), 1);
     try testing.expectEqual(Mode.tui, h.m.view().mode);
 }
 
@@ -1496,8 +1524,8 @@ test "audio menu: leader a opens it in place of the leader menu; m, k, j and the
     try testing.expectEqual(audio_items.len, v.menu.?.len);
 
     const cases = [_]struct { keys.Event, AudioCmd }{
-        .{ press('m'), .toggle_mute },   .{ press('k'), .volume_up },     .{ press('j'), .volume_down },
-        .{ named(.up), .volume_up },     .{ named(.down), .volume_down }, .{ press('M'), .toggle_mute },
+        .{ press('m'), .toggle_mute }, .{ press('k'), .volume_up },     .{ press('j'), .volume_down },
+        .{ named(.up), .volume_up },   .{ named(.down), .volume_down }, .{ press('M'), .toggle_mute },
     };
     for (cases, 4..) |c, t| {
         const fx = h.key(c[0], @intCast(t));
@@ -1904,7 +1932,7 @@ test "disabled: Space in TUI mode still opens the menu as before" {
 test "leader: a configured leader opens and closes the menus in both modes, and Space reaches the game" {
     // Space on a button no default key presses.
     const table = bindings.default ++ [_]bindings.Binding{.{ .key = .{ .char = ' ' }, .button = .l2 }};
-    for ([_]leader.Key{ .{ .char = ',' }, .{ .function = 1 }, .{ .ctrl = 'g' } }) |lead| {
+    for ([_]leader.Key{ .{ .char = ',' }, .{ .function = 1 }, .{ .ctrl = 'g' }, .{ .ctrl_named = .tab } }) |lead| {
         var h: Harness = .init(.{ .path = .kitty, .leader = lead, .table = &table });
         const press_l = leader.event(lead);
         var release_l = press_l;

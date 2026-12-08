@@ -141,7 +141,7 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--duration <s>` | Quit after `<s>` seconds |
 | `--renderer <name>` | `kitty`, `halfblock`, `ascii` or `auto` (default) |
 | `--keyboard <mode>` | `auto` (default: the kitty keyboard protocol if the terminal reports it, else game input is disabled), `kitty` (push the protocol even if detection didn't see it) or `legacy` (game input without releases, for automation: see below). Ignored on Windows, which always uses console input |
-| `--mode-key <chord>` | The chord that leaves game mode (default `ctrl-]`): `ctrl-a`…`ctrl-z`, `ctrl-]`, `ctrl-\` or `ctrl-^`, except `ctrl-c`, `ctrl-h`, `ctrl-i`, `ctrl-j` and `ctrl-m` |
+| `--mode-key <chord>` | The Ctrl chord that switches between game mode and TUI mode (default `ctrl-]`): `ctrl-a`…`ctrl-z` (not `ctrl-c`), `ctrl-[`, `ctrl-]`, `ctrl-\`, `ctrl-^`, `ctrl-tab`, `ctrl-enter`, `ctrl-backspace` or `ctrl-esc` (`ctrl+` works too) |
 | `--option`, `--system-dir`, `--save-dir` | As for `run` |
 
 The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY` with `--keyboard legacy`, or `GAME MODE DISABLED` in white on red), the ROM and core (or the detailed stats, toggled with `o`), then the audio (`vol 80%`; `mute 80%` with the kept volume struck through; or `no audio` when there is no sound; 󰕾 `80%` and 󰖁 `80%` with Nerd Font icons) and the emulated fps and speed. The audio item shows the setting, so it still reads `vol 80%` while paused or fast-forwarding. A narrow window cuts the right end first, so the fps and speed go before the audio.
@@ -229,8 +229,8 @@ return {
 | --- | --- | --- |
 | `roms.dir` | none | The browser's home: it starts there when no ROM has been launched yet, and `~` jumps there. `~` is expanded; a relative path is relative to the working directory |
 | `roms.open_last` | `false` | Bare `temui` launches the last ROM played (by the browser or `play`) in game mode. A ROM on the command line wins |
-| `input.leader` | `"space"` | The key that opens the menu, in every mode. It always wins over other bindings, and any binding it shadows is named in a notice at startup. A key name: `space`, one printable character (`,`), `f1`–`f12`, or `ctrl-<key>`; not Esc, Enter, Ctrl-C or the mode key |
-| `input.mode_key` | `"ctrl-]"` | The chord that switches between game mode and TUI mode: `ctrl-a`…`ctrl-z`, `ctrl-]`, `ctrl-\` or `ctrl-^`, except `ctrl-c`, `ctrl-h`, `ctrl-i`, `ctrl-j` and `ctrl-m` |
+| `input.leader` | `"space"` | The key that opens the menu, in every mode. It always wins over other bindings, and any binding it shadows is named in a notice at startup. A key name: `space`, one printable character (`,`), `f1`–`f12`, `ctrl-<key>` or `ctrl-tab`, `ctrl-enter`, `ctrl-backspace`, `ctrl-esc`; not Esc, Enter, Ctrl-C or the mode key |
+| `input.mode_key` | `"ctrl-]"` | The Ctrl chord that switches between game mode and TUI mode: `ctrl-a`…`ctrl-z` (not `ctrl-c`), `ctrl-[`, `ctrl-]`, `ctrl-\`, `ctrl-^`, `ctrl-tab`, `ctrl-enter`, `ctrl-backspace` or `ctrl-esc` (`ctrl+` works too). A chord with `i`, `h`, `j`, `m`, `[`, Tab, Enter, Backspace or Esc may already be a hotkey of your terminal or OS (Ctrl-Tab often switches tabs), or arrive as the plain key in terminals without the kitty keyboard protocol |
 | `audio.volume` | `"last"` | `"last"`: the volume and mute from the last run. A number 0–100: start there, unmuted (changes are still remembered, for `"last"`) |
 | `audio.step` | `20` | Percent per volume up or down press, 1–100; the volume stops at 0 and 100 |
 | `video.renderer` | `"auto"` | `kitty`, `halfblock`, `ascii` or `auto`; or a table of terminal = renderer with an optional `default`, matched case-insensitively on the terminal's name (XTVERSION, else `TERM_PROGRAM`) |

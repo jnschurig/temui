@@ -1,18 +1,27 @@
 //! Key names, as config and flags spell them: `space`, one printable
-//! character (`,`, `q`, `Q`), `f1`–`f12`, or `ctrl-<key>`. Used by
+//! character (`,`, `q`, `Q`), `f1`–`f12`, `ctrl-<key>` or `ctrl-<name>`
+//! (`ctrl-tab`, `ctrl-enter`, `ctrl-backspace`, `ctrl-esc`). Used by
 //! `input.leader` and `input.mode_key`. Words are case-insensitive
-//! (`Space`, `F1`, `Ctrl-G`); a single character is taken as is.
+//! (`Space`, `F1`, `Ctrl-G`, `CTRL+TAB`); a single character is taken as
+//! is. `ctrl+` reads as `ctrl-`.
 
 const std = @import("std");
+
+/// The named keys a Ctrl chord can take.
+pub const Named = enum { tab, enter, backspace, esc };
 
 pub const Key = union(enum) {
     /// Space (' ') or a printable ASCII character.
     char: u8,
     /// F1–F12.
     function: u4,
-    /// A Ctrl chord: the key, lowercase. Never one a legacy terminal sends
-    /// as another key (`ctrl_refused`).
+    /// A Ctrl chord: the key, lowercase. Never Ctrl-C (quit). Ctrl-H, -I,
+    /// -J, -M and -[ arrive as Backspace, Tab, Enter and Esc where the
+    /// kitty keyboard protocol is off.
     ctrl: u8,
+    /// Ctrl with a named key. Arrives as the plain key where the kitty
+    /// keyboard protocol is off.
+    ctrl_named: Named,
 
     pub const space: Key = .{ .char = ' ' };
     /// The default mode key, `ctrl-]`.
@@ -22,40 +31,43 @@ pub const Key = union(enum) {
         return std.meta.eql(a, b);
     }
 
-    /// The name `parse` reads back: `space`, `,`, `f1`, `ctrl-]`.
+    /// The name `parse` reads back: `space`, `,`, `f1`, `ctrl-]`, `ctrl-tab`.
     pub fn format(k: Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (k) {
             .char => |c| if (c == ' ') try w.writeAll("space") else try w.writeByte(c),
             .function => |n| try w.print("f{d}", .{n}),
             .ctrl => |c| try w.print("ctrl-{c}", .{c}),
+            .ctrl_named => |n| try w.print("ctrl-{t}", .{n}),
         }
     }
 };
 
-/// The Ctrl chords refused: Ctrl-C (quit), and those legacy terminals send
-/// as other keys: Ctrl-H (Backspace), Ctrl-I (Tab), Ctrl-J and Ctrl-M
-/// (Enter), Ctrl-[ (Esc).
-pub const ctrl_refused = "chijm[";
-
-/// Why a Ctrl chord `parse` refuses can't be used, for messages: null when
-/// `text` isn't one (`ctrl-c`, `ctrl-tab`, …). Named keys are refused with
-/// their letters, since legacy terminals send the same bytes for both.
+/// Why `text` is refused, for messages: null unless it is Ctrl-C.
 pub fn refusedWhy(text: []const u8) ?[]const u8 {
-    if (text.len <= "ctrl-".len or !std.ascii.startsWithIgnoreCase(text, "ctrl-")) return null;
-    const k = text["ctrl-".len..];
-    const reasons = [_]struct { []const []const u8, []const u8 }{
-        .{ &.{"c"}, "Ctrl-C quits" },
-        .{ &.{ "h", "backspace" }, "terminals send it as Backspace" },
-        .{ &.{ "i", "tab" }, "most terminals send it as Tab, and many use Ctrl-Tab to switch tabs" },
-        .{ &.{ "j", "m", "enter", "return" }, "terminals send it as Enter" },
-        .{ &.{ "[", "esc", "escape" }, "terminals send it as Esc" },
-    };
-    for (reasons) |r| for (r[0]) |name| if (std.ascii.eqlIgnoreCase(k, name)) return r[1];
-    return null;
+    const k = ctrlRest(text) orelse return null;
+    return if (std.ascii.eqlIgnoreCase(k, "c")) "reserved for quitting; it can't be used" else null;
 }
 
 /// What `parse` accepts, for messages.
-pub const expected = "a key name: \"space\", one printable character, \"f1\" to \"f12\", or \"ctrl-<key>\"";
+pub const expected = "a key name: \"space\", one printable character, \"f1\" to \"f12\", \"ctrl-<key>\" or \"ctrl-<tab|enter|backspace|esc>\"";
+
+/// What follows `ctrl-` or `ctrl+` (any case), when `text` starts so.
+fn ctrlRest(text: []const u8) ?[]const u8 {
+    const p = "ctrl-";
+    if (text.len <= p.len or !std.ascii.startsWithIgnoreCase(text[0..4], "ctrl")) return null;
+    if (text[4] != '-' and text[4] != '+') return null;
+    return text[p.len..];
+}
+
+/// Named keys by every spelling `parse` takes.
+const names = [_]struct { []const u8, Named }{
+    .{ "tab", .tab },
+    .{ "enter", .enter },
+    .{ "return", .enter },
+    .{ "backspace", .backspace },
+    .{ "esc", .esc },
+    .{ "escape", .esc },
+};
 
 pub fn parse(text: []const u8) ?Key {
     if (std.ascii.eqlIgnoreCase(text, "space")) return Key.space;
@@ -66,14 +78,16 @@ pub fn parse(text: []const u8) ?Key {
         const n = std.fmt.parseInt(u8, text[1..], 10) catch return null;
         return if (n >= 1 and n <= 12) .{ .function = @intCast(n) } else null;
     }
-    if (text.len == "ctrl-x".len and std.ascii.startsWithIgnoreCase(text, "ctrl-")) {
-        const k = std.ascii.toLower(text[5]);
-        if (std.mem.indexOfScalar(u8, ctrl_refused, k) != null) return null;
+    const rest = ctrlRest(text) orelse return null;
+    if (rest.len == 1) {
+        const k = std.ascii.toLower(rest[0]);
         return switch (k) {
-            'a'...'z', ']', '\\', '^' => .{ .ctrl = k },
+            'c' => null,
+            'a', 'b', 'd'...'z', '[', ']', '\\', '^' => .{ .ctrl = k },
             else => null,
         };
     }
+    for (names) |n| if (std.ascii.eqlIgnoreCase(rest, n[0])) return .{ .ctrl_named = n[1] };
     return null;
 }
 
@@ -101,25 +115,55 @@ test "parse and format round-trip" {
     }
 }
 
-test "refusedWhy names the reason for the chords terminals can't tell apart" {
-    try testing.expectEqualStrings("most terminals send it as Tab, and many use Ctrl-Tab to switch tabs", refusedWhy("ctrl-tab").?);
-    try testing.expectEqualStrings("most terminals send it as Tab, and many use Ctrl-Tab to switch tabs", refusedWhy("Ctrl-I").?);
-    try testing.expectEqualStrings("Ctrl-C quits", refusedWhy("ctrl-c").?);
-    try testing.expectEqualStrings("terminals send it as Enter", refusedWhy("ctrl-enter").?);
-    try testing.expectEqualStrings("terminals send it as Esc", refusedWhy("ctrl-[").?);
-    for ([_][]const u8{ "ctrl-g", "ctrl-]", "tab", "ctrl-", "f1", "ctrl-tabs" }) |t| try testing.expect(refusedWhy(t) == null);
-    for ([_][]const u8{ "ctrl-tab", "ctrl-backspace", "ctrl-esc", "ctrl-return" }) |t| try testing.expect(parse(t) == null);
+test "ctrl+ and named keys" {
+    const cases = [_]struct { []const u8, Key, []const u8 }{
+        .{ "ctrl+g", .{ .ctrl = 'g' }, "ctrl-g" },
+        .{ "CTRL+]", .ctrl_bracket, "ctrl-]" },
+        .{ "ctrl-i", .{ .ctrl = 'i' }, "ctrl-i" },
+        .{ "ctrl-H", .{ .ctrl = 'h' }, "ctrl-h" },
+        .{ "ctrl-j", .{ .ctrl = 'j' }, "ctrl-j" },
+        .{ "ctrl-m", .{ .ctrl = 'm' }, "ctrl-m" },
+        .{ "ctrl-[", .{ .ctrl = '[' }, "ctrl-[" },
+        .{ "ctrl-tab", .{ .ctrl_named = .tab }, "ctrl-tab" },
+        .{ "Ctrl+Tab", .{ .ctrl_named = .tab }, "ctrl-tab" },
+        .{ "ctrl-enter", .{ .ctrl_named = .enter }, "ctrl-enter" },
+        .{ "ctrl-Return", .{ .ctrl_named = .enter }, "ctrl-enter" },
+        .{ "ctrl-backspace", .{ .ctrl_named = .backspace }, "ctrl-backspace" },
+        .{ "ctrl-esc", .{ .ctrl_named = .esc }, "ctrl-esc" },
+        .{ "CTRL-ESCAPE", .{ .ctrl_named = .esc }, "ctrl-esc" },
+    };
+    for (cases) |c| {
+        const k = parse(c[0]) orelse {
+            std.debug.print("refused '{s}'\n", .{c[0]});
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(k.eql(c[1]));
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{f}", .{k});
+        try testing.expectEqualStrings(c[2], name);
+        try testing.expect(parse(name).?.eql(k));
+    }
+}
+
+test "refusedWhy: only Ctrl-C" {
+    for ([_][]const u8{ "ctrl-c", "Ctrl-C", "ctrl+c" }) |t| {
+        try testing.expectEqualStrings("reserved for quitting; it can't be used", refusedWhy(t).?);
+        try testing.expect(parse(t) == null);
+    }
+    for ([_][]const u8{ "ctrl-g", "ctrl-tab", "ctrl-i", "c", "ctrl-", "ctrl-cc", "ctrlxc" }) |t| try testing.expect(refusedWhy(t) == null);
 }
 
 test "parse refuses" {
     for ([_][]const u8{
-        "",       " ",      "\t",      "\x7f",
+        "",        " ",          "\t",     "\x7f",
         "é",
-        "f0",     "f13",    "f01",     "fx",
-        "ctrl-c", "ctrl-C", "ctrl-h",  "ctrl-i",
-        "ctrl-j", "ctrl-m", "ctrl-[",  "ctrl-_",
-        "ctrl-1", "ctrl-",  "ctrl-ab", "alt-a",
-        "esc",    "enter",  "shift",   "spaces",
+        "f0",      "f13",        "f01",    "fx",
+        "ctrl-c",  "ctrl-C",     "ctrl+c", "ctrl-_",
+        "ctrl-1",  "ctrl-",      "ctrl+",  "ctrl-ab",
+        "alt-a",   "ctrl_g",     "ctrl=g", "ctrl-tabs",
+        "ctrl-f1", "ctrl-space", "ctrl--", "ctrl++",
+        "esc",     "enter",      "shift",  "spaces",
+        "tab",
     }) |bad| {
         if (parse(bad)) |k| {
             std.debug.print("parsed '{s}' as {f}\n", .{ bad, k });

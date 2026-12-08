@@ -7,7 +7,7 @@ const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
-const LeaderKey = @import("config/keyname.zig").Key;
+const KeyName = @import("config/keyname.zig").Key;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
@@ -112,9 +112,9 @@ pub const Browse = struct {
     volume: ?u8 = null,
     keyboard: Keyboard = .auto,
     /// From the config's `input.mode_key`, set by `main`.
-    mode_key: u8 = ']',
+    mode_key: KeyName = .ctrl_bracket,
     /// From the config's `input.leader`, set by `main`.
-    leader: LeaderKey = .space,
+    leader: KeyName = .space,
     /// From the config's `emulation.speed`, set by `main`.
     speed: Speed = .normal,
     /// From the config's `video.present_fps`, set by `main`; null: the
@@ -214,11 +214,11 @@ pub const Play = struct {
     /// percent, unmuted; null: `"last"`.
     volume: ?u8 = null,
     keyboard: Keyboard = .auto,
-    /// The chord's key, lowercase: from the config's `input.mode_key`
-    /// (`--mode-key` sets it), set by `main`.
-    mode_key: u8 = ']',
+    /// From the config's `input.mode_key` (`--mode-key` sets it), set by
+    /// `main`.
+    mode_key: KeyName = .ctrl_bracket,
     /// From the config's `input.leader`, set by `main`.
-    leader: LeaderKey = .space,
+    leader: KeyName = .space,
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
     system_dir: ?[]const u8 = null,
@@ -768,8 +768,9 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --overlay           Start with the detailed stats in the status line
         \\      --no-audio          Don't open an audio device (play silently)
         \\      --keyboard <mode>   auto (default), kitty or legacy; ignored on Windows
-        \\      --mode-key <chord>  The chord that leaves game mode (default ctrl-]);
-        \\                          ctrl-a to ctrl-z, ctrl-], ctrl-\ or ctrl-^ (--input.mode_key)
+        \\      --mode-key <chord>  The Ctrl chord that switches modes (default ctrl-]): ctrl-<key>
+        \\                          or ctrl-tab, ctrl-enter, ctrl-backspace, ctrl-esc; not
+        \\                          ctrl-c (--input.mode_key)
         \\      --paused            Start paused, showing the first frame
         \\      --duration <s>      Quit after <s> seconds
         \\      --option, --system-dir, --save-dir   As for 'run'
@@ -1096,7 +1097,7 @@ test "play: required arguments and defaults" {
     try testing.expect(!p.paused);
     try testing.expectEqual(null, p.duration_s);
     try testing.expectEqual(Keyboard.auto, p.keyboard);
-    try testing.expectEqual(@as(u8, ']'), p.mode_key);
+    try testing.expect(p.mode_key.eql(.ctrl_bracket));
     try testing.expectEqual(null, p.system_dir);
     try testing.expectEqual(null, p.save_dir);
     try testing.expectEqual(0, p.options().len);
@@ -1257,7 +1258,7 @@ test "browse: defaults and every allowed option" {
     try testing.expectEqualStrings("", d.browse.core);
     try testing.expect(!d.browse.overlay);
     try testing.expectEqual(Keyboard.auto, d.browse.keyboard);
-    try testing.expectEqual(@as(u8, ']'), d.browse.mode_key);
+    try testing.expect(d.browse.mode_key.eql(.ctrl_bracket));
     try testing.expectEqual(null, d.renderer);
 
     const o = try expectBrowse(&.{ "--renderer", "halfblock", "--keyboard=kitty", "--mode-key", "ctrl-g", "--overlay", "--core", "snes9x" });

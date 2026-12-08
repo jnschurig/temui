@@ -129,7 +129,12 @@ pub fn template(w: *Writer) Writer.Error!void {
         try w.print("  {s} = {{\n", .{sec});
         for (schema.keys, 0..) |k, i| {
             if (!std.mem.eql(u8, k.section(), sec)) continue;
-            try w.print("    -- {s}\n    -- {s} = ", .{ k.doc, k.name() });
+            try w.print("    -- {s}\n", .{k.doc});
+            if (k.note) |note| {
+                var lines = std.mem.splitScalar(u8, note, '\n');
+                while (lines.next()) |line| try w.print("    -- {s}\n", .{line});
+            }
+            try w.print("    -- {s} = ", .{k.name()});
             try schema.show(&defaults, i, w);
             try w.writeAll(",\n");
         }
@@ -158,6 +163,20 @@ fn validates(source: []const u8) !Config {
     for (report.warnings) |e| std.debug.print("warning: {s}\n", .{e});
     try testing.expectEqual(0, report.errors.len + report.warnings.len);
     return cfg;
+}
+
+test "the template carries the mode key's note, as comments after its doc line" {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try template(&aw.writer);
+    const want =
+        \\    -- Ctrl chord that switches between TUI mode and game mode; Esc also does, in terminals with the kitty keyboard protocol
+        \\    -- Warning: a chord with i, h, j, m, [, tab, enter, backspace or esc may
+        \\    -- already be a hotkey of your terminal or OS, or arrive as plain Tab,
+        \\    -- Backspace, Enter or Esc in terminals without the kitty keyboard protocol
+        \\    -- mode_key = "ctrl-]",
+    ;
+    try testing.expect(std.mem.indexOf(u8, aw.written(), want) != null);
 }
 
 test "the template is valid as written and with every key uncommented, and changes nothing" {

@@ -176,14 +176,14 @@ pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
     const p = &opts.play;
     p.speed = cfg.emulation.speed;
     p.present_fps = cfg.video.present_fps;
-    p.mode_key = cfg.input.mode_key.ctrl;
+    p.mode_key = cfg.input.mode_key;
     p.leader = cfg.input.leader;
     p.volume_step = cfg.audio.step;
     p.volume = start_volume;
     const b = &opts.browse;
     b.speed = cfg.emulation.speed;
     b.present_fps = cfg.video.present_fps;
-    b.mode_key = cfg.input.mode_key.ctrl;
+    b.mode_key = cfg.input.mode_key;
     b.leader = cfg.input.leader;
     b.volume_step = cfg.audio.step;
     b.volume = start_volume;
@@ -425,6 +425,26 @@ test "the leader and mode key clash: in the file, or through a flag" {
     defer run.deinit();
 }
 
+test "a named mode key from a flag, as ctrl+ too" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    for ([_][]const [:0]const u8{
+        &.{ "play", "g", "--mode-key", "ctrl-tab" },
+        &.{ "play", "g", "--input.mode_key=Ctrl+Tab" },
+        &.{ "--mode-key", "ctrl-tab" },
+    }) |args| {
+        var r = (try f.run(args)).ok;
+        defer r.deinit();
+        var opts = cli.parse(args).ok;
+        applyTo(&r.cfg, &opts);
+        try testing.expect(opts.play.mode_key.eql(.{ .ctrl_named = .tab }));
+        try testing.expect(opts.browse.mode_key.eql(.{ .ctrl_named = .tab }));
+    }
+    const bad = try f.run(&.{ "play", "g", "--mode-key", "ctrl-c" });
+    try testing.expectEqual(Failure.Kind.flags, bad.err.kind);
+    try testing.expect(std.mem.indexOf(u8, bad.err.messages[0], "reserved for quitting; it can't be used") != null);
+}
+
 test "help and version: valid flags apply, bad ones don't stop them" {
     var f: Fixture = try .init();
     defer f.deinit();
@@ -455,8 +475,8 @@ test "applyTo: play and the browser get speed, present fps, mode key, renderer, 
         for ([_]Speed{ opts.play.speed, opts.browse.speed }) |s| try testing.expect(s.eql(.{ .x = 2 }));
         try testing.expectEqual(@as(?f64, 30), opts.play.present_fps);
         try testing.expectEqual(@as(?f64, 30), opts.browse.present_fps);
-        try testing.expectEqual(@as(u8, 'g'), opts.play.mode_key);
-        try testing.expectEqual(@as(u8, 'g'), opts.browse.mode_key);
+        try testing.expect(opts.play.mode_key.eql(.{ .ctrl = 'g' }));
+        try testing.expect(opts.browse.mode_key.eql(.{ .ctrl = 'g' }));
         try testing.expectEqualStrings("https://mirror.example/nightly", opts.browse.buildbot_url.?);
         try testing.expectEqualStrings("/r/roms", opts.browse.roms_dir.?);
         try testing.expect(opts.browse.open_last);
