@@ -20,6 +20,8 @@ const Config = @import("Config.zig");
 const schema = @import("schema.zig");
 const load = @import("load.zig");
 const caps = @import("../term/caps.zig");
+const leader = @import("../play/leader.zig");
+const bindings = @import("../play/bindings.zig");
 const Speed = cli.Speed;
 
 const log = std.log.scoped(.config);
@@ -173,15 +175,46 @@ pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
     p.speed = cfg.emulation.speed;
     p.present_fps = cfg.video.present_fps;
     p.mode_key = cfg.input.mode_key.ctrl;
+    p.leader = cfg.input.leader;
     p.volume_step = cfg.audio.step;
     p.volume = start_volume;
     const b = &opts.browse;
     b.speed = cfg.emulation.speed;
     b.present_fps = cfg.video.present_fps;
     b.mode_key = cfg.input.mode_key.ctrl;
+    b.leader = cfg.input.leader;
     b.volume_step = cfg.audio.step;
     b.volume = start_volume;
     b.buildbot_url = cfg.cores.buildbot_url;
+}
+
+/// The status-line notice `play` and the browser show once at startup: the
+/// file's unknown keys, then the bindings the leader shadows, each logged
+/// as a warning. Empty if there are none.
+pub fn startupNotice(arena: Allocator, s: *const Startup) Allocator.Error![]const u8 {
+    var w: Writer.Allocating = .init(arena);
+    noticeText(s.warnings, s.cfg.input.leader, &w.writer) catch return error.OutOfMemory;
+    return w.written();
+}
+
+fn noticeText(warnings: []const []const u8, lead: leader.Key, w: *Writer) Writer.Error!void {
+    if (warnings.len > 0) {
+        try w.writeAll("config.lua: ");
+        for (warnings, 0..) |x, i| {
+            if (i > 0) try w.writeAll("; ");
+            try w.writeAll(x);
+        }
+    }
+    const found = leader.conflicts(lead, &bindings.default);
+    if (found.len == 0) return;
+    for (found.slice()) |c| {
+        var buf: [256]u8 = undefined;
+        var cw: Writer = .fixed(&buf);
+        leader.formatConflict(c, &cw) catch {};
+        log.warn("input.leader {f} shadows {s}", .{ leader.fmt(lead), cw.buffered() });
+    }
+    if (warnings.len > 0) try w.writeAll("; ");
+    try leader.formatConflicts(lead, found.slice(), w);
 }
 
 /// Logs where the config came from, what it printed, its warnings and every
@@ -441,4 +474,27 @@ test "a renderer flag replaces the config's whole table" {
         try testing.expectEqual(@as(?caps.Backend, .kitty), p.backend);
         try testing.expect(p.why == .default);
     }
+}
+
+test "startupNotice: unknown keys, then what the leader shadows; empty when neither" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    // The conflict is logged as a warning, which the test runner prints.
+    const prev = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = prev;
+
+    try f.writeConfig("return { input = { leader = ',' } }");
+    var clean = (try f.run(&.{ "play", "g" })).ok;
+    defer clean.deinit();
+    try testing.expectEqualStrings("", try startupNotice(a, &clean));
+
+    try f.writeConfig("return { input = { leader = 'q', leadr = 1 } }");
+    var both = (try f.run(&.{ "play", "g" })).ok;
+    defer both.deinit();
+    try testing.expectEqualStrings(
+        "config.lua: input.leadr: unknown key, ignored (did you mean input.leader?); Leader q shadows: quit (menu, browser menu)",
+        try startupNotice(a, &both),
+    );
 }

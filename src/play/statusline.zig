@@ -17,6 +17,7 @@ const Modes = @import("Modes.zig");
 const boxes = @import("boxes.zig");
 const overlay = @import("overlay.zig");
 const text = @import("text.zig");
+const leader = @import("leader.zig");
 
 /// The mode's name, first on the line.
 pub const Label = enum {
@@ -45,7 +46,7 @@ pub const Component = enum {
     audio,
     /// A box's text when the window is too small for the box, or a
     /// notice; else `Space: menu` in TUI mode, `?: help  Space: menu` in
-    /// the browser.
+    /// the browser (the leader's name in place of Space).
     hint,
     /// The ROM and core, e.g. `Super Metroid · Snes9x 1.63`, or the loaded
     /// game in the browser; hidden while the detailed stats are on.
@@ -92,6 +93,8 @@ pub const Audio = union(enum) {
 pub const State = struct {
     mode: Label,
     flag: Modes.Flag = .none,
+    /// Named in the hint.
+    leader: leader.Key = .space,
     /// A box that didn't fit, or a notice; its lines are joined with
     /// spaces. Names in it are escaped.
     message: []const []const u8 = &.{},
@@ -194,8 +197,8 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
                 first = false;
             }
         } else switch (st.mode) {
-            .tui => try w.writeAll("Space: menu"),
-            .browse => try w.writeAll("?: help  Space: menu"),
+            .tui => try w.print("{f}: menu", .{leader.fmt(st.leader)}),
+            .browse => try w.print("?: help  {f}: menu", .{leader.fmt(st.leader)}),
             .game, .search, .path => {},
         },
         .game => if (!st.detailed) {
@@ -578,4 +581,13 @@ test "game input disabled: the flag and its alert range" {
     row = format(&buf, st, layout, 50);
     try testing.expectEqualStrings("GAME MODE DISABLED", alertText(row).?);
     try testing.expect(std.mem.endsWith(u8, row.text, "TUI  GAME MODE DISABLED "));
+}
+
+test "the hint names the configured leader" {
+    var buf: [max_len]u8 = undefined;
+    const lead: leader.Key = .{ .function = 1 };
+    try testing.expectEqualStrings(" BROWSE  ?: help  F1: menu        12/40 ", format(&buf, .{ .mode = .browse, .leader = lead, .counts = .{ .shown = 12, .total = 40 } }, browser_layout, 40).text);
+    try testing.expectEqualStrings(" TUI  ,: menu ", format(&buf, .{ .mode = .tui, .leader = .{ .char = ',' } }, default_layout, 14).text);
+    // A notice replaces it.
+    try testing.expectEqualStrings(" TUI  Leader k shadows ", format(&buf, .{ .mode = .tui, .message = &.{"Leader k shadows"} }, default_layout, 23).text);
 }

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const keys = @import("../term/keys.zig");
+const leader = @import("leader.zig");
 
 /// RetroPad buttons, numbered as `RETRO_DEVICE_ID_JOYPAD_*` (the index into
 /// `host.Buttons`).
@@ -70,12 +71,13 @@ pub fn lookup(table: []const Binding, e: keys.Event) ?Button {
 }
 
 /// Keys that can never be game bindings, on any path: Esc, the mode-key
-/// chord (Ctrl + `mode_key`), Ctrl-C, and Space with no chord (the leader,
-/// which opens the menu in game mode too).
-pub fn reserved(e: keys.Event, mode_key: u21) bool {
+/// chord (Ctrl + `mode_key`), Ctrl-C, and the leader (`lead`, which opens
+/// the menu in game mode too).
+pub fn reserved(e: keys.Event, mode_key: u21, lead: leader.Key) bool {
+    if (leader.matches(lead, e)) return true;
     return switch (e.key) {
         .named => |n| n == .escape,
-        .char => |c| e.isCtrlC() or e.isChord(mode_key) or (c == ' ' and !e.mods.chord()),
+        .char => e.isCtrlC() or e.isChord(mode_key),
     };
 }
 
@@ -83,9 +85,9 @@ pub const ValidateError = error{ ReservedKey, DuplicateKey, UnboundButton };
 
 /// Checks a table: no reserved key, no key bound twice, and every `listed`
 /// button bound.
-pub fn validate(table: []const Binding, mode_key: u21) ValidateError!void {
+pub fn validate(table: []const Binding, mode_key: u21, lead: leader.Key) ValidateError!void {
     for (table, 0..) |b, i| {
-        if (reserved(.{ .key = b.key }, mode_key)) return error.ReservedKey;
+        if (reserved(.{ .key = b.key }, mode_key, lead)) return error.ReservedKey;
         for (table[0..i]) |prev| if (normalize(prev.key).eql(normalize(b.key))) return error.DuplicateKey;
     }
     for (listed) |button| {
@@ -117,25 +119,25 @@ test "button numbers match libretro" {
 }
 
 test "default table is valid" {
-    try validate(&default, ']');
+    try validate(&default, ']', .space);
     // A different mode key that collides with no binding is fine too.
-    try validate(&default, 'z');
+    try validate(&default, 'z', .space);
 }
 
 test "validate rejects reserved, duplicate and missing" {
     var t = default;
     t[0] = .{ .key = .{ .named = .escape }, .button = .up };
-    try testing.expectError(error.ReservedKey, validate(&t, ']'));
+    try testing.expectError(error.ReservedKey, validate(&t, ']', .space));
 
     t = default;
     t[0] = char(' ', .up);
-    try testing.expectError(error.ReservedKey, validate(&t, ']'));
+    try testing.expectError(error.ReservedKey, validate(&t, ']', .space));
 
     t = default;
     t[1] = char('E', .left); // same key as `e`, case-insensitively
-    try testing.expectError(error.DuplicateKey, validate(&t, ']'));
+    try testing.expectError(error.DuplicateKey, validate(&t, ']', .space));
 
-    try testing.expectError(error.UnboundButton, validate(default[0..11], ']'));
+    try testing.expectError(error.UnboundButton, validate(default[0..11], ']', .space));
 }
 
 test "lookup: shift and caps match, chords don't" {
@@ -155,12 +157,27 @@ test "lookup: shift and caps match, chords don't" {
 
 test "reserved keys" {
     const ctrl: keys.Mods = .{ .ctrl = true };
-    try testing.expect(reserved(keys.Event.named(.escape), ']'));
-    try testing.expect(reserved(.{ .key = .{ .char = 'c' }, .mods = ctrl }, ']'));
-    try testing.expect(reserved(.{ .key = .{ .char = ']' }, .mods = ctrl }, ']'));
-    try testing.expect(reserved(.{ .key = .{ .char = 'a' }, .mods = ctrl }, 'a'));
-    try testing.expect(!reserved(.{ .key = .{ .char = 'a' }, .mods = ctrl }, ']'));
-    try testing.expect(!reserved(keys.Event.char(']'), ']'));
-    try testing.expect(!reserved(keys.Event.named(.enter), ']'));
-    try testing.expect(reserved(keys.Event.char(' '), ']'));
+    try testing.expect(reserved(keys.Event.named(.escape), ']', .space));
+    try testing.expect(reserved(.{ .key = .{ .char = 'c' }, .mods = ctrl }, ']', .space));
+    try testing.expect(reserved(.{ .key = .{ .char = ']' }, .mods = ctrl }, ']', .space));
+    try testing.expect(reserved(.{ .key = .{ .char = 'a' }, .mods = ctrl }, 'a', .space));
+    try testing.expect(!reserved(.{ .key = .{ .char = 'a' }, .mods = ctrl }, ']', .space));
+    try testing.expect(!reserved(keys.Event.char(']'), ']', .space));
+    try testing.expect(!reserved(keys.Event.named(.enter), ']', .space));
+    try testing.expect(reserved(keys.Event.char(' '), ']', .space));
+}
+
+test "reserved: the configured leader, and Space no longer once it isn't" {
+    const comma: leader.Key = .{ .char = ',' };
+    try testing.expect(reserved(keys.Event.char(','), ']', comma));
+    try testing.expect(!reserved(keys.Event.char(' '), ']', comma));
+    try testing.expect(reserved(keys.Event.named(.f1), ']', .{ .function = 1 }));
+    try testing.expect(!reserved(keys.Event.named(.f2), ']', .{ .function = 1 }));
+    try testing.expect(reserved(.{ .key = .{ .char = 'g' }, .mods = .{ .ctrl = true } }, ']', .{ .ctrl = 'g' }));
+    // Space can be a game binding under another leader; a binding on the
+    // leader can't.
+    var t = default;
+    t[0] = char(' ', .up);
+    try validate(&t, ']', comma);
+    try testing.expectError(error.ReservedKey, validate(&default, ']', .{ .char = 'k' }));
 }

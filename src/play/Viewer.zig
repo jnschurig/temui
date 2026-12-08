@@ -483,7 +483,8 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
     const row_text = statusline.format(&tmp, .{
         .mode = .fromMode(src.view.mode),
         .flag = src.view.flag,
-        .message = overflow,
+        .leader = src.view.leader,
+        .message = if (overflow.len > 0) overflow else if (src.view.notice) |*n| @as(*const [1][]const u8, n) else &.{},
         .game = src.game,
         .detailed = v.detailed_stats,
         .stats = src.status,

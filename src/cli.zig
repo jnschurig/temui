@@ -6,6 +6,7 @@ const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
+const LeaderKey = @import("config/keyname.zig").Key;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
@@ -52,6 +53,9 @@ pub const Options = struct {
     video_renderer: VideoRenderer = .{},
     /// `video.renderer` came from a flag.
     renderer_flag: bool = false,
+    /// Set by `main` for `play` and `browse`: unknown config keys and what
+    /// the leader shadows, shown once on the status line; empty if none.
+    startup_notice: []const u8 = "",
     /// `detect --json`.
     json: bool = false,
     /// Set when `command == .run`.
@@ -106,6 +110,8 @@ pub const Browse = struct {
     keyboard: Keyboard = .auto,
     /// From the config's `input.mode_key`, set by `main`.
     mode_key: u8 = ']',
+    /// From the config's `input.leader`, set by `main`.
+    leader: LeaderKey = .space,
     /// From the config's `emulation.speed`, set by `main`.
     speed: Speed = .normal,
     /// From the config's `video.present_fps`, set by `main`; null: the
@@ -202,6 +208,8 @@ pub const Play = struct {
     /// The chord's key, lowercase: from the config's `input.mode_key`
     /// (`--mode-key` sets it), set by `main`.
     mode_key: u8 = ']',
+    /// From the config's `input.leader`, set by `main`.
+    leader: LeaderKey = .space,
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
     system_dir: ?[]const u8 = null,
@@ -765,6 +773,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\         + or =  Faster          -  Slower            0  Normal speed
         \\         i, Enter  Back to game  Space  Menu (q: quit)   Esc  Back out
         \\  Quit:  Space q Enter, or Ctrl-C twice. Stuck: Ctrl-C twice quits (exit 130).
+        \\  Space is the leader (--input.leader): it opens the menu in every mode.
         \\Game input needs key releases: the kitty keyboard protocol (Ghostty, kitty,
         \\WezTerm, Rex, foot) or Windows. Elsewhere (tmux, Terminal.app) it is
         \\disabled and play starts in TUI mode; try --keyboard kitty if detection

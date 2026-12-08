@@ -94,10 +94,10 @@ pub fn run(
         .opts = b,
         .diag = diag,
         .term = &term,
-        .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .browser = true }),
+        .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
-        .browser = .init(gpa, .{ .home = home(env) }),
+        .browser = .init(gpa, .{ .home = home(env), .leader = b.leader }),
         .view = undefined,
         .out = .init(gpa),
         .state_dir = state_dir,
@@ -119,6 +119,7 @@ pub fn run(
     });
 
     const now = a.now();
+    if (opts.startup_notice.len > 0) a.browser.setNoticeFor(opts.startup_notice, now, Modes.status_notice_ns);
     a.startup = .init(saved != null, now);
     const start_dir = saved orelse cwd;
     if (saved != null) {

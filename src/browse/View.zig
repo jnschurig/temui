@@ -29,6 +29,7 @@ const Modes = @import("../play/Modes.zig");
 const catalog = @import("../cores/catalog.zig");
 const path = @import("path.zig");
 const Browser = @import("Browser.zig");
+const leader = @import("../play/leader.zig");
 const Listing = @import("Listing.zig");
 
 const View = @This();
@@ -426,7 +427,7 @@ fn menuLines(v: *View, items: []const Browser.MenuItem) []const []const u8 {
 /// `↑ more` / `↓ more` in place of the first or last line when there are
 /// more that way.
 fn drawHelp(v: *View, w: *Writer, b: *Browser, area: Rect) Writer.Error![]const []const u8 {
-    const all = v.helpLines();
+    const all = v.helpLines(b.config.leader);
     // Sized for every line, so the box doesn't change width as it scrolls.
     const rect = boxes.layout(all, .center, area) orelse return &help_too_small;
     const shown = rect.rows - 2;
@@ -445,12 +446,12 @@ fn drawHelp(v: *View, w: *Writer, b: *Browser, area: Rect) Writer.Error![]const 
 
 /// The help text from `Browser.help_sections`: a title per section, then
 /// `  keys   label` per binding, the labels in one column.
-fn helpLines(v: *View) []const []const u8 {
+fn helpLines(v: *View, lead: leader.Key) []const []const u8 {
     var keys_w: usize = 0;
     for (Browser.help_sections) |sec| for (sec.bindings) |bd| {
         var tmp: [64]u8 = undefined;
         var tw: Writer = .fixed(&tmp);
-        bd.formatKeys(&tw) catch unreachable; // a few keys
+        bd.writeKeys(lead, &tw) catch unreachable; // a few keys
         keys_w = @max(keys_w, text.width(tw.buffered()));
     };
     var w: Writer = .fixed(&v.help_buf);
@@ -465,7 +466,7 @@ fn helpLines(v: *View) []const []const u8 {
         for (sec.bindings) |bd| {
             const start = w.end;
             w.writeAll("  ") catch unreachable; // help_buf_len fits the tables
-            bd.formatKeys(&w) catch unreachable;
+            bd.writeKeys(lead, &w) catch unreachable;
             const cells = text.width(w.buffered()[start..]);
             w.splatByteAll(' ', 2 + keys_w + 2 - cells) catch unreachable;
             w.writeAll(bd.label) catch unreachable;
@@ -499,6 +500,7 @@ fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const
             .path => .path,
         },
         .flag = v.cfg.flag,
+        .leader = b.config.leader,
         .message = message,
         .game = game,
         .counts = counts,

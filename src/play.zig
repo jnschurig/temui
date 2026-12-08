@@ -72,7 +72,8 @@ pub fn run(
 
     const clock = game.clock();
     var fx: Modes.Effects = .{};
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .game_name = std.fs.path.stem(p.rom) });
+    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .game_name = std.fs.path.stem(p.rom) });
+    if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
     const decoder = &term.decoder;
 
     const start = clock.now();
