@@ -70,6 +70,9 @@ pub const Options = struct {
     /// For a leading `~` in paths.
     home: ?[]const u8 = null,
     os: Os = builtin.os.tag,
+    /// `validate` ends with `crossCheck`. Startup turns it off and checks
+    /// once flags are applied, so a flag can undo a clash in the file.
+    cross_check: bool = true,
 };
 
 /// What an `apply` works with.
@@ -237,7 +240,7 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
             cfg.source[i] = .config;
         }
     }
-    if (errors.items.len == 0) if (try crossCheck(cfg, scratch)) |m| try errors.append(scratch, m);
+    if (opts.cross_check and errors.items.len == 0) if (try crossCheck(cfg, scratch)) |m| try errors.append(scratch, m);
     return .{ .errors = errors.items, .warnings = warnings.items };
 }
 
@@ -467,6 +470,8 @@ fn applyStep(ctx: *Ctx, v: Value) Fail!void {
     ctx.cfg.audio.step = @intCast(integer(v, 1, 100) orelse return error.Invalid);
 }
 
+const once = "each terminal name, and default, once (case is ignored)";
+
 fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
     if (v != .table) {
         ctx.cfg.video.renderer = .{ .default = try renderer(v) };
@@ -474,16 +479,23 @@ fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
     }
     var r: Config.Renderer = .{};
     var terminals: std.ArrayList(Config.Renderer.Terminal) = .empty;
+    var seen_default = false;
     for (v.table) |e| {
         if (e.key != .string or e.key.string.len == 0)
             return ctx.invalid(try std.fmt.allocPrint(ctx.scratch, "[{f}]", .{described(e.key)}), "a terminal name as the key", e.key);
-        const b = renderer(e.value) catch
-            return ctx.invalid(try std.fmt.allocPrint(ctx.scratch, ".{s}", .{e.key.string}), renderer_names, e.value);
-        if (std.mem.eql(u8, e.key.string, "default")) {
+        const at = try std.fmt.allocPrint(ctx.scratch, ".{s}", .{e.key.string});
+        const b = renderer(e.value) catch return ctx.invalid(at, renderer_names, e.value);
+        // Names are matched case-insensitively, `default` too, so each may
+        // appear once in any case.
+        if (std.ascii.eqlIgnoreCase(e.key.string, "default")) {
+            if (seen_default) return ctx.invalid(at, once, e.key);
+            seen_default = true;
             r.default = b;
         } else {
             const a = ctx.cfg.allocator();
-            try terminals.append(a, .{ .name = try std.ascii.allocLowerString(a, e.key.string), .backend = b });
+            const name = try std.ascii.allocLowerString(a, e.key.string);
+            for (terminals.items) |t| if (std.mem.eql(u8, t.name, name)) return ctx.invalid(at, once, e.key);
+            try terminals.append(a, .{ .name = name, .backend = b });
         }
     }
     std.mem.sort(Config.Renderer.Terminal, terminals.items, {}, struct {
@@ -740,6 +752,7 @@ test "every key: a valid value in the config" {
         .{ "video.renderer", "'auto'", "\"auto\"" },
         .{ "video.renderer", "{ WezTerm = 'halfblock', default = 'ascii', ['my term'] = 'auto' }", "{ default = \"ascii\", [\"my term\"] = \"auto\", wezterm = \"halfblock\" }" },
         .{ "video.renderer", "{ kitty = 'kitty' }", "{ default = \"auto\", kitty = \"kitty\" }" },
+        .{ "video.renderer", "{ Default = 'ascii' }", "\"ascii\"" },
         .{ "video.present_fps", "30", "30" },
         .{ "video.present_fps", "0.5", "0.5" },
         .{ "emulation.speed", "2", "2" },
@@ -935,6 +948,20 @@ test "the leader and the mode key must differ" {
     defer arena.deinit();
     try testing.expectEqual(null, try applyText(&d.cfg, arena.allocator(), find("input.mode_key").?, "ctrl-g", "--input.mode_key", .{}));
     try testing.expect(try crossCheck(&d.cfg, arena.allocator()) != null);
+}
+
+test "video.renderer: a terminal or default given twice, in any case" {
+    for ([_][]const u8{
+        "return { video = { renderer = { WezTerm = 'halfblock', wezterm = 'ascii' } } }",
+        "return { video = { renderer = { Default = 'ascii', default = 'kitty' } } }",
+    }) |src| {
+        var c = try check(src);
+        defer c.deinit();
+        try testing.expectEqual(@as(usize, 1), c.report.errors.len);
+        const m = c.report.errors[0];
+        try testing.expect(std.mem.startsWith(u8, m, "video.renderer."));
+        try testing.expect(std.mem.indexOf(u8, m, ": expected " ++ once ++ ", got \"") != null);
+    }
 }
 
 test "long strings are cut in messages" {

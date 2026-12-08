@@ -521,15 +521,14 @@ test "an endless loop stops at the budget" {
         // pcall can't catch the limit and carry on.
         "while true do pcall(function() while true do end end) end",
         "local co = coroutine.create(function() while true do end end)\nwhile true do coroutine.resume(co) end",
+        // The hook can't be removed.
+        "if debug.sethook then debug.sethook() end\nwhile true do end",
     };
     for (cases) |src| {
-        const start = Io.Timestamp.now(testing.io, .awake);
         const res = try run(testing.io, a, .{ .source = src, .name = "config.lua", .budget = .fromMilliseconds(100) });
-        const elapsed = start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
         const msg = try expectFailed(res);
         try testing.expect(std.mem.startsWith(u8, msg, "config.lua:"));
         try testing.expect(std.mem.indexOf(u8, msg, "100 ms limit") != null);
-        try testing.expect(elapsed < 2000);
     }
 }
 

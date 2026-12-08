@@ -121,7 +121,9 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
             .loaded => |l| {
                 s.file = .{ .read = l.path };
                 s.output = l.output;
-                const report = try schema.validate(&cfg, arena, l.value, schema_opts);
+                var validate_opts = schema_opts;
+                validate_opts.cross_check = false; // after the flags, below
+                const report = try schema.validate(&cfg, arena, l.value, validate_opts);
                 if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = l.path, .messages = report.errors });
                 s.warnings = report.warnings;
                 if (opts.command == .run) schema.keepAllCommandKeys(&cfg);
@@ -200,8 +202,9 @@ pub fn logStartup(s: *const Startup) void {
     for (schema.keys, 0..) |k, i| {
         var buf: [512]u8 = undefined;
         var w: Writer = .fixed(&buf);
-        schema.show(&s.cfg, i, &w) catch {};
-        log.info("{s} = {s} ({t})", .{ k.path, w.buffered(), s.cfg.source[i] });
+        // Fills the buffer, then fails: the value is cut there.
+        const cut = if (schema.show(&s.cfg, i, &w)) false else |_| true;
+        log.info("{s} = {s}{s} ({t})", .{ k.path, w.buffered(), if (cut) " ... (cut)" else "", s.cfg.source[i] });
     }
 }
 
@@ -376,6 +379,13 @@ test "the leader and mode key clash: in the file, or through a flag" {
     try f.writeConfig("return { input = { leader = 'ctrl-]' } }");
     const r = try f.run(&.{ "play", "g" });
     try testing.expectEqual(Failure.Kind.invalid, r.err.kind);
+    // A flag can undo a clash in the file.
+    var fixed = (try f.run(&.{ "play", "g", "--input.mode_key", "ctrl-g" })).ok;
+    defer fixed.deinit();
+    try testing.expectEqualStrings("\"ctrl-]\"", try showOf(&fixed.cfg, "input.leader"));
+    // `run` keeps neither key, so their clash doesn't stop it.
+    var run = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
+    defer run.deinit();
 }
 
 test "help and version: valid flags apply, bad ones don't stop them" {

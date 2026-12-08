@@ -451,6 +451,11 @@ static int protected_main(lua_State *L)
    wrap_protected(L, c, "resume");
    wrap_protected(L, c, "close");
    lua_pop(L, 1);
+   /* debug.sethook could remove the time budget's hook. */
+   lua_getglobal(L, "debug");
+   lua_pushnil(L);
+   lua_setfield(L, -2, "sethook");
+   lua_pop(L, 1);
 
    /* Text only: precompiled chunks can crash Lua. */
    if (luaL_loadbufferx(L, cfg->chunk, cfg->chunk_len, cfg->chunk_name, "t") != LUA_OK)

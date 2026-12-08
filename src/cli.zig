@@ -398,7 +398,7 @@ fn whereOf(name: []const u8) ?Where {
         .{ "--headless", .run },                .{ "--rom", .run },                            .{ "--frames", .run },
         .{ "--dump-ppm", .run },                .{ "--dump-every", .run },                     .{ "--core", .run_play_browse },
         .{ "--option", .run_play },             .{ "--system-dir", .run_play },                .{ "--save-dir", .run_play },
-        .{ "--speed", .play },                  .{ "--present-fps", .play },                   .{ "--duration", .play },
+        .{ "--speed", .play_browse },           .{ "--present-fps", .play_browse },            .{ "--duration", .play },
         .{ "--overlay", .play_browse },         .{ "--paused", .play },                        .{ "--json", .detect },
         .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
         .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
@@ -737,7 +737,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\was last launched from, else the working directory. Press ? for its keys.
         \\      --core <name|path>  The core for every launch (default: the system for
         \\                          the ROM's extension; offers to install a missing one)
-        \\      --overlay, --no-audio, --keyboard, --mode-key   As for 'play'
+        \\      --speed, --present-fps, --overlay, --no-audio, --keyboard, --mode-key
+        \\                          As for 'play'
         \\
         \\Play options (run a game in this terminal):
         \\      --core <name|path>  The core: a library path, or an installed core or system
@@ -1168,7 +1169,7 @@ test "play: usage errors" {
         try expectErr(&.{ "detect", flag }, .play_only, flag);
     }
     try expectErr(&.{"--paused"}, .play_only, "--paused");
-    try expectErr(&.{ "--speed", "2" }, .play_only, "--speed");
+    try expectErr(&.{ "detect", "--speed", "2" }, .play_only, "--speed");
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g", "--frames", "1", "--duration=5" }, .play_only, "--duration");
     // The earliest misplaced option is the one reported.
     try expectErr(&.{ "detect", "--paused", "--core", "c" }, .play_only, "--paused");
@@ -1254,6 +1255,8 @@ test "browse: defaults and every allowed option" {
     try testing.expectEqual(@as(?Backend, .kitty), (try expectBrowse(&.{"--renderer=kitty"})).renderer);
     try testing.expectEqual(Keyboard.legacy, (try expectBrowse(&.{ "--keyboard", "legacy" })).browse.keyboard);
     try testing.expectEqualStrings("ctrl-\\", setText(&try expectBrowse(&.{"--mode-key=ctrl-\\"}), "input.mode_key").?);
+    try testing.expectEqualStrings("2", setText(&try expectBrowse(&.{ "--speed", "2" }), "emulation.speed").?);
+    try testing.expectEqualStrings("30", setText(&try expectBrowse(&.{"--present-fps=30"}), "video.present_fps").?);
     try testing.expect((try expectBrowse(&.{"--overlay"})).browse.overlay);
     try testing.expectEqualStrings("/x/core.so", (try expectBrowse(&.{"--core=/x/core.so"})).browse.core);
 
@@ -1264,8 +1267,7 @@ test "browse: defaults and every allowed option" {
 
 test "browse: play-only and run-only options are refused, naming the command" {
     for ([_][]const [:0]const u8{
-        &.{ "--speed", "2" },   &.{"--paused"}, &.{ "--duration", "5" },
-        &.{"--present-fps=30"},
+        &.{"--paused"}, &.{ "--duration", "5" },
     }) |args| try expectErr(args, .play_only, args[0][0 .. std.mem.indexOfScalar(u8, args[0], '=') orelse args[0].len]);
     for ([_][]const [:0]const u8{
         &.{ "--option", "a=1" }, &.{ "--system-dir", "s" }, &.{"--save-dir=d"},
@@ -1274,7 +1276,7 @@ test "browse: play-only and run-only options are refused, naming the command" {
     try expectErr(&.{"--json"}, .detect_only, "--json");
     try expectErr(&.{"--allow-unsigned"}, .core_only, "--allow-unsigned");
     // Each message names 'play' (or 'run' or 'play').
-    for ([_][]const u8{ "--speed", "--paused", "--duration", "--present-fps", "--option", "--system-dir", "--save-dir" }) |name| {
+    for ([_][]const u8{ "--paused", "--duration", "--option", "--system-dir", "--save-dir" }) |name| {
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try (Error{ .kind = if (whereOf(name).? == .play) .play_only else .run_only, .arg = name }).write(&w);
