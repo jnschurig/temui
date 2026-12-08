@@ -21,6 +21,7 @@ const keys = @import("../term/keys.zig");
 const Renderer = @import("../render/Renderer.zig");
 const Engine = @import("Engine.zig");
 const Viewer = @import("Viewer.zig");
+const statusline = @import("statusline.zig");
 const Modes = @import("Modes.zig");
 const overlay = @import("overlay.zig");
 const stdio = @import("stdio.zig");
@@ -53,6 +54,10 @@ pub const Config = struct {
     volume: ?u8 = null,
     choice: caps.Choice,
     window: caps.WinSize,
+    /// `status_line.game`.
+    layout: statusline.Layout = statusline.default_layout,
+    /// `status_line.icons`, resolved.
+    icons: statusline.Icons = .ascii,
     /// The session's stdio drain, if any: drained each tick and on stop.
     drain: ?*stdio.Drain = null,
 };
@@ -142,6 +147,8 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
         .present_fps = present_fps,
         .detailed_stats = cfg.detailed_stats,
         .window = cfg.window,
+        .layout = cfg.layout,
+        .icons = cfg.icons,
     }) catch |err| {
         diag.set("cannot start the {t} renderer: {t}", .{ cfg.choice.backend, err });
         return err;

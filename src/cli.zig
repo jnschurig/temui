@@ -6,6 +6,7 @@ const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
+const StatusLine = @import("config/Config.zig").StatusLine;
 const LeaderKey = @import("config/keyname.zig").Key;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
@@ -53,6 +54,8 @@ pub const Options = struct {
     video_renderer: VideoRenderer = .{},
     /// `video.renderer` came from a flag.
     renderer_flag: bool = false,
+    /// The config's `status_line`, set by `main` for `play` and `browse`.
+    status_line: StatusLine = .{},
     /// Set by `main` for `play` and `browse`: unknown config keys and what
     /// the leader shadows, shown once on the status line; empty if none.
     startup_notice: []const u8 = "",

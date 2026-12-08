@@ -10,6 +10,9 @@
 //! builds the row, padded to exactly the window's width, and says which
 //! bytes of it are an alert (`GAME MODE DISABLED`, drawn white on red) and
 //! which are struck through (the kept volume in `mute 60%`).
+//!
+//! The layouts come from `status_line.game` and `.browser`; with Nerd Font
+//! icons (`status_line.icons`) the audio item reads `󰕾 60%` / `󰖁 60%`.
 
 const std = @import("std");
 const sgr = @import("../render/sgr.zig");
@@ -42,7 +45,8 @@ pub const Component = enum {
     /// with game input disabled.
     flags,
     /// `vol 60%`; `mute 60%` with the `60%` struck through; or `no audio`
-    /// when the game has no audio output. Nothing in the browser.
+    /// when the game has no audio output. Nothing in the browser. With
+    /// Nerd Font icons, `󰕾 60%` and `󰖁 60%`.
     audio,
     /// A box's text when the window is too small for the box, or a
     /// notice; else `Space: menu` in TUI mode, `?: help  Space: menu` in
@@ -80,6 +84,42 @@ pub const browser_layout: Layout = .{
 
 pub const Counts = struct { shown: usize, total: usize };
 
+/// How the audio item is drawn: words, or Nerd Font symbols.
+pub const Icons = enum { ascii, nerdfont };
+
+/// Nerd Font's `nf-md-volume_high` (U+F057E) and `nf-md-volume_off`
+/// (U+F0581), each one cell.
+pub const volume_icon = "\u{F057E}";
+pub const mute_icon = "\u{F0581}";
+
+/// The terminal that ships Nerd Font symbols, by XTVERSION (`ghostty
+/// 1.2.3`, `kitty(0.39.1)`) and then `TERM_PROGRAM`, or null. Kitty
+/// counts from 0.36, so only by XTVERSION, which has its version.
+pub fn nerdFontTerminal(xtversion: ?[]const u8, term_program: ?[]const u8) ?[]const u8 {
+    if (xtversion) |v| {
+        var it = std.mem.tokenizeAny(u8, v, " (");
+        if (it.next()) |name| {
+            if (shipsNerdFont(name)) return name;
+            if (std.ascii.eqlIgnoreCase(name, "kitty") and kittyHasNerdFont(it.rest())) return name;
+        }
+    }
+    if (term_program) |n| if (shipsNerdFont(n)) return n;
+    return null;
+}
+
+fn shipsNerdFont(name: []const u8) bool {
+    for ([_][]const u8{ "ghostty", "rex", "wezterm" }) |t| if (std.ascii.eqlIgnoreCase(name, t)) return true;
+    return false;
+}
+
+/// `0.39.1)` (after `kitty(`) is 0.36 or later.
+fn kittyHasNerdFont(version: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, version, ".)");
+    const major = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    const minor = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    return major > 0 or minor >= 36;
+}
+
 /// The audio setting, not what is audible: paused or fast, it still
 /// reads `vol 60%`.
 pub const Audio = union(enum) {
@@ -104,6 +144,7 @@ pub const State = struct {
     /// The game's stats; null in the browser.
     stats: ?overlay.State = null,
     audio: Audio = .hidden,
+    icons: Icons = .ascii,
     counts: ?Counts = null,
 };
 
@@ -162,9 +203,10 @@ fn segment(buf: *[seg_cap]u8, st: State, list: []const Component) Segment {
         const start = w.end;
         _ = text.writeCleanFit(&w, tw.buffered(), seg_cap);
         if (c == .flags and st.flag == .game_disabled and w.end > start) alert = .{ .start = start, .end = w.end };
-        // The kept volume, after `mute `.
-        if (c == .audio and st.audio == .on and st.audio.on.muted and w.end > start + mute_word.len)
-            strike = .{ .start = start + mute_word.len, .end = w.end };
+        // The kept volume, after `mute ` or the icon.
+        const lead = mutePrefix(st.icons).len;
+        if (c == .audio and st.audio == .on and st.audio.on.muted and w.end > start + lead)
+            strike = .{ .start = start + lead, .end = w.end };
     }
     return .{ .text = w.buffered(), .alert = alert, .strike = strike };
 }
@@ -186,7 +228,7 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
         .audio => switch (st.audio) {
             .hidden => {},
             .none => try w.writeAll("no audio"),
-            .on => |a| try w.print("{s}{d}%", .{ if (a.muted) mute_word else "vol ", a.volume }),
+            .on => |a| try w.print("{s}{d}%", .{ if (a.muted) mutePrefix(st.icons) else volumePrefix(st.icons), a.volume }),
         },
         .hint => if (st.message.len > 0) {
             var first = true;
@@ -210,7 +252,19 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
     }
 }
 
-const mute_word = "mute ";
+fn mutePrefix(icons: Icons) []const u8 {
+    return switch (icons) {
+        .ascii => "mute ",
+        .nerdfont => mute_icon ++ " ",
+    };
+}
+
+fn volumePrefix(icons: Icons) []const u8 {
+    return switch (icons) {
+        .ascii => "vol ",
+        .nerdfont => volume_icon ++ " ",
+    };
+}
 
 /// Draws `row` (from `format`) on screen row `at`, in the boxes' colours,
 /// with its alert white on red and its strike range struck through. Ends
@@ -590,4 +644,49 @@ test "the hint names the configured leader" {
     try testing.expectEqualStrings(" TUI  ,: menu ", format(&buf, .{ .mode = .tui, .leader = .{ .char = ',' } }, default_layout, 14).text);
     // A notice replaces it.
     try testing.expectEqualStrings(" TUI  Leader k shadows ", format(&buf, .{ .mode = .tui, .message = &.{"Leader k shadows"} }, default_layout, 23).text);
+}
+
+test "Nerd Font icons: the audio item, its strike after the icon, one cell each" {
+    var buf: [max_len]u8 = undefined;
+    var row = format(&buf, .{ .mode = .game, .audio = audioOn(60, false), .icons = .nerdfont }, default_layout, 13);
+    try testing.expectEqualStrings(" GAME  " ++ volume_icon ++ " 60% ", row.text);
+    try testing.expectEqual(13, text.width(row.text));
+    try testing.expectEqual(@as(?Range, null), row.strike);
+    row = format(&buf, .{ .mode = .game, .audio = audioOn(60, true), .icons = .nerdfont }, default_layout, 13);
+    try testing.expectEqualStrings(" GAME  " ++ mute_icon ++ " 60% ", row.text);
+    try testing.expectEqualStrings("60%", strikeText(row).?);
+    // A cut through the number shortens the range; the icon is never struck.
+    row = format(&buf, .{ .mode = .game, .audio = audioOn(60, true), .icons = .nerdfont }, default_layout, 12);
+    try testing.expectEqualStrings(" GAME  " ++ mute_icon ++ " 60 ", row.text);
+    try testing.expectEqualStrings("60", strikeText(row).?);
+    // No output keeps its words.
+    row = format(&buf, .{ .mode = .game, .audio = .none, .icons = .nerdfont }, default_layout, 16);
+    try testing.expectEqualStrings(" GAME  no audio ", row.text);
+}
+
+test "nerdFontTerminal: XTVERSION, then TERM_PROGRAM; kitty from 0.36" {
+    const Case = struct { xt: ?[]const u8, tp: ?[]const u8, want: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .xt = "ghostty 1.2.3", .tp = null, .want = "ghostty" },
+        .{ .xt = "rex 0.1.0-preview.19", .tp = "Rex", .want = "rex" },
+        .{ .xt = "WezTerm 20240203-110809-5046fc22", .tp = null, .want = "WezTerm" },
+        .{ .xt = "kitty(0.39.1)", .tp = null, .want = "kitty" },
+        .{ .xt = "kitty(0.36.0)", .tp = null, .want = "kitty" },
+        .{ .xt = "kitty(1.0.0)", .tp = null, .want = "kitty" },
+        .{ .xt = "kitty(0.35.2)", .tp = null, .want = null },
+        .{ .xt = "kitty(odd)", .tp = null, .want = null },
+        .{ .xt = "kitty", .tp = null, .want = null },
+        // No XTVERSION reply, or a multiplexer's: the environment decides.
+        .{ .xt = null, .tp = "ghostty", .want = "ghostty" },
+        .{ .xt = null, .tp = "WezTerm", .want = "WezTerm" },
+        .{ .xt = "tmux 3.5a", .tp = "Rex", .want = "Rex" },
+        .{ .xt = "tmux 3.5a", .tp = "tmux", .want = null },
+        .{ .xt = "XTerm(390)", .tp = null, .want = null },
+        .{ .xt = null, .tp = "iTerm.app", .want = null },
+        .{ .xt = null, .tp = null, .want = null },
+    };
+    for (cases) |c| {
+        const got = nerdFontTerminal(c.xt, c.tp);
+        if (c.want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expectEqual(@as(?[]const u8, null), got);
+    }
 }

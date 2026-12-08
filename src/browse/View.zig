@@ -42,6 +42,10 @@ pub const Config = struct {
     basic_color: bool = false,
     /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
     flag: Modes.Flag = .none,
+    /// `status_line.browser`.
+    layout: statusline.Layout = statusline.browser_layout,
+    /// `status_line.icons`, resolved.
+    icons: statusline.Icons = .ascii,
     /// Over a loaded game: the panel the browser draws in, border included
     /// (`panelFor`), leaving the dimmed game around it alone. Null: the
     /// whole window.
@@ -504,7 +508,8 @@ fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const
         .message = message,
         .game = game,
         .counts = counts,
-    }, statusline.browser_layout, v.cfg.cols);
+        .icons = v.cfg.icons,
+    }, v.cfg.layout, v.cfg.cols);
     try statusline.draw(w, v.cfg.rows, row, v.cfg.basic_color);
 }
 

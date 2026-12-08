@@ -33,6 +33,7 @@ const Game = @import("play/Game.zig");
 const Modes = @import("play/Modes.zig");
 const Terminal = @import("play/Terminal.zig");
 const stdio = @import("play/stdio.zig");
+const statusline = @import("play/statusline.zig");
 const Browser = @import("browse/Browser.zig");
 const View = @import("browse/View.zig");
 const Reader = @import("browse/Reader.zig");
@@ -72,7 +73,7 @@ pub fn run(
     const arena = arena_state.allocator();
 
     var term: Terminal = undefined;
-    try term.enter(arena, io, env, .{ .renderer = opts.video_renderer, .renderer_flag = opts.renderer_flag, .keyboard = b.keyboard, .what = "temui" }, diag);
+    try term.enter(arena, io, env, .{ .renderer = opts.video_renderer, .renderer_flag = opts.renderer_flag, .icons = opts.status_line.icons, .keyboard = b.keyboard, .what = "temui" }, diag);
     var term_up = true;
     defer if (term_up) term.leave();
 
@@ -92,6 +93,7 @@ pub fn run(
         .io = io,
         .env = env,
         .opts = b,
+        .game_layout = opts.status_line.game,
         .diag = diag,
         .term = &term,
         .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .browser = true }),
@@ -116,6 +118,8 @@ pub fn run(
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
         .flag = a.modes.view().flag,
+        .layout = opts.status_line.browser,
+        .icons = term.icons,
     });
 
     const now = a.now();
@@ -186,6 +190,8 @@ const App = struct {
     io: Io,
     env: *const std.process.Environ.Map,
     opts: *const cli.Browse,
+    /// `status_line.game`, for launched games.
+    game_layout: statusline.Layout,
     diag: *host.Diagnostic,
     term: *Terminal,
     modes: Modes,
@@ -442,6 +448,8 @@ const App = struct {
             .volume = a.opts.volume,
             .choice = a.term.choice,
             .window = a.term.window(),
+            .layout = a.game_layout,
+            .icons = a.term.icons,
             .drain = a.term.drainPtr(),
         }, &diag) catch |e| {
             if (e == error.OutOfMemory) return e;

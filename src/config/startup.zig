@@ -17,6 +17,7 @@ const Os = std.Target.Os.Tag;
 const cli = @import("../cli.zig");
 const paths = @import("../paths.zig");
 const Config = @import("Config.zig");
+const statusline = @import("../play/statusline.zig");
 const schema = @import("schema.zig");
 const load = @import("load.zig");
 const caps = @import("../term/caps.zig");
@@ -167,6 +168,7 @@ fn one(arena: Allocator, m: []const u8) Allocator.Error![]const []const u8 {
 pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
     opts.video_renderer = cfg.video.renderer;
     opts.renderer_flag = cfg.source[comptime schema.find("video.renderer").?] == .flag;
+    opts.status_line = cfg.status_line;
     const start_volume: ?u8 = switch (cfg.audio.volume) {
         .last => null,
         .pct => |p| p,
@@ -457,6 +459,40 @@ test "applyTo: play and the browser get speed, present fps, mode key, renderer a
         try testing.expectEqual(@as(?caps.Backend, .halfblock), opts.video_renderer.pick("WezTerm", null).backend);
         try testing.expectEqual(@as(?caps.Backend, .ascii), opts.video_renderer.pick("ghostty", null).backend);
     }
+}
+
+test "applyTo: the status line's layouts and icons, from config and the icons flag" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.writeConfig(
+        \\return { status_line = {
+        \\  icons = 'nerdfont',
+        \\  game = { left = { 'mode' }, right = { 'audio' } },
+        \\  browser = { center = {}, right = { 'counts', 'flags' } },
+        \\} }
+    );
+    const Comp = statusline.Component;
+    for ([_][]const [:0]const u8{ &.{ "play", "g" }, &.{} }) |args| {
+        var r = (try f.run(args)).ok;
+        defer r.deinit();
+        var opts = cli.parse(args).ok;
+        applyTo(&r.cfg, &opts);
+        const sl = opts.status_line;
+        try testing.expectEqual(Config.Icons.nerdfont, sl.icons);
+        try testing.expectEqualSlices(Comp, &.{.mode}, sl.game.left);
+        try testing.expectEqualSlices(Comp, &.{.audio}, sl.game.right);
+        // A list the config leaves out keeps its default.
+        try testing.expectEqualSlices(Comp, statusline.default_layout.center, sl.game.center);
+        try testing.expectEqualSlices(Comp, statusline.browser_layout.left, sl.browser.left);
+        try testing.expectEqualSlices(Comp, &.{}, sl.browser.center);
+        try testing.expectEqualSlices(Comp, &.{ .counts, .flags }, sl.browser.right);
+    }
+    const args: []const [:0]const u8 = &.{ "--status_line.icons", "ascii" };
+    var r = (try f.run(args)).ok;
+    defer r.deinit();
+    var opts = cli.parse(args).ok;
+    applyTo(&r.cfg, &opts);
+    try testing.expectEqual(Config.Icons.ascii, opts.status_line.icons);
 }
 
 test "a renderer flag replaces the config's whole table" {

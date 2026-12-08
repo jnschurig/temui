@@ -56,6 +56,10 @@ pub const Config = struct {
     detailed_stats: bool = false,
     /// The window, in cells.
     window: caps.WinSize,
+    /// `status_line.game`.
+    layout: statusline.Layout = statusline.default_layout,
+    /// `status_line.icons`, resolved.
+    icons: statusline.Icons = .ascii,
 };
 
 /// What the viewer reads from the engine and `Modes` each update.
@@ -156,6 +160,8 @@ presented_seq: u64 = 0,
 /// Present on the next update whatever the rate (resize, step).
 force: bool = true,
 detailed_stats: bool,
+status_layout: statusline.Layout,
+icons: statusline.Icons,
 status_buf: [statusline.max_len]u8 = undefined,
 status_len: usize = 0,
 /// Nothing drawn yet (or the screen was cleared): draw even if unchanged.
@@ -191,6 +197,8 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: Engi
         .period_ns = @intFromFloat(@max(1, @round(std.time.ns_per_s / cfg.present_fps))),
         .next_present_ns = clock.now(),
         .detailed_stats = cfg.detailed_stats,
+        .status_layout = cfg.layout,
+        .icons = cfg.icons,
         .menu_lines = undefined,
         .buf = .init(gpa),
     };
@@ -492,7 +500,8 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
             .none => .none,
             .on => |a| .{ .on = .{ .volume = a.volume, .muted = a.muted } },
         },
-    }, statusline.default_layout, v.window_cols);
+        .icons = v.icons,
+    }, v.status_layout, v.window_cols);
     const line = row_text.text;
     // The alert's and the strike's places follow from the text (`mute`
     // vs `vol`), so comparing the text is enough.
