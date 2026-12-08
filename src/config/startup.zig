@@ -19,6 +19,8 @@ const paths = @import("../paths.zig");
 const Config = @import("Config.zig");
 const schema = @import("schema.zig");
 const load = @import("load.zig");
+const caps = @import("../term/caps.zig");
+const Speed = cli.Speed;
 
 const log = std.log.scoped(.config);
 
@@ -154,6 +156,30 @@ fn one(arena: Allocator, m: []const u8) Allocator.Error![]const []const u8 {
     const out = try arena.alloc([]const u8, 1);
     out[0] = m;
     return out;
+}
+
+/// Copies what the config sets (flags included) into the `play` and browser
+/// options.
+pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
+    opts.video_renderer = cfg.video.renderer;
+    opts.renderer_flag = cfg.source[comptime schema.find("video.renderer").?] == .flag;
+    const start_volume: ?u8 = switch (cfg.audio.volume) {
+        .last => null,
+        .pct => |p| p,
+    };
+    const p = &opts.play;
+    p.speed = cfg.emulation.speed;
+    p.present_fps = cfg.video.present_fps;
+    p.mode_key = cfg.input.mode_key.ctrl;
+    p.volume_step = cfg.audio.step;
+    p.volume = start_volume;
+    const b = &opts.browse;
+    b.speed = cfg.emulation.speed;
+    b.present_fps = cfg.video.present_fps;
+    b.mode_key = cfg.input.mode_key.ctrl;
+    b.volume_step = cfg.audio.step;
+    b.volume = start_volume;
+    b.buildbot_url = cfg.cores.buildbot_url;
 }
 
 /// Logs where the config came from, what it printed, its warnings and every
@@ -362,4 +388,47 @@ test "help and version: valid flags apply, bad ones don't stop them" {
     var h = (try f.run(&.{ "--help", "--emulation.speed=fast" })).ok;
     defer h.deinit();
     try testing.expectEqualStrings("1", try showOf(&h.cfg, "emulation.speed"));
+}
+
+test "applyTo: play and the browser get speed, present fps, mode key, renderer and buildbot URL" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.writeConfig(
+        \\return {
+        \\  emulation = { speed = 2 }, video = { present_fps = 30, renderer = { wezterm = 'halfblock', default = 'ascii' } },
+        \\  input = { mode_key = 'ctrl-g' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
+        \\}
+    );
+    for ([_][]const [:0]const u8{ &.{ "play", "g" }, &.{} }) |args| {
+        var r = (try f.run(args)).ok;
+        defer r.deinit();
+        var opts = cli.parse(args).ok;
+        applyTo(&r.cfg, &opts);
+        for ([_]Speed{ opts.play.speed, opts.browse.speed }) |s| try testing.expect(s.eql(.{ .x = 2 }));
+        try testing.expectEqual(@as(?f64, 30), opts.play.present_fps);
+        try testing.expectEqual(@as(?f64, 30), opts.browse.present_fps);
+        try testing.expectEqual(@as(u8, 'g'), opts.play.mode_key);
+        try testing.expectEqual(@as(u8, 'g'), opts.browse.mode_key);
+        try testing.expectEqualStrings("https://mirror.example/nightly", opts.browse.buildbot_url.?);
+        try testing.expect(!opts.renderer_flag);
+        try testing.expectEqual(@as(?caps.Backend, .halfblock), opts.video_renderer.pick("WezTerm", null).backend);
+        try testing.expectEqual(@as(?caps.Backend, .ascii), opts.video_renderer.pick("ghostty", null).backend);
+    }
+}
+
+test "a renderer flag replaces the config's whole table" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.writeConfig("return { video = { renderer = { wezterm = 'halfblock', default = 'ascii' } } }");
+    for ([_][:0]const u8{ "--renderer", "--video.renderer" }) |flag| {
+        const args: []const [:0]const u8 = &.{ "play", "g", flag, "kitty" };
+        var r = (try f.run(args)).ok;
+        defer r.deinit();
+        var opts = cli.parse(args).ok;
+        applyTo(&r.cfg, &opts);
+        try testing.expect(opts.renderer_flag);
+        const p = opts.video_renderer.pick("WezTerm", "WezTerm");
+        try testing.expectEqual(@as(?caps.Backend, .kitty), p.backend);
+        try testing.expect(p.why == .default);
+    }
 }

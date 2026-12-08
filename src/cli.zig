@@ -5,6 +5,7 @@ const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
+const VideoRenderer = @import("config/Config.zig").Renderer;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
@@ -44,9 +45,13 @@ pub const Options = struct {
     /// `--no-config`.
     no_config: bool = false,
     /// `--renderer`; null is `auto`. Valid with `detect`, `play` and `browse`;
-    /// `play` and `browse` take it from the config's `video.renderer`, which
-    /// the flag also sets.
+    /// `play` and `browse` take `video_renderer` instead, which the flag
+    /// also sets.
     renderer: ?Backend = null,
+    /// The config's `video.renderer`, set by `main` for `play` and `browse`.
+    video_renderer: VideoRenderer = .{},
+    /// `video.renderer` came from a flag.
+    renderer_flag: bool = false,
     /// `detect --json`.
     json: bool = false,
     /// Set when `command == .run`.
@@ -101,6 +106,14 @@ pub const Browse = struct {
     keyboard: Keyboard = .auto,
     /// From the config's `input.mode_key`, set by `main`.
     mode_key: u8 = ']',
+    /// From the config's `emulation.speed`, set by `main`.
+    speed: Speed = .normal,
+    /// From the config's `video.present_fps`, set by `main`; null: the
+    /// core's rate.
+    present_fps: ?f64 = null,
+    /// From the config's `cores.buildbot_url`, set by `main`; null: the
+    /// default. `TEMUI_BUILDBOT_URL` wins.
+    buildbot_url: ?[]const u8 = null,
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least

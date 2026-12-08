@@ -77,6 +77,33 @@ pub const Renderer = struct {
         /// Null: auto.
         backend: ?Backend,
     };
+
+    pub const Pick = struct {
+        /// Null: auto.
+        backend: ?Backend,
+        why: Why,
+
+        pub const Why = union(enum) {
+            /// The table's entry for this terminal (its name).
+            terminal: []const u8,
+            /// The name, or the table's `default`.
+            default,
+            /// Nothing set.
+            auto,
+        };
+    };
+
+    /// The backend for a terminal: the table entry matching XTVERSION's
+    /// first word, else `TERM_PROGRAM` (both without case), else `default`,
+    /// else auto.
+    pub fn pick(r: Renderer, xtversion_name: ?[]const u8, term_program: ?[]const u8) Pick {
+        for ([_]?[]const u8{ xtversion_name, term_program }) |name| {
+            const n = name orelse continue;
+            for (r.terminals) |t| if (std.ascii.eqlIgnoreCase(t.name, n))
+                return .{ .backend = t.backend, .why = .{ .terminal = t.name } };
+        }
+        return if (r.default) |b| .{ .backend = b, .why = .default } else .{ .backend = null, .why = .auto };
+    }
 };
 
 pub const Emulation = struct {
@@ -134,4 +161,34 @@ test "the defaults are today's behavior" {
     try std.testing.expectEqual(Volume.last, c.audio.volume);
     try std.testing.expectEqual(statusline.default_layout.right.ptr, c.status_line.game.right.ptr);
     for (c.source) |s| try std.testing.expectEqual(Source.default, s);
+}
+
+test "renderer: the terminal table, then default, then auto" {
+    const r: Renderer = .{ .default = .ascii, .terminals = &.{
+        .{ .name = "ghostty", .backend = .kitty },
+        .{ .name = "wezterm", .backend = .halfblock },
+        .{ .name = "xterm", .backend = null },
+    } };
+    // XTVERSION's first word, without case.
+    var p = r.pick("WezTerm", null);
+    try std.testing.expectEqual(@as(?Backend, .halfblock), p.backend);
+    try std.testing.expectEqualStrings("wezterm", p.why.terminal);
+    // XTVERSION beats TERM_PROGRAM.
+    p = r.pick("ghostty", "WezTerm");
+    try std.testing.expectEqual(@as(?Backend, .kitty), p.backend);
+    // No XTVERSION match: TERM_PROGRAM.
+    p = r.pick("tmux", "WezTerm");
+    try std.testing.expectEqual(@as(?Backend, .halfblock), p.backend);
+    // An entry may say auto.
+    p = r.pick("xterm", null);
+    try std.testing.expectEqual(null, p.backend);
+    try std.testing.expectEqualStrings("xterm", p.why.terminal);
+    // No match: default; with none, auto.
+    p = r.pick(null, "Apple_Terminal");
+    try std.testing.expectEqual(@as(?Backend, .ascii), p.backend);
+    try std.testing.expect(p.why == .default);
+    const none: Renderer = .{};
+    p = none.pick("kitty", "kitty");
+    try std.testing.expectEqual(null, p.backend);
+    try std.testing.expect(p.why == .auto);
 }

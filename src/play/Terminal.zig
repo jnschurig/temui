@@ -15,6 +15,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("../cli.zig");
+const Config = @import("../config/Config.zig");
 const log_mod = @import("../log.zig");
 const host = @import("../libretro/host.zig");
 const caps = @import("../term/caps.zig");
@@ -39,7 +40,10 @@ pub const kitty_flags: u8 = 15;
 pub const fallback_window: caps.WinSize = .{ .cols = 80, .rows = 24, .px_w = 0, .px_h = 0 };
 
 pub const Options = struct {
-    renderer: ?caps.Backend,
+    /// The config's `video.renderer`.
+    renderer: Config.Renderer,
+    /// `--renderer` or `--video.renderer` set it.
+    renderer_flag: bool = false,
     keyboard: cli.Keyboard,
     /// For "<what> needs a terminal on stdin and stdout".
     what: []const u8,
@@ -71,9 +75,10 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
         diag.set("{s} needs a terminal on stdin and stdout", .{opts.what});
         return error.NotATerminal;
     }
-    t.choice = caps.select(cs, opts.renderer, caps.osOf(builtin.os.tag));
-    log.info("renderer: {t} ({s}) transports={any} kitty_z={d} cell_px={d}x{d}", .{
-        t.choice.backend,            if (opts.renderer != null) "--renderer" else "auto",
+    const pick = opts.renderer.pick(cs.terminalName(), cs.term_program);
+    t.choice = caps.select(cs, pick.backend, caps.osOf(builtin.os.tag));
+    log.info("renderer: {t} ({f}) transports={any} kitty_z={d} cell_px={d}x{d}", .{
+        t.choice.backend,            Why{ .pick = pick, .flag = opts.renderer_flag },
         t.choice.transports.slice(), t.choice.kitty_z,
         t.choice.cell_px.w,          t.choice.cell_px.h,
     });
@@ -127,6 +132,21 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
     };
     t.decoder = .init(if (t.path == .kitty) .kitty else .legacy);
 }
+
+/// Why the renderer was chosen, for the log.
+const Why = struct {
+    pick: Config.Renderer.Pick,
+    flag: bool,
+
+    pub fn format(w: Why, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (w.flag) return out.writeAll("--renderer");
+        switch (w.pick.why) {
+            .terminal => |n| try out.print("video.renderer.{s} = {s}", .{ n, if (w.pick.backend) |b| @tagName(b) else "auto" }),
+            .default => try out.writeAll("video.renderer"),
+            .auto => try out.writeAll("auto"),
+        }
+    }
+};
 
 /// Stops the watchdog, then restores the terminal: events closed, C stdio
 /// flushed and drained into the log, session restored, pipe closed. Unload
@@ -250,4 +270,20 @@ test "start window: a 0x0 size counts as unknown" {
     try std.testing.expectEqual(fallback_window, startWindow(zero, zero));
     try std.testing.expectEqual(fallback_window, startWindow(null, null));
     try std.testing.expectEqual(fallback_window, startWindow(.{ .cols = 80, .rows = 0, .px_w = 0, .px_h = 0 }, null));
+}
+
+test "the renderer's reason, as logged" {
+    const cases = [_]struct { Why, []const u8 }{
+        .{ .{ .pick = .{ .backend = .ascii, .why = .default }, .flag = true }, "--renderer" },
+        .{ .{ .pick = .{ .backend = .halfblock, .why = .{ .terminal = "wezterm" } }, .flag = false }, "video.renderer.wezterm = halfblock" },
+        .{ .{ .pick = .{ .backend = null, .why = .{ .terminal = "xterm" } }, .flag = false }, "video.renderer.xterm = auto" },
+        .{ .{ .pick = .{ .backend = .ascii, .why = .default }, .flag = false }, "video.renderer" },
+        .{ .{ .pick = .{ .backend = null, .why = .auto }, .flag = false }, "auto" },
+    };
+    for (cases) |c| {
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("{f}", .{c[0]});
+        try std.testing.expectEqualStrings(c[1], w.buffered());
+    }
 }

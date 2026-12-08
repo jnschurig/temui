@@ -98,20 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
     });
     startup.logStartup(&started);
 
-    // The play and browser options the config sets (flags included).
-    if (opts.command == .play or opts.command == .browse) opts.renderer = cfg.video.renderer.default;
-    opts.play.speed = cfg.emulation.speed;
-    opts.play.present_fps = cfg.video.present_fps;
-    opts.play.mode_key = cfg.input.mode_key.ctrl;
-    opts.browse.mode_key = cfg.input.mode_key.ctrl;
-    const start_volume: ?u8 = switch (cfg.audio.volume) {
-        .last => null,
-        .pct => |p| p,
-    };
-    opts.play.volume_step = cfg.audio.step;
-    opts.play.volume = start_volume;
-    opts.browse.volume_step = cfg.audio.step;
-    opts.browse.volume = start_volume;
+    startup.applyTo(cfg, &opts);
 
     const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
     switch (opts.command) {
@@ -175,7 +162,7 @@ pub fn main(init: std.process.Init) !u8 {
             return code;
         },
         .core => {
-            const code = try coreCommand(init, &opts.core, cores_dir, stdout, stderr);
+            const code = try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr);
             try stdout.flush();
             try stderr.flush();
             return code;
@@ -235,7 +222,7 @@ fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const
 }
 
 /// `temui core ...`: the exit status.
-fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u8, buildbot_url: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
     const path = cores_dir orelse {
         try stderr.writeAll("temui: no cores directory: home directory not set\n");
@@ -248,7 +235,7 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
     // Install and update create the cores dir; list and remove treat a
     // missing one as nothing installed.
     const create = c.sub == .install or c.sub == .update;
-    var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, create, stdout, stderr) catch |err| switch (err) {
+    var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, buildbot_url, create, stdout, stderr) catch |err| switch (err) {
         error.InvalidBaseUrl => {
             try stderr.writeAll("temui: ");
             try CoreContext.badBaseUrl(stderr, init.environ_map.get(CoreContext.base_url_env).?);

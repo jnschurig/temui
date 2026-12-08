@@ -72,7 +72,7 @@ pub fn run(
     const arena = arena_state.allocator();
 
     var term: Terminal = undefined;
-    try term.enter(arena, io, env, .{ .renderer = opts.renderer, .keyboard = b.keyboard, .what = "temui" }, diag);
+    try term.enter(arena, io, env, .{ .renderer = opts.video_renderer, .renderer_flag = opts.renderer_flag, .keyboard = b.keyboard, .what = "temui" }, diag);
     var term_up = true;
     defer if (term_up) term.leave();
 
@@ -433,6 +433,8 @@ const App = struct {
         a.game.start(a.gpa, a.io, .{
             .core_path = core,
             .rom_path = rom,
+            .speed = a.opts.speed,
+            .present_fps = a.opts.present_fps,
             .detailed_stats = a.opts.overlay,
             .audio = a.opts.audio,
             .volume_step = a.opts.volume_step,
@@ -576,7 +578,7 @@ const App = struct {
     fn getInstaller(a: *App) union(enum) { ok: *Installer, refused: []const u8 } {
         if (a.installer) |*i| return .{ .ok = i };
         const cores_path = a.cores_path orelse return .{ .refused = "no cores directory (home directory not set)" };
-        const base_url = CoreContext.baseUrl(a.env.get(CoreContext.base_url_env)) catch {
+        const base_url = CoreContext.chooseBaseUrl(a.env.get(CoreContext.base_url_env), a.opts.buildbot_url) catch {
             log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, fetch.url_rule });
             return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ fetch.url_rule };
         };
