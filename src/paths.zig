@@ -100,23 +100,16 @@ pub fn stateDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![
 }
 
 /// Returns the directory `config.lua` lives in, allocated with `gpa`.
-/// - Linux (and other Unix): `$XDG_CONFIG_HOME/temui`, or
+/// - Linux, macOS (and other Unix): `$XDG_CONFIG_HOME/temui`, or
 ///   `$HOME/.config/temui` when `XDG_CONFIG_HOME` is unset, empty or relative.
-/// - macOS: `$XDG_CONFIG_HOME/temui` when set and absolute (users who keep
-///   dotfiles there expect it), else `$HOME/Library/Application Support/temui`.
+///   macOS uses `~/.config` as terminal tools there do, not
+///   `~/Library/Application Support` (where its state, logs and cores go).
 /// - Windows: `%APPDATA%\temui` (roaming: config follows the user).
 pub fn configDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
     switch (os) {
         .windows => {
             const base = nonEmpty(env.app_data) orelse return error.NoHomeDirectory;
             return join(gpa, '\\', base, &.{"temui"});
-        },
-        .macos => {
-            if (nonEmpty(env.xdg_config_home)) |xdg| {
-                if (xdg[0] == '/') return join(gpa, '/', xdg, &.{"temui"});
-            }
-            const home = nonEmpty(env.home) orelse return error.NoHomeDirectory;
-            return join(gpa, '/', home, &.{ "Library", "Application Support", "temui" });
         },
         else => {
             if (nonEmpty(env.xdg_config_home)) |xdg| {
@@ -301,12 +294,12 @@ test "config: linux falls back to HOME when XDG_CONFIG_HOME is unset, empty or r
     try testing.expectError(error.NoHomeDirectory, configDir(testing.allocator, .linux, .{ .xdg_config_home = "rel" }));
 }
 
-test "config: macos honors an absolute XDG_CONFIG_HOME" {
+test "config: macos uses XDG_CONFIG_HOME when absolute, else ~/.config" {
     try expectConfig("/xdg/temui", .macos, .{ .xdg_config_home = "/xdg", .home = "/Users/a" });
     try expectConfig("/xdg/temui", .macos, .{ .xdg_config_home = "/xdg/" });
-    try expectConfig("/Users/a/Library/Application Support/temui", .macos, .{ .home = "/Users/a" });
-    try expectConfig("/Users/a/Library/Application Support/temui", .macos, .{ .xdg_config_home = "", .home = "/Users/a" });
-    try expectConfig("/Users/a/Library/Application Support/temui", .macos, .{ .xdg_config_home = "rel", .home = "/Users/a/" });
+    try expectConfig("/Users/a/.config/temui", .macos, .{ .home = "/Users/a" });
+    try expectConfig("/Users/a/.config/temui", .macos, .{ .xdg_config_home = "", .home = "/Users/a" });
+    try expectConfig("/Users/a/.config/temui", .macos, .{ .xdg_config_home = "rel", .home = "/Users/a/" });
     try testing.expectError(error.NoHomeDirectory, configDir(testing.allocator, .macos, .{}));
     try testing.expectError(error.NoHomeDirectory, configDir(testing.allocator, .macos, .{ .xdg_config_home = "rel" }));
 }

@@ -139,7 +139,7 @@ test "resolvePath" {
     const a = arena.allocator();
     try testing.expectEqualStrings("/x/temui/config.lua", (try resolvePath(a, .{ .os = .linux, .env = .{ .xdg_config_home = "/x" } })).?);
     try testing.expectEqualStrings("/h/.config/temui/config.lua", (try resolvePath(a, .{ .os = .linux, .env = .{ .home = "/h" } })).?);
-    try testing.expectEqualStrings("/Users/a/Library/Application Support/temui/config.lua", (try resolvePath(a, .{ .os = .macos, .env = .{ .home = "/Users/a" } })).?);
+    try testing.expectEqualStrings("/Users/a/.config/temui/config.lua", (try resolvePath(a, .{ .os = .macos, .env = .{ .home = "/Users/a" } })).?);
     try testing.expectEqualStrings("C:\\R\\temui\\config.lua", (try resolvePath(a, .{ .os = .windows, .env = .{ .app_data = "C:\\R" } })).?);
     // --config: as typed, with ~ expanded.
     try testing.expectEqualStrings("/h/c.lua", (try resolvePath(a, .{ .os = .linux, .explicit = "~/c.lua", .env = .{ .home = "/h" } })).?);

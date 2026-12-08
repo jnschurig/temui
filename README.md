@@ -208,8 +208,7 @@ temui play game.sfc --config ~/temui-demo.lua
 
 | OS | Path |
 | --- | --- |
-| Linux | `$XDG_CONFIG_HOME/temui/config.lua` (default `~/.config/temui/config.lua`) |
-| macOS | `$XDG_CONFIG_HOME/temui/config.lua` when `XDG_CONFIG_HOME` is set (to an absolute path), else `~/Library/Application Support/temui/config.lua` |
+| Linux, macOS | `$XDG_CONFIG_HOME/temui/config.lua` (default `~/.config/temui/config.lua`) |
 | Windows | `%APPDATA%\temui\config.lua` |
 
 ```lua
