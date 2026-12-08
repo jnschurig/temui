@@ -78,10 +78,18 @@ const Tree = struct {
 
     /// Runs bare `temui` in `roms/`.
     fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
+        return t.runWith(gpa, &.{}, script);
+    }
+
+    /// As `run`, with `extra` arguments (two at most) first.
+    fn runWith(t: *Tree, gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !smoke.Run {
         // `--no-audio`: deterministic pacing, and silent test runs.
-        const args = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        const base = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        var args: [base.len + 2][:0]const u8 = undefined;
+        @memcpy(args[0..extra.len], extra);
+        @memcpy(args[extra.len..][0..base.len], &base);
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
-        return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
+        return smoke.runTemui(gpa, .{ .args = args[0 .. extra.len + base.len], .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
     /// As `run`, launching every ROM with the test core (`--core <path>`).
@@ -159,7 +167,7 @@ test "browser: lists dirs first, enters and leaves, filters, completes a path, q
 
     const log_text = r.log_text;
     var buf: [1024]u8 = undefined;
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): no saved directory: starting in the working directory {s}\n", .{t.roms}));
+    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): no saved directory or roms.dir: starting in the working directory {s}\n", .{t.roms}));
     try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     const beta = try std.fmt.bufPrint(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms});
     if (countOf(log_text, beta) != 2) {
@@ -196,6 +204,47 @@ test "browser: a saved directory that is gone opens the working directory with a
     try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     // The notice, on the status line.
     try smoke.expectBetween(r.out.items, 0, r.out.items.len, "Cannot read ");
+}
+
+test "browser: roms.dir is the start directory without a saved one, and ~ goes back to it; a missing one falls back with a notice" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+    const beta = try std.fmt.allocPrintSentinel(gpa, "{s}/beta", .{t.roms}, 0);
+    defer gpa.free(beta);
+
+    // Starts in beta; `h` goes up to roms, `~` back to beta.
+    var r = try t.runWith(gpa, &.{ "--roms.dir", beta }, &.{
+        .{ .bytes = "h", .log = read_done },
+        .{ .bytes = "~", .log = read_done },
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
+    });
+    defer r.deinit(gpa);
+    try expectExit0(&r);
+    var buf: [1024]u8 = undefined;
+    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in roms.dir {s}\n", .{beta}));
+    if (countOf(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 1 entries", .{beta})) != 2) {
+        std.debug.print("expected two reads of beta:\n{s}\n", .{r.log_text});
+        return error.TestUnexpectedResult;
+    }
+    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+
+    // Missing: the working directory, with a notice naming roms.dir.
+    const gone = try std.fmt.allocPrintSentinel(gpa, "{s}/gone", .{t.root}, 0);
+    defer gpa.free(gone);
+    var m = try t.runWith(gpa, &.{ "--roms.dir", gone }, &.{
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
+    });
+    defer m.deinit(gpa);
+    try expectExit0(&m);
+    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "warning(app): cannot read roms.dir {s}: no such directory; opening the working directory", .{gone}));
+    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+    try smoke.expectBetween(m.out.items, 0, m.out.items.len, "Cannot read roms.dir ");
 }
 
 test "browser: launches, returns with e, resumes with i, switches games, resets; the next run starts where it launched" {

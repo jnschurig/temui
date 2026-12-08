@@ -65,7 +65,11 @@ pub const Config = struct {
     home: ?[]const u8 = null,
     /// Opens and closes the menu (`input.leader`).
     leader: leader.Key = .space,
+    /// `roms.dir`, absolute and logical: where `~` goes. Null: not set.
+    roms_dir: ?[]const u8 = null,
 };
+
+pub const no_roms_dir_text = "No ROM directory: set roms.dir in config.lua, or pass --roms.dir <path>";
 
 /// Which entry to select once a read is done.
 pub const Select = union(enum) {
@@ -137,6 +141,8 @@ pub const Action = enum {
     open,
     parent,
     reread,
+    /// `~`: the ROM directory (`roms.dir`).
+    roms_dir,
     back_to_game,
     // Layers.
     search,
@@ -266,6 +272,7 @@ pub const browse_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .enter }}, .label = "open directory / launch ROM", .action = .open },
     .{ .keys = &.{ .{ .char = 'h' }, .{ .named = .left } }, .label = "parent directory", .action = .parent },
     .{ .keys = &.{.{ .char = 'R' }}, .label = "re-read directory", .action = .reread },
+    .{ .keys = &.{.{ .char = '~' }}, .label = "ROM directory (roms.dir)", .action = .roms_dir },
     .{ .keys = &.{.{ .char = '/' }}, .label = "search", .action = .search },
     .{ .keys = &.{.{ .char = ':' }}, .label = "go to path", .action = .path },
     .{ .keys = &.{.{ .char = 'i' }}, .label = "back to the loaded game", .action = .back_to_game },
@@ -346,6 +353,7 @@ const all_menu_items = [_]MenuItem{
     .{ .key = '/', .label = "search", .action = .search },
     .{ .key = ':', .label = "go to path", .action = .path },
     .{ .key = 'R', .label = "re-read directory", .action = .reread },
+    .{ .key = '~', .label = "ROM directory", .action = .roms_dir },
     .{ .key = '?', .label = "help", .action = .help },
     .{ .key = 'i', .label = "back to game", .action = .back_to_game },
     .{ .key = 'q', .label = "quit", .action = .quit },
@@ -802,7 +810,7 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
         .last => b.moveTo(b.visible.items.len -| 1, out),
         .page_down => b.moveBy(@intCast(b.list_rows), out),
         .page_up => b.moveBy(-@as(isize, @intCast(b.list_rows)), out),
-        .enter_dir, .open, .parent, .reread => {
+        .enter_dir, .open, .parent, .reread, .roms_dir => {
             // One read at a time; a launch waits for the read too.
             if (b.pending != null) return;
             switch (a) {
@@ -810,6 +818,7 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
                 .open => try b.enterSelected(true, now, out),
                 .parent => try b.goParent(now, out),
                 .reread => try b.reread(now, out),
+                .roms_dir => try b.goRomsDir(now, out),
                 else => unreachable,
             }
         },
@@ -1095,6 +1104,19 @@ fn reread(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     errdefer b.gpa.free(again);
     const select: Select = if (b.selected()) |e| .{ .name = try b.gpa.dupe(u8, e.name) } else .first;
     try b.requestRead(again, select, now, out);
+}
+
+/// `~`: reads `roms.dir`; a missing one fails as any read does. Unset, a
+/// notice says how to set it.
+fn goRomsDir(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
+    const dir = b.config.roms_dir orelse {
+        log.info("~: no roms.dir set", .{});
+        b.setNotice(no_roms_dir_text, now);
+        out.push(.redraw);
+        return;
+    };
+    log.info("~: the ROM directory {f}", .{text.escaped(dir)});
+    try b.requestRead(try b.gpa.dupe(u8, dir), .first, now, out);
 }
 
 /// Takes ownership of `dir` and of `select`'s name.
@@ -1847,6 +1869,47 @@ test "R re-reads, keeping the selection by name" {
     _ = try h.char('R');
     try h.ready(&.{ "0.gb", "a.gb", "c.gb" });
     try h.expectSelected("c.gb");
+}
+
+test "~ goes to roms.dir, from the keys and the menu; unset, a notice says how to set it; missing, the read fails" {
+    var h: Harness = .init();
+    defer h.deinit();
+    try h.start("/roms/gb", &.{"a.gb"});
+    const tilde = shifted('`', '~');
+
+    // Unset: no read, a notice.
+    const none = try h.key(tilde, 0);
+    try testing.expect(!has(none, .read_dir));
+    try testing.expectEqualStrings(no_roms_dir_text, h.b.noticeText().?);
+
+    h.b.config.roms_dir = "/home/u/roms";
+    try testing.expect(has(try h.key(tilde, 10), .read_dir));
+    try h.expectAsked("/home/u/roms");
+    try h.ready(&.{ "gb/", "snes/" });
+    try testing.expectEqualStrings("/home/u/roms", h.b.dir.?);
+    try h.expectSelected("gb");
+
+    // From the menu.
+    _ = try h.char('l');
+    try h.ready(&.{"a.gb"});
+    _ = try h.char(' ');
+    try testing.expect(has(try h.key(tilde, 20), .read_dir));
+    try testing.expect(!h.b.menu_open);
+    try h.expectAsked("/home/u/roms");
+
+    // Missing: shown as unreadable, as any failed read.
+    h.out.clear();
+    const prev = testing.log_level;
+    testing.log_level = .err;
+    try h.b.readFailed(error.FileNotFound, &h.out);
+    testing.log_level = prev;
+    try testing.expectEqualStrings("/home/u/roms", h.b.dir.?);
+    try testing.expectEqual(@as(anyerror, error.FileNotFound), h.b.content.failed);
+
+    // Typed in the prompts.
+    _ = try h.char(':');
+    _ = try h.key(tilde, 30);
+    try testing.expectEqualStrings("~", h.b.path_prompt.?.text.items);
 }
 
 test "a failed read shows the directory as unreadable; h still goes up" {

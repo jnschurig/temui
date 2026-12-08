@@ -123,6 +123,9 @@ pub const Browse = struct {
     /// From the config's `cores.buildbot_url`, set by `main`; null: the
     /// default. `TEMUI_BUILDBOT_URL` wins.
     buildbot_url: ?[]const u8 = null,
+    /// From the config's `roms.dir`, set by `main`, `~` expanded; may be
+    /// relative (to the working directory). Null: not set.
+    roms_dir: ?[]const u8 = null,
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least
@@ -745,7 +748,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\
         \\Browser (bare 'temui' in a terminal; prints this help elsewhere):
         \\Browse directories and launch a ROM. It starts in the directory a ROM
-        \\was last launched from, else the working directory. Press ? for its keys.
+        \\was last launched from, else roms.dir, else the working directory; ~ goes
+        \\to roms.dir. Press ? for its keys.
         \\      --core <name|path>  The core for every launch (default: the system for
         \\                          the ROM's extension; offers to install a missing one)
         \\      --speed, --present-fps, --overlay, --no-audio, --keyboard, --mode-key
@@ -1304,7 +1308,7 @@ test "usage documents the browser" {
     var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else the working directory", "Press ? for its keys" }) |want| {
+    for ([_][]const u8{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else roms.dir, else the working directory", "Press ? for its keys" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;

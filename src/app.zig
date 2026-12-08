@@ -8,9 +8,9 @@
 //! wakes every 100 ms to poll it.
 //!
 //! Startup opens the directory a ROM was last launched from (the state
-//! file), else the working directory. A saved directory that can't be read,
-//! or isn't read within 3 s, is dropped for the working directory, under the
-//! same 3 s rule (`Startup`).
+//! file), else `roms.dir`, else the working directory. A first choice that
+//! can't be read, or isn't read within 3 s, is dropped for the working
+//! directory, under the same 3 s rule (`Startup`).
 //!
 //! Quitting never waits for a stuck read: while one is still running, `run`
 //! restores the terminal, closes the log and exits the process instead of
@@ -83,6 +83,9 @@ pub fn run(
     defer if (saved) |s| gpa.free(s);
     const cwd = try workingDir(gpa, io, env);
     defer gpa.free(cwd);
+    const roms_dir: ?[]u8 = if (b.roms_dir) |d| try path.join(gpa, cwd, d, os) else null;
+    defer if (roms_dir) |d| gpa.free(d);
+    const first: ?StartDir = if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
     const cores_path: ?[]const u8 = paths.coresDir(arena, os, paths.envFromProcess(env)) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
@@ -99,12 +102,12 @@ pub fn run(
         .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
-        .browser = .init(gpa, .{ .home = home(env), .leader = b.leader }),
+        .browser = .init(gpa, .{ .home = home(env), .leader = b.leader, .roms_dir = roms_dir }),
         .view = undefined,
         .out = .init(gpa),
         .state_dir = state_dir,
         .cores_path = cores_path,
-        .saved = saved,
+        .first = first,
         .cwd = cwd,
         .startup = undefined,
     };
@@ -124,11 +127,11 @@ pub fn run(
 
     const now = a.now();
     if (opts.startup_notice.len > 0) a.browser.setNoticeFor(opts.startup_notice, now, Modes.status_notice_ns);
-    a.startup = .init(saved != null, now);
-    const start_dir = saved orelse cwd;
-    if (saved != null) {
-        log.info("starting in the saved directory {f}", .{text.escaped(start_dir)});
-    } else log.info("no saved directory: starting in the working directory {f}", .{text.escaped(start_dir)});
+    a.startup = .init(first != null, now);
+    const start_dir = if (first) |f| f.path else cwd;
+    if (first) |f| {
+        log.info("starting in {s} {f}", .{ f.label(), text.escaped(start_dir) });
+    } else log.info("no saved directory or roms.dir: starting in the working directory {f}", .{text.escaped(start_dir)});
     try a.browser.open(start_dir, .first, now, &a.fx);
     a.dirty = true;
 
@@ -157,6 +160,19 @@ pub fn run(
     }
     a.reader.deinit();
 }
+
+/// Startup's first choice, ahead of the working directory.
+const StartDir = struct {
+    path: []const u8,
+    what: enum { saved, roms_dir },
+
+    fn label(s: StartDir) []const u8 {
+        return switch (s.what) {
+            .saved => "the saved directory",
+            .roms_dir => "roms.dir",
+        };
+    }
+};
 
 /// The loaded game, if any (D5: at most one).
 const Loaded = struct {
@@ -218,14 +234,14 @@ const App = struct {
     loaded: ?Loaded = null,
     /// Valid while `loaded` is set. Never moves: `App` doesn't.
     game: Game = undefined,
-    /// The saved directory, if any.
-    saved: ?[]const u8,
+    /// The saved directory, else `roms.dir`, if any.
+    first: ?StartDir,
     /// The working directory (logical).
     cwd: []const u8,
     startup: Startup,
     /// When the current read started, for its log line.
     read_since: i96 = 0,
-    /// Why the saved directory's read failed, for the fallback's notice.
+    /// Why the first choice's read failed, for the fallback's notice.
     startup_err: anyerror = error.Unexpected,
 
     fn now(a: *const App) i96 {
@@ -719,24 +735,27 @@ const App = struct {
             .accept => return true,
             .wait, .stop => {},
             .fallback => |why| {
-                const saved = a.saved.?;
+                const f = a.first.?;
+                const dir = f.path;
+                // The notice names roms.dir, not the saved directory.
+                const what: []const u8 = if (f.what == .roms_dir) "roms.dir " else "";
                 var buf: [256]u8 = undefined;
                 const msg = switch (why) {
                     .slow => blk: {
                         a.reader.abandon();
                         a.browser.dropRead(&a.fx);
-                        log.warn("the saved directory {f} didn't answer within 3 s; opening the working directory", .{text.escaped(saved)});
-                        break :blk std.fmt.bufPrint(&buf, "{s} didn't answer within 3 s; showing the working directory", .{saved});
+                        log.warn("{s} {f} didn't answer within 3 s; opening the working directory", .{ f.label(), text.escaped(dir) });
+                        break :blk std.fmt.bufPrint(&buf, "{s}{s} didn't answer within 3 s; showing the working directory", .{ what, dir });
                     },
                     .failed => blk: {
                         a.browser.dropRead(&a.fx);
                         const reason = Listing.reason(a.startup_err);
-                        log.warn("cannot read the saved directory {f}: {s}; opening the working directory", .{ text.escaped(saved), reason });
-                        break :blk std.fmt.bufPrint(&buf, "Cannot read {s}: {s}; showing the working directory", .{ saved, reason });
+                        log.warn("cannot read {s} {f}: {s}; opening the working directory", .{ f.label(), text.escaped(dir), reason });
+                        break :blk std.fmt.bufPrint(&buf, "Cannot read {s}{s}: {s}; showing the working directory", .{ what, dir, reason });
                     },
                     .abandoned => blk: {
-                        log.info("stopped reading the saved directory {f}; opening the working directory", .{text.escaped(saved)});
-                        break :blk std.fmt.bufPrint(&buf, "Stopped reading {s}; showing the working directory", .{saved});
+                        log.info("stopped reading {s} {f}; opening the working directory", .{ f.label(), text.escaped(dir) });
+                        break :blk std.fmt.bufPrint(&buf, "Stopped reading {s}{s}; showing the working directory", .{ what, dir });
                     },
                 } catch &buf; // cut to the buffer
                 a.browser.setNotice(msg, t);
@@ -786,14 +805,15 @@ fn reported(lines: []const u8) []const u8 {
     return last;
 }
 
-/// The startup policy (pure): read the saved directory, else the working
-/// directory, each within `startup_timeout_ns`.
+/// The startup policy (pure): read the first choice (the saved directory,
+/// else `roms.dir`), else the working directory, each within
+/// `startup_timeout_ns`.
 pub const Startup = struct {
     stage: Stage,
     /// When the current stage's read is given up.
     deadline: i96,
 
-    pub const Stage = enum { saved, cwd, done };
+    pub const Stage = enum { first, cwd, done };
 
     pub const Event = enum {
         /// The read is done.
@@ -817,15 +837,15 @@ pub const Startup = struct {
         accept,
         /// Startup is over; nothing to do.
         stop,
-        /// Drop the saved directory's read and read the working directory.
+        /// Drop the first choice's read and read the working directory.
         fallback: Why,
         /// The working directory took too long: abandon its read and show
         /// it as unreadable. Startup is over.
         give_up,
     };
 
-    pub fn init(has_saved: bool, now: i96) Startup {
-        return .{ .stage = if (has_saved) .saved else .cwd, .deadline = now + startup_timeout_ns };
+    pub fn init(has_first: bool, now: i96) Startup {
+        return .{ .stage = if (has_first) .first else .cwd, .deadline = now + startup_timeout_ns };
     }
 
     pub fn active(s: *const Startup) bool {
@@ -847,7 +867,7 @@ pub const Startup = struct {
             },
             .failed, .abandoned => {},
         }
-        if (stage == .saved) {
+        if (stage == .first) {
             s.stage = .cwd;
             s.deadline = now + startup_timeout_ns;
             return .{ .fallback = switch (ev) {
