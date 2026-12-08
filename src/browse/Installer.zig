@@ -224,6 +224,8 @@ const TestServer = @import("../cores/testing/server.zig");
 const zip_writer = @import("../cores/testing/zip_writer.zig");
 const Store = @import("../cores/store.zig").Store;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const test_wait = @import("../testing/wait.zig");
+const Deadline = test_wait.Deadline;
 
 /// A signed platform whose libraries the host can load: dlopen ignores the
 /// extension, and Windows needs `.dll`.
@@ -287,15 +289,13 @@ const Harness = struct {
         testing.log_level = .warn;
     }
 
-    /// Polls until the install ends (10 s at most).
+    /// Polls until the install ends.
     fn wait(h: *Harness) !Poll {
-        for (0..1000) |_| {
-            switch (h.installer.poll()) {
-                .running => try testing.io.sleep(.fromMilliseconds(10), .awake),
-                else => |p| return p,
-            }
-        }
-        return error.TestTimeout;
+        const d: Deadline = .start(testing.io, "the install to end");
+        while (true) switch (h.installer.poll()) {
+            .running => try d.tick(),
+            else => |p| return p,
+        };
     }
 
     fn store(h: *Harness) Store {
@@ -359,17 +359,16 @@ test "counters advance, and cancel mid-download leaves no files" {
     h.routes[0].response = .{ .stall = .{ .body = h.zip, .after = after } };
     _ = try h.installer.start(test_core, null);
     // Wait for the first half to show in the counters.
-    var seen: u64 = 0;
-    for (0..1000) |_| {
-        const r = h.installer.poll().running;
-        seen = r.received;
-        if (seen == after) {
-            try testing.expectEqual(@as(?u64, h.zip.len), r.total);
+    const d: Deadline = .start(testing.io, "the first half of the download");
+    while (true) {
+        const p = h.installer.poll();
+        if (p != .running) return error.TestUnexpectedResult;
+        if (p.running.received == after) {
+            try testing.expectEqual(@as(?u64, h.zip.len), p.running.total);
             break;
         }
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try d.tick();
     }
-    try testing.expectEqual(@as(u64, after), seen);
     h.installer.cancel();
     try testing.expect(h.installer.poll().running.canceled);
     try testing.expectEqual(Poll.canceled, try h.wait());
@@ -383,10 +382,7 @@ test "a cancelled install that ended but wasn't polled doesn't block the next st
     h.routes[0].response = .{ .stall = .{ .body = h.zip, .after = h.zip.len / 2 } };
     _ = try h.installer.start(test_core, null);
     h.installer.cancel();
-    for (0..1000) |_| {
-        if (h.installer.job.?.finished.load(.acquire)) break;
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
-    } else return error.TestTimeout;
+    try test_wait.untilSet(testing.io, "the canceled install to end", &h.installer.job.?.finished);
     h.routes[0].response = .{ .ok = .{ .body = h.zip } };
     try testing.expectEqual(Start.started, try h.installer.start(test_core, null));
     try testing.expectEqual(Poll.done, try h.wait());

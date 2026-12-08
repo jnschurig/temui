@@ -6,3 +6,4 @@
 - Work on a branch, not directly on `main`.
 - Never link GPL code into the binary, and never commit or bundle libretro cores. Tests use the in-repo Zig test core (D14).
 - Logs go to a file, never to stdout, because stdout carries the terminal graphics (D13).
+- Tests assert behavior, never speed: wait for a condition with a deadline (`src/testing/wait.zig`), never for a fixed time; measure speed in a bench step (D14). Check a timing-sensitive change with `scripts/stress-tests.sh`.

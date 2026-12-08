@@ -52,11 +52,17 @@ pub fn build(b: *std.Build) !void {
     test_options.addOption([]const u8, "golden_dir", try b.root.joinString(b.allocator, "testdata/golden"));
     const test_mod = makeModule(b, target, optimize, "src/main.zig");
     test_mod.addImport("test_options", test_options.createModule());
-    const tests = b.addTest(.{ .root_module = test_mod });
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this (repeatable)") orelse &.{};
+    const tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);
     try addRenderGoldenInputs(b, run_tests);
     if (update_goldens) run_tests.has_side_effects = true;
     b.step("test", "Run unit tests").dependOn(&run_tests.step);
+    // The same binary, installed as zig-out/bin/temui-tests, for
+    // scripts/stress-tests.sh (which runs it repeatedly; `test` is cached).
+    b.step("test-bin", "Build the unit-test binary (for scripts/stress-tests.sh)").dependOn(
+        &b.addInstallArtifact(tests, .{ .dest_sub_path = b.fmt("temui-tests{s}", .{target.result.exeFileExt()}) }).step,
+    );
 
     // Cross build: zig-out/<os>-<arch>/temui[.exe]. macOS targets need the
     // macOS SDK (miniaudio's Core Audio backend), so they build only on a
@@ -111,6 +117,11 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
 
     const exe = b.addExecutable(.{ .name = "temui-bench", .root_module = benchModule(b, target, optimize, options) });
     b.step("bench", "Build temui-bench (renderer benchmarks)").dependOn(&b.addInstallArtifact(exe, .{}).step);
+    // Speed checks that tests don't make (D14): reported, never failed on.
+    const wake = b.addRunArtifact(exe);
+    wake.addArg("wake");
+    wake.addPassthruArgs();
+    b.step("bench-wake", "Run temui-bench wake (deadline wake accuracy; pass options after --)").dependOn(&wake.step);
 
     // Its own tests (scenes, stats) keep safety checks on.
     const tests = b.addTest(.{ .root_module = benchModule(b, target, .debug, options) });

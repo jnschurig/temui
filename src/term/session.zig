@@ -703,8 +703,13 @@ test "restoreBestEffort gives up on a terminal that stopped reading" {
     restoreBestEffort();
     const took = std.Io.Clock.awake.now(testing.io).nanoseconds - t0;
     try testing.expect(!isActive());
+    // It waits for the terminal (200 ms)...
     try testing.expect(took >= 150 * std.time.ns_per_ms);
-    try testing.expect(took < 2 * std.time.ns_per_s);
+    // ...then gives up. A hang guard, not a speed check (D14).
+    if (took >= 30 * std.time.ns_per_s) {
+        std.debug.print("restoreBestEffort took {d} ms: it should give up after 200 ms\n", .{@divTrunc(took, std.time.ns_per_ms)});
+        return error.TestUnexpectedResult;
+    }
     // Idempotent, and a later `restore` does nothing either.
     restoreBestEffort();
     restore();

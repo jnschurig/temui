@@ -38,6 +38,13 @@ pub const Exit = struct {
     exitFn: *const fn (ctx: ?*anyopaque) void = quitNow,
 };
 
+/// Where the watchdog's time comes from. Production: `Io.Clock.awake`.
+/// Tests drive their own, with `step` in place of the thread.
+pub const Clock = struct {
+    ctx: ?*anyopaque = null,
+    nowFn: ?*const fn (ctx: ?*anyopaque) i64 = null,
+};
+
 pub const Options = struct {
     /// Terminal input (`session.inFd()`).
     in: Events.Fd,
@@ -46,6 +53,7 @@ pub const Options = struct {
     /// How often the thread checks, and how long one input read waits.
     tick_ms: u32 = 100,
     exit: Exit = .{},
+    clock: Clock = .{},
 };
 
 io: Io,
@@ -70,8 +78,14 @@ pub fn init(io: Io, opts: Options) Watchdog {
 /// detection and core loading never count.
 pub fn start(self: *Watchdog) !void {
     std.debug.assert(self.thread == null);
-    self.busy_since_ns.store(self.now(), .release);
+    self.arm();
     self.thread = try std.Thread.spawn(.{}, run, .{self});
+}
+
+/// Counts the loop as busy from now. `start` does this; tests that call
+/// `step` themselves call it instead.
+pub fn arm(self: *Watchdog) void {
+    self.busy_since_ns.store(self.now(), .release);
 }
 
 /// Stops and joins the thread (within about two ticks). Call before the
@@ -118,8 +132,9 @@ pub fn isStale(busy_since_ns: i64, now_ns: i64, stale_ns: i64) bool {
 }
 
 fn now(self: *const Watchdog) i64 {
+    const t: i64 = if (self.opts.clock.nowFn) |f| f(self.opts.clock.ctx) else @intCast(Io.Clock.awake.now(self.io).nanoseconds);
     // Never 0, which means "in the wait".
-    return @max(1, @as(i64, @intCast(Io.Clock.awake.now(self.io).nanoseconds)));
+    return @max(1, t);
 }
 
 fn stale(self: *const Watchdog) bool {
@@ -128,17 +143,30 @@ fn stale(self: *const Watchdog) bool {
 
 fn run(self: *Watchdog) void {
     const tick: Io.Duration = .fromMilliseconds(self.opts.tick_ms);
-    while (!self.stop_flag.load(.acquire)) {
+    while (!self.stop_flag.load(.acquire)) switch (self.step()) {
+        .idle => self.io.sleep(tick, .awake) catch return,
         // While stuck, the read's own timeout paces the loop.
-        if (!self.stale()) {
-            self.io.sleep(tick, .awake) catch return;
-            continue;
-        }
-        if (self.checkOnce()) {
+        .checked => {},
+        .quit => {
             self.opts.exit.exitFn(self.opts.exit.ctx);
             return;
-        }
-    }
+        },
+    };
+}
+
+pub const Step = enum {
+    /// The loop isn't stuck; nothing was read.
+    idle,
+    /// The loop is stuck; input was read (or the read timed out).
+    checked,
+    /// The second Ctrl-C of this stuck stretch.
+    quit,
+};
+
+/// One check, as the thread makes it each tick.
+pub fn step(self: *Watchdog) Step {
+    if (!self.stale()) return .idle;
+    return if (self.checkOnce()) .quit else .checked;
 }
 
 /// One locked read while the loop is stuck. Returns true on the second
@@ -250,6 +278,7 @@ extern "kernel32" fn GetCurrentProcess() callconv(.winapi) win.HANDLE;
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const test_wait = @import("../testing/wait.zig");
 
 test "isStale: never in the wait, not before the threshold" {
     const s = std.time.ns_per_s;
@@ -282,7 +311,6 @@ test "CtrlCScanner: a pasted Ctrl-C doesn't count; a paste with no end marker ti
     const lv = testing.log_level;
     testing.log_level = .err; // the paste timeout's warning
     defer testing.log_level = lv;
-    const ms = std.time.ns_per_ms;
     var s: CtrlCScanner = .{};
     try testing.expectEqual(@as(usize, 0), s.feed("\x1b[200~\x03\x03\x1b[201~", 0));
     try testing.expectEqual(@as(usize, 1), s.feed("\x03", 10 * ms));
@@ -314,37 +342,50 @@ const TestExit = struct {
     }
 };
 
-fn waitFor(flag: *std.atomic.Value(bool), timeout_ms: u32) bool {
-    var waited: u32 = 0;
-    while (!flag.load(.acquire)) : (waited += 5) {
-        if (waited >= timeout_ms) return false;
-        testing.io.sleep(.fromMilliseconds(5), .awake) catch return false;
+const FakeClock = struct {
+    t: i64 = 1000 * ms,
+
+    fn read(ctx: ?*anyopaque) i64 {
+        const f: *FakeClock = @ptrCast(@alignCast(ctx.?));
+        return f.t;
     }
-    return true;
+
+    fn clock(f: *FakeClock) Clock {
+        return .{ .ctx = f, .nowFn = read };
+    }
+};
+
+const ms = std.time.ns_per_ms;
+
+/// A watchdog on a pipe's read end, on a fake clock, stepped by the test.
+/// `tick_ms = 0`: a read never blocks.
+fn stepped(p: [2]c.fd_t, clock: *FakeClock) Watchdog {
+    return .init(testing.io, .{ .in = p[0], .stale_ns = 50 * ms, .tick_ms = 0, .clock = clock.clock() });
 }
 
-test "a stuck loop: two Ctrl-Cs fire the exit, other bytes are handed back" {
-    if (is_windows) return error.SkipZigTest;
+fn testPipe() ![2]c.fd_t {
     var p: [2]c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), c.pipe(&p));
+    return p;
+}
+
+test "a stuck loop: reads start at the threshold, two Ctrl-Cs quit, other bytes are handed back" {
+    if (is_windows) return error.SkipZigTest;
+    const p = try testPipe();
     defer _ = c.close(p[0]);
     defer _ = c.close(p[1]);
-    var exit: TestExit = .{};
-    var wd: Watchdog = .init(testing.io, .{
-        .in = p[0],
-        .stale_ns = 50 * std.time.ns_per_ms,
-        .tick_ms = 10,
-        .exit = .{ .ctx = &exit, .exitFn = TestExit.exitFn },
-    });
+    var clock: FakeClock = .{};
+    var wd = stepped(p, &clock);
     // Busy from here on: no `enterWait`.
-    try wd.start();
-    defer wd.stop();
+    wd.arm();
     _ = c.write(p[1], "x\x03", 2);
-    testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
-    try testing.expect(!exit.fired.load(.acquire));
+    clock.t += 50 * ms - 1;
+    try testing.expectEqual(Step.idle, wd.step());
+    clock.t += 1;
+    try testing.expectEqual(Step.checked, wd.step());
+    try testing.expectEqual(Step.checked, wd.step());
     _ = c.write(p[1], "\x03", 1);
-    try testing.expect(waitFor(&exit.fired, 2000));
-    wd.stop();
+    try testing.expectEqual(Step.quit, wd.step());
     var out: [handback_len]Raw = undefined;
     const n = enterWait(&wd, &out);
     try testing.expectEqualStrings("x\x03\x03", out[0..n]);
@@ -352,25 +393,18 @@ test "a stuck loop: two Ctrl-Cs fire the exit, other bytes are handed back" {
 
 test "a responsive loop: the watchdog never reads" {
     if (is_windows) return error.SkipZigTest;
-    var p: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&p));
+    const p = try testPipe();
     defer _ = c.close(p[0]);
     defer _ = c.close(p[1]);
-    var exit: TestExit = .{};
-    var wd: Watchdog = .init(testing.io, .{
-        .in = p[0],
-        .stale_ns = 30 * std.time.ns_per_ms,
-        .tick_ms = 10,
-        .exit = .{ .ctx = &exit, .exitFn = TestExit.exitFn },
-    });
-    try wd.start();
-    defer wd.stop();
+    var clock: FakeClock = .{};
+    var wd = stepped(p, &clock);
+    wd.arm();
     var out: [handback_len]Raw = undefined;
     // In the wait (as `Events.wait` would be), well past the threshold.
     try testing.expectEqual(@as(usize, 0), enterWait(&wd, &out));
     _ = c.write(p[1], "\x03\x03", 2);
-    testing.io.sleep(.fromMilliseconds(150), .awake) catch {};
-    try testing.expect(!exit.fired.load(.acquire));
+    clock.t += 10 * std.time.ns_per_s;
+    try testing.expectEqual(Step.idle, wd.step());
     // The bytes are still on the pipe, for the loop.
     var buf: [4]u8 = undefined;
     try testing.expectEqual(@as(isize, 2), c.read(p[0], &buf, buf.len));
@@ -378,31 +412,48 @@ test "a responsive loop: the watchdog never reads" {
 
 test "a loop that recovers gets the bytes through Events.wait, and the count starts over" {
     if (is_windows) return error.SkipZigTest;
-    var p: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&p));
+    const p = try testPipe();
+    defer _ = c.close(p[0]);
+    defer _ = c.close(p[1]);
+    var clock: FakeClock = .{};
+    var wd = stepped(p, &clock);
+    var ev: Events = try .init(testing.io, .{ .in = p[0], .out = undefined, .handback = wd.handback() });
+    defer ev.deinit();
+    wd.arm();
+
+    // Stuck: the watchdog reads one Ctrl-C and a key.
+    _ = c.write(p[1], "\x03k", 2);
+    clock.t += 50 * ms;
+    try testing.expectEqual(Step.checked, wd.step());
+    // Recovered: the loop's wait returns them without blocking.
+    const w = try ev.wait(null);
+    try testing.expectEqualStrings("\x03k", w.input);
+    // Busy again, but not yet stuck.
+    clock.t += 50 * ms - 1;
+    try testing.expectEqual(Step.idle, wd.step());
+    // Stuck again: one more Ctrl-C is a first one, not a second.
+    clock.t += 1;
+    _ = c.write(p[1], "\x03", 1);
+    try testing.expectEqual(Step.checked, wd.step());
+    try testing.expectEqual(Step.checked, wd.step());
+}
+
+test "the thread: started, it quits a stuck loop on two Ctrl-Cs; stop joins it" {
+    if (is_windows) return error.SkipZigTest;
+    const p = try testPipe();
     defer _ = c.close(p[0]);
     defer _ = c.close(p[1]);
     var exit: TestExit = .{};
     var wd: Watchdog = .init(testing.io, .{
         .in = p[0],
-        .stale_ns = 30 * std.time.ns_per_ms,
-        .tick_ms = 10,
+        .stale_ns = 20 * ms,
+        .tick_ms = 5,
         .exit = .{ .ctx = &exit, .exitFn = TestExit.exitFn },
     });
-    var ev: Events = try .init(testing.io, .{ .in = p[0], .out = undefined, .handback = wd.handback() });
-    defer ev.deinit();
     try wd.start();
     defer wd.stop();
-
-    // Stuck: the watchdog reads one Ctrl-C and a key.
-    _ = c.write(p[1], "\x03k", 2);
-    testing.io.sleep(.fromMilliseconds(120), .awake) catch {};
-    // Recovered: the loop's wait returns them without blocking.
-    const w = try ev.wait(null);
-    try testing.expectEqualStrings("\x03k", w.input);
-    // Stuck again: one more Ctrl-C is a first one, not a second.
-    testing.io.sleep(.fromMilliseconds(80), .awake) catch {};
-    _ = c.write(p[1], "\x03", 1);
-    testing.io.sleep(.fromMilliseconds(80), .awake) catch {};
-    try testing.expect(!exit.fired.load(.acquire));
+    _ = c.write(p[1], "\x03\x03", 2);
+    try test_wait.untilSet(testing.io, "the watchdog to fire its exit", &exit.fired);
+    wd.stop();
+    try testing.expectEqual(@as(?std.Thread, null), wd.thread);
 }

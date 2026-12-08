@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const DynLib = @This();
 
 handle: *anyopaque,
+io: std.Io,
 
 pub const OpenError = error{ OpenFailed, OutOfMemory };
 
@@ -39,7 +40,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, reason: *std.I
             reason.print("LoadLibrary failed: {t}", .{std.os.windows.GetLastError()}) catch {};
             return error.OpenFailed;
         };
-        return .{ .handle = h };
+        return .{ .handle = h, .io = io };
     } else {
         // RTLD_LOCAL: a core's symbols never leak into the next. It is the
         // default on glibc (whose RTLD has no LOCAL field) but not on macOS.
@@ -51,7 +52,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, reason: *std.I
             for (msg) |ch| reason.writeByte(if (ch == '\n') ' ' else ch) catch {};
             return error.OpenFailed;
         };
-        return .{ .handle = h };
+        return .{ .handle = h, .io = io };
     }
 }
 
@@ -68,8 +69,30 @@ pub fn close(self: *DynLib) void {
         _ = win.FreeLibrary(self.handle);
     } else {
         _ = std.c.dlclose(self.handle);
+        forgetUnloaded(self.io);
     }
     self.* = undefined;
+}
+
+/// Makes the stack unwinder re-read the loaded libraries. Zig 0.17.1's
+/// (ELF) caches each library's address range and unwind tables, and only
+/// rebuilds them for an address outside every cached range: a library
+/// loaded where an unloaded one was is then unwound with the old tables,
+/// reading unmapped memory, and the segfault handler deadlocks on the
+/// unwinder's lock. Debug builds unwind on every allocation (their
+/// allocators record stack traces), including inside a core's callbacks.
+fn forgetUnloaded(io: std.Io) void {
+    if (builtin.mode != .debug) return;
+    const SelfInfo = std.debug.SelfInfo;
+    if (SelfInfo == void or !@hasField(SelfInfo, "ranges")) return;
+    const si = std.debug.getSelfDebugInfo() catch return;
+    si.rwlock.lockUncancelable(io);
+    defer si.rwlock.unlock(io);
+    // Frees the modules, ranges and cache; the lock is left alone.
+    si.deinit(io);
+    si.modules = .empty;
+    si.ranges = .empty;
+    si.unwind_cache = null;
 }
 
 const LOAD_WITH_ALTERED_SEARCH_PATH = 0x8;

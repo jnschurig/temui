@@ -270,6 +270,7 @@ test {
     _ = paths;
     _ = log;
     _ = @import("log_files.zig");
+    _ = @import("testing/wait.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
     _ = @import("config/lua.zig");

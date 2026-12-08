@@ -5,6 +5,8 @@
 //!   live    draws frames in the real terminal at a paced 60 fps through
 //!           the production renderer and measures what the terminal
 //!           acknowledges (spike 02's method); POSIX only.
+//!   wake    times the play loop's deadline wakes (`Events.wait`): how
+//!           late they land, and the CPU the waiting uses.
 //!
 //! Built only by `zig build bench` (ReleaseFast unless -Dbench-optimize).
 
@@ -14,6 +16,7 @@ const temui = @import("temui");
 const bench_options = @import("bench_options");
 const scene = @import("scene.zig");
 const live = @import("live.zig");
+const wake = @import("wake.zig");
 
 const caps = temui.term.caps;
 const Renderer = temui.render.Renderer;
@@ -35,6 +38,7 @@ fn panicRestoring(msg: []const u8, first_trace_addr: ?usize) noreturn {
 const usage_text =
     \\usage: temui-bench encode [options]
     \\       temui-bench live [options]
+    \\       temui-bench wake [options]
     \\
     \\common:
     \\  --source <s>        scroll (default), sprites or testcore
@@ -55,11 +59,15 @@ const usage_text =
     \\  --max-inflight <n>  unacknowledged frames before the writer waits (default 8)
     \\  --term-pid <pid>    terminal process for CPU sampling (repeatable; macOS)
     \\
+    \\wake:
+    \\  --waits <n>         deadlines to wait for (default 500)
+    \\  --interval-ms <ms>  time to each deadline (default 5)
+    \\
     \\Ctrl-C or q stops a live run; a second Ctrl-C exits at once.
     \\
 ;
 
-const Mode = enum { encode, live };
+const Mode = enum { encode, live, wake };
 
 const Options = struct {
     mode: Mode,
@@ -74,6 +82,8 @@ const Options = struct {
     renderer: ?caps.Backend = null,
     transport: ?caps.Transport = null,
     max_inflight: u32 = 8,
+    waits: u32 = 500,
+    interval_ms: f64 = 5,
     term_pids: [8]i32 = undefined,
     term_pid_count: usize = 0,
 };
@@ -126,6 +136,12 @@ fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, e
         } else if (std.mem.eql(u8, a, "--max-inflight")) {
             o.max_inflight = std.fmt.parseInt(u32, v, 10) catch return bad;
             if (o.max_inflight == 0) return bad;
+        } else if (std.mem.eql(u8, a, "--waits")) {
+            o.waits = std.fmt.parseInt(u32, v, 10) catch return bad;
+            if (o.waits == 0) return bad;
+        } else if (std.mem.eql(u8, a, "--interval-ms")) {
+            o.interval_ms = std.fmt.parseFloat(f64, v) catch return bad;
+            if (!(o.interval_ms > 0 and o.interval_ms <= 1000)) return bad;
         } else if (std.mem.eql(u8, a, "--term-pid")) {
             if (o.term_pid_count == o.term_pids.len) return bad;
             o.term_pids[o.term_pid_count] = std.fmt.parseInt(i32, v, 10) catch return bad;
@@ -164,12 +180,27 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     const log_dir: ?[]const u8 = temui.paths.logDir(arena, builtin.os.tag, temui.paths.envFromProcess(init.environ_map)) catch null;
-    temui.log.init(gpa, io, .{ .verbose = true, .log_file = opts.log_file, .log_dir = log_dir }) catch |err| {
+    temui.log.init(gpa, io, .{ .level = .debug, .log_file = opts.log_file, .log_dir = log_dir }) catch |err| {
         try stderr.print("temui-bench: warning: logging disabled: {t}\n", .{err});
         try stderr.flush();
     };
     defer temui.log.deinit();
     std.log.info("temui-bench ({s}) args: {f}", .{ bench_options.optimize, std.json.fmt(args[1..], .{}) });
+
+    if (opts.mode == .wake) {
+        const res = try wake.run(gpa, io, opts.waits, @intFromFloat(opts.interval_ms * std.time.ns_per_ms));
+        std.log.info("wake: {f}", .{std.json.fmt(res, .{})});
+        try wake.printSummary(stdout, res);
+        try stdout.flush();
+        if (opts.out) |path| {
+            const f = try Io.Dir.cwd().createFile(io, path, .{});
+            defer f.close(io);
+            var buf: [1024]u8 = undefined;
+            var fw = f.writer(io, &buf);
+            try writeLine(&fw.interface, res);
+        }
+        return 0;
+    }
 
     var loop = switch (opts.source) {
         .testcore => scene.Loop.initTestCore(gpa, io, .{
@@ -232,6 +263,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ok => if (res.pass) 0 else 1,
             };
         },
+        .wake => unreachable, // handled above
     }
 }
 
@@ -376,6 +408,7 @@ test {
     _ = @import("stats.zig");
     _ = @import("procstat.zig");
     _ = live;
+    _ = wake;
 }
 
 const testing = std.testing;
