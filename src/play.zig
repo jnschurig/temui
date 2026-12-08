@@ -60,6 +60,8 @@ pub fn run(
         .present_fps = p.present_fps,
         .detailed_stats = p.overlay,
         .audio = p.audio,
+        .volume_step = p.volume_step,
+        .volume = p.volume,
         .choice = term.choice,
         .window = term.window(),
         .drain = term.drainPtr(),

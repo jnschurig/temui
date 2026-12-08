@@ -46,6 +46,11 @@ pub const Config = struct {
     detailed_stats: bool = false,
     /// False: `--no-audio`, no device is opened.
     audio: bool = true,
+    /// Percent per volume key press (`audio.step`).
+    volume_step: u8 = 20,
+    /// The start level in percent, unmuted; null: full volume (until the
+    /// remembered level exists).
+    volume: ?u8 = null,
     choice: caps.Choice,
     window: caps.WinSize,
     /// The session's stdio drain, if any: drained each tick and on stop.
@@ -121,7 +126,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.drain = cfg.drain;
     const clk = g.clock();
     g.engine = .init(clk, .{ .speed = cfg.speed, .paused = cfg.paused });
-    try g.openAudio(cfg.audio, clk.now());
+    try g.openAudio(cfg, clk.now());
     errdefer g.closeAudio();
     const core_fps = g.engine.pacer.fps;
     const present_fps = cfg.present_fps orelse core_fps;
@@ -161,9 +166,10 @@ pub fn stop(g: *Game) void {
 }
 
 /// Opens the default output device at the loaded core's sample rate and
-/// attaches it to the engine, unless `enabled` is false. Without a device
-/// the game runs silently on the wall clock; `no_audio` says why.
-fn openAudio(g: *Game, enabled: bool, now: i96) error{OutOfMemory}!void {
+/// attaches it to the engine at `cfg`'s volume, unless `cfg.audio` is false.
+/// Without a device the game runs silently on the wall clock; `no_audio`
+/// says why.
+fn openAudio(g: *Game, cfg: Config, now: i96) error{OutOfMemory}!void {
     g.audio = null;
     // Set on every path out, OutOfMemory included, before the defer reads it.
     g.no_audio = .none;
@@ -174,7 +180,7 @@ fn openAudio(g: *Game, enabled: bool, now: i96) error{OutOfMemory}!void {
         g.no_audio.format(&w) catch {};
         g.no_audio_text = w.buffered();
     };
-    if (!enabled) {
+    if (!cfg.audio) {
         g.no_audio = .off;
         log.info("audio: off (--no-audio)", .{});
         return;
@@ -188,6 +194,9 @@ fn openAudio(g: *Game, enabled: bool, now: i96) error{OutOfMemory}!void {
             return;
         },
     };
+    o.volume_step = cfg.volume_step;
+    if (cfg.volume) |pct| o.setVolume(pct);
+    log.info("audio: volume {d} %, step {d}", .{ o.volumePercent(), o.volume_step });
     g.audio = o;
     g.no_audio = .none;
     g.engine.setAudio(o, now);

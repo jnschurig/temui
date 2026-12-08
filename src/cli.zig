@@ -92,6 +92,12 @@ pub const Browse = struct {
     overlay: bool = false,
     /// False with `--no-audio`.
     audio: bool = true,
+    /// From the config's `audio.step`, set by `main`: percent per volume
+    /// key press.
+    volume_step: u8 = 20,
+    /// From the config's `audio.volume`, set by `main`: the start level in
+    /// percent, unmuted; null: `"last"`.
+    volume: ?u8 = null,
     keyboard: Keyboard = .auto,
     /// From the config's `input.mode_key`, set by `main`.
     mode_key: u8 = ']',
@@ -173,6 +179,12 @@ pub const Play = struct {
     paused: bool = false,
     /// False with `--no-audio`: no device is opened.
     audio: bool = true,
+    /// From the config's `audio.step`, set by `main`: percent per volume
+    /// key press.
+    volume_step: u8 = 20,
+    /// From the config's `audio.volume`, set by `main`: the start level in
+    /// percent, unmuted; null: `"last"`.
+    volume: ?u8 = null,
     keyboard: Keyboard = .auto,
     /// The chord's key, lowercase: from the config's `input.mode_key`
     /// (`--mode-key` sets it), set by `main`.

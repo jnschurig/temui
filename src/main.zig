@@ -104,6 +104,14 @@ pub fn main(init: std.process.Init) !u8 {
     opts.play.present_fps = cfg.video.present_fps;
     opts.play.mode_key = cfg.input.mode_key.ctrl;
     opts.browse.mode_key = cfg.input.mode_key.ctrl;
+    const start_volume: ?u8 = switch (cfg.audio.volume) {
+        .last => null,
+        .pct => |p| p,
+    };
+    opts.play.volume_step = cfg.audio.step;
+    opts.play.volume = start_volume;
+    opts.browse.volume_step = cfg.audio.step;
+    opts.browse.volume = start_volume;
 
     const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
     switch (opts.command) {
