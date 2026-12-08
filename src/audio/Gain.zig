@@ -2,7 +2,7 @@
 //!
 //! - `play`: 0 ↔ 1 over 5 ms, for pausing and resuming;
 //! - `mute`: 0 ↔ 1 over 10 ms;
-//! - `volume`: to the new step's level over 10 ms.
+//! - `volume`: to the new level over 10 ms.
 //!
 //! Each ramp reaches its target in exactly its duration, whatever the distance,
 //! so the per-sample change of any one is at most `1 / duration_frames`.
@@ -12,8 +12,8 @@ const std = @import("std");
 
 const Gain = @This();
 
-/// Volume steps: 0 (0 %) to 5 (100 %), 20 points each.
-pub const max_volume_step = 5;
+/// The volume is a percent, 0 to 100.
+pub const max_volume = 100;
 
 pub const play_ms = 5;
 pub const level_ms = 10;
@@ -35,20 +35,23 @@ fn framesFor(rate: u32, ms: u32) u32 {
     return @max(1, rate * ms / 1000);
 }
 
-pub fn volumeLevel(step: u8) f32 {
-    return @as(f32, @floatFromInt(@min(step, max_volume_step))) / max_volume_step;
+/// The gain for `pct` percent (above 100 counts as 100).
+pub fn volumeLevel(pct: u8) f32 {
+    return @as(f32, @floatFromInt(@min(pct, max_volume))) / max_volume;
 }
 
-/// The step after one press of volume up (`up`) or down, clamped to 0..5.
-pub fn volumeAfter(step: u8, up: bool) u8 {
-    const s = @min(step, max_volume_step);
-    return if (up) @min(s + 1, max_volume_step) else s -| 1;
+/// The percent after one press of volume up (`up`) or down, `step` points
+/// from `pct`, clamped to 0..100. An off-grid `pct` stays off the grid:
+/// 50 steps to 70 or 30 by 20.
+pub fn volumeAfter(pct: u8, step: u8, up: bool) u8 {
+    const p = @min(pct, max_volume);
+    return if (up) @min(@as(u16, p) + step, max_volume) else p -| step;
 }
 
-pub fn setTargets(g: *Gain, playing: bool, muted: bool, volume_step: u8) void {
+pub fn setTargets(g: *Gain, playing: bool, muted: bool, volume_pct: u8) void {
     g.play.setTarget(if (playing) 1 else 0);
     g.mute.setTarget(if (muted) 0 else 1);
-    g.volume.setTarget(volumeLevel(volume_step));
+    g.volume.setTarget(volumeLevel(volume_pct));
 }
 
 /// Fully faded out (playing or not, mute and volume aside).
@@ -129,18 +132,41 @@ pub const Ramp = struct {
 const testing = std.testing;
 
 test volumeAfter {
-    try testing.expectEqual(5, volumeAfter(5, true));
-    try testing.expectEqual(4, volumeAfter(5, false));
-    try testing.expectEqual(0, volumeAfter(0, false));
-    try testing.expectEqual(1, volumeAfter(0, true));
-    var s: u8 = 5;
-    for (0..9) |_| s = volumeAfter(s, false);
-    try testing.expectEqual(0, s);
-    for (0..9) |_| s = volumeAfter(s, true);
-    try testing.expectEqual(5, s);
-    try testing.expectEqual(1.0, volumeLevel(5));
-    try testing.expectApproxEqAbs(0.2, volumeLevel(1), 1e-6);
+    // Step 20: today's levels, 0, 20, … 100.
+    try testing.expectEqual(100, volumeAfter(100, 20, true));
+    try testing.expectEqual(80, volumeAfter(100, 20, false));
+    try testing.expectEqual(0, volumeAfter(0, 20, false));
+    try testing.expectEqual(20, volumeAfter(0, 20, true));
+    var p: u8 = 100;
+    for (0..9) |_| p = volumeAfter(p, 20, false);
+    try testing.expectEqual(0, p);
+    for (0..9) |_| p = volumeAfter(p, 20, true);
+    try testing.expectEqual(100, p);
+    // Step 30 clamps at both ends.
+    try testing.expectEqual(100, volumeAfter(90, 30, true));
+    try testing.expectEqual(0, volumeAfter(20, 30, false));
+    p = 0;
+    for ([_]u8{ 30, 60, 90, 100 }) |want| {
+        p = volumeAfter(p, 30, true);
+        try testing.expectEqual(want, p);
+    }
+    // Off the grid: one step either way, never snapped.
+    try testing.expectEqual(70, volumeAfter(50, 20, true));
+    try testing.expectEqual(30, volumeAfter(50, 20, false));
+    try testing.expectEqual(48, volumeAfter(47, 1, true));
+    // Step 100: all or nothing.
+    try testing.expectEqual(100, volumeAfter(1, 100, true));
+    try testing.expectEqual(0, volumeAfter(99, 100, false));
+    // Above 100 counts as 100.
+    try testing.expectEqual(80, volumeAfter(200, 20, false));
+}
+
+test volumeLevel {
+    try testing.expectEqual(1.0, volumeLevel(100));
+    try testing.expectApproxEqAbs(0.2, volumeLevel(20), 1e-6);
+    try testing.expectApproxEqAbs(0.47, volumeLevel(47), 1e-6);
     try testing.expectEqual(0.0, volumeLevel(0));
+    try testing.expectEqual(1.0, volumeLevel(255));
 }
 
 test "a ramp lands on its target in its duration" {
@@ -191,7 +217,7 @@ test "fades are monotonic and click-free" {
     var trace: std.ArrayList(f32) = .empty;
     defer trace.deinit(testing.allocator);
 
-    g.setTargets(true, false, 5);
+    g.setTargets(true, false, 100);
     try testing.expect(try run(&g, 240, &prev, &trace) <= 1.0 / 240.0 + 1e-6);
     for (1..trace.items.len) |i| try testing.expect(trace.items[i] >= trace.items[i - 1]);
     _ = try run(&g, 10, &prev, null);
@@ -199,7 +225,7 @@ test "fades are monotonic and click-free" {
 
     // Play → stop: falls monotonically to exactly 0 in 5 ms.
     trace.clearRetainingCapacity();
-    g.setTargets(false, false, 5);
+    g.setTargets(false, false, 100);
     try testing.expectEqual(240, g.fadeOutFrames());
     try testing.expect(try run(&g, 240, &prev, &trace) <= 1.0 / 240.0 + 1e-6);
     for (1..trace.items.len) |i| try testing.expect(trace.items[i] <= trace.items[i - 1]);
@@ -207,20 +233,20 @@ test "fades are monotonic and click-free" {
     try testing.expectEqual(null, g.fadeOutFrames());
 
     // Resume, mute and drop the volume at the same time, then undo it all.
-    g.setTargets(true, true, 2);
+    g.setTargets(true, true, 40);
     try testing.expect(try run(&g, 960, &prev, null) <= bound);
     try testing.expectEqual(0.0, prev);
-    g.setTargets(true, false, 2);
+    g.setTargets(true, false, 40);
     try testing.expect(try run(&g, 960, &prev, null) <= bound);
     try testing.expectApproxEqAbs(0.4, prev, 1e-6);
-    g.setTargets(true, false, 5);
+    g.setTargets(true, false, 100);
     try testing.expect(try run(&g, 960, &prev, null) <= bound);
     try testing.expectEqual(1.0, prev);
 
     // Volume 0 is silence; changes reverse mid-ramp without a jump.
     g.setTargets(true, false, 0);
     _ = try run(&g, 200, &prev, null);
-    g.setTargets(true, false, 5);
+    g.setTargets(true, false, 100);
     try testing.expect(try run(&g, 960, &prev, null) <= bound);
     try testing.expectEqual(1.0, prev);
     g.setTargets(true, false, 0);
@@ -231,8 +257,8 @@ test "fades are monotonic and click-free" {
 test "skip advances the ramps like silence" {
     var a: Gain = .init(48000);
     var b: Gain = .init(48000);
-    a.setTargets(true, true, 3);
-    b.setTargets(true, true, 3);
+    a.setTargets(true, true, 60);
+    b.setTargets(true, true, 60);
     a.skip(100);
     var buf: [200]f32 = @splat(1);
     b.apply(&buf);

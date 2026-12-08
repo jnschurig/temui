@@ -45,7 +45,10 @@ device: ?ma.Device = null,
 // Set by the main thread, read once per callback.
 playing: Value(bool) = .init(false),
 muted: Value(bool) = .init(false),
-volume_step: Value(u8) = .init(Gain.max_volume_step),
+/// Percent, 0–100.
+volume_pct: Value(u8) = .init(Gain.max_volume),
+/// Main thread: percent per volume key press, 1–100 (`audio.step`).
+volume_step: u8 = 20,
 
 /// Callbacks where the ring ran dry while playing.
 underruns: Value(u64) = .init(0),
@@ -252,18 +255,25 @@ pub fn toggleMute(o: *Output) bool {
     return m;
 }
 
-/// The volume in percent: 0, 20, … 100.
+/// The volume in percent, 0–100.
 pub fn volumePercent(o: *const Output) u8 {
-    return o.volume_step.load(.monotonic) * (100 / Gain.max_volume_step);
+    return o.volume_pct.load(.monotonic);
 }
 
-/// Steps the volume up and unmutes: muted at 60 %, it plays at 80 %.
+/// Sets the volume to `pct` percent (clamped to 100); mute is unchanged.
+pub fn setVolume(o: *Output, pct: u8) void {
+    o.volume_pct.store(@min(pct, Gain.max_volume), .monotonic);
+}
+
+/// Steps the volume up and unmutes: muted at 60 %, it plays at 80 % (with
+/// the default step of 20).
 /// Returns whether it unmuted.
 pub fn volumeUp(o: *Output) bool {
     return o.stepVolume(true);
 }
 
-/// Steps the volume down and unmutes: muted at 60 %, it plays at 40 %.
+/// Steps the volume down and unmutes: muted at 60 %, it plays at 40 % (with
+/// the default step of 20).
 /// Returns whether it unmuted.
 pub fn volumeDown(o: *Output) bool {
     return o.stepVolume(false);
@@ -271,7 +281,7 @@ pub fn volumeDown(o: *Output) bool {
 
 fn stepVolume(o: *Output, up: bool) bool {
     // The volume first, so the audio thread never ramps toward the old one.
-    o.volume_step.store(Gain.volumeAfter(o.volume_step.load(.monotonic), up), .monotonic);
+    o.volume_pct.store(Gain.volumeAfter(o.volume_pct.load(.monotonic), o.volume_step, up), .monotonic);
     return o.muted.swap(false, .monotonic);
 }
 
@@ -323,7 +333,7 @@ pub fn render(o: *Output, out: []f32) void {
     std.debug.assert(out.len % 2 == 0);
     const playing = o.playing.load(.acquire);
     const muted = o.muted.load(.monotonic);
-    const volume = o.volume_step.load(.monotonic);
+    const volume = o.volume_pct.load(.monotonic);
 
     var dry = false;
     var i: usize = 0;
@@ -524,7 +534,7 @@ test "mute and volume change the gain, not how fast the ring drains" {
     try testing.expectEqual(4800, o.ring.fill());
 
     // Volume to 0 while muted, then unmuted: still silent.
-    o.volume_step.store(0, .monotonic);
+    o.setVolume(0);
     const a2 = try renderFor(&o, 480);
     defer testing.allocator.free(a2);
     try expectAll(a2, 0);
@@ -534,7 +544,7 @@ test "mute and volume change the gain, not how fast the ring drains" {
     try testing.expectEqual(2400, o.ring.fill());
     try expectAll(b, 0);
 
-    o.volume_step.store(3, .monotonic);
+    o.setVolume(60);
     const c = try renderFor(&o, 2400);
     defer testing.allocator.free(c);
     try testing.expectApproxEqAbs(0.6, c[c.len - 1], 1e-6);
@@ -552,7 +562,7 @@ test "the volume keys unmute, stepping from the volume kept while muted" {
         .{ .pct = 100, .up = true, .want = 100 },
         .{ .pct = 0, .up = false, .want = 0 },
     }) |c| {
-        o.volume_step.store(c.pct / 20, .monotonic);
+        o.setVolume(c.pct);
         o.muted.store(true, .monotonic);
         const unmuted = if (c.up) o.volumeUp() else o.volumeDown();
         try testing.expect(unmuted);
@@ -560,7 +570,7 @@ test "the volume keys unmute, stepping from the volume kept while muted" {
         try testing.expectEqual(c.want, o.volumePercent());
     }
     // Unmuted, a step only changes the volume.
-    o.volume_step.store(3, .monotonic);
+    o.setVolume(60);
     try testing.expect(!o.volumeUp());
     try testing.expect(!o.isMuted());
     try testing.expectEqual(80, o.volumePercent());
@@ -718,4 +728,28 @@ test "mute toggles; volume steps by 20 % and clamps" {
     try testing.expect(o.toggleMute());
     try testing.expect(o.isMuted());
     try testing.expect(!o.toggleMute());
+}
+
+test "the volume keys step by audio.step from any start level" {
+    var o = try testOutput(48000);
+    defer o.deinit(testing.allocator);
+    o.volume_step = 30;
+    for ([_]u8{ 70, 40, 10, 0, 0 }) |want| {
+        _ = o.volumeDown();
+        try testing.expectEqual(want, o.volumePercent());
+    }
+    for ([_]u8{ 30, 60, 90, 100, 100 }) |want| {
+        _ = o.volumeUp();
+        try testing.expectEqual(want, o.volumePercent());
+    }
+    // A start level off the step's grid moves by one step.
+    o.volume_step = 20;
+    o.setVolume(45);
+    _ = o.volumeUp();
+    try testing.expectEqual(65, o.volumePercent());
+    _ = o.volumeDown();
+    _ = o.volumeDown();
+    try testing.expectEqual(25, o.volumePercent());
+    o.setVolume(250);
+    try testing.expectEqual(100, o.volumePercent());
 }

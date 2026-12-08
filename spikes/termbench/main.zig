@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const env = paths.envFromProcess(init.environ_map);
     const log_dir: ?[]const u8 = paths.logDir(arena, builtin.os.tag, env) catch null;
-    log.init(init.gpa, io, .{ .verbose = opts.verbose, .log_file = opts.log_file, .log_dir = log_dir }) catch |err| {
+    log.init(init.gpa, io, .{ .level = if (opts.verbose) .debug else .info, .log_file = opts.log_file, .log_dir = log_dir }) catch |err| {
         try stderr.print("termbench: warning: logging disabled: {t}\n", .{err});
         try stderr.flush();
     };

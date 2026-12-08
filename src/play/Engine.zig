@@ -639,12 +639,12 @@ test "pause, resume and speed changes: refill of at most 4 frames, no burst leav
 }
 
 /// Frames emulated in `secs` simulated seconds, with mute and volume set.
-fn framesIn(secs: i96, muted: bool, volume_step: u8) !u64 {
+fn framesIn(secs: i96, muted: bool, volume_pct: u8) !u64 {
     var s: Sim = .{};
     try s.init(.{});
     defer s.deinit();
     s.o.muted.store(muted, .monotonic);
-    s.o.volume_step.store(volume_step, .monotonic);
+    s.o.setVolume(volume_pct);
     try s.run(s.fc.t + secs * ns_per_s);
     return s.e.frameSeq();
 }
@@ -652,8 +652,8 @@ fn framesIn(secs: i96, muted: bool, volume_step: u8) !u64 {
 test "mute and volume 0 don't change pacing" {
     try loadTestCore();
     defer host.unload();
-    const audible = try framesIn(10, false, 5);
-    try testing.expectEqual(audible, try framesIn(10, true, 5));
+    const audible = try framesIn(10, false, 100);
+    try testing.expectEqual(audible, try framesIn(10, true, 100));
     try testing.expectEqual(audible, try framesIn(10, false, 0));
 }
 

@@ -163,6 +163,8 @@ jobs:
           - { target: windows-x86_64, runner: windows-2025 }
           - { target: windows-aarch64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
+    # A run takes 2-6 minutes; a hang fails here instead of at GitHub's 6 h.
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -173,7 +175,8 @@ jobs:
           cache: true
 
       - name: Unit tests
-        run: zig build test --summary all
+        # --test-timeout names a hanging test (the slowest takes ~15 s).
+        run: zig build test --summary all --test-timeout 2m
 
       - name: Build
         run: zig build

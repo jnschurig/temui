@@ -3,14 +3,19 @@
 const std = @import("std");
 const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
+const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
+const VideoRenderer = @import("config/Config.zig").Renderer;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
-pub const Command = enum { none, help, version, browse, run, detect, play, core };
+pub const Command = enum { none, help, version, browse, run, detect, play, core, config };
 
 /// `temui core <sub>`.
 pub const CoreSub = enum { install, list, update, remove };
+
+/// `temui config <sub>`.
+pub const ConfigSub = enum { path, check, init };
 
 /// `play --keyboard`: the input path. Ignored on Windows (console input).
 pub const Keyboard = enum { auto, kitty, legacy };
@@ -18,12 +23,35 @@ pub const Keyboard = enum { auto, kitty, legacy };
 /// At most this many `--option` flags; parsing stays allocation-free.
 pub const max_core_options = 64;
 
+/// At most this many config-key flags (dotted and aliases).
+pub const max_sets = 64;
+
+/// A config key set on the command line: `--emulation.speed 2`, or an alias
+/// such as `--speed 2` or `--verbose`. `main` applies it over the config
+/// through the key's parser, so a bad value is reported there.
+pub const Set = struct {
+    /// The index in `schema.keys`.
+    key: usize,
+    text: []const u8,
+    /// The flag as typed, without `=value`, for messages.
+    flag: []const u8,
+};
+
 pub const Options = struct {
     command: Command = .none,
-    verbose: bool = false,
     log_file: ?[]const u8 = null,
-    /// `--renderer`; null is `auto`. Valid with `detect`, `play` and `browse`.
+    /// `--config <path>`, as typed.
+    config_path: ?[]const u8 = null,
+    /// `--no-config`.
+    no_config: bool = false,
+    /// `--renderer`; null is `auto`. Valid with `detect`, `play` and `browse`;
+    /// `play` and `browse` take `video_renderer` instead, which the flag
+    /// also sets.
     renderer: ?Backend = null,
+    /// The config's `video.renderer`, set by `main` for `play` and `browse`.
+    video_renderer: VideoRenderer = .{},
+    /// `video.renderer` came from a flag.
+    renderer_flag: bool = false,
     /// `detect --json`.
     json: bool = false,
     /// Set when `command == .run`.
@@ -34,6 +62,31 @@ pub const Options = struct {
     core: Core = .{},
     /// Set when `command == .browse`.
     browse: Browse = .{},
+    /// Set when `command == .config`.
+    config: ConfigCmd = .{},
+    set_buf: [max_sets]Set = undefined,
+    set_len: usize = 0,
+
+    /// The config keys set on the command line, in order. Points into
+    /// `self`, so take it from an `Options` that stays put.
+    pub fn sets(self: *const Options) []const Set {
+        return self.set_buf[0..self.set_len];
+    }
+
+    /// Whether the command reads `config.lua`.
+    pub fn readsConfig(self: *const Options) bool {
+        return switch (self.command) {
+            .browse, .play, .run, .core => true,
+            .none, .help, .version, .detect, .config => false,
+        };
+    }
+};
+
+/// `temui config path|check [<file>]|init`.
+pub const ConfigCmd = struct {
+    sub: ConfigSub = .path,
+    /// `check <file>`.
+    file: ?[]const u8 = null,
 };
 
 /// Bare `temui`: the ROM browser. The options a launched game takes from
@@ -44,8 +97,23 @@ pub const Browse = struct {
     overlay: bool = false,
     /// False with `--no-audio`.
     audio: bool = true,
+    /// From the config's `audio.step`, set by `main`: percent per volume
+    /// key press.
+    volume_step: u8 = 20,
+    /// From the config's `audio.volume`, set by `main`: the start level in
+    /// percent, unmuted; null: `"last"`.
+    volume: ?u8 = null,
     keyboard: Keyboard = .auto,
+    /// From the config's `input.mode_key`, set by `main`.
     mode_key: u8 = ']',
+    /// From the config's `emulation.speed`, set by `main`.
+    speed: Speed = .normal,
+    /// From the config's `video.present_fps`, set by `main`; null: the
+    /// core's rate.
+    present_fps: ?f64 = null,
+    /// From the config's `cores.buildbot_url`, set by `main`; null: the
+    /// default. `TEMUI_BUILDBOT_URL` wins.
+    buildbot_url: ?[]const u8 = null,
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least
@@ -75,9 +143,8 @@ pub const Core = struct {
                 const a = it.rest[it.i];
                 it.i += 1;
                 if (a.len > 1 and a[0] == '-') {
-                    if (matchValued(a)) |m| if (m.inline_value == null) {
-                        it.i += 1;
-                    };
+                    const separate = if (matchValued(a)) |m| m.inline_value == null else if (dottedFlag(a)) |d| d.inline_value == null else false;
+                    if (separate) it.i += 1;
                     continue;
                 }
                 return a;
@@ -115,16 +182,25 @@ pub const Play = struct {
     /// As for `Run.core`.
     core: []const u8 = "",
     rom: []const u8 = "",
+    /// From the config's `emulation.speed` (`--speed` sets it), set by `main`.
     speed: Speed = .normal,
-    /// `--present-fps`; null is the core's fps.
+    /// From the config's `video.present_fps` (`--present-fps` sets it), set
+    /// by `main`; null is the core's fps.
     present_fps: ?f64 = null,
     /// `--overlay`: start with the detailed stats in the status line.
     overlay: bool = false,
     paused: bool = false,
     /// False with `--no-audio`: no device is opened.
     audio: bool = true,
+    /// From the config's `audio.step`, set by `main`: percent per volume
+    /// key press.
+    volume_step: u8 = 20,
+    /// From the config's `audio.volume`, set by `main`: the start level in
+    /// percent, unmuted; null: `"last"`.
+    volume: ?u8 = null,
     keyboard: Keyboard = .auto,
-    /// `--mode-key ctrl-<key>`: the chord's key, lowercase.
+    /// The chord's key, lowercase: from the config's `input.mode_key`
+    /// (`--mode-key` sets it), set by `main`.
     mode_key: u8 = ']',
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
@@ -167,9 +243,19 @@ pub const Error = struct {
         play_only,
         /// `arg` is a `core` option given without the subcommand it needs.
         core_only,
-        /// `core` without a known subcommand; `value` is what was given
-        /// (empty when nothing was).
+        /// `arg` (`--config`, `--no-config`) with a command that reads no config.
+        config_only,
+        /// `arg` (`core` or `config`) without a known subcommand; `value` is
+        /// what was given (empty when nothing was).
         invalid_subcommand,
+        /// `arg` is `--<a.b>` for no config key; `value` is the nearest key
+        /// (empty when none is near).
+        unknown_key,
+        /// `arg` names a config key whose value is a table.
+        table_key,
+        /// `arg` names a config key the command (`value`) doesn't use.
+        key_not_used,
+        too_many_sets,
         /// `arg`'s `value` is not one of the allowed choices.
         invalid_choice,
         /// `run` without `--headless`.
@@ -178,8 +264,6 @@ pub const Error = struct {
         missing_required,
         /// `arg`'s `value` is not a positive integer.
         invalid_number,
-        /// `--speed`'s `value` is not a positive number or `max`.
-        invalid_speed,
         /// `arg`'s `value` is not a positive number.
         invalid_positive,
         /// `--option`'s `value` is not `key=value` with a non-empty key.
@@ -187,8 +271,6 @@ pub const Error = struct {
         too_many_options,
         /// `--keyboard`'s `value` is not auto, kitty or legacy.
         invalid_keyboard,
-        /// `--mode-key`'s `value` is not an allowed Ctrl chord.
-        invalid_mode_key,
     };
 
     pub fn write(e: Error, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -196,21 +278,32 @@ pub const Error = struct {
             .unknown_option => try w.print("temui: unknown option '{s}'\n", .{e.arg}),
             .missing_value => try w.print("temui: option '{s}' requires a value\n", .{e.arg}),
             .unexpected_argument => try w.print("temui: unexpected argument '{s}'\n", .{e.arg}),
-            .run_only, .detect_only, .play_only, .core_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
+            .run_only, .detect_only, .play_only, .core_only, .config_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
             .invalid_choice => try w.print("temui: option '{s}' needs one of kitty, halfblock, ascii, auto; got '{s}'\n", .{ e.arg, e.value }),
-            .invalid_subcommand => if (e.value.len == 0)
-                try w.writeAll("temui: core needs one of install, list, update, remove\n")
+            .invalid_subcommand => {
+                const subs = if (eql(e.arg, "config")) "path, check or init" else "install, list, update or remove";
+                if (e.value.len == 0)
+                    try w.print("temui: {s} needs one of {s}\n", .{ e.arg, subs })
+                else
+                    try w.print("temui: unknown {s} command '{s}'; expected {s}\n", .{ e.arg, e.value, subs });
+            },
+            .unknown_key => if (e.value.len == 0)
+                try w.print("temui: unknown option '{s}': no such config key\n", .{e.arg})
             else
-                try w.print("temui: unknown core command '{s}'; expected install, list, update or remove\n", .{e.value}),
+                try w.print("temui: unknown option '{s}' (did you mean --{s}?)\n", .{ e.arg, e.value }),
+            .table_key => try w.print("temui: option '{s}': its value is a table; set it in config.lua\n", .{e.arg}),
+            .key_not_used => if (eql(e.value, "run") or eql(e.value, "core"))
+                try w.print("temui: option '{s}' has no effect with '{s}', which takes only {s}\n", .{ e.arg, e.value, all_command_flags })
+            else
+                try w.print("temui: option '{s}' has no effect with '{s}'\n", .{ e.arg, e.value }),
+            .too_many_sets => try w.print("temui: too many config-key options (at most {d})\n", .{max_sets}),
             .headless_required => try w.writeAll("temui: run requires --headless (interactive run arrives in a later item)\n"),
             .missing_required => try w.print("temui: {s} requires '{s}'\n", .{ e.value, e.arg }),
             .invalid_number => try w.print("temui: option '{s}' needs a positive integer, got '{s}'\n", .{ e.arg, e.value }),
-            .invalid_speed => try w.print("temui: option '{s}' needs a number from {d} to {d} or 'max', got '{s}'\n", .{ e.arg, min_number, max_number, e.value }),
             .invalid_positive => try w.print("temui: option '{s}' needs a number from {d} to {d}, got '{s}'\n", .{ e.arg, min_number, max_number, e.value }),
             .malformed_option => try w.print("temui: option '{s}' needs <key>=<value>, got '{s}'\n", .{ e.arg, e.value }),
             .too_many_options => try w.print("temui: too many '{s}' options (at most {d})\n", .{ e.arg, max_core_options }),
             .invalid_keyboard => try w.print("temui: option '{s}' needs one of auto, kitty, legacy; got '{s}'\n", .{ e.arg, e.value }),
-            .invalid_mode_key => try w.print("temui: option '{s}' needs ctrl-a to ctrl-z, ctrl-], ctrl-\\ or ctrl-^ (not ctrl-c, ctrl-h, ctrl-i, ctrl-j, ctrl-m or ctrl-[); got '{s}'\n", .{ e.arg, e.value }),
         }
         try w.writeAll("Try 'temui --help' for more information.\n");
     }
@@ -222,11 +315,12 @@ pub const Result = union(enum) {
 };
 
 /// Options that take a value, as `--name value` or `--name=value`.
-const Valued = enum { log_file, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key };
+const Valued = enum { log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key };
 
 fn valuedName(v: Valued) []const u8 {
     return switch (v) {
         .log_file => "--log-file",
+        .config => "--config",
         .renderer => "--renderer",
         .core => "--core",
         .rom => "--rom",
@@ -258,6 +352,10 @@ const Where = enum {
     core_install_update,
     /// `core update` only.
     core_update,
+    /// The commands that read a config, and `config`.
+    config_path,
+    /// The commands that read a config.
+    reads_config,
 
     fn allows(w: Where, c: Command) bool {
         return switch (w) {
@@ -269,6 +367,8 @@ const Where = enum {
             .detect => c == .detect,
             .detect_play_browse => c == .detect or c == .play or c == .none,
             .core_install_update, .core_update => c == .core,
+            .config_path => c == .none or c == .play or c == .run or c == .core or c == .config,
+            .reads_config => c == .none or c == .play or c == .run or c == .core,
         };
     }
 
@@ -287,6 +387,7 @@ const Where = enum {
             .play, .play_browse => .play_only,
             .detect, .detect_play_browse => .detect_only,
             .core_install_update, .core_update => .core_only,
+            .config_path, .reads_config => .config_only,
         };
     }
 };
@@ -294,16 +395,14 @@ const Where = enum {
 /// Null for global options (and unknown names).
 fn whereOf(name: []const u8) ?Where {
     const table = [_]struct { []const u8, Where }{
-        .{ "--headless", .run },                .{ "--rom", .run },                .{ "--frames", .run },
-        .{ "--dump-ppm", .run },                .{ "--dump-every", .run },         .{ "--core", .run_play_browse },
-        .{ "--option", .run_play },             .{ "--system-dir", .run_play },    .{ "--save-dir", .run_play },
-        .{ "--speed", .play },                  .{ "--present-fps", .play },       .{ "--duration", .play },
-        .{ "--overlay", .play_browse },         .{ "--paused", .play },            .{ "--json", .detect },
-        .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },   .{ "--mode-key", .play_browse },
-        .{ "--no-audio", .play_browse },
-        .{ "--allow-unsigned", .core_install_update },
-        .{ "--allow-downgrade", .core_update },
-        .{ "--check", .core_update },
+        .{ "--headless", .run },                .{ "--rom", .run },                            .{ "--frames", .run },
+        .{ "--dump-ppm", .run },                .{ "--dump-every", .run },                     .{ "--core", .run_play_browse },
+        .{ "--option", .run_play },             .{ "--system-dir", .run_play },                .{ "--save-dir", .run_play },
+        .{ "--speed", .play_browse },           .{ "--present-fps", .play_browse },            .{ "--duration", .play },
+        .{ "--overlay", .play_browse },         .{ "--paused", .play },                        .{ "--json", .detect },
+        .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
+        .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
+        .{ "--check", .core_update },           .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
     };
     for (table) |e| if (eql(e[0], name)) return e[1];
     return null;
@@ -321,6 +420,8 @@ fn validWith(name: []const u8) []const u8 {
         .detect_play_browse => "'detect', 'play' or bare 'temui'",
         .core_install_update => "'core install' or 'core update'",
         .core_update => "'core update'",
+        .config_path => "'play', 'run', 'core', 'config' or bare 'temui'",
+        .reads_config => "'play', 'run', 'core' or bare 'temui'",
     };
 }
 
@@ -333,6 +434,7 @@ pub fn parse(args: []const [:0]const u8) Result {
     var headless = false;
     var frames_set = false;
     var core_sub: ?CoreSub = null;
+    var config_sub: ?ConfigSub = null;
     // The first option of each kind and its position, so that once the
     // command is known the earliest misplaced one is reported.
     const Seen = struct { name: []const u8, pos: usize };
@@ -346,7 +448,9 @@ pub fn parse(args: []const [:0]const u8) Result {
         } else if (eql(arg, "-V") or eql(arg, "--version")) {
             if (opts.command != .help) opts.command = .version;
         } else if (eql(arg, "-v") or eql(arg, "--verbose")) {
-            opts.verbose = true;
+            if (addSet(&opts, key_log_level, "debug", "--verbose")) |e| return .{ .err = e };
+        } else if (eql(arg, "--no-config")) {
+            opts.no_config = true;
         } else if (eql(arg, "--headless")) {
             headless = true;
         } else if (eql(arg, "--json")) {
@@ -372,8 +476,12 @@ pub fn parse(args: []const [:0]const u8) Result {
             if (value.len == 0) return .{ .err = .{ .kind = .missing_value, .arg = name } };
             switch (m.which) {
                 .log_file => opts.log_file = value,
-                .renderer => opts.renderer = if (eql(value, "auto")) null else std.meta.stringToEnum(Backend, value) orelse
-                    return .{ .err = .{ .kind = .invalid_choice, .arg = name, .value = value } },
+                .config => opts.config_path = value,
+                .renderer => {
+                    opts.renderer = if (eql(value, "auto")) null else std.meta.stringToEnum(Backend, value) orelse
+                        return .{ .err = .{ .kind = .invalid_choice, .arg = name, .value = value } };
+                    if (addSet(&opts, comptime schema.find("video.renderer").?, value, name)) |e| return .{ .err = e };
+                },
                 // Shared with `play`, which takes them from `opts.run` below.
                 .core => opts.run.core = value,
                 .system_dir => opts.run.system_dir = value,
@@ -399,22 +507,38 @@ pub fn parse(args: []const [:0]const u8) Result {
                     opts.run.option_buf[opts.run.option_len] = .{ .key = value[0..eq], .value = value[eq + 1 ..] };
                     opts.run.option_len += 1;
                 },
-                .speed => opts.play.speed = if (eql(value, "max")) .max else .{
-                    .x = parsePositive(value) orelse return .{ .err = .{ .kind = .invalid_speed, .arg = name, .value = value } },
-                },
-                .present_fps, .duration => {
-                    const x = parsePositive(value) orelse return .{ .err = .{ .kind = .invalid_positive, .arg = name, .value = value } };
-                    if (m.which == .present_fps) opts.play.present_fps = x else opts.play.duration_s = x;
-                },
+                // Aliases of config keys: checked by the key's parser in `main`.
+                .speed => if (addSet(&opts, comptime schema.find("emulation.speed").?, value, name)) |e| return .{ .err = e },
+                .present_fps => if (addSet(&opts, comptime schema.find("video.present_fps").?, value, name)) |e| return .{ .err = e },
+                .mode_key => if (addSet(&opts, comptime schema.find("input.mode_key").?, value, name)) |e| return .{ .err = e },
+                .duration => opts.play.duration_s = parsePositive(value) orelse
+                    return .{ .err = .{ .kind = .invalid_positive, .arg = name, .value = value } },
                 .keyboard => opts.play.keyboard = std.meta.stringToEnum(Keyboard, value) orelse
                     return .{ .err = .{ .kind = .invalid_keyboard, .arg = name, .value = value } },
-                .mode_key => opts.play.mode_key = parseModeKey(value) orelse
-                    return .{ .err = .{ .kind = .invalid_mode_key, .arg = name, .value = value } },
             }
+        } else if (dottedFlag(arg)) |d| {
+            const k = schema.find(d.path) orelse
+                return .{ .err = .{ .kind = .unknown_key, .arg = d.flag, .value = schema.suggestFlag(d.path) orelse "" } };
+            if (!schema.keys[k].flag) return .{ .err = .{ .kind = .table_key, .arg = d.flag } };
+            // An empty value goes to the key's parser (`--cores.buildbot_url=`
+            // is the default); only a missing one is an error here.
+            const value = d.inline_value orelse blk: {
+                i += 1;
+                if (i == args.len) return .{ .err = .{ .kind = .missing_value, .arg = d.flag } };
+                break :blk args[i];
+            };
+            if (addSet(&opts, k, value, d.flag)) |e| return .{ .err = e };
         } else if (arg.len > 1 and arg[0] == '-') {
             return .{ .err = .{ .kind = .unknown_option, .arg = arg } };
-        } else if (cmd == .none and (eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core"))) {
+        } else if (cmd == .none and (eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core") or eql(arg, "config"))) {
             cmd = std.meta.stringToEnum(Command, arg).?;
+            continue;
+        } else if (cmd == .config and config_sub == null) {
+            config_sub = std.meta.stringToEnum(ConfigSub, arg) orelse
+                return .{ .err = .{ .kind = .invalid_subcommand, .arg = "config", .value = arg } };
+            continue;
+        } else if (cmd == .config and config_sub.? == .check and opts.config.file == null) {
+            opts.config.file = arg;
             continue;
         } else if (cmd == .core and core_sub == null) {
             core_sub = std.meta.stringToEnum(CoreSub, arg) orelse
@@ -446,6 +570,11 @@ pub fn parse(args: []const [:0]const u8) Result {
         if (misplaced == null or seen.pos < misplaced.?[1].pos) misplaced = .{ w, seen };
     }
     if (misplaced) |m| return .{ .err = .{ .kind = m[0].misplaced(), .arg = m[1].name } };
+    // Dotted flags (aliases have a `Where`, checked above).
+    for (opts.sets()) |st| {
+        if (std.mem.indexOfScalar(u8, st.flag, '.') == null) continue;
+        if (!keyUsedBy(cmd, st.key)) return .{ .err = .{ .kind = .key_not_used, .arg = st.flag, .value = @tagName(cmd) } };
+    }
 
     switch (cmd) {
         .none => {
@@ -455,7 +584,6 @@ pub fn parse(args: []const [:0]const u8) Result {
                 .overlay = opts.play.overlay,
                 .audio = opts.play.audio,
                 .keyboard = opts.play.keyboard,
-                .mode_key = opts.play.mode_key,
             };
             opts.run = .{};
             opts.play = .{};
@@ -497,6 +625,10 @@ pub fn parse(args: []const [:0]const u8) Result {
             }
             opts.command = .core;
         },
+        .config => {
+            opts.config.sub = config_sub orelse return .{ .err = .{ .kind = .invalid_subcommand, .arg = "config" } };
+            opts.command = .config;
+        },
         .help, .version, .browse => unreachable,
     }
     return .{ .ok = opts };
@@ -507,30 +639,57 @@ fn missingRequired(arg: []const u8, command: []const u8) Result {
 }
 
 /// A decimal number from `min_number` to `max_number`: digits with at most
-/// one '.', so no signs, exponents, `inf` or `nan`.
+/// one '.', so no signs, exponents, `inf` or `nan`. The config's parser.
 fn parsePositive(value: []const u8) ?f64 {
-    var dots: usize = 0;
-    var digits: usize = 0;
-    for (value) |ch| {
-        if (ch == '.') dots += 1 else if (std.ascii.isDigit(ch)) digits += 1 else return null;
-    }
-    if (dots > 1 or digits == 0) return null;
-    const x = std.fmt.parseFloat(f64, value) catch return null;
-    if (!(x >= min_number) or x > max_number) return null;
-    return x;
+    return schema.positiveText(value);
 }
 
-/// `ctrl-<key>` (any case) → the key, lowercase. Refuses Ctrl-C (quit) and
-/// the chords legacy terminals send as other keys: Ctrl-H (Backspace),
-/// Ctrl-I (Tab), Ctrl-J and Ctrl-M (Enter) and Ctrl-[ (Esc).
-pub fn parseModeKey(value: []const u8) ?u8 {
-    if (value.len != "ctrl-x".len or !std.ascii.startsWithIgnoreCase(value, "ctrl-")) return null;
-    const k = std.ascii.toLower(value[5]);
-    return switch (k) {
-        'c', 'h', 'i', 'j', 'm' => null,
-        'a'...'b', 'd'...'g', 'k'...'l', 'n'...'z', ']', '\\', '^' => k,
-        else => null,
+const key_log_level = schema.find("log.level").?;
+
+/// Records `--<flag> text` for `schema.keys[key]`.
+fn addSet(opts: *Options, key: usize, text: []const u8, flag: []const u8) ?Error {
+    if (opts.set_len == max_sets) return .{ .kind = .too_many_sets, .arg = flag };
+    opts.set_buf[opts.set_len] = .{ .key = key, .text = text, .flag = flag };
+    opts.set_len += 1;
+    return null;
+}
+
+/// Whether `cmd` uses config key `key`: `play` and bare `temui` use every
+/// key; `run` and `core` only those marked `all_commands`.
+fn keyUsedBy(cmd: Command, key: usize) bool {
+    return switch (cmd) {
+        .none, .play => true,
+        .run, .core => schema.keys[key].all_commands,
+        .help, .version, .browse, .detect, .config => false,
     };
+}
+
+/// `--log.level and --cores.buildbot_url`: the keys `run` and `core` take.
+const all_command_flags = blk: {
+    var names: []const []const u8 = &.{};
+    for (schema.keys) |k| if (k.all_commands) {
+        names = names ++ &[_][]const u8{"--" ++ k.path};
+    };
+    var out: []const u8 = "";
+    for (names, 0..) |n, i| out = out ++ (if (i == 0) "" else if (i == names.len - 1) " and " else ", ") ++ n;
+    break :blk out;
+};
+
+const Dotted = struct {
+    /// The key path: `emulation.speed`.
+    path: []const u8,
+    /// `--emulation.speed`.
+    flag: []const u8,
+    inline_value: ?[]const u8,
+};
+
+/// `--a.b` or `--a.b=value`: a config key as a flag.
+fn dottedFlag(arg: []const u8) ?Dotted {
+    if (!std.mem.startsWith(u8, arg, "--")) return null;
+    const end = std.mem.indexOfScalar(u8, arg, '=') orelse arg.len;
+    const p = arg[2..end];
+    if (std.mem.indexOfScalar(u8, p, '.') == null) return null;
+    return .{ .path = p, .flag = arg[0..end], .inline_value = if (end < arg.len) arg[end + 1 ..] else null };
 }
 
 const Match = struct { which: Valued, inline_value: ?[]const u8 };
@@ -547,7 +706,7 @@ fn matchValued(arg: []const u8) ?Match {
     return null;
 }
 
-pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.Io.Writer.Error!void {
+pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, config_path: []const u8) std.Io.Writer.Error!void {
     try w.print(
         \\temui — a terminal libretro frontend
         \\
@@ -559,32 +718,40 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\       temui core update [<system|core>...] [--check] [--allow-downgrade] [--allow-unsigned]
         \\       temui core list
         \\       temui core remove <system|core>...
+        \\       temui config path | check [<file>] | init
         \\
         \\Options:
         \\  -h, --help              Show this help and exit
         \\  -V, --version           Show the version and exit
-        \\  -v, --verbose           Log at debug level
+        \\  -v, --verbose           Log at debug level (--log.level debug)
         \\      --log-file <path>   Log to <path> instead of the log directory
         \\      --renderer <name>   kitty, halfblock, ascii or auto (default); 'play', 'detect'
-        \\                          and the browser
+        \\                          and the browser (--video.renderer)
+        \\      --config <file>     Read this config file instead of the default
+        \\      --no-config         Read no config file: built-in defaults
+        \\      --<key> <value>     Set a config key, overriding the file: --emulation.speed 2
+        \\                          or --emulation.speed=2 (keys below)
         \\
         \\Browser (bare 'temui' in a terminal; prints this help elsewhere):
         \\Browse directories and launch a ROM. It starts in the directory a ROM
         \\was last launched from, else the working directory. Press ? for its keys.
         \\      --core <name|path>  The core for every launch (default: the system for
         \\                          the ROM's extension; offers to install a missing one)
-        \\      --overlay, --no-audio, --keyboard, --mode-key   As for 'play'
+        \\      --speed, --present-fps, --overlay, --no-audio, --keyboard, --mode-key
+        \\                          As for 'play'
         \\
         \\Play options (run a game in this terminal):
         \\      --core <name|path>  The core: a library path, or an installed core or system
         \\                          (default: the system for the ROM's extension)
         \\      --speed <x>         Starting speed: a multiple such as 0.25 or 4, or max (default 1)
+        \\                          (--emulation.speed)
         \\      --present-fps <f>   Draw at most <f> frames per second (default: the core's fps)
+        \\                          (--video.present_fps)
         \\      --overlay           Start with the detailed stats in the status line
         \\      --no-audio          Don't open an audio device (play silently)
         \\      --keyboard <mode>   auto (default), kitty or legacy; ignored on Windows
         \\      --mode-key <chord>  The chord that leaves game mode (default ctrl-]);
-        \\                          ctrl-a to ctrl-z, ctrl-], ctrl-\ or ctrl-^
+        \\                          ctrl-a to ctrl-z, ctrl-], ctrl-\ or ctrl-^ (--input.mode_key)
         \\      --paused            Start paused, showing the first frame
         \\      --duration <s>      Quit after <s> seconds
         \\      --option, --system-dir, --save-dir   As for 'run'
@@ -630,11 +797,33 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8) std.
         \\      --check             update: change nothing; exit 10 if an update is available
         \\      --allow-downgrade   update: accept a signed build older than the pinned one
         \\
+        \\Config commands (config.lua, a Lua file returning a table; read when temui
+        \\starts, so a change applies at the next start):
+        \\  path                    Print the config file's path and whether it exists
+        \\  check [<file>]          Validate it; exit 1 on errors
+        \\  init                    Write a commented template with every key at its default
+        \\
+        \\Config keys as flags ('play' and bare 'temui' take every key; 'run' and 'core'
+        \\take {s}):
+        \\
+    , .{all_command_flags});
+    for (schema.keys) |k| {
+        if (!k.flag) continue;
+        try w.print("      --{s}", .{k.path});
+        try w.splatByteAll(' ', @max(1, key_column -| k.path.len));
+        try w.print("{s}\n", .{k.doc});
+    }
+    try w.print(
+        \\
         \\Logs: {s}
         \\Cores: {s}
+        \\Config: {s}
         \\
-    , .{ log_dir, cores_dir });
+    , .{ log_dir, cores_dir, config_path });
 }
+
+/// Pads `--<key>` so its doc line starts in the options' column.
+const key_column = 18;
 
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
@@ -642,11 +831,27 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 const testing = std.testing;
 
-fn expectOk(args: []const [:0]const u8, want: Options) !void {
+const Want = struct { command: Command, verbose: bool = false, log_file: ?[]const u8 = null };
+
+/// The text of the last `--<path>` set (or alias), if any.
+fn setText(o: *const Options, path: []const u8) ?[]const u8 {
+    const k = schema.find(path).?;
+    var out: ?[]const u8 = null;
+    for (o.sets()) |st| if (st.key == k) {
+        out = st.text;
+    };
+    return out;
+}
+
+fn isVerbose(o: *const Options) bool {
+    return if (setText(o, "log.level")) |t| eql(t, "debug") else false;
+}
+
+fn expectOk(args: []const [:0]const u8, want: Want) !void {
     const r = parse(args);
     try testing.expect(r == .ok);
     try testing.expectEqual(want.command, r.ok.command);
-    try testing.expectEqual(want.verbose, r.ok.verbose);
+    try testing.expectEqual(want.verbose, isVerbose(&r.ok));
     if (want.log_file) |p| {
         try testing.expectEqualStrings(p, r.ok.log_file.?);
     } else {
@@ -703,10 +908,10 @@ test "error message" {
 }
 
 test "usage mentions log and cores dirs" {
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs/here", "/cores/here");
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Logs: /logs/here\nCores: /cores/here\n") != null);
+    try usage(&w, "/logs/here", "/cores/here", "/cfg/config.lua");
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Logs: /logs/here\nCores: /cores/here\nConfig: /cfg/config.lua\n") != null);
 }
 
 fn expectRun(args: []const [:0]const u8) !Run {
@@ -893,8 +1098,9 @@ test "play: every option, both value forms" {
     const p = o.play;
     try testing.expectEqualStrings("c.dylib", p.core);
     try testing.expectEqualStrings("g.gb", p.rom);
-    try testing.expect(p.speed.eql(.{ .x = 0.25 }));
-    try testing.expectEqual(30, p.present_fps.?);
+    try testing.expectEqualStrings("0.25", setText(&o, "emulation.speed").?);
+    try testing.expectEqualStrings("30", setText(&o, "video.present_fps").?);
+    try testing.expectEqualStrings("halfblock", setText(&o, "video.renderer").?);
     try testing.expect(p.overlay);
     try testing.expect(p.paused);
     try testing.expectEqual(1.5, p.duration_s.?);
@@ -904,31 +1110,31 @@ test "play: every option, both value forms" {
     try testing.expectEqualStrings("a", p.options()[0].key);
     try testing.expectEqualStrings("2", p.options()[1].value);
     try testing.expectEqual(@as(?Backend, .halfblock), o.renderer);
-    try testing.expect(o.verbose);
+    try testing.expect(isVerbose(&o));
 
     const o2 = try expectPlay(&.{ "play", "g", "--core", "c", "--speed=max", "--present-fps", "0.2", "--duration=300", "--renderer=auto" });
-    try testing.expect(o2.play.speed.eql(.max));
-    try testing.expectEqual(0.2, o2.play.present_fps.?);
+    try testing.expectEqualStrings("max", setText(&o2, "emulation.speed").?);
+    try testing.expectEqualStrings("0.2", setText(&o2, "video.present_fps").?);
     try testing.expectEqual(300, o2.play.duration_s.?);
     try testing.expectEqual(null, o2.renderer);
-    try testing.expect((try expectPlay(&.{ "play", "g", "--core", "c", "--speed", "4" })).play.speed.eql(.{ .x = 4 }));
+    // The flag's name as typed, for messages.
+    try testing.expectEqualStrings("--speed", o2.sets()[0].flag);
+    try testing.expectEqualStrings("--present-fps", o2.sets()[1].flag);
 }
 
-test "play: number validation" {
-    for ([_][:0]const u8{ "--speed", "--present-fps", "--duration" }) |opt| {
-        for ([_][:0]const u8{ "0", "0.0", "-1", "+1", "abc", "1e3", "inf", "nan", ".", "1.2.3", " 1", "1_0", "1000001", "0.0009", "0.000000000000000000000001" }) |bad| {
-            const r = parse(&.{ "play", "g", "--core", "c", opt, bad });
-            try testing.expect(r == .err);
-            const want: Error.Kind = if (eql(opt, "--speed")) .invalid_speed else .invalid_positive;
-            try testing.expectEqual(want, r.err.kind);
-            try testing.expectEqualStrings(opt, r.err.arg);
-            try testing.expectEqualStrings(bad, r.err.value);
-        }
-        for ([_][:0]const u8{ ".5", "5.", "1000000", "0.001" }) |good| {
-            _ = try expectPlay(&.{ "play", "g", "--core", "c", opt, good });
-        }
+test "play: --duration validation" {
+    for ([_][:0]const u8{ "0", "0.0", "-1", "+1", "abc", "1e3", "inf", "nan", ".", "1.2.3", " 1", "1_0", "1000001", "0.0009", "0.000000000000000000000001" }) |bad| {
+        const r = parse(&.{ "play", "g", "--core", "c", "--duration", bad });
+        try testing.expect(r == .err);
+        try testing.expectEqual(Error.Kind.invalid_positive, r.err.kind);
+        try testing.expectEqualStrings("--duration", r.err.arg);
+        try testing.expectEqualStrings(bad, r.err.value);
     }
-    try expectErr(&.{ "play", "g", "--core", "c", "--present-fps", "max" }, .invalid_positive, "--present-fps");
+    for ([_][:0]const u8{ ".5", "5.", "1000000", "0.001" }) |good| {
+        _ = try expectPlay(&.{ "play", "g", "--core", "c", "--duration", good });
+    }
+    // The aliases' values are checked by their keys' parsers, in `main`.
+    try testing.expectEqualStrings("fast", setText(&try expectPlay(&.{ "play", "g", "--speed", "fast" }), "emulation.speed").?);
     try expectErr(&.{ "play", "g", "--core", "c", "--speed" }, .missing_value, "--speed");
 }
 
@@ -942,14 +1148,7 @@ test "play: --keyboard and --mode-key" {
         try testing.expect(r == .err);
         try testing.expectEqual(if (bad.len == 0) Error.Kind.missing_value else .invalid_keyboard, r.err.kind);
     }
-    for ([_]struct { [:0]const u8, u8 }{
-        .{ "ctrl-]", ']' }, .{ "ctrl-a", 'a' }, .{ "Ctrl-Z", 'z' }, .{ "CTRL-g", 'g' }, .{ "ctrl-\\", '\\' }, .{ "ctrl-^", '^' }, .{ "ctrl-k", 'k' },
-    }) |c| {
-        try testing.expectEqual(c[1], (try expectPlay(&.{ "play", "g", "--core", "c", "--mode-key", c[0] })).play.mode_key);
-    }
-    for ([_][:0]const u8{ "ctrl-c", "ctrl-C", "ctrl-h", "ctrl-i", "ctrl-j", "ctrl-m", "ctrl-[", "ctrl-_", "ctrl-1", "ctrl-", "ctrl-ab", "alt-a", "]", "esc" }) |bad| {
-        try expectErr(&.{ "play", "g", "--core", "c", "--mode-key", bad }, .invalid_mode_key, "--mode-key");
-    }
+    try testing.expectEqualStrings("ctrl-k", setText(&try expectPlay(&.{ "play", "g", "--mode-key", "ctrl-k" }), "input.mode_key").?);
     try expectErr(&.{ "detect", "--keyboard", "kitty" }, .play_only, "--keyboard");
     try expectErr(&.{ "detect", "--mode-key=ctrl-a" }, .play_only, "--mode-key");
 }
@@ -970,7 +1169,7 @@ test "play: usage errors" {
         try expectErr(&.{ "detect", flag }, .play_only, flag);
     }
     try expectErr(&.{"--paused"}, .play_only, "--paused");
-    try expectErr(&.{ "--speed", "2" }, .play_only, "--speed");
+    try expectErr(&.{ "detect", "--speed", "2" }, .play_only, "--speed");
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g", "--frames", "1", "--duration=5" }, .play_only, "--duration");
     // The earliest misplaced option is the one reported.
     try expectErr(&.{ "detect", "--paused", "--core", "c" }, .play_only, "--paused");
@@ -1000,10 +1199,8 @@ test "play: error messages" {
         .{ .{ .kind = .run_only, .arg = "--frames" }, "temui: option '--frames' is only valid with 'run'\n" },
         .{ .{ .kind = .detect_only, .arg = "--renderer" }, "temui: option '--renderer' is only valid with 'detect', 'play' or bare 'temui'\n" },
         .{ .{ .kind = .detect_only, .arg = "--json" }, "temui: option '--json' is only valid with 'detect'\n" },
-        .{ .{ .kind = .invalid_speed, .arg = "--speed", .value = "0" }, "temui: option '--speed' needs a number from 0.001 to 1000000 or 'max', got '0'\n" },
         .{ .{ .kind = .invalid_positive, .arg = "--duration", .value = "x" }, "temui: option '--duration' needs a number from 0.001 to 1000000, got 'x'\n" },
         .{ .{ .kind = .invalid_keyboard, .arg = "--keyboard", .value = "x" }, "temui: option '--keyboard' needs one of auto, kitty, legacy; got 'x'\n" },
-        .{ .{ .kind = .invalid_mode_key, .arg = "--mode-key", .value = "ctrl-c" }, "temui: option '--mode-key' needs ctrl-a to ctrl-z, ctrl-], ctrl-\\ or ctrl-^ (not ctrl-c, ctrl-h, ctrl-i, ctrl-j, ctrl-m or ctrl-[); got 'ctrl-c'\n" },
     };
     for (cases) |c| {
         var buf: [256]u8 = undefined;
@@ -1015,9 +1212,9 @@ test "play: error messages" {
 }
 
 test "usage documents play" {
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores");
+    try usage(&w, "/logs", "/cores", "/cfg");
     for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--no-audio", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
@@ -1047,7 +1244,7 @@ test "browse: defaults and every allowed option" {
     const o = try expectBrowse(&.{ "--renderer", "halfblock", "--keyboard=kitty", "--mode-key", "ctrl-g", "--overlay", "--core", "snes9x" });
     try testing.expectEqual(@as(?Backend, .halfblock), o.renderer);
     try testing.expectEqual(Keyboard.kitty, o.browse.keyboard);
-    try testing.expectEqual(@as(u8, 'g'), o.browse.mode_key);
+    try testing.expectEqualStrings("ctrl-g", setText(&o, "input.mode_key").?);
     try testing.expect(o.browse.overlay);
     try testing.expectEqualStrings("snes9x", o.browse.core);
     // Parsed through `run` and `play`, which are left at their defaults.
@@ -1057,19 +1254,20 @@ test "browse: defaults and every allowed option" {
     // One at a time, both value forms.
     try testing.expectEqual(@as(?Backend, .kitty), (try expectBrowse(&.{"--renderer=kitty"})).renderer);
     try testing.expectEqual(Keyboard.legacy, (try expectBrowse(&.{ "--keyboard", "legacy" })).browse.keyboard);
-    try testing.expectEqual(@as(u8, '\\'), (try expectBrowse(&.{"--mode-key=ctrl-\\"})).browse.mode_key);
+    try testing.expectEqualStrings("ctrl-\\", setText(&try expectBrowse(&.{"--mode-key=ctrl-\\"}), "input.mode_key").?);
+    try testing.expectEqualStrings("2", setText(&try expectBrowse(&.{ "--speed", "2" }), "emulation.speed").?);
+    try testing.expectEqualStrings("30", setText(&try expectBrowse(&.{"--present-fps=30"}), "video.present_fps").?);
     try testing.expect((try expectBrowse(&.{"--overlay"})).browse.overlay);
     try testing.expectEqualStrings("/x/core.so", (try expectBrowse(&.{"--core=/x/core.so"})).browse.core);
 
     const v = try expectBrowse(&.{ "-v", "--log-file", "t.log", "--overlay" });
-    try testing.expect(v.verbose);
+    try testing.expect(isVerbose(&v));
     try testing.expectEqualStrings("t.log", v.log_file.?);
 }
 
 test "browse: play-only and run-only options are refused, naming the command" {
     for ([_][]const [:0]const u8{
-        &.{ "--speed", "2" },      &.{"--paused"},             &.{ "--duration", "5" },
-        &.{"--present-fps=30"},
+        &.{"--paused"}, &.{ "--duration", "5" },
     }) |args| try expectErr(args, .play_only, args[0][0 .. std.mem.indexOfScalar(u8, args[0], '=') orelse args[0].len]);
     for ([_][]const [:0]const u8{
         &.{ "--option", "a=1" }, &.{ "--system-dir", "s" }, &.{"--save-dir=d"},
@@ -1078,7 +1276,7 @@ test "browse: play-only and run-only options are refused, naming the command" {
     try expectErr(&.{"--json"}, .detect_only, "--json");
     try expectErr(&.{"--allow-unsigned"}, .core_only, "--allow-unsigned");
     // Each message names 'play' (or 'run' or 'play').
-    for ([_][]const u8{ "--speed", "--paused", "--duration", "--present-fps", "--option", "--system-dir", "--save-dir" }) |name| {
+    for ([_][]const u8{ "--paused", "--duration", "--option", "--system-dir", "--save-dir" }) |name| {
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try (Error{ .kind = if (whereOf(name).? == .play) .play_only else .run_only, .arg = name }).write(&w);
@@ -1091,9 +1289,9 @@ test "browse: play-only and run-only options are refused, naming the command" {
 }
 
 test "usage documents the browser" {
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores");
+    try usage(&w, "/logs", "/cores", "/cfg");
     for ([_][]const u8{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else the working directory", "Press ? for its keys" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
@@ -1183,7 +1381,7 @@ test "core: usage errors" {
 
 test "core: error messages" {
     const cases = [_]struct { Error, []const u8 }{
-        .{ .{ .kind = .invalid_subcommand, .arg = "core" }, "temui: core needs one of install, list, update, remove\n" },
+        .{ .{ .kind = .invalid_subcommand, .arg = "core" }, "temui: core needs one of install, list, update or remove\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "core", .value = "x" }, "temui: unknown core command 'x'; expected install, list, update or remove\n" },
         .{ .{ .kind = .core_only, .arg = "--check" }, "temui: option '--check' is only valid with 'core update'\n" },
         .{ .{ .kind = .core_only, .arg = "--allow-unsigned" }, "temui: option '--allow-unsigned' is only valid with 'core install' or 'core update'\n" },
@@ -1199,13 +1397,133 @@ test "core: error messages" {
 }
 
 test "usage documents core" {
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores");
+    try usage(&w, "/logs", "/cores", "/cfg");
     for ([_][]const u8{ "temui core install <system|core>...", "temui core list", "Core commands", "--allow-unsigned", "--allow-downgrade", "--check" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "dotted config flags: both value forms, in order" {
+    const o = try expectPlay(&.{ "play", "g", "--emulation.speed", "2", "--audio.step=30", "--speed", "4", "--roms.open_last", "true", "--cores.buildbot_url=" });
+    const s = o.sets();
+    try testing.expectEqual(5, s.len);
+    try testing.expectEqualStrings("--emulation.speed", s[0].flag);
+    try testing.expectEqualStrings("2", s[0].text);
+    try testing.expectEqualStrings("--audio.step", s[1].flag);
+    try testing.expectEqualStrings("30", s[1].text);
+    // Later wins when `main` applies them in order.
+    try testing.expectEqualStrings("4", setText(&o, "emulation.speed").?);
+    try testing.expectEqualStrings("true", setText(&o, "roms.open_last").?);
+    // An empty value reaches the key's parser.
+    try testing.expectEqualStrings("", setText(&o, "cores.buildbot_url").?);
+    // Bare `temui` takes every key too.
+    try testing.expectEqualStrings("ascii", setText(&try expectBrowse(&.{ "--status_line.icons", "ascii" }), "status_line.icons").?);
+}
+
+test "dotted config flags: unknown, table-valued and missing values" {
+    try expectErr(&.{ "--emulation.sped", "2" }, .unknown_key, "--emulation.sped");
+    try testing.expectEqualStrings("emulation.speed", parse(&.{"--emulation.sped=2"}).err.value);
+    try testing.expectEqualStrings("", parse(&.{ "--bogus.key", "1" }).err.value);
+    try expectErr(&.{ "--status_line.game", "x" }, .table_key, "--status_line.game");
+    try expectErr(&.{"--log.level"}, .missing_value, "--log.level");
+    // A dotted name is never an unknown plain option.
+    try expectErr(&.{"--no.such"}, .unknown_key, "--no.such");
+}
+
+test "dotted config flags: each command takes only the keys it uses" {
+    const run_args = [_][:0]const u8{ "run", "--headless", "--rom", "g", "--frames", "1" };
+    var a: [8][:0]const u8 = undefined;
+    @memcpy(a[0..6], &run_args);
+    a[6] = "--log.level";
+    a[7] = "debug";
+    try testing.expectEqualStrings("debug", setText(&(parse(&a).ok), "log.level").?);
+    a[6] = "--cores.buildbot_url";
+    a[7] = "https://m.example";
+    try testing.expect(parse(&a) == .ok);
+    a[6] = "--emulation.speed";
+    a[7] = "2";
+    try expectErr(&a, .key_not_used, "--emulation.speed");
+    try testing.expectEqualStrings("run", parse(&a).err.value);
+    try testing.expect(parse(&.{ "core", "list", "--log.level=warn" }) == .ok);
+    try expectErr(&.{ "core", "list", "--input.leader=," }, .key_not_used, "--input.leader");
+    try expectErr(&.{ "detect", "--log.level=warn" }, .key_not_used, "--log.level");
+    try expectErr(&.{ "config", "check", "--log.level=warn" }, .key_not_used, "--log.level");
+    // A dotted flag's separate value isn't a core name.
+    try expectNames(&(try expectCore(&.{ "core", "install", "--log.level", "debug", "snes" })), &.{"snes"});
+    // -v stays global.
+    try expectOk(&.{ "detect", "-v" }, .{ .command = .detect, .verbose = true });
+}
+
+test "dotted config flag messages" {
+    const cases = [_]struct { Error, []const u8 }{
+        .{ .{ .kind = .unknown_key, .arg = "--emulation.sped", .value = "emulation.speed" }, "temui: unknown option '--emulation.sped' (did you mean --emulation.speed?)\n" },
+        .{ .{ .kind = .unknown_key, .arg = "--x.y" }, "temui: unknown option '--x.y': no such config key\n" },
+        .{ .{ .kind = .table_key, .arg = "--status_line.game" }, "temui: option '--status_line.game': its value is a table; set it in config.lua\n" },
+        .{ .{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "run" }, "temui: option '--emulation.speed' has no effect with 'run', which takes only --log.level and --cores.buildbot_url\n" },
+        .{ .{ .kind = .key_not_used, .arg = "--log.level", .value = "detect" }, "temui: option '--log.level' has no effect with 'detect'\n" },
+        .{ .{ .kind = .config_only, .arg = "--no-config" }, "temui: option '--no-config' is only valid with 'play', 'run', 'core' or bare 'temui'\n" },
+        .{ .{ .kind = .invalid_subcommand, .arg = "config" }, "temui: config needs one of path, check or init\n" },
+        .{ .{ .kind = .invalid_subcommand, .arg = "config", .value = "x" }, "temui: unknown config command 'x'; expected path, check or init\n" },
+    };
+    for (cases) |c| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try c[0].write(&w);
+        const out = w.buffered();
+        try testing.expectEqualStrings(c[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
+    }
+}
+
+test "--config and --no-config" {
+    const o = try expectPlay(&.{ "play", "g", "--config", "~/c.lua" });
+    try testing.expectEqualStrings("~/c.lua", o.config_path.?);
+    try testing.expect(!o.no_config);
+    try testing.expect((try expectBrowse(&.{"--no-config"})).no_config);
+    try testing.expectEqualStrings("x.lua", (try expectBrowse(&.{"--config=x.lua"})).config_path.?);
+    try testing.expect(parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1", "--no-config" }) == .ok);
+    try testing.expect(parse(&.{ "core", "list", "--config", "c.lua" }) == .ok);
+    try expectErr(&.{ "detect", "--config", "c.lua" }, .config_only, "--config");
+    try expectErr(&.{ "detect", "--no-config" }, .config_only, "--no-config");
+    try expectErr(&.{ "config", "path", "--no-config" }, .config_only, "--no-config");
+    try expectErr(&.{"--config"}, .missing_value, "--config");
+}
+
+test "config: subcommands" {
+    for ([_]struct { [:0]const u8, ConfigSub }{ .{ "path", .path }, .{ "check", .check }, .{ "init", .init } }) |c| {
+        const r = parse(&.{ "config", c[0] });
+        try testing.expectEqual(Command.config, r.ok.command);
+        try testing.expectEqual(c[1], r.ok.config.sub);
+        try testing.expectEqual(null, r.ok.config.file);
+    }
+    const ck = parse(&.{ "config", "check", "my.lua" }).ok;
+    try testing.expectEqualStrings("my.lua", ck.config.file.?);
+    const cp = parse(&.{ "--config", "c.lua", "config", "path" }).ok;
+    try testing.expectEqualStrings("c.lua", cp.config_path.?);
+    try expectErr(&.{"config"}, .invalid_subcommand, "config");
+    try expectErr(&.{ "config", "edit" }, .invalid_subcommand, "config");
+    try expectErr(&.{ "config", "check", "a", "b" }, .unexpected_argument, "b");
+    try expectErr(&.{ "config", "init", "a" }, .unexpected_argument, "a");
+    try expectErr(&.{ "config", "path", "--overlay" }, .play_only, "--overlay");
+    try expectOk(&.{ "config", "init", "--help" }, .{ .command = .help });
+    // `config` is a ROM after `play`.
+    try testing.expectEqualStrings("config", (try expectPlay(&.{ "play", "config" })).play.rom);
+}
+
+test "usage lists the config flags and commands" {
+    var buf: [16384]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try usage(&w, "/logs", "/cores", "/cfg");
+    for ([_][]const u8{ "temui config path | check [<file>] | init", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "take --log.level and --cores.buildbot_url" }) |want| {
+        if (std.mem.indexOf(u8, w.buffered(), want) == null) {
+            std.debug.print("usage lacks '{s}'\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Table-valued keys aren't flags.
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "--status_line.game") == null);
 }

@@ -52,11 +52,17 @@ pub fn build(b: *std.Build) !void {
     test_options.addOption([]const u8, "golden_dir", try b.root.joinString(b.allocator, "testdata/golden"));
     const test_mod = makeModule(b, target, optimize, "src/main.zig");
     test_mod.addImport("test_options", test_options.createModule());
-    const tests = b.addTest(.{ .root_module = test_mod });
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this (repeatable)") orelse &.{};
+    const tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);
     try addRenderGoldenInputs(b, run_tests);
     if (update_goldens) run_tests.has_side_effects = true;
     b.step("test", "Run unit tests").dependOn(&run_tests.step);
+    // The same binary, installed as zig-out/bin/temui-tests, for
+    // scripts/stress-tests.sh (which runs it repeatedly; `test` is cached).
+    b.step("test-bin", "Build the unit-test binary (for scripts/stress-tests.sh)").dependOn(
+        &b.addInstallArtifact(tests, .{ .dest_sub_path = b.fmt("temui-tests{s}", .{target.result.exeFileExt()}) }).step,
+    );
 
     // Cross build: zig-out/<os>-<arch>/temui[.exe]. macOS targets need the
     // macOS SDK (miniaudio's Core Audio backend), so they build only on a
@@ -111,6 +117,11 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
 
     const exe = b.addExecutable(.{ .name = "temui-bench", .root_module = benchModule(b, target, optimize, options) });
     b.step("bench", "Build temui-bench (renderer benchmarks)").dependOn(&b.addInstallArtifact(exe, .{}).step);
+    // Speed checks that tests don't make (D14): reported, never failed on.
+    const wake = b.addRunArtifact(exe);
+    wake.addArg("wake");
+    wake.addPassthruArgs();
+    b.step("bench-wake", "Run temui-bench wake (deadline wake accuracy; pass options after --)").dependOn(&wake.step);
 
     // Its own tests (scenes, stats) keep safety checks on.
     const tests = b.addTest(.{ .root_module = benchModule(b, target, .debug, options) });
@@ -252,7 +263,52 @@ fn makeModule(
     mod.addIncludePath(b.path("vendor/stb_sprintf"));
     mod.addCSourceFile(.{ .file = b.path("src/libretro/core_log.c"), .flags = &.{"-std=c99"} });
     mod.linkLibrary(miniaudio(b, target, optimize));
+    mod.linkLibrary(lua(b, target, optimize));
     return mod;
+}
+
+/// Lua's library sources (vendor/lua): everything but the stand-alone
+/// interpreter and compiler (`lua.c`, `luac.c`, not vendored).
+const lua_sources = [_][]const u8{
+    "lapi.c",    "lauxlib.c",  "lbaselib.c", "lcode.c",    "lcorolib.c", "lctype.c",
+    "ldblib.c",  "ldebug.c",   "ldo.c",      "ldump.c",    "lfunc.c",    "lgc.c",
+    "linit.c",   "liolib.c",   "llex.c",     "lmathlib.c", "lmem.c",     "loadlib.c",
+    "lobject.c", "lopcodes.c", "loslib.c",   "lparser.c",  "lstate.c",   "lstring.c",
+    "lstrlib.c", "ltable.c",   "ltablib.c",  "ltm.c",      "lundump.c",  "lutf8lib.c",
+    "lvm.c",     "lzio.c",
+};
+
+/// Lua libraries already made, keyed as `miniaudio_libs` is.
+var lua_libs: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
+
+/// Lua and its shim (src/config/lua_shim.c, see vendor/lua) as a static
+/// library, made once per target and optimize mode.
+fn lua(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    const key = b.fmt("{s}/{s}/{s}", .{ triple, target.result.cpu.model.name, @tagName(optimize) });
+    if (lua_libs.get(key)) |lib| return lib;
+
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    // POSIX extras (mkstemp, popen) on Linux and macOS; Windows gets its own
+    // from luaconf.h. Never LUA_USE_DLOPEN: config loads no C modules.
+    const flags: []const []const u8 = switch (target.result.os.tag) {
+        .linux, .macos => &.{ "-std=c99", "-DLUA_USE_POSIX" },
+        else => &.{"-std=c99"},
+    };
+    mod.addIncludePath(b.path("vendor/lua"));
+    mod.addCSourceFiles(.{ .root = b.path("vendor/lua"), .files = &lua_sources, .flags = flags });
+    mod.addCSourceFile(.{ .file = b.path("src/config/lua_shim.c"), .flags = flags });
+    const lib = b.addLibrary(.{ .name = "lua", .linkage = .static, .root_module = mod });
+    lua_libs.put(b.allocator, key, lib) catch @panic("OOM");
+    return lib;
 }
 
 /// miniaudio libraries already made, by target triple, CPU model and

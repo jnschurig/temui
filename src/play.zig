@@ -45,7 +45,7 @@ pub fn run(
     defer arena_state.deinit();
 
     var term: Terminal = undefined;
-    try term.enter(arena_state.allocator(), io, env, .{ .renderer = opts.renderer, .keyboard = p.keyboard, .what = "play" }, diag);
+    try term.enter(arena_state.allocator(), io, env, .{ .renderer = opts.video_renderer, .renderer_flag = opts.renderer_flag, .keyboard = p.keyboard, .what = "play" }, diag);
     defer term.leave();
 
     var game: Game = undefined;
@@ -60,6 +60,8 @@ pub fn run(
         .present_fps = p.present_fps,
         .detailed_stats = p.overlay,
         .audio = p.audio,
+        .volume_step = p.volume_step,
+        .volume = p.volume,
         .choice = term.choice,
         .window = term.window(),
         .drain = term.drainPtr(),

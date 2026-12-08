@@ -15,6 +15,9 @@ const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
+const startup = @import("config/startup.zig");
+const config_load = @import("config/load.zig");
+const config_command = @import("config/command.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -61,8 +64,21 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
 
+    // Before logging and the terminal: a config error lands on a normal
+    // screen and stops the run.
+    var started = switch (try startup.resolve(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env })) {
+        .ok => |s| s,
+        .err => |f| {
+            try f.write(stderr);
+            try stderr.flush();
+            return 2;
+        },
+    };
+    defer started.deinit();
+    const cfg = &started.cfg;
+
     log.init(init.gpa, io, .{
-        .verbose = opts.verbose,
+        .level = cfg.log.level,
         .log_file = opts.log_file,
         .log_dir = log_dir,
     }) catch |err| {
@@ -80,14 +96,18 @@ pub fn main(init: std.process.Init) !u8 {
         @import("audio/ma.zig").version(),
         std.json.fmt(args[1..], .{}),
     });
+    startup.logStartup(&started);
 
+    startup.applyTo(cfg, &opts);
+
+    const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
     switch (opts.command) {
         // `parse` never returns `.none`.
-        .none, .help => try printUsage(stdout, log_dir, cores_dir),
+        .none, .help => try printUsage(stdout, log_dir, cores_dir, config_path),
         .browse => {
             // Not in a terminal (a pipe, a script): show usage instead.
             if (!(try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io))) {
-                try printUsage(stdout, log_dir, cores_dir);
+                try printUsage(stdout, log_dir, cores_dir, config_path);
                 try stdout.flush();
                 return 0;
             }
@@ -135,8 +155,14 @@ pub fn main(init: std.process.Init) !u8 {
             };
             try stdout.writeAll(summary.buffered());
         },
+        .config => {
+            const code = try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env }, stdout, stderr);
+            try stdout.flush();
+            try stderr.flush();
+            return code;
+        },
         .core => {
-            const code = try coreCommand(init, &opts.core, cores_dir, stdout, stderr);
+            const code = try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr);
             try stdout.flush();
             try stderr.flush();
             return code;
@@ -158,11 +184,12 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const u8) !void {
+fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const u8, config_path: ?[]const u8) !void {
     try cli.usage(
         stdout,
         log_dir orelse "(unavailable: home directory not set)",
         cores_dir orelse "(unavailable: home directory not set)",
+        config_path orelse "(unavailable: home directory not set)",
     );
 }
 
@@ -195,7 +222,7 @@ fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const
 }
 
 /// `temui core ...`: the exit status.
-fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
+fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u8, buildbot_url: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
     const path = cores_dir orelse {
         try stderr.writeAll("temui: no cores directory: home directory not set\n");
@@ -208,7 +235,7 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
     // Install and update create the cores dir; list and remove treat a
     // missing one as nothing installed.
     const create = c.sub == .install or c.sub == .update;
-    var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, create, stdout, stderr) catch |err| switch (err) {
+    var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, buildbot_url, create, stdout, stderr) catch |err| switch (err) {
         error.InvalidBaseUrl => {
             try stderr.writeAll("temui: ");
             try CoreContext.badBaseUrl(stderr, init.environ_map.get(CoreContext.base_url_env).?);
@@ -238,8 +265,17 @@ test {
     _ = paths;
     _ = log;
     _ = @import("log_files.zig");
+    _ = @import("testing/wait.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
+    _ = @import("config/lua.zig");
+    _ = @import("config/load.zig");
+    _ = @import("config/keyname.zig");
+    _ = @import("config/Config.zig");
+    _ = @import("config/schema.zig");
+    _ = @import("config/suggest.zig");
+    _ = startup;
+    _ = config_command;
     _ = @import("audio/Ring.zig");
     _ = @import("audio/Gain.zig");
     _ = @import("audio/Output.zig");

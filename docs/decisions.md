@@ -61,6 +61,7 @@ Status: accepted 2026-11-23. Facts marked *verified* were checked on that date (
 **Risks / open questions.**
 - Cores that keep global state cannot run twice in one process. Mitigation: one process per instance (D5).
 - Which environment callbacks to implement: start minimal, and add more as each real core needs them.
+- Debug builds make Zig's stack unwinder forget the loaded libraries after each `dlclose` (`DynLib.close`, 10). Zig 0.17.1's unwinder (ELF), which Debug allocators run on every allocation, caches each library's address range and never notices an unload: a core loaded again where an unloaded one was crashed it, and its segfault handler then deadlocked. Keeping cores mapped (`RTLD_NODELETE`) was rejected: a core file replaced on disk and opened again then hit the stale mapping (SIGBUS).
 - **Observed 2026-11-24** (`temui run --headless`, 600 frames, `--verbose`; both cores render correctly with the host from [03](roadmap/03-libretro-host-and-test-core.md)):
   - *snes9x 1.63* handled: `SET_VARIABLES`, `GET_VARIABLE`, `GET_VARIABLE_UPDATE` (every frame), `GET_CORE_OPTIONS_VERSION`, `SET_PIXEL_FORMAT` (RGB565), `SET_GEOMETRY`, `SET_INPUT_DESCRIPTORS`, `GET_LOG_INTERFACE`, `GET_SYSTEM_DIRECTORY`, `GET_SAVE_DIRECTORY`. Unsupported, no visible effect: `GET_AUDIO_VIDEO_ENABLE` (every frame), `GET_VFS_INTERFACE`, `GET_INPUT_BITMASKS`, `SET_SUBSYSTEM_INFO`, `SET_CONTROLLER_INFO`, `SET_PERFORMANCE_LEVEL`, `SET_SUPPORT_ACHIEVEMENTS`.
   - *Gambatte v0.5.0* handled: `SET_VARIABLES`, `GET_VARIABLE`, `GET_VARIABLE_UPDATE`, `GET_CORE_OPTIONS_VERSION`, `SET_PIXEL_FORMAT` (RGB565), `SET_INPUT_DESCRIPTORS`, `GET_LOG_INTERFACE`, `GET_SYSTEM_DIRECTORY`, `GET_CAN_DUPE`. Unsupported, no visible effect: `GET_VFS_INTERFACE`, `GET_INPUT_BITMASKS`, `GET_RUMBLE_INTERFACE`, `GET_LANGUAGE`, `GET_MESSAGE_INTERFACE_VERSION`, `SET_VARIABLE`, `SET_MEMORY_MAPS`, `SET_FASTFORWARDING_OVERRIDE`, `SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK`, `SET_PERFORMANCE_LEVEL`, `SET_SUPPORT_ACHIEVEMENTS`.
@@ -289,9 +290,9 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 **Risks / open questions.**
 - Config format (candidates: ZON, TOML, JSON); Zig std parses ZON and JSON natively. → 10.
-- SRAM write safety: write to a temp file and rename atomically, so a crash can't corrupt a save. → 10.
+- SRAM write safety: write to a temp file and rename atomically, so a crash can't corrupt a save. → 25.
 
-**Roadmap.** [10-persistence-and-config](roadmap/10-persistence-and-config.md).
+**Roadmap.** [10-config](roadmap/10-config.md), [25-persistence](roadmap/25-persistence.md).
 
 ---
 
@@ -336,6 +337,12 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 **Rationale.** Real cores are GPL, large, and fetched over the network, so CI that depends on them is slow and flaky. A test core gives deterministic frames, audio, input echo, SRAM and serialization.
 
+**Tests assert behavior, never speed (10).** A loaded machine is only ever slower, so a test that bounds how fast something happens fails for reasons that aren't bugs.
+- A test waits for a condition, never for a fixed time: it polls with a deadline that fails naming what it waited for (`src/testing/wait.zig`), and smoke-test steps wait for the log line or output the previous key should cause (`Step.log`, `Step.out`). The deadline is a hang guard: generous, not a speed check.
+- Time-driven logic (the watchdog, holds, pacing) is tested on a fake clock, stepped by the test.
+- Bounds that hold on any machine stay: a wake is never early, a wait doesn't spin (its CPU time is a fraction of the time waited), a run has no more frames than the core's rate allows.
+- Speed is measured, never asserted, by opt-in steps that report numbers and never fail: `zig build bench-wake` (deadline wake accuracy), `temui-bench`. CI runs `zig build test --test-timeout 2m`, so a hang names its test; `scripts/stress-tests.sh` runs the tests repeatedly beside a busy loop per CPU to shake out flakes.
+
 **Alternatives rejected.**
 - *Downloading real cores in CI:* network-dependent, slow, and the cores change daily.
 - *Committing real cores to the repo:* GPL obligations and binary bloat.
@@ -379,7 +386,7 @@ Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or 
 
 **Risks / open questions.**
 - ~~The default fallback leader key must not clash with common terminal or tmux bindings (Ctrl-B, Ctrl-A).~~ **Closed in 06:** Ctrl-] (telnet's escape, unbound in tmux and common terminals), changeable with `--mode-key`. On some non-US layouts it is awkward to type; the README says so.
-- Quit prompts guard against losing progress. If 10 adds a resume save state on quit, they could be relaxed.
+- Quit prompts guard against losing progress. If 25 adds a resume save state on quit, they could be relaxed.
 
 **Roadmap.** [06-keyboard-input-and-modes](roadmap/06-keyboard-input-and-modes.md), [08-tui-shell-and-rom-browser](roadmap/08-tui-shell-and-rom-browser.md), [11-game-control-mapping](roadmap/11-game-control-mapping.md), [14-grid-and-command-palette](roadmap/14-grid-and-command-palette.md), [22-multi-instance-input-broadcast](roadmap/22-multi-instance-input-broadcast.md).
 

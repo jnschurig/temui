@@ -15,7 +15,8 @@
 //!   by default: in-process tests share the test runner's stdout, its IPC.
 //! - Hang: with the core option `temui_test_hang_after=<frames>` (default 0,
 //!   off), `retro_run` sleeps forever once that many frames have run, so the
-//!   watchdog can be tested against a stuck core.
+//!   watchdog can be tested against a stuck core. It logs "temui test core:
+//!   hanging after N frames" first.
 //! - Content: required; its CRC32 selects the colour-bar rotation and is shown
 //!   as a 32-bit strip.
 //!
@@ -266,7 +267,11 @@ export fn retro_get_region() c_uint {
 
 export fn retro_run() void {
     if (!game.loaded) return;
-    if (game.hang_after != 0 and game.frame >= game.hang_after) sleepForever();
+    if (game.hang_after != 0 and game.frame >= game.hang_after) {
+        // Tests wait for this line before acting on the hang.
+        log(c.RETRO_LOG_INFO, "temui test core: hanging after %u frames\n", .{game.frame});
+        sleepForever();
+    }
     if (cb.input_poll) |f| f();
     var buttons: u16 = 0;
     if (cb.input_state) |f| {

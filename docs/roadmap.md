@@ -24,8 +24,9 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 07 | [Core acquisition](roadmap/07-core-acquisition.md) | MVP | 01, 03 | ☑ 2026-11-29 |
 | 08 | [TUI shell and ROM browser](roadmap/08-tui-shell-and-rom-browser.md) | MVP | 05, 06, 07 | ☑ |
 | 09 | [Audio](roadmap/09-audio.md) | MVP | 05 | ☑ 2026-12-04 |
-| 10 | [Persistence and config](roadmap/10-persistence-and-config.md) | MVP | 05, 06, 08 | ☐ |
+| 10 | [Config (Lua)](roadmap/10-config.md) | MVP | 05, 06, 08 | ☐ |
 | 11 | [Game control mapping](roadmap/11-game-control-mapping.md) | MVP | 06, 10 | ☐ |
+| 25 | [Persistence](roadmap/25-persistence.md) | MVP | 10 | ☐ |
 | 12 | [Control protocol and registry](roadmap/12-control-protocol-and-registry.md) | next | 05 | ☐ |
 | 13 | [Attach / detach viewer](roadmap/13-attach-detach-viewer.md) | next | 09, 12 | ☐ |
 | 14 | [Grid and command palette](roadmap/14-grid-and-command-palette.md) | next | 08, 12, 13 | ☐ |
@@ -39,6 +40,8 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 22 | [Multi-instance input broadcast](roadmap/22-multi-instance-input-broadcast.md) | later | 12, 13, 14 | ☐ |
 | 23 | [Zipped ROMs](roadmap/23-zipped-roms.md) | later | 08 | ☐ |
 | 24 | [Crisp scaling](roadmap/24-crisp-scaling.md) | next | 04 | ☐ |
+| 26 | [Status line truncation](roadmap/26-status-line-truncation.md) | next | 06 | ☐ |
+| 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12 | ☐ |
 
 ---
 
@@ -107,12 +110,12 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Acceptance sketch:** the test core's tone plays without crackle for 10 minutes. Switching speed mutes and unmutes audio cleanly. Headless runs are silent.
 - **Seed:** [roadmap/09-audio.md](roadmap/09-audio.md)
 
-### 10 · Persistence and config
-- **Goal:** saves survive restarts, and settings live in a config file.
-- **Scope:** SRAM autosave (atomic writes); save-state slots; platform config paths; choosing the config format; ROM directories, leader key and renderer override in config.
-- **Decisions:** D11, D15.
-- **Acceptance sketch:** killing the process mid-game loses no more than the autosave interval. Slots save and load. The config is read from the standard path on each OS.
-- **Seed:** [roadmap/10-persistence-and-config.md](roadmap/10-persistence-and-config.md)
+### 10 · Config (Lua)
+- **Goal:** settings live in a Lua config file, read at startup, with clear errors and command-line overrides.
+- **Scope:** vendored PUC Lua behind a C shim; `config.lua` in the platform config directory (`--config`, `--no-config`); validation that reports every error with the file and line or key path; keys for the ROM directory, leader and mode keys, audio, renderer, speed, status line, log level and buildbot URL; dotted-key flags (`--emulation.speed 2`); `temui config path/check/init`; remembered audio level and last ROM in `state.json`.
+- **Decisions:** D1, D4, D11, D15.
+- **Acceptance sketch:** the config is read from the standard path on each OS. A broken config gives a clear error before the terminal is touched. A flag beats the config. The audio level survives a restart.
+- **Seed:** [roadmap/10-config.md](roadmap/10-config.md)
 
 ### 11 · Game control mapping
 - **Goal:** sensible per-system keyboard controls that users can remap.
@@ -120,6 +123,13 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Decisions:** D9, D15, D11.
 - **Acceptance sketch:** SNES, NES and GB each have defaults. A remap made in the UI persists across restarts. The hardcoded bindings from 06 are gone.
 - **Seed:** [roadmap/11-game-control-mapping.md](roadmap/11-game-control-mapping.md)
+
+### 25 · Persistence
+- **Goal:** saves survive restarts, save states work, and quitting doesn't lose your place.
+- **Scope:** SRAM autosave (atomic writes); save-state slots; save directories; resume-on-quit and relaxing the quit prompts.
+- **Decisions:** D11, D15.
+- **Acceptance sketch:** killing the process mid-game loses no more than the autosave interval. Slots save and load. Relaunching a ROM resumes where it left off.
+- **Seed:** [roadmap/25-persistence.md](roadmap/25-persistence.md)
 
 ## Next — headless, multi-instance, gamepads, releases
 
@@ -165,6 +175,12 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Acceptance sketch:** hard pixel edges fullscreen in Ghostty and Rex; 60 fps at 4K, or a cap that keeps it; smooth mode unchanged; D7 amended with the measured costs.
 - **Seed:** [roadmap/24-crisp-scaling.md](roadmap/24-crisp-scaling.md)
 
+### 26 · Status line truncation
+- **Goal:** a narrow status line loses its least useful text first: the center, then the inner edges of the left and right segments, so the text at each end goes last.
+- **Decisions:** D15.
+- **Acceptance sketch:** at every width, fps and speed are the last text to go.
+- **Seed:** [roadmap/26-status-line-truncation.md](roadmap/26-status-line-truncation.md)
+
 ## Later
 
 ### 17 · Sixel renderer
@@ -187,3 +203,6 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 23 · Zipped ROMs
 - **Goal:** `.zip` ROMs listed in the browser by the system of their single ROM entry, and launchable (optional; deferred from 08). **Decisions:** D4. **Acceptance sketch:** a zip holding one `.sfc` is listed under SNES and plays; other zips are skipped and logged. **Seed:** [roadmap/23-zipped-roms.md](roadmap/23-zipped-roms.md)
+
+### 27 · Lua scripting API
+- **Goal:** Lua scripts that run alongside a game: frame and event hooks, memory access, input injection, overlays. **Decisions:** D6, D8. **Acceptance sketch:** a script shows a RAM value in an overlay each frame; a runaway script is stopped without freezing the game. **Seed:** [roadmap/27-lua-scripting-api.md](roadmap/27-lua-scripting-api.md)

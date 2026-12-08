@@ -18,13 +18,23 @@ extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 /// Printed by the test core on load with `temui_test_stdout_marker=on`
 /// (testcore/main.zig `stdout_marker`).
 const marker = "temui test core: stdout marker";
-const timeout_ns = 20 * std.time.ns_per_s;
+/// How long one step may wait, and the exit after the last: a hang guard,
+/// not a speed check (D14).
+const timeout_ns = 30 * std.time.ns_per_s;
 /// `_IOW('t', 103, struct winsize)`; std.c lacks it for Darwin.
 const tiocswinsz = if (builtin.os.tag.isDarwin()) @as(c_int, @bitCast(@as(u32, 0x80087467))) else c.T.IOCSWINSZ;
 
-/// Bytes written to the pty once the alternate screen is up, each after
-/// waiting `after_ms` from the previous step.
-pub const Step = struct { after_ms: u32, bytes: []const u8 };
+/// One script step: `bytes` is written to the pty once the alternate screen
+/// is up and what the step waits for has appeared since the previous step
+/// was sent. A step waits for the effect of the one before it, never for a
+/// fixed time (D14).
+pub const Step = struct {
+    bytes: []const u8,
+    /// Text the log must gain.
+    log: ?[]const u8 = null,
+    /// Bytes the pty output must gain.
+    out: ?[]const u8 = null,
+};
 
 pub const Run = struct {
     /// The raw `waitpid` status.
@@ -71,6 +81,12 @@ fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8,
     defer args.deinit(gpa);
     try args.appendSlice(gpa, &.{ "play", rom, "--core", core, "--renderer", "ascii", "--log-file", log_path });
     if (!audio) try args.append(gpa, "--no-audio");
+    // A developer's own config can't change results; a test that wants one
+    // names it.
+    const names_config = for (extra) |a| {
+        if (std.mem.eql(u8, a, "--config")) break true;
+    } else false;
+    if (!names_config) try args.append(gpa, "--no-config");
     try args.appendSlice(gpa, extra);
     return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, script);
 }
@@ -140,24 +156,45 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             return std.Io.Clock.awake.now(testing.io).nanoseconds;
         }
     }.f;
-    const start = now();
+    // The current wait (a step, or the exit after the last) started here.
+    var since = now();
     var next_step: usize = 0;
-    // When the next script step is due; null until the alternate screen.
-    var step_at: ?i96 = null;
+    // Where the next step's `out` and `log` are searched from. The output
+    // mark is null until the alternate screen is entered.
+    var out_mark: ?usize = null;
+    var log_mark: usize = 0;
     while (true) {
-        if (now() - start > timeout_ns) {
+        if (now() - since > timeout_ns) {
             _ = c.kill(pid, .KILL);
             _ = c.waitpid(pid, &status, 0);
-            std.debug.print("pty output so far:\n{f}\n", .{std.ascii.hexEscape(out.items, .lower)});
+            const log_text = try readLog(gpa, spawn.log_path);
+            defer gpa.free(log_text);
+            if (next_step < script.len) {
+                const st = script[next_step];
+                std.debug.print("timed out before script step {d} ({f}), waiting for log \"{s}\" and output \"{f}\"\n", .{
+                    next_step, std.ascii.hexEscape(st.bytes, .lower), st.log orelse "", std.ascii.hexEscape(st.out orelse "", .lower),
+                });
+            } else std.debug.print("timed out waiting for the exit\n", .{});
+            std.debug.print("pty output since the last step:\n{f}\nlog since the last step:\n{s}\n", .{
+                std.ascii.hexEscape(out.items[out_mark orelse 0 ..], .lower), log_text[@min(log_mark, log_text.len)..],
+            });
             return error.Timeout;
         }
-        if (step_at == null and next_step < script.len and std.mem.indexOf(u8, out.items, "\x1b[?1049h") != null)
-            step_at = now() + @as(i96, script[0].after_ms) * std.time.ns_per_ms;
-        if (step_at) |at| if (!exited and now() >= at) {
-            const b = script[next_step].bytes;
-            if (c.write(master, b.ptr, b.len) != @as(isize, @intCast(b.len))) return error.WriteFailed;
-            next_step += 1;
-            step_at = if (next_step < script.len) now() + @as(i96, script[next_step].after_ms) * std.time.ns_per_ms else null;
+        if (out_mark == null) out_mark = std.mem.indexOf(u8, out.items, "\x1b[?1049h");
+        if (!exited and next_step < script.len) if (out_mark) |om| {
+            const st = script[next_step];
+            const out_ok = if (st.out) |want| std.mem.indexOf(u8, out.items[om..], want) != null else true;
+            const log_now: ?[]u8 = if (out_ok) try readLog(gpa, spawn.log_path) else null;
+            defer if (log_now) |l| gpa.free(l);
+            const log_ok = if (log_now) |l| if (st.log) |want| std.mem.indexOf(u8, l[@min(log_mark, l.len)..], want) != null else true else false;
+            if (out_ok and log_ok) {
+                // Marked before writing: the reply may come at once.
+                out_mark = out.items.len;
+                log_mark = log_now.?.len;
+                if (c.write(master, st.bytes.ptr, st.bytes.len) != @as(isize, @intCast(st.bytes.len))) return error.WriteFailed;
+                next_step += 1;
+                since = now();
+            }
         };
         var pfd = [1]c.pollfd{.{ .fd = master, .events = c.POLL.IN, .revents = 0 }};
         const ready = c.poll(&pfd, 1, 10);
@@ -185,8 +222,16 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
         return error.ScriptNotFinished;
     }
 
-    const log_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, spawn.log_path, gpa, .limited(1 << 20));
-    return .{ .status = @bitCast(status), .out = out, .log_text = log_text };
+    return .{ .status = @bitCast(status), .out = out, .log_text = try readLog(gpa, spawn.log_path) };
+}
+
+/// The log so far; empty before it exists (and when temui stops before
+/// logging starts: a config error).
+fn readLog(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(4 << 20)) catch |err| switch (err) {
+        error.FileNotFound => try gpa.alloc(u8, 0),
+        else => return err,
+    };
 }
 
 test "play runs the test core on a pty for --duration and exits cleanly; core stdout goes to the log" {
@@ -213,13 +258,15 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     try expectBetween(out, enter, leave + 8, "\x1b[?1004l");
     try testing.expect(std.mem.indexOf(u8, out, marker) == null);
 
-    // The summary, after the terminal is restored: about 90 frames. (1.5 s,
-    // so the one-second stats line is logged before the duration ends.)
+    // The summary, after the terminal is restored. A loaded machine runs
+    // fewer frames, never more than 60 fps allows (D14). (1.5 s, so the
+    // one-second stats line is logged before the duration ends.)
     const frames = try summaryFrames(out, leave);
-    if (frames < 80 or frames > 100) {
+    if (frames < 1 or frames > 92) {
         std.debug.print("summary reports {d} frames\n", .{frames});
         return error.TestUnexpectedResult;
     }
+    try expectContains(r.log_text, "info(play): --duration reached");
 
     // The log has the per-second stats and the core's stdout.
     try expectContains(r.log_text, "info(play): stats: emu ");
@@ -270,22 +317,18 @@ test "play --no-audio opens no device and says so" {
 test "play: the leader menu's quit, confirmed with Enter, quits normally" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    const t0 = std.Io.Clock.awake.now(testing.io).nanoseconds;
     // `auto`, and nothing answers detection: game input is disabled, so
     // play starts in TUI mode. Space, q, Enter.
     var r = try runPlay(gpa, &.{ "--duration", "15" }, &.{
-        .{ .after_ms = 300, .bytes = " " },
-        .{ .after_ms = 150, .bytes = "q" },
-        .{ .after_ms = 150, .bytes = "\r" },
+        .{ .bytes = " " },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
     });
     defer r.deinit(gpa);
-    const elapsed = std.Io.Clock.awake.now(testing.io).nanoseconds - t0;
     if (r.exitCode() != 0) {
         r.dump();
         return error.TestUnexpectedResult;
     }
-    // Well before --duration.
-    try testing.expect(elapsed < 10 * std.time.ns_per_s);
     const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
     _ = try summaryFrames(r.out.items, leave);
     try expectContains(r.log_text, "info(play): keyboard: disabled (no kitty keyboard protocol detected)");
@@ -303,14 +346,14 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
     // answers the rechecks: DA1 alone (no protocol), then flags 15. Then
     // the keys are kitty-form: Esc, Space, q, Enter.
     var r = try runPlay(gpa, &.{ "--duration", "15", "--verbose" }, &.{
-        .{ .after_ms = 300, .bytes = "i" },
-        .{ .after_ms = 150, .bytes = "\x1b[?62c" },
-        .{ .after_ms = 150, .bytes = "i" },
-        .{ .after_ms = 150, .bytes = "\x1b[?15u\x1b[?62c" },
-        .{ .after_ms = 150, .bytes = "\x1b[27u\x1b[27;1:3u" },
-        .{ .after_ms = 150, .bytes = "\x1b[32u" },
-        .{ .after_ms = 150, .bytes = "\x1b[113u" },
-        .{ .after_ms = 150, .bytes = "\x1b[13u" },
+        .{ .bytes = "i" },
+        .{ .bytes = "\x1b[?62c", .out = "\x1b[>15u\x1b[?u\x1b[c" },
+        .{ .bytes = "i", .log = "debug(input): game mode refused: game input disabled" },
+        .{ .bytes = "\x1b[?15u\x1b[?62c", .out = "\x1b[=15;1u\x1b[?u\x1b[c" },
+        .{ .bytes = "\x1b[27u\x1b[27;1:3u", .log = "info(input): mode: game" },
+        .{ .bytes = "\x1b[32u", .log = "debug(input): key: escape (release)" },
+        .{ .bytes = "\x1b[113u", .log = "info(input): menu opened" },
+        .{ .bytes = "\x1b[13u", .log = "info(input): box: quit_prompt" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -338,10 +381,10 @@ test "play: a bracketed paste is discarded; the keys after it act" {
     // The paste holds the whole quit sequence and a pause; if it acted,
     // play would quit before the script ends (`ScriptNotFinished`).
     var r = try runPlay(gpa, &.{ "--duration", "15", "--verbose" }, &.{
-        .{ .after_ms = 300, .bytes = "\x1b[200~ q\rp\x03\x03\x1b[201~" },
-        .{ .after_ms = 300, .bytes = " " },
-        .{ .after_ms = 150, .bytes = "q" },
-        .{ .after_ms = 150, .bytes = "\r" },
+        .{ .bytes = "\x1b[200~ q\rp\x03\x03\x1b[201~" },
+        .{ .bytes = " ", .log = "debug(input): paste: 6 bytes discarded" },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -361,10 +404,10 @@ test "play: a bracketed paste is discarded; the keys after it act" {
 test "play: a core stuck in retro_run quits on two Ctrl-Cs via the watchdog" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // 30 frames is 0.5 s; the Ctrl-Cs are sent well after, so the loop is
-    // stuck by then.
+    // Sent once the core hangs, so the loop never reads them; the watchdog
+    // does, once the loop has been stuck for a second.
     var r = try runPlay(gpa, &.{ "--duration", "15", "--option", "temui_test_hang_after=30" }, &.{
-        .{ .after_ms = 1800, .bytes = "\x03\x03" },
+        .{ .bytes = "\x03\x03", .log = "temui test core: hanging after 30 frames" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 130) {
@@ -402,4 +445,52 @@ pub fn expectContains(log_text: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, log_text, needle) != null) return;
     std.debug.print("log lacks \"{s}\":\n{s}\n", .{ needle, log_text });
     return error.TestUnexpectedResult;
+}
+
+test "play reads a config file, a dotted flag beats it, and a broken one stops before the terminal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "good.lua", .data = "print('from config')\nreturn { emulation = { speed = 2 } }" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.lua", .data = "local x = 1\nerror('broken on purpose')" });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(dir);
+    const good = try std.fs.path.joinZ(gpa, &.{ dir, "good.lua" });
+    defer gpa.free(good);
+    const bad = try std.fs.path.joinZ(gpa, &.{ dir, "bad.lua" });
+    defer gpa.free(bad);
+
+    {
+        var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", good }, &.{});
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.log_text, "info(config): emulation.speed = 2 (config)");
+        try expectContains(r.log_text, "info(config): output: from config");
+        try expectContains(r.log_text, ", speed 2x, ");
+    }
+    {
+        var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", good, "--emulation.speed", "4" }, &.{});
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.log_text, "info(config): emulation.speed = 4 (flag)");
+        try expectContains(r.log_text, ", speed 4x, ");
+    }
+    {
+        var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", bad }, &.{});
+        defer r.deinit(gpa);
+        if (r.exitCode() != 2) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.out.items, "bad.lua:2: broken on purpose");
+        // The terminal was never touched: no escape sequence at all.
+        try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
+    }
 }

@@ -11,18 +11,21 @@ const state = @import("state.zig");
 const smoke = @import("../play/smoke_test.zig");
 
 const Step = smoke.Step;
+/// Logged when a directory read ends.
+const read_done = "info(app): read ";
 const expectContains = smoke.expectContains;
 
 /// A tmp tree:
 ///   roms/alpha/        roms/beta/inner.sfc
 ///   roms/mario.nes     roms/zelda.sfc     roms/readme.txt
-/// plus `home/` and `state/` for the child's `HOME` and `XDG_STATE_HOME`.
+/// plus `home/`, `state/` and `config/` for the child's `HOME`,
+/// `XDG_STATE_HOME` and `XDG_CONFIG_HOME` (unused: runs pass `--no-config`).
 const Tree = struct {
     tmp: testing.TmpDir,
     root: [:0]u8,
     roms: [:0]u8,
     log_path: [:0]u8,
-    env: [3][:0]u8,
+    env: [4][:0]u8,
 
     fn init(gpa: std.mem.Allocator) !Tree {
         var tmp = testing.tmpDir(.{});
@@ -46,6 +49,7 @@ const Tree = struct {
                 try std.fmt.allocPrintSentinel(gpa, "HOME={s}/home", .{root}, 0),
                 try std.fmt.allocPrintSentinel(gpa, "XDG_STATE_HOME={s}/state", .{root}, 0),
                 try std.fmt.allocPrintSentinel(gpa, "PWD={s}/roms", .{root}, 0),
+                try std.fmt.allocPrintSentinel(gpa, "XDG_CONFIG_HOME={s}/config", .{root}, 0),
             },
         };
     }
@@ -75,8 +79,8 @@ const Tree = struct {
     /// Runs bare `temui` in `roms/`.
     fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
         // `--no-audio`: deterministic pacing, and silent test runs.
-        const args = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--verbose", "--log-file", t.log_path };
-        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
+        const args = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
@@ -88,8 +92,8 @@ const Tree = struct {
         defer gpa.free(real);
         const core = try gpa.dupeSentinel(u8, real, 0);
         defer gpa.free(core);
-        const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--no-audio", "--verbose", "--log-file", t.log_path };
-        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2] };
+        const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
+        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
         return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
@@ -126,23 +130,23 @@ test "browser: lists dirs first, enters and leaves, filters, completes a path, q
     // Entries: alpha/ beta/ mario zelda. `j` selects beta; `l` enters it;
     // `h` returns with beta selected, so `l` enters beta again.
     var r = try t.run(gpa, &.{
-        .{ .after_ms = 400, .bytes = "j" },
-        .{ .after_ms = 150, .bytes = "l" },
-        .{ .after_ms = 150, .bytes = "h" },
-        .{ .after_ms = 150, .bytes = "l" },
-        .{ .after_ms = 150, .bytes = "h" },
+        .{ .bytes = "j", .log = read_done },
+        .{ .bytes = "l", .log = "debug(app): input: \"j\"" },
+        .{ .bytes = "h", .log = read_done },
+        .{ .bytes = "l", .log = read_done },
+        .{ .bytes = "h", .log = read_done },
         // Search: a kept filter, then Esc clears it.
-        .{ .after_ms = 150, .bytes = "/zel" },
-        .{ .after_ms = 150, .bytes = "\r" },
-        .{ .after_ms = 150, .bytes = "\x1b" },
+        .{ .bytes = "/zel", .log = read_done },
+        .{ .bytes = "\r", .log = "debug(browse): search opened" },
+        .{ .bytes = "\x1b", .log = "debug(browse): search kept" },
         // The path prompt: `al` Tab completes to `alpha/`, Enter goes there.
-        .{ .after_ms = 300, .bytes = ":al" },
-        .{ .after_ms = 150, .bytes = "\t" },
-        .{ .after_ms = 300, .bytes = "\r" },
+        .{ .bytes = ":al", .log = "debug(browse): filter cleared" },
+        .{ .bytes = "\t", .log = "debug(browse): path prompt opened" },
+        .{ .bytes = "\r", .log = read_done },
         // Space q Enter.
-        .{ .after_ms = 300, .bytes = " " },
-        .{ .after_ms = 150, .bytes = "q" },
-        .{ .after_ms = 150, .bytes = "\r" },
+        .{ .bytes = " ", .log = "info(browse): path prompt: directory " },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);
@@ -179,9 +183,9 @@ test "browser: a saved directory that is gone opens the working directory with a
     try t.saveState(gpa, gone);
 
     var r = try t.run(gpa, &.{
-        .{ .after_ms = 400, .bytes = " " },
-        .{ .after_ms = 150, .bytes = "q" },
-        .{ .after_ms = 150, .bytes = "\r" },
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);
@@ -205,26 +209,25 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     // are direct keys.
     var r = try t.runWithCore(gpa, &.{
         // Launch mario.
-        .{ .after_ms = 400, .bytes = "j" },
-        .{ .after_ms = 100, .bytes = "j" },
-        .{ .after_ms = 100, .bytes = "\r" },
+        .{ .bytes = "jj", .log = read_done },
+        .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
         // Back to the browser, then the game again.
-        .{ .after_ms = 600, .bytes = "e" },
-        .{ .after_ms = 400, .bytes = "i" },
-        .{ .after_ms = 400, .bytes = "e" },
+        .{ .bytes = "e", .log = "info(input): new game: tui mode" },
+        .{ .bytes = "i", .log = read_done },
+        .{ .bytes = "e", .log = "info(app): back to the game, running" },
         // mario is selected again: `k` to beta, `l` into it, Enter on
         // inner.sfc asks to switch, Enter confirms.
-        .{ .after_ms = 400, .bytes = "k" },
-        .{ .after_ms = 100, .bytes = "l" },
-        .{ .after_ms = 400, .bytes = "\r" },
-        .{ .after_ms = 200, .bytes = "\r" },
+        .{ .bytes = "k", .log = read_done },
+        .{ .bytes = "l", .log = "debug(app): input: \"k\"" },
+        .{ .bytes = "\r", .log = read_done },
+        .{ .bytes = "\r", .log = "info(browse): box: switch_game" },
         // Space r Enter resets; Space q Enter quits.
-        .{ .after_ms = 600, .bytes = " " },
-        .{ .after_ms = 100, .bytes = "r" },
-        .{ .after_ms = 100, .bytes = "\r" },
-        .{ .after_ms = 300, .bytes = " " },
-        .{ .after_ms = 100, .bytes = "q" },
-        .{ .after_ms = 100, .bytes = "\r" },
+        .{ .bytes = " ", .log = "info(input): new game: tui mode" },
+        .{ .bytes = "r", .log = "info(input): menu opened" },
+        .{ .bytes = "\r", .log = "info(input): box: reset_prompt" },
+        .{ .bytes = " ", .log = "info(play): reset" },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);
@@ -263,9 +266,9 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
 
     // The next run starts in the directory of the last launch.
     var again = try t.run(gpa, &.{
-        .{ .after_ms = 400, .bytes = " " },
-        .{ .after_ms = 100, .bytes = "q" },
-        .{ .after_ms = 100, .bytes = "\r" },
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
     });
     defer again.deinit(gpa);
     try expectExit0(&again);
@@ -282,12 +285,12 @@ test "browser: a launch that fails shows why and loads nothing" {
     // No core given and none installed (an empty home): mario asks to
     // install fceumm; any other key declines.
     var r = try t.run(gpa, &.{
-        .{ .after_ms = 400, .bytes = "jj" },
-        .{ .after_ms = 100, .bytes = "\r" },
-        .{ .after_ms = 300, .bytes = "x" },
-        .{ .after_ms = 200, .bytes = " " },
-        .{ .after_ms = 100, .bytes = "q" },
-        .{ .after_ms = 100, .bytes = "\r" },
+        .{ .bytes = "jj", .log = read_done },
+        .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
+        .{ .bytes = "x", .log = "info(browse): box: install" },
+        .{ .bytes = " ", .log = "info(browse): install declined" },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);

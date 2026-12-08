@@ -60,8 +60,8 @@ pub const FromProcessError = error{
     InvalidBaseUrl,
 } || Io.Dir.OpenError || Io.Dir.CreateDirPathOpenError || Io.Cancelable;
 
-/// The real process: `TEMUI_BUILDBOT_URL` (validated up front), the native
-/// platform, libretro's keys and the environment's proxies. With `create`,
+/// The real process: the base URL (`chooseBaseUrl`, with `configured` the
+/// config's `cores.buildbot_url`), the native platform, libretro's keys and the environment's proxies. With `create`,
 /// the cores dir is created if missing (install, update); otherwise a
 /// missing one is `cores_dir = null`. Call `deinit`.
 pub fn fromProcess(
@@ -69,11 +69,12 @@ pub fn fromProcess(
     io: Io,
     environ_map: *const std.process.Environ.Map,
     cores_path: []const u8,
+    configured: ?[]const u8,
     create: bool,
     out: *Writer,
     err: *Writer,
 ) FromProcessError!Context {
-    const base_url = try baseUrl(environ_map.get(base_url_env));
+    const base_url = try chooseBaseUrl(environ_map.get(base_url_env), configured);
     const cwd = Io.Dir.cwd();
     const dir: ?Io.Dir = if (create)
         try cwd.createDirPathOpen(io, cores_path, .{ .open_options = .{ .iterate = true } })
@@ -112,6 +113,14 @@ pub fn baseUrl(env_value: ?[]const u8) error{InvalidBaseUrl}![]const u8 {
     return trimmed;
 }
 
+/// `TEMUI_BUILDBOT_URL` when set and not empty (checked here), else
+/// `configured` (the config's `cores.buildbot_url`, checked when the config
+/// was read), else the default.
+pub fn chooseBaseUrl(env_value: ?[]const u8, configured: ?[]const u8) error{InvalidBaseUrl}![]const u8 {
+    if (env_value) |v| if (v.len > 0) return baseUrl(v);
+    return configured orelse default_base_url;
+}
+
 /// The message for `InvalidBaseUrl`, without the `temui: ` prefix.
 pub fn badBaseUrl(w: *Writer, env_value: []const u8) Writer.Error!void {
     try w.print("{s}={f} is not allowed: {s}\n", .{ base_url_env, @import("text.zig").redacted(env_value), fetch_mod.url_rule });
@@ -128,6 +137,15 @@ test "baseUrl" {
     try testing.expectError(error.InvalidBaseUrl, baseUrl("http://localhost:8080"));
     try testing.expectError(error.InvalidBaseUrl, baseUrl("ftp://x"));
     try testing.expectError(error.InvalidBaseUrl, baseUrl("not a url"));
+}
+
+test "chooseBaseUrl: the environment, then the config, then the default" {
+    try testing.expectEqualStrings("https://env.example", try chooseBaseUrl("https://env.example/", "https://cfg.example"));
+    try testing.expectEqualStrings("https://cfg.example", try chooseBaseUrl(null, "https://cfg.example"));
+    try testing.expectEqualStrings("https://cfg.example", try chooseBaseUrl("", "https://cfg.example"));
+    try testing.expectEqualStrings(default_base_url, try chooseBaseUrl(null, null));
+    // A bad environment value is an error, never a fallback to the config.
+    try testing.expectError(error.InvalidBaseUrl, chooseBaseUrl("http://env.example", "https://cfg.example"));
 }
 
 test "badBaseUrl redacts credentials" {

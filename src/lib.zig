@@ -15,6 +15,10 @@ pub const term = struct {
     pub const replies = @import("term/replies.zig");
 };
 
+pub const play = struct {
+    pub const events = @import("play/events.zig");
+};
+
 pub const host = @import("libretro/host.zig");
 pub const log = @import("log.zig");
 pub const paths = @import("paths.zig");

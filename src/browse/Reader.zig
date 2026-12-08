@@ -226,6 +226,7 @@ pub fn deinit(r: *Reader) void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const Deadline = @import("../testing/wait.zig").Deadline;
 
 /// A fake read for path `/N[x]`: it counts three entries, then blocks on
 /// `gates[N]`. `x` makes it fail. Once released it honors the cancel flag,
@@ -266,22 +267,28 @@ fn tnow() Io.Timestamp {
 
 /// Polls until the read ends.
 fn waitResult(r: *Reader) !Poll {
-    for (0..5000) |_| {
+    const d: Deadline = .start(testing.io, "the read to end");
+    while (true) {
         const p = r.poll(tnow());
         if (p != .reading) return p;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        try d.tick();
     }
-    return error.Timeout;
 }
 
 /// Waits until nothing is pending (so `testing.allocator` sees no leak).
 fn waitQuiet(r: *Reader) !void {
-    for (0..5000) |_| {
+    const d: Deadline = .start(testing.io, "every read to end");
+    while (true) {
         _ = r.poll(tnow());
         if (!r.pending() and r.abandoned == null) return;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        try d.tick();
     }
-    return error.Timeout;
+}
+
+/// Waits until every orphaned read has freed itself.
+fn waitNoOrphans() !void {
+    const d: Deadline = .start(testing.io, "the orphaned reads to free themselves");
+    while (orphans_alive.load(.acquire) != 0) try d.tick();
 }
 
 fn expectDone(p: Poll, name: []const u8) !void {
@@ -313,10 +320,8 @@ test "reading reports the path, progress and elapsed time" {
     defer r.deinit();
     const t0 = tnow();
     _ = try r.start("/0", .{}, t0);
-    for (0..5000) |_| {
-        if (r.poll(tnow()).reading.entries == 3) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    const d: Deadline = .start(testing.io, "the read to count 3 entries");
+    while (r.poll(tnow()).reading.entries != 3) try d.tick();
     const p = r.poll(t0.addDuration(.fromMilliseconds(300))).reading;
     try testing.expectEqualStrings("/0", p.path);
     try testing.expectEqual(@as(u32, 3), p.entries);
@@ -378,10 +383,7 @@ test "two stuck reads make the reader busy until one ends" {
     r.abandon();
     // The orphan ends and frees itself.
     Fake.release(1);
-    for (0..5000) |_| {
-        if (orphans_alive.load(.acquire) == 0) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try waitNoOrphans();
     try testing.expectEqual(Start.started, try r.start("/2", .{}, tnow()));
     Fake.release(2);
     try expectDone(try waitResult(&r), "/2");
@@ -396,10 +398,8 @@ test "a read re-adopted after it saw the cancel flag is read again" {
     r.abandon();
     Fake.release(0);
     // Let the read end as canceled while abandoned...
-    for (0..5000) |_| {
-        if (r.abandoned.?.isFinished()) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    const d: Deadline = .start(testing.io, "the abandoned read to end");
+    while (!r.abandoned.?.isFinished()) try d.tick();
     // ...then re-adopt it before a poll discards it.
     try testing.expectEqual(Start.readopted, try r.start("/0", .{}, tnow()));
     try expectDone(try waitResult(&r), "/0");
@@ -414,9 +414,5 @@ test "deinit with reads running leaves them to free themselves" {
     try testing.expect(orphans_alive.load(.acquire) == 2);
     Fake.release(0);
     Fake.release(1);
-    for (0..5000) |_| {
-        if (orphans_alive.load(.acquire) == 0) break;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    try testing.expectEqual(@as(u32, 0), orphans_alive.load(.acquire));
+    try waitNoOrphans();
 }

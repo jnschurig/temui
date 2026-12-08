@@ -326,23 +326,32 @@ fn translateRecords(self: *Events, records: []const InputRecord) Wake {
 
 const testing = std.testing;
 
-test "deadline wakes are accurate and don't spin" {
+/// Waits for `deadline` as the play loop does (a resize wakes it early).
+/// Returns how many `wait` calls it took.
+fn waitUntil(ev: *Events, deadline: i96) !usize {
+    var calls: usize = 1;
+    while ((try ev.wait(deadline)).resized) calls += 1;
+    return calls;
+}
+
+// How accurate deadline wakes are is measured by `temui-bench wake`, not
+// tested: a loaded machine wakes late (D14).
+test "deadline wakes are never early and don't spin" {
     var ev: Events = try .init(testing.io, .{ .in = null, .out = undefined });
     defer ev.deinit();
-    var errs: [50]i96 = undefined;
-    for (&errs) |*e| {
+    const cpu0 = Io.Clock.cpu_thread.now(testing.io).nanoseconds;
+    const wall0 = ev.now();
+    for (0..40) |_| {
         const deadline = ev.now() + 5 * std.time.ns_per_ms;
-        while (true) {
-            const w = try ev.wait(deadline);
-            if (!w.resized) break;
-        }
-        e.* = ev.now() - deadline;
-        // Never early.
-        try testing.expect(e.* >= 0);
+        // One call per deadline, unless a real resize came in.
+        try testing.expect(try waitUntil(&ev, deadline) <= 3);
+        try testing.expect(ev.now() >= deadline);
     }
-    std.mem.sortUnstable(i96, &errs, {}, std.sort.asc(i96));
-    // Loose bound so a loaded CI runner doesn't flake.
-    try testing.expect(errs[errs.len / 2] < 2 * std.time.ns_per_ms);
+    // A waiting thread sleeps: it uses far less CPU than the time it waited
+    // (a spinning one uses all of it). Load on the machine only lowers this.
+    const cpu = Io.Clock.cpu_thread.now(testing.io).nanoseconds - cpu0;
+    const wall = ev.now() - wall0;
+    try testing.expect(cpu * 2 < wall);
 }
 
 test "a past deadline returns at once" {
