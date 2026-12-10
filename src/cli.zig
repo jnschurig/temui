@@ -99,6 +99,9 @@ pub const ConfigCmd = struct {
     sub: ConfigSub = .path,
     /// `check <file>`.
     file: ?[]const u8 = null,
+    /// `init --force`: replace existing files (after backing them up)
+    /// without asking.
+    force: bool = false,
 };
 
 /// Bare `temui`: the ROM browser. The options a launched game takes from
@@ -377,6 +380,8 @@ const Where = enum {
     core_install_update,
     /// `core update` only.
     core_update,
+    /// `config init` only; the subcommand is checked after parsing.
+    config_init,
     /// The commands that read a config, and `config`.
     config_path,
     /// The commands that read a config.
@@ -392,6 +397,7 @@ const Where = enum {
             .detect => c == .detect,
             .detect_play_browse => c == .detect or c == .play or c == .none,
             .core_install_update, .core_update => c == .core,
+            .config_init => c == .config,
             .config_path => c == .none or c == .play or c == .run or c == .core or c == .config,
             .reads_config => c == .none or c == .play or c == .run or c == .core,
         };
@@ -412,7 +418,7 @@ const Where = enum {
             .play, .play_browse => .play_only,
             .detect, .detect_play_browse => .detect_only,
             .core_install_update, .core_update => .core_only,
-            .config_path, .reads_config => .config_only,
+            .config_path, .reads_config, .config_init => .config_only,
         };
     }
 };
@@ -428,6 +434,7 @@ fn whereOf(name: []const u8) ?Where {
         .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
         .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
         .{ "--check", .core_update },           .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
+        .{ "--force", .config_init },
     };
     for (table) |e| if (eql(e[0], name)) return e[1];
     return null;
@@ -447,6 +454,7 @@ fn validWith(name: []const u8) []const u8 {
         .core_update => "'core update'",
         .config_path => "'play', 'run', 'core', 'config' or bare 'temui'",
         .reads_config => "'play', 'run', 'core' or bare 'temui'",
+        .config_init => "'config init'",
     };
 }
 
@@ -492,6 +500,8 @@ pub fn parse(args: []const [:0]const u8) Result {
             opts.core.allow_downgrade = true;
         } else if (eql(arg, "--check")) {
             opts.core.check = true;
+        } else if (eql(arg, "--force")) {
+            opts.config.force = true;
         } else if (matchValued(arg)) |m| {
             const value = m.inline_value orelse blk: {
                 i += 1;
@@ -652,6 +662,8 @@ pub fn parse(args: []const [:0]const u8) Result {
         },
         .config => {
             opts.config.sub = config_sub orelse return .{ .err = .{ .kind = .invalid_subcommand, .arg = "config" } };
+            if (opts.config.sub != .init) if (first.get(.config_init)) |seen|
+                return .{ .err = .{ .kind = .config_only, .arg = seen.name } };
             opts.command = .config;
         },
         .help, .version, .browse => unreachable,
@@ -743,7 +755,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\       temui core update [<system|core>...] [--check] [--allow-downgrade] [--allow-unsigned]
         \\       temui core list
         \\       temui core remove <system|core>...
-        \\       temui config path | check [<file>] | init
+        \\       temui config path | check [<file>] | init [--force]
         \\
         \\Options:
         \\  -h, --help              Show this help and exit
@@ -829,7 +841,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\starts, so a change applies at the next start):
         \\  path                    Print the config file's path and whether it exists
         \\  check [<file>]          Validate it; exit 1 on errors
-        \\  init                    Write a commented template with every key at its default
+        \\  init                    Write commented templates of config.lua and controls.lua
+        \\      --force             init: replace existing files without asking (backups kept)
         \\
         \\Config keys as flags ('play' and bare 'temui' take every key; 'run' and 'core'
         \\take {s}):
@@ -1538,6 +1551,15 @@ test "config: subcommands" {
     try expectErr(&.{ "config", "init", "a" }, .unexpected_argument, "a");
     try expectErr(&.{ "config", "path", "--overlay" }, .play_only, "--overlay");
     try expectOk(&.{ "config", "init", "--help" }, .{ .command = .help });
+    try testing.expect(!parse(&.{ "config", "init" }).ok.config.force);
+    try testing.expect(parse(&.{ "config", "init", "--force" }).ok.config.force);
+    try testing.expect(parse(&.{ "--force", "config", "init" }).ok.config.force);
+    try expectErr(&.{ "config", "check", "--force" }, .config_only, "--force");
+    try expectErr(&.{ "play", "g", "--force" }, .config_only, "--force");
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try (Error{ .kind = .config_only, .arg = "--force" }).write(&w);
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "temui: option '--force' is only valid with 'config init'\n"));
     // `config` is a ROM after `play`.
     try testing.expectEqualStrings("config", (try expectPlay(&.{ "play", "config" })).play.rom);
 }
@@ -1546,7 +1568,7 @@ test "usage lists the config flags and commands" {
     var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "temui config path | check [<file>] | init", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "take --log.level and --cores.buildbot_url" }) |want| {
+    for ([_][]const u8{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "take --log.level and --cores.buildbot_url" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;

@@ -159,7 +159,12 @@ pub fn main(init: std.process.Init) !u8 {
             try stdout.writeAll(summary.buffered());
         },
         .config => {
-            const code = try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env }, stdout, stderr);
+            // init asks before replacing files only when someone can answer.
+            const tty = try std.Io.File.stdin().isTty(io) and try std.Io.File.stderr().isTty(io);
+            const code = try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{
+                .env = env,
+                .confirm = if (tty) askOnTerminal else null,
+            }, stdout, stderr);
             try stdout.flush();
             try stderr.flush();
             return code;
@@ -199,6 +204,18 @@ fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const 
 /// `--core` (or the ROM's extension) as a library path, or null after
 /// printing why not. Runs before the terminal session starts, so the
 /// message lands on a normal screen.
+/// `config init`'s question: written to stderr, answered on stdin; `y`
+/// (or `yes`, any case) is yes, anything else (EOF too) no.
+fn askOnTerminal(io: std.Io, question: []const u8) bool {
+    var ew: std.Io.File.Writer = .initStreaming(.stderr(), io, &.{});
+    ew.interface.writeAll(question) catch return false;
+    var buf: [256]u8 = undefined;
+    var r: std.Io.File.Reader = .initStreaming(.stdin(), io, &buf);
+    const line = (r.interface.takeDelimiter('\n') catch return false) orelse return false;
+    const answer = std.mem.trim(u8, line, " \t\r");
+    return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
+}
+
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
     const io = init.io;
     const arena = init.arena.allocator();

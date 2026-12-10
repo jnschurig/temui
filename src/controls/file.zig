@@ -41,23 +41,64 @@ pub fn write(w: *Writer, saved: *const Saved) Writer.Error!void {
     };
     if (!any) return w.writeAll("return {}\n");
     try w.writeAll("return {\n");
+    for (std.enums.values(map.System)) |s| if (saved.get(s)) |*m| try writeSystem(w, "", s, m);
+    try w.writeAll("}\n");
+}
+
+/// `config init`'s file: the header, how the table is shaped, the reserved
+/// keys (with the leader and mode key `config.lua` starts with), and every
+/// system's defaults commented out, in a table that is empty as written.
+pub fn template(w: *Writer, leader: keyname.Key, mode_key: keyname.Key) Writer.Error!void {
+    try w.writeAll(header);
+    try w.writeAll(
+        \\
+        \\-- Each system is a list of controllers (controller 1 is the first), each
+        \\-- with a `keys` table of button = key. A system given here replaces its
+        \\-- defaults wholesale: a button left out is unbound. Systems and how many
+        \\-- controllers each can have:
+        \\
+    );
     for (std.enums.values(map.System)) |s| {
-        const m = saved.get(s) orelse continue;
-        try w.print("  {t} = {{\n", .{s});
-        for (m.slice()) |*c| {
-            try w.writeAll("    { keys = {");
-            var first = true;
-            for (s.buttons()) |b| {
-                const k = c.keys.get(b) orelse continue;
-                try w.print("{s} {t} = ", .{ if (first) "" else ",", b });
-                try writeKey(w, k);
-                first = false;
-            }
-            try w.writeAll(if (first) "} },\n" else " } },\n");
-        }
-        try w.writeAll("  },\n");
+        try w.print("--   {t}: 1 to {d} (", .{ s, s.maxCount() });
+        for (s.buttons(), 0..) |b, i| try w.print("{s}{t}", .{ if (i == 0) "" else " ", b });
+        try w.writeAll(")\n");
+    }
+    try w.print(
+        \\--
+        \\-- Key names: one character ("k", ";"), space, enter, tab, backspace, up,
+        \\-- down, left, right, home, end, pageup, pagedown, insert, delete, f1 to
+        \\-- f12, lshift, rshift. Reserved, never bound: esc, ctrl-c, the leader
+        \\-- (input.leader, {f} by default), the mode key (input.mode_key, {f} by
+        \\-- default) and the speed keys + = - 0.
+        \\--
+        \\-- Every system's defaults, commented out: uncomment one to start from it.
+        \\return {{
+        \\
+    , .{ leader, mode_key });
+    for (std.enums.values(map.System), 0..) |s, i| {
+        if (i > 0) try w.writeAll("\n");
+        const d = s.defaults();
+        try writeSystem(w, "-- ", s, &d);
     }
     try w.writeAll("}\n");
+}
+
+/// `  snes = {` … `  },`, one controller per line; `comment` goes after the
+/// indent of each line (`"-- "` comments the system out).
+fn writeSystem(w: *Writer, comment: []const u8, s: map.System, m: *const map.Mapping) Writer.Error!void {
+    try w.print("  {s}{t} = {{\n", .{ comment, s });
+    for (m.slice()) |*c| {
+        try w.print("  {s}  {{ keys = {{", .{comment});
+        var first = true;
+        for (s.buttons()) |b| {
+            const k = c.keys.get(b) orelse continue;
+            try w.print("{s} {t} = ", .{ if (first) "" else ",", b });
+            try writeKey(w, k);
+            first = false;
+        }
+        try w.writeAll(if (first) "} },\n" else " } },\n");
+    }
+    try w.print("  {s}}},\n", .{comment});
 }
 
 /// A key as a Lua string of its game key name (`"k"`, `"space"`, `"\\"`).
@@ -109,6 +150,35 @@ test "empty: the header and return {}" {
     try testing.expect(std.mem.endsWith(u8, got, "\nreturn {}\n"));
     const back = try readBack(arena.allocator(), got);
     for (back.values) |m| try testing.expectEqual(null, m);
+}
+
+test "template: valid as written (empty), and the built-in defaults uncommented" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var aw: Writer.Allocating = .init(a);
+    try template(&aw.writer, .space, .ctrl_bracket);
+    const t = aw.written();
+    try testing.expect(std.mem.startsWith(u8, t, header));
+    try testing.expect(std.mem.indexOf(u8, t, "(input.leader, space by default), the mode key (input.mode_key, ctrl-] by") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "--   nes: 1 to 4 (up down left right a b start select)\n") != null);
+    const as_is = try readBack(a, t);
+    for (as_is.values) |m| try testing.expectEqual(null, m);
+
+    // Uncomment the system lines (after `return {`): every default, exactly.
+    var un: std.ArrayList(u8) = .empty;
+    const body = t[std.mem.indexOf(u8, t, "\nreturn {\n").?..];
+    try un.appendSlice(a, t[0 .. t.len - body.len]);
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "  -- ")) {
+            try un.appendSlice(a, "  ");
+            try un.appendSlice(a, line["  -- ".len..]);
+        } else try un.appendSlice(a, line);
+        try un.append(a, '\n');
+    }
+    const back = try readBack(a, un.items);
+    for (std.enums.values(map.System)) |s| try testing.expect(s.defaults().eql(&back.get(s).?));
 }
 
 test "round-trip: every system, unbound controllers, escaped and named keys" {
