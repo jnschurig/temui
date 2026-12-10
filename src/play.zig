@@ -24,6 +24,7 @@ const cli = @import("cli.zig");
 const host = @import("libretro/host.zig");
 const Game = @import("play/Game.zig");
 const Modes = @import("play/Modes.zig");
+const map = @import("controls/map.zig");
 const Terminal = @import("play/Terminal.zig");
 const overlay = @import("play/overlay.zig");
 const stdio = @import("play/stdio.zig");
@@ -92,7 +93,9 @@ pub fn run(
 
     const clock = game.clock();
     var fx: Modes.Effects = .{};
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .game_name = std.fs.path.stem(p.rom) });
+    const mapping = p.system.defaults();
+    log.info("controls: {t}", .{p.system});
+    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .mapping = &mapping, .game_name = std.fs.path.stem(p.rom) });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
     const decoder = &term.decoder;
 

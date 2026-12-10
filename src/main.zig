@@ -142,6 +142,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (code != 0) return code;
         },
         .play => {
+            opts.play.system = .forRom(opts.play.rom, opts.play.core);
             opts.play.core = try resolveCore(init, cores_dir, opts.play.core, opts.play.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             var summary_buf: [256]u8 = undefined;
@@ -332,7 +333,7 @@ test {
     _ = @import("play/statusline.zig");
     _ = @import("play/boxes.zig");
     _ = @import("play/TestScreen.zig");
-    _ = @import("play/bindings.zig");
+    _ = @import("controls/map.zig");
     _ = @import("play/FixedHold.zig");
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");

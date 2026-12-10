@@ -22,7 +22,7 @@ const schema = @import("schema.zig");
 const load = @import("load.zig");
 const caps = @import("../term/caps.zig");
 const leader = @import("../play/leader.zig");
-const bindings = @import("../play/bindings.zig");
+const map = @import("../controls/map.zig");
 const Speed = cli.Speed;
 
 const log = std.log.scoped(.config);
@@ -209,7 +209,9 @@ fn noticeText(warnings: []const []const u8, lead: leader.Key, w: *Writer) Writer
             try w.writeAll(x);
         }
     }
-    const found = leader.conflicts(lead, &bindings.default);
+    // The built-in mappings until the config's are resolved (item 11).
+    const defaults = map.defaultMappings();
+    const found = leader.conflicts(lead, &defaults);
     if (found.len == 0) return;
     for (found.slice()) |c| {
         var buf: [256]u8 = undefined;

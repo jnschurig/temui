@@ -38,6 +38,7 @@ const keys = @import("term/keys.zig");
 const text = @import("play/text.zig");
 const Game = @import("play/Game.zig");
 const Modes = @import("play/Modes.zig");
+const map = @import("controls/map.zig");
 const Terminal = @import("play/Terminal.zig");
 const stdio = @import("play/stdio.zig");
 const statusline = @import("play/statusline.zig");
@@ -283,6 +284,8 @@ const App = struct {
     diag: *host.Diagnostic,
     term: *Terminal,
     modes: Modes,
+    /// Every system's mapping; a launch points `modes` at its game's.
+    mappings: map.Mappings = map.defaultMappings(),
     reader: Reader,
     browser: Browser,
     view: View,
@@ -563,9 +566,11 @@ const App = struct {
         };
         keep = true;
         a.loaded = .{ .rom = rom, .core = core, .stem = stem };
+        const system: map.System = .forRom(rom, a.opts.core);
         log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
+        log.info("controls: {t}", .{system});
         try a.browser.setLoaded(rom, stem);
-        a.modes.prepareLaunch(stem);
+        a.modes.prepareLaunch(stem, a.mappings.getPtrConst(system));
         // Clears the browser off the screen.
         a.game.resumeView(a.term.window()) catch |e| {
             a.diag.set("drawing failed: {t}", .{e});
@@ -602,7 +607,7 @@ const App = struct {
         const l = &(a.loaded orelse return);
         l.was_running = !a.game.engine.paused();
         if (l.was_running) a.game.engine.apply(.pause, t);
-        a.game.engine.apply(.{ .set_input = @splat(false) }, t);
+        for (0..host.max_ports) |port| a.game.engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
         log.info("to the browser: game paused{s}", .{if (l.was_running) "" else " (it already was)"});
         l.shown = false;
         a.backdrop_stale = true;

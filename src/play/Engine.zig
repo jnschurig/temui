@@ -53,12 +53,18 @@ pub const Command = union(enum) {
     faster,
     slower,
     reset_speed,
-    /// The RetroPad state on port 0, applied before each frame from now on.
-    set_input: host.Buttons,
+    /// The RetroPad state on one port, applied before each frame from now on.
+    set_input: PortInput,
     /// The console's reset button (`retro_reset`). Pause, speed and input
     /// are unchanged.
     reset,
     quit,
+};
+
+pub const PortInput = struct {
+    /// 0-based, below `host.max_ports`.
+    port: u8,
+    buttons: host.Buttons,
 };
 
 pub const Tick = struct {
@@ -85,8 +91,8 @@ quit_requested: bool = false,
 /// The last tick ran every frame that was due (it was not cut short by
 /// its time budget). Always true unthrottled or paused.
 on_schedule: bool = true,
-/// Set by `set_input`; handed to the core right before every frame.
-input: host.Buttons = @splat(false),
+/// Set by `set_input`, per port; handed to the core right before every frame.
+input: [host.max_ports]host.Buttons = @splat(@splat(false)),
 /// The game's audio output, if it has one (`setAudio`).
 audio: ?*Output = null,
 /// The audio buffer paces emulation (see `audioPaced`), as of the last sync.
@@ -122,7 +128,7 @@ pub fn apply(e: *Engine, cmd: Command, now: i96) void {
         .faster => p.setSpeed(p.speed.faster(), now),
         .slower => p.setSpeed(p.speed.slower(), now),
         .reset_speed => p.setSpeed(.normal, now),
-        .set_input => |b| e.input = b,
+        .set_input => |in| e.input[in.port] = in.buttons,
         .reset => {
             log.info("reset", .{});
             host.reset();
@@ -197,7 +203,7 @@ pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
     var t: Tick = .{};
     var end = now;
     while (t.ran < due) {
-        host.setInput(e.input);
+        e.sendInput();
         try host.runFrame();
         e.heard(host.drainAudio().len); // not played: see `audioPaced`
         t.ran += 1;
@@ -210,6 +216,10 @@ pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
     t.frame_changed = t.ran > 0;
     e.on_schedule = e.pacer.speed == .max or e.pacer.paused or t.ran == due;
     return t;
+}
+
+fn sendInput(e: *const Engine) void {
+    for (e.input, 0..) |b, port| host.setInput(@intCast(port), b);
 }
 
 /// Audio-paced: runs frames, pushing their samples, until the buffer holds
@@ -225,7 +235,7 @@ fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
             cut_short = true;
             break;
         }
-        host.setInput(e.input);
+        e.sendInput();
         try host.runFrame();
         const samples = host.drainAudio();
         e.heard(samples.len);
@@ -335,11 +345,12 @@ fn coreFrames() u32 {
     return std.mem.readInt(u32, sram[0..4], .little);
 }
 
-/// The input bitmask the test core saw on its last frame: u16 LE at SRAM
-/// offset 4.
-pub fn coreButtons() u16 {
+/// The input bitmask the test core saw on `port` (0 or 1) on its last
+/// frame: u16 LE at SRAM offset 4, port 1's at 6.
+pub fn coreButtons(port: u1) u16 {
     const sram = host.memory(lr.RETRO_MEMORY_SAVE_RAM).?;
-    return std.mem.readInt(u16, sram[4..6], .little);
+    const at = 4 + @as(usize, port) * 2;
+    return std.mem.readInt(u16, sram[at..][0..2], .little);
 }
 
 pub const no_budget = std.math.maxInt(u64);
@@ -476,19 +487,40 @@ test "set_input reaches the core on the next frame and stays until changed" {
     b[lr.RETRO_DEVICE_ID_JOYPAD_UP] = true;
     const mask = (@as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_A) | (@as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_UP);
 
-    e.apply(.{ .set_input = b }, fc.t);
+    e.apply(.{ .set_input = .{ .port = 0, .buttons = b } }, fc.t);
     e.apply(.step, fc.t);
     try testing.expectEqual(1, (try e.tick(fc.t, no_budget)).ran);
-    try testing.expectEqual(mask, coreButtons());
+    try testing.expectEqual(mask, coreButtons(0));
+    try testing.expectEqual(0, coreButtons(1));
     // Held: still there on the next frame without another command.
     e.apply(.step, fc.t);
     _ = try e.tick(fc.t, no_budget);
-    try testing.expectEqual(mask, coreButtons());
+    try testing.expectEqual(mask, coreButtons(0));
 
-    e.apply(.{ .set_input = @splat(false) }, fc.t);
+    e.apply(.{ .set_input = .{ .port = 0, .buttons = @splat(false) } }, fc.t);
     e.apply(.step, fc.t);
     _ = try e.tick(fc.t, no_budget);
-    try testing.expectEqual(0, coreButtons());
+    try testing.expectEqual(0, coreButtons(0));
+}
+
+test "set_input on port 1 reaches the core's port 1, and zeroing it reads 0" {
+    try loadTestCore();
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    var b: host.Buttons = @splat(false);
+    b[lr.RETRO_DEVICE_ID_JOYPAD_B] = true;
+
+    e.apply(.{ .set_input = .{ .port = 1, .buttons = b } }, fc.t);
+    e.apply(.step, fc.t);
+    _ = try e.tick(fc.t, no_budget);
+    try testing.expectEqual(@as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_B, coreButtons(1));
+    try testing.expectEqual(0, coreButtons(0));
+
+    e.apply(.{ .set_input = .{ .port = 1, .buttons = @splat(false) } }, fc.t);
+    e.apply(.step, fc.t);
+    _ = try e.tick(fc.t, no_budget);
+    try testing.expectEqual(0, coreButtons(1));
 }
 
 // ---- Audio pacing ----------------------------------------------------------

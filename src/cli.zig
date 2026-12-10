@@ -8,6 +8,7 @@ pub const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
 const KeyName = @import("config/keyname.zig").Key;
+const System = @import("controls/map.zig").System;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
@@ -219,6 +220,9 @@ pub const Play = struct {
     mode_key: KeyName = .ctrl_bracket,
     /// From the config's `input.leader`, set by `main`.
     leader: KeyName = .space,
+    /// The system the game is played as (its mapping), set by `main` from
+    /// `--core` and the ROM before `core` is resolved to a path.
+    system: System = .retropad,
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
     system_dir: ?[]const u8 = null,

@@ -1,6 +1,7 @@
 //! In-process end-to-end input test (item 06): scripted `keys.Input`s go
 //! through `Modes` into the `Engine` and the test core, which records the
-//! buttons it saw on each frame at SRAM offset 4. No terminal involved.
+//! buttons it saw on each frame at SRAM offsets 4 (port 0) and 6 (port 1).
+//! No terminal involved.
 //! The engine is paused and stepped, one frame per `frame` call, so the
 //! frames line up with the fake clock exactly.
 
@@ -11,6 +12,7 @@ const host = @import("../libretro/host.zig");
 const keys = @import("../term/keys.zig");
 const Engine = @import("Engine.zig");
 const Modes = @import("Modes.zig");
+const map = @import("../controls/map.zig");
 
 const ms = std.time.ns_per_ms;
 const up: u16 = 1 << lr.RETRO_DEVICE_ID_JOYPAD_UP;
@@ -23,9 +25,14 @@ const Rig = struct {
     fx: Modes.Effects = .{},
 
     fn init(r: *Rig, path: Modes.Path) void {
+        r.initWith(path, null);
+    }
+
+    fn initWith(r: *Rig, path: Modes.Path, mapping: ?*const map.Mapping) void {
         r.* = .{ .engine = undefined, .modes = undefined };
         r.engine = .init(r.fc.clock(), .{ .paused = true });
         r.modes = .init(.{ .path = path });
+        if (mapping) |m| r.modes.config.mapping = m;
     }
 
     fn apply(r: *Rig) void {
@@ -53,7 +60,7 @@ const Rig = struct {
         r.apply();
         r.engine.apply(.step, r.fc.t);
         try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
-        return Engine.coreButtons();
+        return Engine.coreButtons(0);
     }
 };
 
@@ -155,4 +162,23 @@ test "disabled: game keys never reach the core" {
     try testing.expectEqual(.tui, r.modes.view().mode);
     r.key(keys.Event.char('e'));
     try testing.expectEqual(0, try r.frame(16));
+}
+
+test "kitty: a controller 2 key reaches port 1; controller 1 stays on port 0" {
+    try Engine.loadTestCore();
+    defer host.unload();
+    var m = map.System.snes.defaults();
+    _ = m.bind(.{ .port = 1, .button = .a }, .{ .char = 'm' });
+    var r: Rig = undefined;
+    r.initWith(.kitty, &m);
+
+    r.key(keys.Event.char('m'));
+    try testing.expectEqual(0, try r.frame(16));
+    try testing.expectEqual(a_btn, Engine.coreButtons(1));
+    r.key(keys.Event.char('e'));
+    try testing.expectEqual(up, try r.frame(16));
+    try testing.expectEqual(a_btn, Engine.coreButtons(1));
+    r.key(kind('m', .release));
+    try testing.expectEqual(up, try r.frame(16));
+    try testing.expectEqual(0, Engine.coreButtons(1));
 }

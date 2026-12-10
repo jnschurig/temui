@@ -8,8 +8,11 @@
 //!   the core option `temui_test_tone=off` (default on) the samples are
 //!   zero: the same rate and count, but inaudible, for tests that open a
 //!   real audio device.
-//! - Input: one indicator box per RetroPad button on port 0.
-//! - SRAM: 8 KiB; the frame counter (u32 LE) at 0, the input bitmask (u16 LE) at 4.
+//! - Input: reads RetroPad ports 0 and 1; one indicator box per button of
+//!   port 0. When a port's buttons change it logs "temui test core: port N
+//!   buttons 0xMMMM" at debug level, so tests can wait for a press.
+//! - SRAM: 8 KiB; the frame counter (u32 LE) at 0, the input bitmasks (u16
+//!   LE) of port 0 at 4 and port 1 at 6.
 //! - Stdout: with the core option `temui_test_stdout_marker=on` (default off),
 //!   prints `stdout_marker` with C stdio on load, as real cores do (D13). Off
 //!   by default: in-process tests share the test runner's stdout, its IPC.
@@ -91,6 +94,8 @@ const Game = struct {
     /// `temui_test_tone=off`: zero samples.
     silent: bool,
     phase: u32,
+    /// Each port's buttons on the last frame, to log changes.
+    ports: [2]u16,
     sram: [sram_size]u8,
 };
 
@@ -102,7 +107,7 @@ const save_version: u8 = 1;
 const save_size = 1 + 4 + 4 + 4 + sram_size;
 
 fn resetGame() void {
-    game = .{ .loaded = false, .format = .xrgb8888, .seed = 0, .frame = 0, .hang_after = 0, .silent = false, .phase = 0, .sram = @splat(0) };
+    game = .{ .loaded = false, .format = .xrgb8888, .seed = 0, .frame = 0, .hang_after = 0, .silent = false, .phase = 0, .ports = @splat(0), .sram = @splat(0) };
 }
 
 fn env(cmd: c_int, data: ?*anyopaque) bool {
@@ -273,16 +278,24 @@ export fn retro_run() void {
         sleepForever();
     }
     if (cb.input_poll) |f| f();
-    var buttons: u16 = 0;
+    var ports: [2]u16 = @splat(0);
     if (cb.input_state) |f| {
-        for (0..16) |id| {
-            if (f(0, c.RETRO_DEVICE_JOYPAD, 0, @intCast(id)) != 0) buttons |= @as(u16, 1) << @intCast(id);
+        for (&ports, 0..) |*mask, port| {
+            for (0..16) |id| {
+                if (f(@intCast(port), c.RETRO_DEVICE_JOYPAD, 0, @intCast(id)) != 0) mask.* |= @as(u16, 1) << @intCast(id);
+            }
         }
     }
+    for (ports, &game.ports, 0..) |now, *was, port| {
+        if (now != was.*) log(c.RETRO_LOG_DEBUG, "temui test core: port %u buttons 0x%04x\n", .{ @as(c_uint, @intCast(port)), @as(c_uint, now) });
+        was.* = now;
+    }
+    const buttons = ports[0];
 
     game.frame +%= 1;
     std.mem.writeInt(u32, game.sram[0..4], game.frame, .little);
-    std.mem.writeInt(u16, game.sram[4..6], buttons, .little);
+    std.mem.writeInt(u16, game.sram[4..6], ports[0], .little);
+    std.mem.writeInt(u16, game.sram[6..8], ports[1], .little);
 
     const pitch = drawFrame(buttons);
     if (cb.video) |f| f(&video_buf, width, height, pitch);
