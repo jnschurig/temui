@@ -2,7 +2,7 @@
 //! the whole window, or a bordered panel over a loaded game, every row
 //! written in full on each change.
 //!
-//!   ` Controls                                                         `
+//!   `─ Controls ───────────────────────────────────────────────────────`
 //!   ` config.lua doesn't require "controls": remaps here last only …   `  (a warning, when one applies)
 //!   ` System   │ Controller 1 │ Controller 2 │                         `
 //!   `──────────┼──────────────┴──────────────┴─────────────────────────`
@@ -123,16 +123,17 @@ pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
 
 // ---- Header and body ---------------------------------------------------
 
-/// ` Controls`, or the panel's top border with it as the title.
+/// `─ Controls ───…`: a rule with the title, setting it apart from the
+/// `System` header below; the panel's top border, corners and all, over a
+/// game.
 fn drawHeader(w: *Writer, g: Geom) Writer.Error!void {
     var l: Line = if (g.framed) blk: {
         try sgr.cup(w, g.outer.row, g.outer.col);
         try w.writeAll(sgr.reset ++ "┌");
-        var l: Line = .{ .w = w, .cols = g.inner(), .pad = "─" };
-        try l.plain("─");
-        break :blk l;
+        break :blk .{ .w = w, .cols = g.inner() };
     } else try .begin(w, g.outer.row, g.outer.cols);
-    try l.plain(" " ++ title ++ " ");
+    l.pad = "─";
+    try l.plain("─ " ++ title ++ " ");
     try l.end();
     if (g.framed) try w.writeAll("┐");
 }
@@ -449,12 +450,23 @@ const Harness = struct {
     }
 };
 
+/// `─ Controls ───…` to the window's edge.
+fn isTitleRule(line: []const u8) bool {
+    const head = "─ " ++ title ++ " ";
+    if (!std.mem.startsWith(u8, line, head)) return false;
+    const rest = line[head.len..];
+    if (rest.len == 0 or rest.len % "─".len != 0) return false;
+    var i: usize = 0;
+    while (i < rest.len) : (i += "─".len) if (!std.mem.eql(u8, rest[i..][0.."─".len], "─")) return false;
+    return true;
+}
+
 test "system list: a pane of system names, the selection; the status line" {
     var h = try Harness.create(80, 10);
     defer h.destroy();
     h.openAt(null);
     try h.render();
-    try testing.expectEqualStrings(" Controls", h.trimmed(1));
+    try testing.expect(isTitleRule(h.line(1)));
     try testing.expectEqualStrings(" System   │", h.trimmed(2));
     try testing.expectEqualStrings("──────────┤", h.trimmed(3));
     try testing.expectEqualStrings(" SNES     │", h.trimmed(4));
@@ -493,7 +505,7 @@ test "system view: the systems pane stays, a divider, tabs, button rows, the sel
     defer h.destroy();
     h.openAt(.nes);
     try h.render();
-    try testing.expectEqualStrings(" Controls", h.trimmed(1));
+    try testing.expect(isTitleRule(h.line(1)));
     try testing.expectEqualStrings(" System   │ Controller 1 │ Controller 2 │", h.trimmed(2));
     try testing.expectEqualStrings("──────────┼──────────────┴──────────────┴─────────", h.trimmed(3));
     try testing.expectEqualStrings(" SNES     │ Up      e", h.trimmed(4));
