@@ -160,6 +160,9 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
         else
             .{ .kind = .invalid, .path = invalid_path.?, .messages = clashes });
     }
+    // After the flags (and `run`'s reset), which decide what is reserved.
+    const shadowed = try schema.shadowedInControlsLua(&cfg, arena);
+    if (shadowed.len > 0) s.warnings = try std.mem.concat(arena, []const u8, &.{ s.warnings, shadowed });
     s.cfg = cfg;
     return .{ .ok = s };
 }
@@ -735,21 +738,31 @@ test "controls.lua: not required, and overridden by the config" {
     try testing.expect(!over.cfg.overridesControlsLua(.snes));
 }
 
-test "controls.lua: reserved keys, after the flags" {
+test "controls.lua: reserved keys, after the flags, are warnings; the config's are errors" {
     var f: Fixture = try .init();
     defer f.deinit();
     try f.writeControls(gb_m);
-    // A flag makes its binding the leader: named with the flag.
-    const r = try f.run(&.{ "play", "g", "--input.leader", "m" });
-    try testing.expectEqual(Failure.Kind.flags, r.err.kind);
-    try testing.expectEqual(1, r.err.messages.len);
-    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader (--input.leader)", r.err.messages[0]);
-    // In the config: an error against the config, still naming controls.lua's binding.
+    // A flag makes its binding the leader: a warning naming the flag.
+    var r = (try f.run(&.{ "play", "g", "--input.leader", "m" })).ok;
+    defer r.deinit();
+    try testing.expectEqual(1, r.warnings.len);
+    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader (--input.leader), so it does nothing", r.warnings[0]);
+    // A leader set in the config: still a warning, required or not.
     try f.writeConfig("return { input = { leader = 'm' }, controls = require 'controls' }");
-    const c = try f.run(&.{ "play", "g" });
-    try testing.expectEqual(Failure.Kind.invalid, c.err.kind);
-    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader", c.err.messages[0]);
-    // A config binding of its own is named as the config's.
+    var c = (try f.run(&.{ "play", "g" })).ok;
+    defer c.deinit();
+    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader, so it does nothing", c.warnings[0]);
+    // `run` keeps the default leader: Space bound in controls.lua while the
+    // config's leader is another key doesn't stop it.
+    try f.writeConfig("return { input = { leader = ',' }, controls = require 'controls' }");
+    try f.writeControls("return { gb = { { keys = { a = 'space' } } } }");
+    var play = (try f.run(&.{ "play", "g" })).ok;
+    defer play.deinit();
+    try testing.expectEqual(0, play.warnings.len);
+    var run_ = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
+    defer run_.deinit();
+    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"space\" is the leader, so it does nothing", run_.warnings[0]);
+    // A config binding of its own is named as the config's, and an error.
     try f.writeConfig("return { input = { leader = 'm' }, controls = { snes = { { keys = { b = 'm' } } } } }");
     try f.writeControls("return {}");
     const own = try f.run(&.{ "play", "g" });

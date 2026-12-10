@@ -357,6 +357,7 @@ pub fn validateLayered(cfg: *Config, scratch: Allocator, root: Value, controls_l
     var warnings: std.ArrayList([]const u8) = .empty;
     try warnings.appendSlice(scratch, own_report.warnings);
     try warnings.appendSlice(scratch, report.warnings);
+    if (opts.cross_check) try warnings.appendSlice(scratch, try shadowedInControlsLua(cfg, scratch));
     return .{ .errors = errors.items, .warnings = warnings.items, .via_controls_lua = report.via_controls_lua };
 }
 
@@ -388,26 +389,40 @@ pub fn keepAllCommandKeys(cfg: *Config) void {
 /// there are none. The leader and the mode key must differ, and no game
 /// binding the config wrote may be a reserved key (the leader, the mode
 /// key, a speed key, Esc); the built-in bindings a leader shadows are only
-/// a notice (`leader.conflicts`).
+/// a notice (`leader.conflicts`), and controls.lua's are warnings
+/// (`shadowedInControlsLua`).
 pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     if (cfg.input.leader.eql(cfg.input.mode_key))
         try out.append(scratch, try std.fmt.allocPrint(scratch, "input.leader: the same key as input.mode_key ({f}); they must differ", .{cfg.input.leader}));
-    const lead_flag = cfg.source[comptime find("input.leader").?] == .flag;
-    const mode_flag = cfg.source[comptime find("input.mode_key").?] == .flag;
     for (std.enums.values(map.System)) |sys| {
-        // controls.lua's own mapping, whether or not the config uses it (a
-        // remap saved there must stay loadable); the config's when it wrote
-        // one of its own.
-        const own: ?map.Mapping = if (cfg.controls_lua) |o| o.get(sys) else null;
-        if (own) |*m| try reservedIn(cfg, scratch, &out, controls_label, @tagName(sys), m, lead_flag, mode_flag);
         if (cfg.controls_from.get(sys) == .config)
-            try reservedIn(cfg, scratch, &out, "controls.", @tagName(sys), cfg.controlsFor(sys), lead_flag, mode_flag);
+            try reservedIn(cfg, scratch, &out, "controls.", @tagName(sys), cfg.controlsFor(sys), "");
     }
     return out.items;
 }
 
-fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]const u8), label: []const u8, sys_name: []const u8, m: *const map.Mapping, lead_flag: bool, mode_flag: bool) Allocator.Error!void {
+/// controls.lua's bindings on reserved keys, once every key is applied,
+/// whether or not the config uses it: warnings, never errors. temui writes
+/// the file and its screen refuses reserved keys, so such a binding comes
+/// from elsewhere: a default kept where the leader covers it, or a leader
+/// changed since (`--input.leader` for one session, or `run`, which keeps
+/// the default leader). The reserved key acts first in game mode, so the
+/// binding only does nothing; an error would stop temui over a file its own
+/// screen wrote.
+pub fn shadowedInControlsLua(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const own = cfg.controls_lua orelse return out.items;
+    for (std.enums.values(map.System)) |sys| {
+        const m = own.get(sys) orelse continue;
+        try reservedIn(cfg, scratch, &out, controls_label, @tagName(sys), &m, ", so it does nothing");
+    }
+    return out.items;
+}
+
+fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]const u8), label: []const u8, sys_name: []const u8, m: *const map.Mapping, suffix: []const u8) Allocator.Error!void {
+    const lead_flag = cfg.source[comptime find("input.leader").?] == .flag;
+    const mode_flag = cfg.source[comptime find("input.mode_key").?] == .flag;
     for (m.slice(), 1..) |*c, n| for (m.system.buttons()) |b| {
         const k = c.keys.get(b) orelse continue;
         const why = keyname.reservedWhy(k, cfg.input.leader, cfg.input.mode_key) orelse continue;
@@ -417,7 +432,7 @@ fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]cons
             " (--input.mode_key)"
         else
             "";
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}", .{ label, sys_name, n, b, gameName(k), why, flag }));
+        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why, flag, suffix }));
     };
 }
 

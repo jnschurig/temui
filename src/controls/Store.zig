@@ -290,7 +290,9 @@ test "a failed save keeps the session's change and the old file" {
     _ = m.bind(.{ .port = 0, .button = .a }, .{ .char = 'm' });
     s.set(.snes, m);
 
-    const ro = try f.tmp.dir.openDir(testing.io, ".", .{});
+    // Not an O_PATH handle (Linux opens one without `iterate`), which
+    // fchmod refuses.
+    const ro = try f.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
     defer ro.close(testing.io);
     try ro.setPermissions(testing.io, .fromMode(0o555));
     defer ro.setPermissions(testing.io, .fromMode(0o755)) catch {};

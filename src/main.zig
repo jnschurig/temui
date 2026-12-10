@@ -201,9 +201,6 @@ fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const 
     );
 }
 
-/// `--core` (or the ROM's extension) as a library path, or null after
-/// printing why not. Runs before the terminal session starts, so the
-/// message lands on a normal screen.
 /// `config init`'s question: written to stderr, answered on stdin; `y`
 /// (or `yes`, any case) is yes, anything else (EOF too) no.
 fn askOnTerminal(io: std.Io, question: []const u8) bool {
@@ -216,6 +213,9 @@ fn askOnTerminal(io: std.Io, question: []const u8) bool {
     return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
 }
 
+/// `--core` (or the ROM's extension) as a library path, or null after
+/// printing why not. Runs before the terminal session starts, so the
+/// message lands on a normal screen.
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
     const io = init.io;
     const arena = init.arena.allocator();

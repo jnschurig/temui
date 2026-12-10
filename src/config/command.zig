@@ -158,18 +158,25 @@ fn init(io: Io, arena: Allocator, lopts: load.Options, force: bool, confirm: ?*c
         try err.print("temui: cannot create {s}: {t}\n", .{ d, e });
         return 1;
     };
-    for (existing.items) |f| {
-        const bak = backup(io, arena, f) catch |e| {
+    // One file at a time, backed up then written, and its backup put back
+    // if the write fails: a failure never leaves a file moved aside with
+    // nothing in its place.
+    for (files, datas) |f, data| {
+        const was = for (existing.items) |x| {
+            if (std.mem.eql(u8, x, f)) break true;
+        } else false;
+        const bak: ?[]const u8 = if (was) backup(io, arena, f) catch |e| {
             try err.print("temui: cannot back up {s}: {t}\n", .{ f, e });
             return 1;
-        };
-        try out.print("backed up {s} to {s}\n", .{ f, bak });
-    }
-    for (files, datas) |f, data| {
+        } else null;
         cwd.writeFile(io, .{ .sub_path = f, .data = data, .flags = .{ .exclusive = true } }) catch |e| {
             try err.print("temui: cannot write {s}: {t}\n", .{ f, e });
+            if (bak) |b| cwd.renamePreserve(b, cwd, f, io) catch |re| {
+                try err.print("temui: cannot put {s} back from {s}: {t}\n", .{ f, b, re });
+            };
             return 1;
         };
+        if (bak) |b| try out.print("backed up {s} to {s}\n", .{ f, b });
         try out.print("wrote {s}\n", .{f});
     }
     return 0;
@@ -418,7 +425,7 @@ test "config init: existing files are refused, or asked about, or forced; backup
 
     // Yes: the existing one is backed up, the missing one simply written.
     try testing.expectEqual(0, try t.cmdAsking(&.{ "config", "init" }, yes));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "backed up {s} to {s}.bak\nwrote {s}\nwrote {s}\n", .{ cp, cp, p, cp }), t.out.written());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "wrote {s}\nbacked up {s} to {s}.bak\nwrote {s}\n", .{ p, cp, cp, cp }), t.out.written());
     try testing.expectEqualStrings("-- mine\nreturn {}", try t.read("temui/controls.lua.bak"));
     try testing.expect(std.mem.startsWith(u8, try t.read("temui/controls.lua"), controls_file.header));
 
@@ -430,7 +437,7 @@ test "config init: existing files are refused, or asked about, or forced; backup
     asked = null;
     try testing.expectEqual(0, try t.cmdAsking(&.{ "config", "init", "--force" }, no));
     try testing.expectEqual(null, asked);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "backed up {s} to {s}.bak\nbacked up {s} to {s}.1.bak\nwrote {s}\nwrote {s}\n", .{ p, p, cp, cp, p, cp }), t.out.written());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "backed up {s} to {s}.bak\nwrote {s}\nbacked up {s} to {s}.1.bak\nwrote {s}\n", .{ p, p, p, cp, cp, cp }), t.out.written());
     try testing.expectEqual(0, try t.cmd(&.{ "config", "init", "--force" }));
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "controls.lua.2.bak\n") != null);
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "config.lua.1.bak\n") != null);

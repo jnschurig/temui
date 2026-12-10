@@ -347,7 +347,7 @@ test "controls: controls.lua beside --config's file; a config that doesn't requi
     const got = (try load(testing.io, t.a(), .{ .explicit = try t.sub("elsewhere/mine.lua"), .env = .{}, .controls = true })).loaded;
     try testing.expect(!got.builtin);
     try testing.expect(!got.requires(controls_module));
-    try testing.expectEqualStrings(try t.sub("elsewhere/controls.lua"), got.controls_path.?);
+    try testing.expectEqualStrings(try t.sub("elsewhere" ++ std.fs.path.sep_str ++ "controls.lua"), got.controls_path.?);
     try testing.expect(got.controls.?.get("nes") != null);
 }
 
