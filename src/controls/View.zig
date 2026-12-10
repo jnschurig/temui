@@ -2,18 +2,22 @@
 //! the whole window, or a bordered panel over a loaded game, every row
 //! written in full on each change.
 //!
-//!   ` Controls › SNES                                                  `
+//!   ` Controls                                                         `
 //!   ` config.lua doesn't require "controls": remaps here last only …   `  (a warning, when one applies)
-//!   ` 1  2                                                             `  (controller tabs)
-//!   ` Up      e                                                        `
-//!   ` A       unbound                                                  `
-//!   ...
+//!   ` SNES     │ Controller 1 │ Controller 2 │                         `
+//!   ` NES      ├──────────────┴──────────────┴─────────────────────────`
+//!   ` Game Boy │ Up      e                                             `
+//!   ` RetroPad │ A       unbound                                       `
+//!   `          │ ...                                                   `
 //!   ` CONTROLS  ?: help  Esc: back  Space: close     Zelda · paused    `
 //!
-//! The system list shows a row per system: its controller count, where its
-//! mapping comes from, and whether config.lua overrides controls.lua. The
-//! binding prompt, confirmations, errors and help are boxes over it; a box
-//! with no room puts its text on the status line.
+//! The systems are a pane on the left, the selected one highlighted. In the
+//! system list that pane is all there is; opening a system adds its
+//! controller pane on the right, past a divider, and going back to the list
+//! closes it. "config.lua overrides controls.lua" shows under the warning
+//! when it is true of the selected system. The binding prompt,
+//! confirmations, errors and help are boxes over it; a box with no room
+//! puts its text on the status line.
 //!
 //! Key labels go through `text.writeEscaped` (a config can name any
 //! character). Pure output: it writes bytes for the caller to send in one
@@ -59,8 +63,9 @@ pub const Config = struct {
 pub const title = "Controls";
 pub const unbound_text = "unbound";
 
-/// Columns of a list row's system name, and of a view row's button label.
-const system_cols = 10;
+/// Columns of the systems pane (` Game Boy `), and of a view row's button
+/// label.
+const systems_cols = 10;
 const button_cols = 8;
 
 cfg: Config,
@@ -102,7 +107,7 @@ pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
         return;
     }
     const g = v.geom();
-    try drawHeader(w, g, s);
+    try drawHeader(w, g);
     try drawBody(w, g, s);
     if (g.framed) {
         try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
@@ -116,8 +121,8 @@ pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
 
 // ---- Header and body ---------------------------------------------------
 
-/// ` Controls › SNES`, or the panel's top border with it as the title.
-fn drawHeader(w: *Writer, g: Geom, s: *const Screen) Writer.Error!void {
+/// ` Controls`, or the panel's top border with it as the title.
+fn drawHeader(w: *Writer, g: Geom) Writer.Error!void {
     var l: Line = if (g.framed) blk: {
         try sgr.cup(w, g.outer.row, g.outer.col);
         try w.writeAll(sgr.reset ++ "┌");
@@ -125,18 +130,13 @@ fn drawHeader(w: *Writer, g: Geom, s: *const Screen) Writer.Error!void {
         try l.plain("─");
         break :blk l;
     } else try .begin(w, g.outer.row, g.outer.cols);
-    try l.plain(" " ++ title);
-    if (s.layer == .view) {
-        try l.plain(" › ");
-        try l.plain(Screen.systemLabel(s.system));
-    }
-    try l.plain(" ");
+    try l.plain(" " ++ title ++ " ");
     try l.end();
     if (g.framed) try w.writeAll("┐");
 }
 
 /// The rows below the header: the warning and the override note, then the
-/// system list or the system's tabs and buttons.
+/// systems pane and, in a system, its controller pane.
 fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
     const total = g.bodyRows();
     var row = g.firstRow();
@@ -147,7 +147,7 @@ fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
         notes[n_notes] = t;
         n_notes += 1;
     }
-    if (s.layer == .view and s.store.overridden(s.system)) {
+    if (s.store.overridden(s.system)) {
         notes[n_notes] = Screen.overridden_text;
         n_notes += 1;
     }
@@ -159,39 +159,30 @@ fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
         try l.end();
         row += 1;
     }
-    switch (s.layer) {
-        .list => {
-            const systems = std.enums.values(map.System);
-            const sel: usize = @backingInt(s.system);
-            const scroll = scrollFor(sel, last -| row);
-            for (systems[scroll..]) |sys| {
-                if (row >= last) break;
-                var l: Line = try .body(w, g, row);
-                try systemRow(&l, s, sys);
-                try l.end();
-                row += 1;
-            }
-        },
-        .view => {
-            if (row < last) {
-                var l: Line = try .body(w, g, row);
-                try tabsRow(&l, s);
-                try l.end();
-                row += 1;
-            }
-            const buttons = s.system.buttons();
-            const scroll = scrollFor(s.row, last -| row);
-            for (buttons[scroll..], scroll..) |b, i| {
-                if (row >= last) break;
-                var l: Line = try .body(w, g, row);
-                try buttonRow(&l, s, b, i == s.row);
-                try l.end();
-                row += 1;
-            }
-        },
-    }
-    while (row < last) : (row += 1) {
+    const pane_rows = last -| row;
+    const systems = std.enums.values(map.System);
+    const sys_scroll = scrollFor(@backingInt(s.system), pane_rows);
+    // Below the tabs and their rule.
+    const btn_scroll = scrollFor(s.row, pane_rows -| 2);
+    var i: usize = 0;
+    while (row < last) : ({
+        row += 1;
+        i += 1;
+    }) {
         var l: Line = try .body(w, g, row);
+        const at = sys_scroll + i;
+        if (at < systems.len) try systemCell(&l, s, systems[at]);
+        try l.padTo(systems_cols);
+        if (s.layer == .view) switch (i) {
+            0 => try tabsRow(&l, s),
+            1 => try ruleRow(&l, s),
+            else => {
+                try l.plain("│");
+                const b = btn_scroll + i - 2;
+                const buttons = s.system.buttons();
+                if (b < buttons.len) try buttonRow(&l, s, buttons[b], b == s.row);
+            },
+        };
         try l.end();
     }
 }
@@ -202,49 +193,66 @@ fn scrollFor(sel: usize, rows: u32) usize {
     return if (sel >= rows) sel + 1 - rows else 0;
 }
 
-/// ` SNES      2 controllers  built-in`, then the override mark.
-fn systemRow(l: *Line, s: *const Screen, sys: map.System) Writer.Error!void {
-    if (sys == s.system) try l.w.writeAll("\x1b[7m");
-    const e = s.store.get(sys);
+/// ` SNES     `, in reverse video across the pane when selected.
+fn systemCell(l: *Line, s: *const Screen, sys: map.System) Writer.Error!void {
+    const sel = sys == s.system;
+    if (sel) try l.w.writeAll("\x1b[7m");
     try l.plain(" ");
     try l.plain(Screen.systemLabel(sys));
-    try l.padTo(1 + system_cols);
-    var buf: [32]u8 = undefined;
-    const n = e.mapping.len;
-    try l.plain(std.fmt.bufPrint(&buf, "{d} controller{s}", .{ n, if (n == 1) "" else "s" }) catch unreachable);
-    try l.padTo(1 + system_cols + 15);
-    try l.plain(sourceLabel(e.source));
-    if (s.store.overridden(sys)) {
-        try l.plain("  ");
-        try l.plain(Screen.overridden_text);
-    }
+    try l.padTo(systems_cols);
+    if (sel) try l.w.writeAll("\x1b[27m");
 }
 
-pub fn sourceLabel(from: ConfigFile.ControlsFrom) []const u8 {
-    return switch (from) {
-        .default => "built-in",
-        .config => "config.lua",
-        .@"controls.lua" => "controls.lua",
-    };
+/// How wide each tab's label is: ` Controller 1 ` when every tab fits so
+/// beside the systems pane, else ` 1 `.
+fn tabCells(l: *const Line, s: *const Screen) usize {
+    const n = s.mapping().len;
+    const room = l.cols -| (systems_cols + 1);
+    const long = " Controller 1 ".len + 1;
+    return if (n * long <= room) long - 1 else 3;
 }
 
-/// ` 1  2  3`, the current controller in reverse video.
+fn tabLabel(buf: []u8, cells: usize, i: usize) []const u8 {
+    return if (cells == 3)
+        std.fmt.bufPrint(buf, " {d} ", .{i + 1}) catch unreachable
+    else
+        std.fmt.bufPrint(buf, " Controller {d} ", .{i + 1}) catch unreachable;
+}
+
+/// `│ Controller 1 │ Controller 2 │`, the current controller in reverse
+/// video.
 fn tabsRow(l: *Line, s: *const Screen) Writer.Error!void {
+    const cells = tabCells(l, s);
+    try l.plain("│");
     for (0..s.mapping().len) |i| {
-        var buf: [4]u8 = undefined;
-        const t = std.fmt.bufPrint(&buf, " {d} ", .{i + 1}) catch unreachable;
+        var buf: [16]u8 = undefined;
         if (i == s.tab) try l.w.writeAll("\x1b[7m");
-        try l.plain(t);
+        try l.plain(tabLabel(&buf, cells, i));
         if (i == s.tab) try l.w.writeAll("\x1b[27m");
+        try l.plain("│");
     }
 }
 
-/// ` A       l`, or a dimmed `unbound`; the selected row in reverse video.
+/// `├──────────────┴──────────────┴────…`: the line under the tabs, to the
+/// pane's edge.
+fn ruleRow(l: *Line, s: *const Screen) Writer.Error!void {
+    const cells = tabCells(l, s);
+    try l.plain("├");
+    for (0..s.mapping().len) |_| {
+        for (0..cells) |_| try l.plain("─");
+        try l.plain("┴");
+    }
+    l.pad = "─";
+}
+
+/// ` A       l`, or a dimmed `unbound`; the selected row in reverse video to
+/// the pane's edge.
 fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.Error!void {
+    const base = l.at;
     if (selected) try l.w.writeAll("\x1b[7m");
     try l.plain(" ");
     try l.plain(Screen.buttonLabel(b));
-    try l.padTo(1 + button_cols);
+    try l.padTo(base + 1 + button_cols);
     if (s.mapping().get(.{ .port = s.tab, .button = b })) |k| {
         var buf: [32]u8 = undefined;
         var kw: Writer = .fixed(&buf);
@@ -428,64 +436,71 @@ const Harness = struct {
     }
 };
 
-test "system list: a row per system with its count and source; the selection; the status line" {
+test "system list: a pane of system names, the selection; the status line" {
     var h = try Harness.create(80, 10);
     defer h.destroy();
     h.openAt(null);
     try h.render();
     try testing.expectEqualStrings(" Controls", h.trimmed(1));
-    try testing.expectEqualStrings(" SNES      2 controllers  built-in", h.trimmed(2));
-    try testing.expectEqualStrings(" NES       2 controllers  built-in", h.trimmed(3));
-    try testing.expectEqualStrings(" Game Boy  1 controller   built-in", h.trimmed(4));
-    try testing.expectEqualStrings(" RetroPad  1 controller   built-in", h.trimmed(5));
+    try testing.expectEqualStrings(" SNES", h.trimmed(2));
+    try testing.expectEqualStrings(" NES", h.trimmed(3));
+    try testing.expectEqualStrings(" Game Boy", h.trimmed(4));
+    try testing.expectEqualStrings(" RetroPad", h.trimmed(5));
     try testing.expectEqualStrings("", h.trimmed(6));
-    try testing.expect(h.rowSelected(2, 1, 80));
-    try testing.expect(!h.rowSelected(3, 1, 80));
+    // The highlight spans the pane only, with no controller pane beside it.
+    try testing.expect(h.rowSelected(2, 1, 10));
+    try testing.expect(!h.term.at(2, 11).bg);
+    try testing.expect(!h.rowSelected(3, 1, 10));
     try testing.expect(std.mem.startsWith(u8, h.line(10), " CONTROLS  ?: help  Esc: back  Space: close"));
 
     h.char('j');
     h.char('j');
     try h.render();
-    try testing.expect(h.rowSelected(4, 1, 80));
-    try testing.expect(!h.rowSelected(2, 1, 80));
+    try testing.expect(h.rowSelected(4, 1, 10));
+    try testing.expect(!h.rowSelected(2, 1, 10));
 
-    // A remapped system says where it comes from; config.lua overriding
-    // controls.lua is marked.
+    // config.lua overriding controls.lua is noted for the selected system.
     const gb = h.store.systems.getPtr(.gb);
     gb.source = .config;
     gb.config_sets = true;
     gb.saved = map.System.gb.defaults();
-    var nes = map.System.nes.defaults();
-    try nes.addController();
-    h.store.set(.nes, nes);
     try h.render();
-    try testing.expectEqualStrings(" NES       3 controllers  controls.lua", h.trimmed(3));
-    try testing.expectEqualStrings(" Game Boy  1 controller   config.lua  " ++ Screen.overridden_text, h.trimmed(4));
+    try testing.expectEqualStrings(" " ++ Screen.overridden_text, h.trimmed(2));
+    try testing.expectEqualStrings(" SNES", h.trimmed(3));
+    h.char('k');
+    try h.render();
+    try testing.expectEqualStrings(" SNES", h.trimmed(2));
 }
 
-test "system view: tabs, button rows, an unbound row dimmed, the selection" {
+test "system view: the systems pane stays, a divider, tabs, button rows, the selection" {
     var h = try Harness.create(50, 16);
     defer h.destroy();
-    h.openAt(.snes);
+    h.openAt(.nes);
     try h.render();
-    try testing.expectEqualStrings(" Controls › SNES", h.trimmed(1));
-    try testing.expectEqualStrings(" 1  2", h.trimmed(2));
-    // The current tab is highlighted, the other not.
-    try testing.expect(h.term.at(2, 2).bg and !h.term.at(2, 5).bg);
-    try testing.expectEqualStrings(" Up      e", h.trimmed(3));
-    try testing.expectEqualStrings(" A       l", h.trimmed(7));
-    try testing.expectEqualStrings(" Select  g", h.trimmed(14));
-    try testing.expect(h.rowSelected(3, 1, 50));
+    try testing.expectEqualStrings(" Controls", h.trimmed(1));
+    try testing.expectEqualStrings(" SNES     │ Controller 1 │ Controller 2 │", h.trimmed(2));
+    try testing.expectEqualStrings(" NES      ├──────────────┴──────────────┴─────────", h.trimmed(3));
+    try testing.expectEqualStrings(" Game Boy │ Up      e", h.trimmed(4));
+    try testing.expectEqualStrings(" RetroPad │ Down    d", h.trimmed(5));
+    try testing.expectEqualStrings("          │ Left    s", h.trimmed(6));
+    try testing.expectEqualStrings("          │ Select  g", h.trimmed(11));
+    try testing.expectEqualStrings("          │", h.trimmed(12));
+    // The system stays highlighted; the current tab and button row too.
+    try testing.expect(h.rowSelected(3, 1, 10));
+    try testing.expect(!h.term.at(3, 11).bg);
+    try testing.expect(h.term.at(2, 13).bg and !h.term.at(2, 28).bg);
+    try testing.expect(h.rowSelected(4, 12, 50));
+    try testing.expect(!h.term.at(4, 11).bg);
 
     // Controller 2: every row unbound, dimmed.
     h.char('L');
     h.char('j');
     try h.render();
-    try testing.expect(h.term.at(2, 5).bg and !h.term.at(2, 2).bg);
-    try testing.expectEqualStrings(" Down    unbound", h.trimmed(4));
-    try testing.expect(h.term.at(4, 10).dim and !h.term.at(4, 2).dim);
-    try testing.expect(h.rowSelected(4, 1, 50));
-    try testing.expect(!h.rowSelected(3, 1, 50));
+    try testing.expect(h.term.at(2, 28).bg and !h.term.at(2, 13).bg);
+    try testing.expectEqualStrings(" RetroPad │ Down    unbound", h.trimmed(5));
+    try testing.expect(h.term.at(5, 21).dim and !h.term.at(5, 13).dim);
+    try testing.expect(h.rowSelected(5, 12, 50));
+    try testing.expect(!h.rowSelected(4, 12, 50));
 
     // A named key and an unbound row on controller 1.
     h.char('H');
@@ -494,20 +509,39 @@ test "system view: tabs, button rows, an unbound row dimmed, the selection" {
     h.char('j');
     h.named(.backspace);
     try h.render();
-    try testing.expectEqualStrings(" Down    ↑", h.trimmed(4));
-    try testing.expectEqualStrings(" Left    unbound", h.trimmed(5));
+    try testing.expectEqualStrings(" RetroPad │ Down    ↑", h.trimmed(5));
+    try testing.expectEqualStrings("          │ Left    unbound", h.trimmed(6));
+
+    // Back to the list: the controller pane closes.
+    h.char('h');
+    try h.render();
+    try testing.expectEqualStrings(" SNES", h.trimmed(2));
+    try testing.expectEqualStrings(" NES", h.trimmed(3));
+    try testing.expectEqualStrings(" Game Boy", h.trimmed(4));
+    try testing.expectEqualStrings("", h.trimmed(6));
+    try testing.expect(h.rowSelected(3, 1, 10));
+}
+
+test "system view: short tab labels when the long ones don't fit" {
+    var h = try Harness.create(40, 16);
+    defer h.destroy();
+    h.openAt(.snes);
+    h.char('a');
+    try h.render();
+    try testing.expectEqualStrings(" SNES     │ 1 │ 2 │ 3 │", h.trimmed(2));
+    try testing.expectEqualStrings(" NES      ├───┴───┴───┴─────────────────", h.trimmed(3));
 }
 
 test "system view scrolls to keep the selected row in view" {
-    var h = try Harness.create(40, 8); // 6 body rows: tabs and 5 buttons
+    var h = try Harness.create(40, 9); // 7 body rows: tabs, rule and 5 buttons
     defer h.destroy();
     h.openAt(.snes);
     for (0..11) |_| h.char('j');
     try h.render();
-    try testing.expectEqualStrings(" 1  2", h.trimmed(2));
-    try testing.expectEqualStrings(" Select  g", h.trimmed(7));
-    try testing.expect(h.rowSelected(7, 1, 40));
-    try testing.expectEqualStrings(" Y       j", h.trimmed(3));
+    try testing.expectEqualStrings(" SNES     │ 1 │ 2 │", h.trimmed(2));
+    try testing.expectEqualStrings("          │ Select  g", h.trimmed(8));
+    try testing.expect(h.rowSelected(8, 12, 40));
+    try testing.expectEqualStrings(" Game Boy │ Y       j", h.trimmed(4));
 }
 
 test "the prompt box: the question, a refusal under it, and the move question" {
@@ -570,7 +604,7 @@ test "warnings: not saved, not required, and the override note in the view" {
     h.openAt(null);
     try h.render();
     try testing.expectEqualStrings(" " ++ Screen.not_saved_text, h.trimmed(2));
-    try testing.expectEqualStrings(" SNES      2 controllers  built-in", h.trimmed(3));
+    try testing.expectEqualStrings(" SNES", h.trimmed(3));
 
     h.store.path = "/x/controls.lua";
     h.store.required = false;
@@ -584,7 +618,7 @@ test "warnings: not saved, not required, and the override note in the view" {
     h.named(.enter);
     try h.render();
     try testing.expectEqualStrings(" " ++ Screen.overridden_text, h.trimmed(2));
-    try testing.expectEqualStrings(" 1  2", h.trimmed(3));
+    try testing.expect(std.mem.endsWith(u8, h.trimmed(3), "│ Controller 1 │ Controller 2 │"));
 }
 
 test "too small, a box with no room on the status line, and a panel over a game" {
@@ -616,12 +650,15 @@ test "too small, a box with no room on the status line, and a panel over a game"
     try h.render();
     try testing.expectEqualStrings(&hashes, h.line(1));
     try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));
-    try testing.expect(std.mem.startsWith(u8, h.line(p.row), hashes[0..10] ++ "┌─ Controls › NES ──"));
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row), hashes[0..10] ++ "┌─ Controls ──"));
     try testing.expect(std.mem.endsWith(u8, h.line(p.row), "──┐" ++ hashes[0..10]));
-    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 1), hashes[0..10] ++ "│ 1  2 "));
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 1), hashes[0..10] ++ "│ SNES     │ Controller 1 │ Controller 2 │ "));
     try testing.expect(std.mem.endsWith(u8, h.line(p.row + 1), "│" ++ hashes[0..10]));
-    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 2), hashes[0..10] ++ "│ Up      e"));
-    try testing.expect(h.rowSelected(p.row + 2, p.col + 1, p.col + p.cols - 2));
+    try testing.expect(std.mem.endsWith(u8, h.line(p.row + 2), "──┐" ++ hashes[0..10]) == false);
+    try testing.expect(std.mem.endsWith(u8, h.line(p.row + 2), "─│" ++ hashes[0..10]));
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 3), hashes[0..10] ++ "│ Game Boy │ Up      e"));
+    try testing.expect(h.rowSelected(p.row + 3, p.col + 12, p.col + p.cols - 2));
+    try testing.expect(h.rowSelected(p.row + 2, p.col + 1, p.col + 10));
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
     try testing.expect(h.lineHas(24, "Zel\\eda · paused"));
     // Boxes stay inside the panel.
