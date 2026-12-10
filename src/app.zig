@@ -15,6 +15,11 @@
 //! directory is read behind it; if the ROM or its core is missing, the
 //! browser opens there with a notice instead.
 //!
+//! Leader `c` opens the controls screen (`controls/Host.zig`) from the
+//! browser or over the game, as a panel over a loaded game or the whole
+//! window; until it closes, keys go to it and it does the drawing. Closing
+//! it returns to where it was opened.
+//!
 //! Each launch is remembered (the directory, the ROM and its core), and so
 //! is the audio level: it carries over to the next game in this process,
 //! and is saved a second after a change and on exit (`state.zig`).
@@ -39,6 +44,7 @@ const text = @import("play/text.zig");
 const Game = @import("play/Game.zig");
 const Modes = @import("play/Modes.zig");
 const map = @import("controls/map.zig");
+const ControlsHost = @import("controls/Host.zig");
 const Terminal = @import("play/Terminal.zig");
 const stdio = @import("play/stdio.zig");
 const statusline = @import("play/statusline.zig");
@@ -107,7 +113,7 @@ pub fn run(
         .env = env,
         .opts = b,
         .game_layout = opts.status_line.game,
-        .mappings = opts.mappings,
+        .controls = undefined,
         .diag = diag,
         .term = &term,
         .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .browser = true }),
@@ -124,17 +130,28 @@ pub fn run(
     };
     defer a.browser.deinit();
     defer a.out.deinit();
-    // Before the terminal is left: cores print in `retro_deinit` too.
-    defer a.shutdown();
     const ws = term.window();
-    a.view = .init(.{
+    const view_cfg: View.Config = .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
         .flag = a.modes.view().flag,
         .layout = opts.status_line.browser,
         .icons = term.icons,
+    };
+    a.view = .init(view_cfg);
+    // In place: the host must not move, and `a` doesn't.
+    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key }, .{
+        .cols = ws.cols,
+        .rows = ws.rows,
+        .basic_color = view_cfg.basic_color,
+        .flag = view_cfg.flag,
+        .layout = view_cfg.layout,
+        .icons = view_cfg.icons,
     });
+    defer a.controls.deinit();
+    // Before the terminal is left: cores print in `retro_deinit` too.
+    defer a.shutdown();
 
     const now = a.now();
     const notice = if (last) |l| try joinNotices(arena, opts.startup_notice, l.notice) else opts.startup_notice;
@@ -256,6 +273,8 @@ const Loaded = struct {
     core: []u8,
     /// Its name, for `Modes`' prompts. Owned.
     stem: []u8,
+    /// Its controls.
+    system: map.System,
     /// The game is on screen; else the browser is, over it.
     shown: bool = true,
     /// The game was running when the browser was opened over it: going
@@ -285,8 +304,11 @@ const App = struct {
     diag: *host.Diagnostic,
     term: *Terminal,
     modes: Modes,
-    /// Every system's mapping; a launch points `modes` at its game's.
-    mappings: map.Mappings,
+    /// The controls screen (leader `c`) and every system's mapping; a
+    /// launch points `modes` at its game's. Initialized in place by `run`.
+    controls: ControlsHost,
+    /// The controls screen must be drawn again.
+    controls_dirty: bool = false,
     reader: Reader,
     browser: Browser,
     view: View,
@@ -345,12 +367,16 @@ const App = struct {
             try a.pollReader(now_ns);
             if (a.startup.active()) _ = try a.startupEvent(.tick, now_ns);
             if (a.installing()) try a.pollInstaller();
-            if (!a.gameShown()) a.browser.tick(now_ns, &a.fx);
+            if (!a.gameShown() and !a.controls.isOpen()) a.browser.tick(now_ns, &a.fx);
             try a.applyEffects(now_ns);
             if (a.quit) return;
 
             var deadline: ?i96 = null;
-            if (a.gameShown()) {
+            if (a.controls.isOpen()) {
+                // Over the paused game or the browser, neither of which
+                // ticks until it closes.
+                if (a.controls_dirty) try a.drawControls();
+            } else if (a.gameShown()) {
                 try a.game.tick(now_ns, a.modes.view(), a.diag);
                 const after = a.now();
                 deadline = a.game.deadline(after);
@@ -375,10 +401,13 @@ const App = struct {
             }
             if (wake.resized) if (a.term.events.winSize()) |s| {
                 a.view.resize(s.cols, s.rows);
-                if (a.gameShown()) try a.game.resize(s, a.diag) else {
+                a.controls.resize(s.cols, s.rows);
+                if (a.controls.isOpen()) a.controls_dirty = true;
+                if (!a.gameShown()) {
                     a.dirty = true;
                     a.backdrop_stale = true;
-                }
+                } else if (!a.controls.isOpen()) try a.game.resize(s, a.diag);
+                // Else closing the screen repaints the game at the new size.
             };
             if (wake.stdio_ready) if (a.term.drainPtr()) |d| d.drain(stdio.LogSink{});
 
@@ -392,6 +421,10 @@ const App = struct {
                 if (decoder.expire(t)) |in| if (try a.key(in, t)) return;
                 const paused = if (a.loaded != null) a.game.engine.paused() else false;
                 if (a.term.afterKeys(&a.modes, paused, t, &a.mfx)) {
+                    if (a.controls.isOpen()) {
+                        a.controls.view.cfg.flag = a.modes.view().flag;
+                        a.controls_dirty = true;
+                    }
                     if (a.gameShown()) {
                         if (try a.gameOutcome(a.game.applyEffects(&a.mfx, t), t)) return;
                     } else {
@@ -402,16 +435,17 @@ const App = struct {
                     }
                 }
             }
-            if (a.gameShown()) {
+            if (a.gameShown() and !a.controls.isOpen()) {
                 a.modes.tick(t, &a.mfx);
                 if (try a.gameOutcome(a.game.applyEffects(&a.mfx, t), t)) return;
             }
         }
     }
 
-    /// One key to the game or the browser, whichever is shown. Returns true
-    /// to quit.
+    /// One key to the controls screen while it is open, else the game or
+    /// the browser, whichever is shown. Returns true to quit.
     fn key(a: *App, in: keys.Input, t: i96) !bool {
+        if (a.controls.isOpen()) return a.controlsOutcome(a.controls.handle(in, t), t);
         if (a.gameShown()) return a.gameOutcome(a.game.handle(&a.modes, in, t, &a.mfx), t);
         try a.browser.handle(in, t, &a.fx);
         try a.applyEffects(t);
@@ -430,6 +464,45 @@ const App = struct {
             return true;
         }
         if (o.open_browser) try a.openBrowser(t);
+        if (o.open_controls) {
+            // `Modes` stays in its mode: closing returns to it.
+            const origin: ControlsHost.Origin = if (a.modes.view().mode == .game) .game_mode else .tui_mode;
+            a.openControls(origin, t);
+        }
+        return false;
+    }
+
+    /// Leader `c`: the controls screen, over the loaded game if any.
+    fn openControls(a: *App, origin: ControlsHost.Origin, t: i96) void {
+        a.controls.view.cfg.flag = a.modes.view().flag;
+        const over: ?ControlsHost.Over = if (a.loaded) |l| .{ .engine = &a.game.engine, .name = l.stem, .system = l.system } else null;
+        const o = a.controls.open(origin, over, t);
+        std.debug.assert(o.closed == null);
+        a.controls_dirty = true;
+    }
+
+    /// Acts on what a key to the controls screen asked for. Returns true
+    /// to quit.
+    fn controlsOutcome(a: *App, o: ControlsHost.Outcome, t: i96) !bool {
+        if (o.redraw) a.controls_dirty = true;
+        const origin = o.closed orelse return false;
+        a.controls_dirty = false;
+        if (origin == .browser) {
+            a.dirty = true;
+            a.backdrop_stale = true;
+            // Ctrl-C: the quit prompt, as from the browser.
+            if (o.handoff) |e| {
+                try a.browser.handle(.{ .key = e }, t, &a.fx);
+                try a.applyEffects(t);
+            }
+            return a.quit;
+        }
+        // A full repaint over the panel, at the window's size now.
+        a.game.resumeView(a.term.window()) catch |e| {
+            a.diag.set("drawing failed: {t}", .{e});
+            return e;
+        };
+        if (o.handoff) |e| return a.gameOutcome(a.game.handle(&a.modes, .{ .key = e }, t, &a.mfx), t);
         return false;
     }
 
@@ -456,8 +529,7 @@ const App = struct {
                 },
                 .launch => |p| try a.launch(p),
                 .resume_game => try a.resumeGame(t),
-                // The controls screen is hosted from the next step on.
-                .open_controls => {},
+                .open_controls => a.openControls(.browser, t),
                 .install => try a.startInstall(),
                 .install_declined => if (a.pending_launch) |pl| {
                     log.info("launch of {f} dropped: {s} not installed", .{ text.escaped(pl.rom), pl.core });
@@ -568,12 +640,12 @@ const App = struct {
             return e;
         };
         keep = true;
-        a.loaded = .{ .rom = rom, .core = core, .stem = stem };
         const system: map.System = .forRom(rom, a.opts.core);
+        a.loaded = .{ .rom = rom, .core = core, .stem = stem, .system = system };
         log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
         log.info("controls: {t}", .{system});
         try a.browser.setLoaded(rom, stem);
-        a.modes.prepareLaunch(stem, a.mappings.getPtrConst(system));
+        a.modes.prepareLaunch(stem, a.controls.mapping(system));
         // Clears the browser off the screen.
         a.game.resumeView(a.term.window()) catch |e| {
             a.diag.set("drawing failed: {t}", .{e});
@@ -864,6 +936,14 @@ const App = struct {
             },
         }
         return false;
+    }
+
+    fn drawControls(a: *App) !void {
+        a.controls.draw(if (a.loaded != null) &a.game else null, a.term.window()) catch |e| {
+            a.diag.set("drawing failed: {t}", .{e});
+            return e;
+        };
+        a.controls_dirty = false;
     }
 
     fn draw(a: *App) !void {

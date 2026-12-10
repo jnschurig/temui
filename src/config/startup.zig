@@ -182,12 +182,13 @@ fn one(arena: Allocator, m: []const u8) Allocator.Error![]const []const u8 {
 }
 
 /// Copies what the config sets (flags included) into the `play` and browser
-/// options.
-pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
+/// options, the controls screen's store included.
+pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
+    const cfg = &s.cfg;
     opts.video_renderer = cfg.video.renderer;
     opts.renderer_flag = cfg.source[comptime schema.find("video.renderer").?] == .flag;
     opts.status_line = cfg.status_line;
-    opts.mappings = cfg.mappings();
+    opts.controls = .init(cfg, s.controls_path);
     const start_volume: ?u8 = switch (cfg.audio.volume) {
         .last => null,
         .pct => |p| p,
@@ -490,7 +491,7 @@ test "a named mode key from a flag, as ctrl+ too" {
         var r = (try f.run(args)).ok;
         defer r.deinit();
         var opts = cli.parse(args).ok;
-        applyTo(&r.cfg, &opts);
+        applyTo(&r, &opts);
         try testing.expect(opts.play.mode_key.eql(.{ .ctrl_named = .tab }));
         try testing.expect(opts.browse.mode_key.eql(.{ .ctrl_named = .tab }));
     }
@@ -525,7 +526,7 @@ test "applyTo: play and the browser get speed, present fps, mode key, renderer, 
         var r = (try f.run(args)).ok;
         defer r.deinit();
         var opts = cli.parse(args).ok;
-        applyTo(&r.cfg, &opts);
+        applyTo(&r, &opts);
         for ([_]Speed{ opts.play.speed, opts.browse.speed }) |s| try testing.expect(s.eql(.{ .x = 2 }));
         try testing.expectEqual(@as(?f64, 30), opts.play.present_fps);
         try testing.expectEqual(@as(?f64, 30), opts.browse.present_fps);
@@ -555,7 +556,7 @@ test "applyTo: the status line's layouts and icons, from config and the icons fl
         var r = (try f.run(args)).ok;
         defer r.deinit();
         var opts = cli.parse(args).ok;
-        applyTo(&r.cfg, &opts);
+        applyTo(&r, &opts);
         const sl = opts.status_line;
         try testing.expectEqual(Config.Icons.nerdfont, sl.icons);
         try testing.expectEqualSlices(Comp, &.{.mode}, sl.game.left);
@@ -570,7 +571,7 @@ test "applyTo: the status line's layouts and icons, from config and the icons fl
     var r = (try f.run(args)).ok;
     defer r.deinit();
     var opts = cli.parse(args).ok;
-    applyTo(&r.cfg, &opts);
+    applyTo(&r, &opts);
     try testing.expectEqual(Config.Icons.ascii, opts.status_line.icons);
 }
 
@@ -583,7 +584,7 @@ test "a renderer flag replaces the config's whole table" {
         var r = (try f.run(args)).ok;
         defer r.deinit();
         var opts = cli.parse(args).ok;
-        applyTo(&r.cfg, &opts);
+        applyTo(&r, &opts);
         try testing.expect(opts.renderer_flag);
         const p = opts.video_renderer.pick("WezTerm", "WezTerm");
         try testing.expectEqual(@as(?caps.Backend, .kitty), p.backend);
@@ -650,8 +651,9 @@ test "controls.lua: picked up without a config.lua; --no-config ignores it; core
     try testing.expect(r.cfg.inControlsLua(.gb) and !r.cfg.inControlsLua(.snes));
     try testing.expect(!r.cfg.overridesControlsLua(.gb));
     var opts = cli.parse(&.{ "play", "g" }).ok;
-    applyTo(&r.cfg, &opts);
-    try testing.expect(opts.mappings.get(.gb).controllers[0].keys.get(.a).?.eql(.{ .char = 'm' }));
+    applyTo(&r, &opts);
+    try testing.expect(opts.controls.mapping(.gb).controllers[0].keys.get(.a).?.eql(.{ .char = 'm' }));
+    try testing.expectEqualStrings(r.controls_path.?, opts.controls.path.?);
 
     var n = (try f.run(&.{ "play", "g", "--no-config" })).ok;
     defer n.deinit();

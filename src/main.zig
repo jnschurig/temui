@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
     });
     startup.logStartup(&started);
 
-    startup.applyTo(cfg, &opts);
+    startup.applyTo(&started, &opts);
     if (opts.command == .play or opts.command == .browse)
         opts.startup_notice = try startup.startupNotice(init.arena.allocator(), &started);
 
