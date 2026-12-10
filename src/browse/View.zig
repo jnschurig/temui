@@ -71,24 +71,24 @@ pub fn panelFor(cols: u32, rows: u32) ?Rect {
 
 /// Where the header, the list and the prompt go: the window above the
 /// status line, or the panel with its border.
-const Geom = struct {
+pub const Geom = struct {
     framed: bool,
     outer: Rect,
 
-    fn col(g: Geom) u32 {
+    pub fn col(g: Geom) u32 {
         return if (g.framed) g.outer.col + 1 else g.outer.col;
     }
 
-    fn inner(g: Geom) u32 {
+    pub fn inner(g: Geom) u32 {
         return if (g.framed) g.outer.cols -| 2 else g.outer.cols;
     }
 
-    fn firstRow(g: Geom) u32 {
+    pub fn firstRow(g: Geom) u32 {
         return g.outer.row + 1;
     }
 
     /// Rows below the header: the list and the prompt.
-    fn bodyRows(g: Geom) u32 {
+    pub fn bodyRows(g: Geom) u32 {
         return if (g.framed) g.outer.rows -| 2 else g.outer.rows -| 1;
     }
 };
@@ -103,8 +103,6 @@ const help_too_small = [_][]const u8{"Help needs a wider window"};
 /// Rows the view needs: the header, one list row and the status line.
 pub const min_rows = 3;
 
-const max_help_lines = 96;
-const help_buf_len = 8192;
 const menu_line_len = 48;
 const max_menu = Browser.menu_items_loaded.len;
 
@@ -171,7 +169,7 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
 // ---- Rows --------------------------------------------------------------
 
 /// One row being written, counting its cells.
-const Line = struct {
+pub const Line = struct {
     w: *Writer,
     cols: usize,
     at: usize = 0,
@@ -180,14 +178,14 @@ const Line = struct {
     /// Write `│` after the row: it is inside the panel's border.
     framed: bool = false,
 
-    fn begin(w: *Writer, row: u32, cols: u32) Writer.Error!Line {
+    pub fn begin(w: *Writer, row: u32, cols: u32) Writer.Error!Line {
         try sgr.cup(w, row, 1);
         try w.writeAll(sgr.reset);
         return .{ .w = w, .cols = cols };
     }
 
     /// A row of the list or the prompt: inside the border when framed.
-    fn body(w: *Writer, g: Geom, row: u32) Writer.Error!Line {
+    pub fn body(w: *Writer, g: Geom, row: u32) Writer.Error!Line {
         try sgr.cup(w, row, g.outer.col);
         try w.writeAll(sgr.reset);
         if (g.framed) try w.writeAll("│");
@@ -196,21 +194,21 @@ const Line = struct {
 
     /// Text from the filesystem (or holding it): escaped, at most `max`
     /// cells, cut from the left with `from_left`.
-    fn escaped(l: *Line, s: []const u8, max: usize, from_left: bool) Writer.Error!void {
+    pub fn escaped(l: *Line, s: []const u8, max: usize, from_left: bool) Writer.Error!void {
         l.at += try text.writeEscaped(l.w, s, @min(max, l.cols - l.at), .{ .from_left = from_left });
     }
 
     /// temui's own text.
-    fn plain(l: *Line, s: []const u8) Writer.Error!void {
+    pub fn plain(l: *Line, s: []const u8) Writer.Error!void {
         l.at += try text.writeClean(l.w, s, l.cols - l.at);
     }
 
-    fn padTo(l: *Line, to: usize) Writer.Error!void {
+    pub fn padTo(l: *Line, to: usize) Writer.Error!void {
         while (l.at < @min(to, l.cols)) : (l.at += 1) try l.w.writeAll(l.pad);
     }
 
     /// Pads to the window's (or panel's) edge and resets SGR.
-    fn end(l: *Line) Writer.Error!void {
+    pub fn end(l: *Line) Writer.Error!void {
         try l.padTo(l.cols);
         try l.w.writeAll(sgr.reset);
         if (l.framed) try l.w.writeAll("│");
@@ -427,45 +425,54 @@ fn menuLines(v: *View, items: []const Browser.MenuItem) []const []const u8 {
     return v.menu_lines[0..items.len];
 }
 
-/// The help box: as many lines as fit, from the browser's scroll, with
-/// `↑ more` / `↓ more` in place of the first or last line when there are
-/// more that way.
 fn drawHelp(v: *View, w: *Writer, b: *Browser, area: Rect) Writer.Error![]const []const u8 {
-    const all = v.helpLines(b.config.leader);
+    const all = helpText(&Browser.help_sections, b.config.leader, &v.help_buf, &v.help_lines);
+    return drawScrolled(w, all, area, b, v.cfg.basic_color);
+}
+
+/// The help box: as many lines of `all` as fit in `area`, from `owner`'s
+/// `help_scroll` (clamped through its `clampHelpScroll`), with `↑ more` /
+/// `↓ more` in place of the first or last line when there are more that
+/// way. Returns the text for the status line when no box fits.
+pub fn drawScrolled(w: *Writer, all: []const []const u8, area: Rect, owner: anytype, basic_color: bool) Writer.Error![]const []const u8 {
     // Sized for every line, so the box doesn't change width as it scrolls.
     const rect = boxes.layout(all, .center, area) orelse return &help_too_small;
     const shown = rect.rows - 2;
     const max_scroll = all.len - shown;
-    b.clampHelpScroll(max_scroll);
-    const s = b.help_scroll;
+    owner.clampHelpScroll(max_scroll);
+    const s = owner.help_scroll;
     var lines: [max_help_lines][]const u8 = undefined;
     @memcpy(lines[0..shown], all[s..][0..shown]);
     if (shown >= 3) {
         if (s > 0) lines[0] = more_above;
         if (s < max_scroll) lines[shown - 1] = more_below;
     }
-    try boxes.draw(w, rect, lines[0..shown], v.cfg.basic_color);
+    try boxes.draw(w, rect, lines[0..shown], basic_color);
     return &.{};
 }
 
-/// The help text from `Browser.help_sections`: a title per section, then
-/// `  keys   label` per binding, the labels in one column.
-fn helpLines(v: *View, lead: leader.Key) []const []const u8 {
+pub const max_help_lines = 96;
+pub const help_buf_len = 8192;
+
+/// The help text from `sections` (each a `title` and `bindings` with
+/// `writeKeys` and `label`), in `buf` and `lines`: a title per section,
+/// then `  keys   label` per binding, the labels in one column.
+pub fn helpText(sections: anytype, lead: leader.Key, buf: *[help_buf_len]u8, lines: *[max_help_lines][]const u8) []const []const u8 {
     var keys_w: usize = 0;
-    for (Browser.help_sections) |sec| for (sec.bindings) |bd| {
+    for (sections) |sec| for (sec.bindings) |bd| {
         var tmp: [64]u8 = undefined;
         var tw: Writer = .fixed(&tmp);
         bd.writeKeys(lead, &tw) catch unreachable; // a few keys
         keys_w = @max(keys_w, text.width(tw.buffered()));
     };
-    var w: Writer = .fixed(&v.help_buf);
+    var w: Writer = .fixed(buf);
     var n: usize = 0;
-    for (Browser.help_sections, 0..) |sec, si| {
+    for (sections, 0..) |sec, si| {
         if (si > 0) {
-            v.help_lines[n] = "";
+            lines[n] = "";
             n += 1;
         }
-        v.help_lines[n] = sec.title;
+        lines[n] = sec.title;
         n += 1;
         for (sec.bindings) |bd| {
             const start = w.end;
@@ -474,11 +481,11 @@ fn helpLines(v: *View, lead: leader.Key) []const []const u8 {
             const cells = text.width(w.buffered()[start..]);
             w.splatByteAll(' ', 2 + keys_w + 2 - cells) catch unreachable;
             w.writeAll(bd.label) catch unreachable;
-            v.help_lines[n] = w.buffered()[start..];
+            lines[n] = w.buffered()[start..];
             n += 1;
         }
     }
-    return v.help_lines[0..n];
+    return lines[0..n];
 }
 
 fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const u8) Writer.Error!void {
