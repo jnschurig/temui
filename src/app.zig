@@ -107,6 +107,7 @@ pub fn run(
         .env = env,
         .opts = b,
         .game_layout = opts.status_line.game,
+        .mappings = opts.mappings,
         .diag = diag,
         .term = &term,
         .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .browser = true }),
@@ -285,7 +286,7 @@ const App = struct {
     term: *Terminal,
     modes: Modes,
     /// Every system's mapping; a launch points `modes` at its game's.
-    mappings: map.Mappings = map.defaultMappings(),
+    mappings: map.Mappings,
     reader: Reader,
     browser: Browser,
     view: View,

@@ -44,6 +44,25 @@ pub const Value = union(enum) {
         };
     }
 
+    /// Structurally equal: the same type and value, tables entry by entry
+    /// (NaN never equals itself, as in Lua).
+    pub fn eql(a: Value, b: Value) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .nil => true,
+            .boolean => |x| x == b.boolean,
+            .integer => |x| x == b.integer,
+            .float => |x| x == b.float,
+            .string => |x| std.mem.eql(u8, x, b.string),
+            .other => |x| std.mem.eql(u8, x, b.other),
+            .table => |x| {
+                if (x.len != b.table.len) return false;
+                for (x, b.table) |e, f| if (!e.key.eql(f.key) or !e.value.eql(f.value)) return false;
+                return true;
+            },
+        };
+    }
+
     /// The entry with string key `name`, if any.
     pub fn get(v: Value, name: []const u8) ?Value {
         if (v != .table) return null;
@@ -126,6 +145,10 @@ pub const Options = struct {
     name: []const u8,
     /// The directory `require` looks in; null: `require` finds nothing.
     module_dir: ?[]const u8 = null,
+    /// Modules that are `return {}` when no file has them (`controls`,
+    /// which temui writes on the first remap), named `<mod>.lua` in
+    /// messages.
+    empty_modules: []const []const u8 = &.{},
     /// Wall-clock time allowed, from the start of the run.
     budget: Io.Duration = .fromSeconds(1),
 };
@@ -133,6 +156,9 @@ pub const Options = struct {
 pub const Result = struct {
     /// Text from `print`, `io.write`, `io.stdout:write` and `warn`.
     output: []const u8,
+    /// The modules `require` was asked for, each once, in order (found or
+    /// not).
+    required: []const []const u8 = &.{},
     outcome: union(enum) {
         value: Value,
         /// `file:line: message` for errors Lua places; the time limit and
@@ -150,6 +176,7 @@ pub fn run(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
         .io = io,
         .arena = arena,
         .module_dir = opts.module_dir,
+        .empty_modules = opts.empty_modules,
         .deadline = Io.Timestamp.now(io, .awake).addDuration(opts.budget),
     };
     const name_z = try std.fmt.allocPrintSentinel(arena, "@{s}", .{opts.name}, 0);
@@ -169,6 +196,7 @@ pub fn run(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
     if (r.oom) return error.OutOfMemory;
     return .{
         .output = r.out.items,
+        .required = r.required.items,
         .outcome = switch (status) {
             0 => .{ .value = r.result orelse unreachable },
             1 => .{ .failed = r.err orelse unreachable },
@@ -228,8 +256,10 @@ const Run = struct {
     io: Io,
     arena: Allocator,
     module_dir: ?[]const u8,
+    empty_modules: []const []const u8,
     deadline: Io.Timestamp,
     out: std.ArrayList(u8) = .empty,
+    required: std.ArrayList([]const u8) = .empty,
     /// Open tables, innermost last.
     stack: std.ArrayList(Frame) = .empty,
     result: ?Value = null,
@@ -272,7 +302,9 @@ const Run = struct {
         len: *usize,
         chunk_name: *[*:0]const u8,
     ) callconv(.c) c_int {
-        const found = findModule(r, name_ptr[0..name_len]) catch return r.fail();
+        const name = name_ptr[0..name_len];
+        r.noteRequired(name) catch return r.fail();
+        const found = findModule(r, name) catch return r.fail();
         switch (found) {
             .source => |s| {
                 bytes.* = s.bytes.ptr;
@@ -291,6 +323,11 @@ const Run = struct {
                 return 2;
             },
         }
+    }
+
+    fn noteRequired(r: *Run, name: []const u8) Allocator.Error!void {
+        for (r.required.items) |n| if (std.mem.eql(u8, n, name)) return;
+        try r.required.append(r.arena, try r.arena.dupe(u8, name));
     }
 
     fn event(r: *Run, ev: *const CEvent) callconv(.c) c_int {
@@ -385,6 +422,10 @@ fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
         };
         return .{ .source = .{ .bytes = bytes, .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{c}, 0) } };
     }
+    for (r.empty_modules) |m| if (std.mem.eql(u8, m, name)) return .{ .source = .{
+        .bytes = "return {}",
+        .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{candidates[0]}, 0),
+    } };
     return .{ .not_found = try std.fmt.allocPrint(r.arena, "no file '{s}' or '{s}' in the config directory", .{ candidates[0], candidates[1] }) };
 }
 
@@ -612,6 +653,62 @@ test "require finds sibling modules and nothing else" {
     try testing.expectEqual(true, loadlib.get("loadlib").?.boolean);
     try testing.expectEqualStrings("", loadlib.get("cpath").?.string);
     try testing.expectEqual(@as(i64, 1), loadlib.get("n").?.integer);
+}
+
+test "require: an empty module when its file is missing, and the names asked for" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const opts: Options = .{
+        .source = "local c = require('controls')\nlocal again = require('controls')\nreturn { n = next(c) == nil, same = c == again }",
+        .name = "config.lua",
+        .module_dir = dir,
+        .empty_modules = &.{"controls"},
+    };
+    const res = try run(testing.io, a, opts);
+    const v = try expectValue(res);
+    try testing.expectEqual(true, v.get("n").?.boolean);
+    try testing.expectEqual(true, v.get("same").?.boolean);
+    try testing.expectEqual(1, res.required.len);
+    try testing.expectEqualStrings("controls", res.required[0]);
+
+    // No file and not optional: the plain error.
+    var plain = opts;
+    plain.empty_modules = &.{};
+    plain.source = "require('controls')";
+    try testing.expect(std.mem.indexOf(u8, try expectFailed(try run(testing.io, a, plain)), "module 'controls' not found") != null);
+
+    // The file wins when it exists.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "controls.lua", .data = "return { x = 1 }" });
+    var with_file = opts;
+    with_file.source = "return require('controls')";
+    try testing.expectEqual(@as(i64, 1), (try expectValue(try run(testing.io, a, with_file))).get("x").?.integer);
+
+    // Any other missing module is still an error, and is recorded.
+    var other = opts;
+    other.source = "require('nope')";
+    const failed = try run(testing.io, a, other);
+    _ = try expectFailed(failed);
+    try testing.expectEqualStrings("nope", failed.required[0]);
+}
+
+test "Value.eql" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const v = try expectValue(try runSource(arena.allocator(),
+        \\local t = { a = { 1, "x" }, b = true }
+        \\return { t, t, { a = { 1, "x" }, b = true }, { a = { 1, "y" }, b = true }, { a = { 1.0, "x" }, b = true }, 0/0 }
+    ));
+    const l = v.table;
+    try testing.expect(l[0].value.eql(l[1].value));
+    try testing.expect(l[0].value.eql(l[2].value));
+    try testing.expect(!l[0].value.eql(l[3].value));
+    // An integer and a float are different values.
+    try testing.expect(!l[0].value.eql(l[4].value));
+    try testing.expect(!l[5].value.eql(l[5].value));
 }
 
 test "a config dir with non-ASCII characters and ';' works" {

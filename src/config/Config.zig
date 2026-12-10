@@ -26,6 +26,13 @@ status_line: StatusLine = .{},
 log: Log = .{},
 cores: Cores = .{},
 controls: Controls = .{},
+/// Per system, where `controls` came from.
+controls_from: std.EnumArray(map.System, ControlsFrom) = .initFill(.default),
+/// `controls.lua`'s own value, run and validated alone: per system, the
+/// mapping it saves. Null when there is no file (or it wasn't read).
+controls_lua: ?OwnControls = null,
+/// The config asked for module `controls` (the built-in config does).
+requires_controls: bool = false,
 /// Where each key's value came from, by index in `schema.keys`.
 source: [schema.keys.len]Source = @splat(.default),
 /// Owns every string and slice above that isn't a built-in default; null
@@ -143,6 +150,46 @@ pub fn controlsFor(c: *const Config, s: map.System) *const map.Mapping {
     return switch (s) {
         inline else => |t| &@field(c.controls, @tagName(t)),
     };
+}
+
+pub fn controlsForMut(c: *Config, s: map.System) *map.Mapping {
+    return switch (s) {
+        inline else => |t| &@field(c.controls, @tagName(t)),
+    };
+}
+
+/// Every system's resolved mapping.
+pub fn mappings(c: *const Config) map.Mappings {
+    var all: map.Mappings = undefined;
+    for (std.enums.values(map.System)) |s| all.set(s, c.controlsFor(s).*);
+    return all;
+}
+
+pub const ControlsFrom = enum {
+    /// The built-in default.
+    default,
+    /// Written in the config.
+    config,
+    /// `controls.lua`'s value, as the config's `require` returned it.
+    @"controls.lua",
+};
+
+pub const OwnControls = std.EnumArray(map.System, ?map.Mapping);
+
+/// Whether `controls.lua` saves a mapping for `s`.
+pub fn inControlsLua(c: *const Config, s: map.System) bool {
+    const own = c.controls_lua orelse return false;
+    return own.get(s) != null;
+}
+
+/// The config requires `controls` but resolves `s` to something other than
+/// what `controls.lua` saves for it, so a remap of `s` won't apply at the
+/// next start.
+pub fn overridesControlsLua(c: *const Config, s: map.System) bool {
+    if (!c.requires_controls) return false;
+    const own = c.controls_lua orelse return false;
+    const m = own.get(s) orelse return false;
+    return !c.controlsFor(s).eql(&m);
 }
 
 /// The defaults, with an arena for what config and flags set. Call `deinit`.

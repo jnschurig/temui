@@ -8,7 +8,8 @@ pub const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
 const KeyName = @import("config/keyname.zig").Key;
-const System = @import("controls/map.zig").System;
+const map = @import("controls/map.zig");
+const System = map.System;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
@@ -57,6 +58,9 @@ pub const Options = struct {
     renderer_flag: bool = false,
     /// The config's `status_line`, set by `main` for `play` and `browse`.
     status_line: StatusLine = .{},
+    /// Every system's resolved game controls, set by `main` for `play` and
+    /// `browse`.
+    mappings: map.Mappings = map.defaultMappings(),
     /// Set by `main` for `play` and `browse`: unknown config keys and what
     /// the leader shadows, shown once on the status line; empty if none.
     startup_notice: []const u8 = "",

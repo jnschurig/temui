@@ -77,6 +77,11 @@ pub const Options = struct {
     /// `validate` ends with `crossCheck`. Startup turns it off and checks
     /// once flags are applied, so a flag can undo a clash in the file.
     cross_check: bool = true,
+    /// `controls.lua`'s own value, validated on its own (`validateControlsLua`):
+    /// an entry of the config's `controls` equal to its entry here came
+    /// through `require "controls"` and is skipped, so its problems are
+    /// reported once, against `controls.lua`.
+    controls_lua: ?Value = null,
 };
 
 /// What an `apply` works with.
@@ -87,6 +92,9 @@ pub const Ctx = struct {
     opts: Options,
     /// The key being applied.
     path: []const u8,
+    /// Before `path` in messages: the file, for a value from one other
+    /// than `config.lua` (`controls.lua: `, with `path` `snes`).
+    label: []const u8 = "",
     warnings: *std.ArrayList([]const u8),
     /// A problem inside the value, at `path ++ at`.
     detail: ?Detail = null,
@@ -112,7 +120,7 @@ pub const Ctx = struct {
     /// Adds `path ++ at: <message>` to `errors`.
     fn fail(ctx: *Ctx, at: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         const m = try std.fmt.allocPrint(ctx.scratch, fmt, args);
-        try ctx.errors.append(ctx.scratch, try std.fmt.allocPrint(ctx.scratch, "{s}{s}: {s}", .{ ctx.path, at, m }));
+        try ctx.errors.append(ctx.scratch, try std.fmt.allocPrint(ctx.scratch, "{s}{s}{s}: {s}", .{ ctx.label, ctx.path, at, m }));
     }
 };
 
@@ -215,6 +223,9 @@ pub const Report = struct {
     errors: []const []const u8,
     /// Unknown keys, each with the nearest known key when there is one.
     warnings: []const []const u8,
+    /// The systems in the config's `controls` skipped as equal to
+    /// `Options.controls_lua`'s.
+    via_controls_lua: std.EnumSet(map.System) = .empty,
 };
 
 /// Applies `root`, the value `config.lua` returned, to `cfg`, marking each
@@ -223,6 +234,7 @@ pub const Report = struct {
 pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Allocator.Error!Report {
     var errors: std.ArrayList([]const u8) = .empty;
     var warnings: std.ArrayList([]const u8) = .empty;
+    var via: std.EnumSet(map.System) = .empty;
     switch (root) {
         .table => {},
         .nil => {
@@ -244,11 +256,19 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
             try warnings.append(scratch, try unknownKey(scratch, sec, sec, sections));
             continue;
         }
+        const own: ?Value = if (std.mem.eql(u8, sec, "controls")) opts.controls_lua else null;
+        // `controls = require "controls"` with a module that returned no
+        // table: `controls.lua`'s own message covers it.
+        if (own != null and own.?.eql(e.value) and e.value != .table) continue;
         if (e.value != .table) {
             try errors.append(scratch, try std.fmt.allocPrint(scratch, "{s}: expected a table, got {f}", .{ sec, described(e.value) }));
             continue;
         }
         for (e.value.table) |f| {
+            if (own) |o| if (f.key == .string) if (o.get(f.key.string)) |ov| if (ov.eql(f.value)) {
+                if (std.meta.stringToEnum(map.System, f.key.string)) |sys| via.insert(sys);
+                continue;
+            };
             if (f.key != .string) {
                 try warnings.append(scratch, try std.fmt.allocPrint(scratch, "{s}[{f}]: unknown key, ignored", .{ sec, described(f.key) }));
                 continue;
@@ -258,12 +278,86 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
                 try warnings.append(scratch, try unknownKey(scratch, full, full, &key_paths));
                 continue;
             };
-            if (!try applyOne(cfg, scratch, i, f.value, opts, &warnings, &errors, keys[i].path)) continue;
+            if (!try applyOne(cfg, scratch, i, f.value, opts, &warnings, &errors, .{ .prefix = keys[i].path })) continue;
             cfg.source[i] = .config;
         }
     }
+    for (std.enums.values(map.System)) |sys| {
+        if (cfg.source[controlsIndex(sys)] == .config) cfg.controls_from.set(sys, .config);
+    }
     if (opts.cross_check and errors.items.len == 0) try errors.appendSlice(scratch, try crossCheck(cfg, scratch));
+    return .{ .errors = errors.items, .warnings = warnings.items, .via_controls_lua = via };
+}
+
+/// Validates `root`, the value `controls.lua` returns run alone, into
+/// `cfg.controls_lua`. Messages read `controls.lua: snes[2].keys.a: …`.
+/// Reserved keys are left to `crossCheck`.
+pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Allocator.Error!Report {
+    var errors: std.ArrayList([]const u8) = .empty;
+    var warnings: std.ArrayList([]const u8) = .empty;
+    var own: Config.OwnControls = .initFill(null);
+    defer cfg.controls_lua = own;
+    if (root != .table) {
+        try errors.append(scratch, try std.fmt.allocPrint(scratch, controls_label ++ "expected the module to return a table of systems, such as {{ snes = {{ {s} }} }}, got {f}", .{ controller_example, described(root) }));
+        return .{ .errors = errors.items, .warnings = warnings.items };
+    }
+    for (root.table) |e| {
+        if (e.key != .string) {
+            try warnings.append(scratch, try std.fmt.allocPrint(scratch, controls_label ++ "[{f}]: unknown key, ignored", .{described(e.key)}));
+            continue;
+        }
+        const sys = std.meta.stringToEnum(map.System, e.key.string) orelse {
+            try warnings.append(scratch, try unknownKey(scratch, try std.fmt.allocPrint(scratch, controls_label ++ "{s}", .{e.key.string}), e.key.string, &system_names));
+            continue;
+        };
+        // Into a scratch config: only the mapping is kept.
+        var tmp: Config = .{};
+        if (try applyOne(&tmp, scratch, controlsIndex(sys), e.value, opts, &warnings, &errors, .{ .prefix = controls_label ++ "", .label = controls_label, .path = e.key.string }))
+            own.set(sys, tmp.controlsFor(sys).*);
+    }
     return .{ .errors = errors.items, .warnings = warnings.items };
+}
+
+/// Before a message about `controls.lua`'s value.
+pub const controls_label = "controls.lua: ";
+
+const system_names = blk: {
+    const vs = std.enums.values(map.System);
+    var out: [vs.len][]const u8 = undefined;
+    for (vs, 0..) |v, i| out[i] = @tagName(v);
+    break :blk out;
+};
+
+/// `config.lua`'s value layered over `controls.lua`'s (null: no such file):
+/// `controls.lua` is validated alone first, then the config, skipping what
+/// came through `require "controls"` unchanged, which takes `controls.lua`'s
+/// mapping. `requires` says whether the config asked for the module.
+pub fn validateLayered(cfg: *Config, scratch: Allocator, root: Value, controls_lua: ?Value, requires: bool, opts: Options) Allocator.Error!Report {
+    cfg.requires_controls = requires;
+    var own_report: Report = .{ .errors = &.{}, .warnings = &.{} };
+    if (controls_lua) |v| own_report = try validateControlsLua(cfg, scratch, v, opts);
+    var o = opts;
+    o.controls_lua = controls_lua;
+    // Cross-checked once both are in.
+    o.cross_check = false;
+    const report = try validate(cfg, scratch, root, o);
+    var it = report.via_controls_lua.iterator();
+    while (it.next()) |sys| {
+        const own = cfg.controls_lua orelse break;
+        // Invalid in controls.lua: its errors are already reported.
+        const m = own.get(sys) orelse continue;
+        cfg.controlsForMut(sys).* = m;
+        cfg.source[controlsIndex(sys)] = .config;
+        cfg.controls_from.set(sys, .@"controls.lua");
+    }
+    var errors: std.ArrayList([]const u8) = .empty;
+    try errors.appendSlice(scratch, own_report.errors);
+    try errors.appendSlice(scratch, report.errors);
+    if (opts.cross_check and errors.items.len == 0) try errors.appendSlice(scratch, try crossCheck(cfg, scratch));
+    var warnings: std.ArrayList([]const u8) = .empty;
+    try warnings.appendSlice(scratch, own_report.warnings);
+    try warnings.appendSlice(scratch, report.warnings);
+    return .{ .errors = errors.items, .warnings = warnings.items, .via_controls_lua = report.via_controls_lua };
 }
 
 /// Applies `<flag> text` to `keys[i]`, marking the key as `.flag`. `flag`
@@ -274,7 +368,7 @@ pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, f
     std.debug.assert(keys[i].flag);
     var warnings: std.ArrayList([]const u8) = .empty;
     var errors: std.ArrayList([]const u8) = .empty;
-    if (!try applyOne(cfg, scratch, i, fromText(keys[i].text, text), opts, &warnings, &errors, flag)) return errors.items[0];
+    if (!try applyOne(cfg, scratch, i, fromText(keys[i].text, text), opts, &warnings, &errors, .{ .prefix = flag })) return errors.items[0];
     cfg.source[i] = .flag;
     return null;
 }
@@ -287,6 +381,7 @@ pub fn keepAllCommandKeys(cfg: *Config) void {
         field(k.path, cfg).* = get(k.path, &defaults);
         cfg.source[i] = .default;
     };
+    cfg.controls_from = defaults.controls_from;
 }
 
 /// Checks across keys, once every key is applied: the messages, empty when
@@ -301,21 +396,29 @@ pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]cons
     const lead_flag = cfg.source[comptime find("input.leader").?] == .flag;
     const mode_flag = cfg.source[comptime find("input.mode_key").?] == .flag;
     for (std.enums.values(map.System)) |sys| {
-        if (cfg.source[controlsIndex(sys)] == .default) continue;
-        const m = cfg.controlsFor(sys);
-        for (m.slice(), 1..) |*c, n| for (sys.buttons()) |b| {
-            const k = c.keys.get(b) orelse continue;
-            const why = keyname.reservedWhy(k, cfg.input.leader, cfg.input.mode_key) orelse continue;
-            const flag: []const u8 = if (lead_flag and std.mem.startsWith(u8, why, "the leader"))
-                " (--input.leader)"
-            else if (mode_flag and std.mem.startsWith(u8, why, "the mode key"))
-                " (--input.mode_key)"
-            else
-                "";
-            try out.append(scratch, try std.fmt.allocPrint(scratch, "controls.{t}[{d}].keys.{t}: {f} is {s}{s}", .{ sys, n, b, gameName(k), why, flag }));
-        };
+        // controls.lua's own mapping, whether or not the config uses it (a
+        // remap saved there must stay loadable); the config's when it wrote
+        // one of its own.
+        const own: ?map.Mapping = if (cfg.controls_lua) |o| o.get(sys) else null;
+        if (own) |*m| try reservedIn(cfg, scratch, &out, controls_label, @tagName(sys), m, lead_flag, mode_flag);
+        if (cfg.controls_from.get(sys) == .config)
+            try reservedIn(cfg, scratch, &out, "controls.", @tagName(sys), cfg.controlsFor(sys), lead_flag, mode_flag);
     }
     return out.items;
+}
+
+fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]const u8), label: []const u8, sys_name: []const u8, m: *const map.Mapping, lead_flag: bool, mode_flag: bool) Allocator.Error!void {
+    for (m.slice(), 1..) |*c, n| for (m.system.buttons()) |b| {
+        const k = c.keys.get(b) orelse continue;
+        const why = keyname.reservedWhy(k, cfg.input.leader, cfg.input.mode_key) orelse continue;
+        const flag: []const u8 = if (lead_flag and std.mem.startsWith(u8, why, "the leader"))
+            " (--input.leader)"
+        else if (mode_flag and std.mem.startsWith(u8, why, "the mode key"))
+            " (--input.mode_key)"
+        else
+            "";
+        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}", .{ label, sys_name, n, b, gameName(k), why, flag }));
+    };
 }
 
 /// The index in `keys` of `controls.<sys>`.
@@ -349,8 +452,17 @@ pub fn fromText(t: Text, s: []const u8) Value {
 
 // ---- Applying one key ------------------------------------------------------
 
-/// Applies `keys[i]`: true, or false with its messages, prefixed by
-/// `prefix`, added to `errors`.
+/// Where a value being applied is, for messages.
+const At = struct {
+    /// Before a message about the whole value: the key path, or the flag
+    /// as typed.
+    prefix: []const u8,
+    /// `Ctx.label` and `Ctx.path`; null: the key's path.
+    label: []const u8 = "",
+    path: ?[]const u8 = null,
+};
+
+/// Applies `keys[i]`: true, or false with its messages added to `errors`.
 fn applyOne(
     cfg: *Config,
     scratch: Allocator,
@@ -359,9 +471,10 @@ fn applyOne(
     opts: Options,
     warnings: *std.ArrayList([]const u8),
     errors: *std.ArrayList([]const u8),
-    prefix: []const u8,
+    at: At,
 ) Allocator.Error!bool {
-    var ctx: Ctx = .{ .cfg = cfg, .scratch = scratch, .opts = opts, .path = keys[i].path, .warnings = warnings };
+    const prefix = if (at.path) |p| try std.fmt.allocPrint(scratch, "{s}{s}", .{ at.label, p }) else at.prefix;
+    var ctx: Ctx = .{ .cfg = cfg, .scratch = scratch, .opts = opts, .path = at.path orelse keys[i].path, .label = at.label, .warnings = warnings };
     keys[i].apply(&ctx, v) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Invalid => {
@@ -750,11 +863,11 @@ fn controller(ctx: *Ctx, m: *map.Mapping, port: u8, v: Value) Fail!void {
     if (v != .table) return ctx.fail(at, "expected a controller such as {s}, got {f}", .{ controller_example, described(v) });
     for (v.table) |e| {
         if (e.key != .string) {
-            try ctx.warn("{s}{s}[{f}]: unknown key, ignored", .{ ctx.path, at, described(e.key) });
+            try ctx.warn("{s}{s}{s}[{f}]: unknown key, ignored", .{ ctx.label, ctx.path, at, described(e.key) });
             continue;
         }
         if (!std.mem.eql(u8, e.key.string, "keys")) {
-            const shown = try std.fmt.allocPrint(ctx.scratch, "{s}{s}.{s}", .{ ctx.path, at, e.key.string });
+            const shown = try std.fmt.allocPrint(ctx.scratch, "{s}{s}{s}.{s}", .{ ctx.label, ctx.path, at, e.key.string });
             try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, e.key.string, &.{"keys"}));
             continue;
         }
@@ -787,7 +900,7 @@ fn binding(ctx: *Ctx, m: *map.Mapping, port: u8, kat: []const u8, e: lua.Entry) 
             return ctx.fail(at, "{f} is also on {s}[{d}].keys.{t}; a key presses one button", .{ gameName(k), ctx.path, other.port + 1, other.button });
     }
     if (keyname.usShifted(k))
-        try ctx.warn("{s}{s}: {f} is typed with Shift on US keyboards; it matches only where the terminal reports it without Shift", .{ ctx.path, at, gameName(k) });
+        try ctx.warn("{s}{s}{s}: {f} is typed with Shift on US keyboards; it matches only where the terminal reports it without Shift", .{ ctx.label, ctx.path, at, gameName(k) });
     m.controllers[port].keys.set(btn, k);
 }
 

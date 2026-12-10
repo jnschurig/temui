@@ -26,7 +26,11 @@ pub fn run(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Options, o
     const lopts: load.Options = .{ .explicit = explicit, .os = o.os, .env = o.env, .budget = o.budget };
     return switch (c.sub) {
         .path => path(io, arena, lopts, out, err),
-        .check => check(io, gpa, arena, lopts, out, err),
+        .check => check(io, gpa, arena, blk: {
+            var l = lopts;
+            l.controls = true;
+            break :blk l;
+        }, out, err),
         .init => init(io, arena, lopts, out, err),
     };
 }
@@ -48,8 +52,9 @@ fn noHome(err: *Writer) !u8 {
     return 1;
 }
 
-/// Runs and validates the file: errors, warnings and the file's output on
-/// stdout; exit 1 on errors.
+/// Runs and validates the file, and `controls.lua` beside it, as startup
+/// would: errors, warnings and the file's output on stdout; exit 1 on
+/// errors.
 fn check(io: Io, gpa: Allocator, arena: Allocator, lopts: load.Options, out: *Writer, err: *Writer) !u8 {
     const l = switch (try load.load(io, arena, lopts)) {
         .defaults => |why| switch (why) {
@@ -67,18 +72,28 @@ fn check(io: Io, gpa: Allocator, arena: Allocator, lopts: load.Options, out: *Wr
         },
         .loaded => |l| l,
     };
+    if (l.builtin) {
+        try out.print("{s}: no file; built-in defaults apply\n", .{l.path});
+        if (l.controls == null) return 0;
+    }
     try writeOutput(out, l.output);
     var cfg: Config = try .init(gpa);
     defer cfg.deinit();
-    const report = try schema.validate(&cfg, arena, l.value, .{ .home = paths.homeDir(lopts.os, lopts.env), .os = lopts.os });
+    const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), .{ .home = paths.homeDir(lopts.os, lopts.env), .os = lopts.os });
     for (report.warnings) |w| try out.print("warning: {s}\n", .{w});
     for (report.errors) |e| try out.print("error: {s}\n", .{e});
+    // The files checked: the config and controls.lua, when each exists.
+    const checked = if (l.builtin) "" else l.path;
+    const controls = if (l.controls != null) l.controls_path.? else "";
+    const sep = if (checked.len > 0 and controls.len > 0) " and " else "";
     const n = report.errors.len;
     if (n > 0) {
-        try out.print("{s}: {d} error{s}\n", .{ l.path, n, if (n == 1) "" else "s" });
+        try out.print("{s}{s}{s}: {d} error{s}\n", .{ checked, sep, controls, n, if (n == 1) "" else "s" });
         return 1;
     }
-    try out.print("{s}: ok\n", .{l.path});
+    try out.print("{s}{s}{s}: ok\n", .{ checked, sep, controls });
+    if (!l.builtin and !cfg.requires_controls)
+        try out.print("note: the config doesn't require \"controls\": remaps made in the controls screen won't apply (add `controls = require \"controls\"`)\n", .{});
     return 0;
 }
 
@@ -269,7 +284,40 @@ test "config path, init, check" {
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
     try testing.expectEqualStrings("", t.err.written());
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.arena.allocator(), "{s}: ok\n", .{p}), t.out.written());
+    try testing.expect(std.mem.startsWith(u8, t.out.written(), try std.fmt.allocPrint(t.arena.allocator(), "{s}: ok\n", .{p})));
+}
+
+test "config check: controls.lua, alone and required" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    const p = try t.configPath();
+    const cp = try std.fs.path.join(a, &.{ t.env.home.?, "temui", "controls.lua" });
+    try t.tmp.dir.createDirPath(testing.io, "temui");
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/controls.lua", .data = "return { gb = { { keys = { x = 'm' } } } }" });
+    // No config.lua: the built-in config requires it; its error is reported once.
+    try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a,
+        \\{s}: no file; built-in defaults apply
+        \\error: controls.lua: gb[1].keys.x: gb has no x button; it has up, down, left, right, a, b, start or select
+        \\{s}: 1 error
+        \\
+    , .{ p, cp }), t.out.written());
+    // A config that requires it: the same, once.
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/config.lua", .data = "return { controls = require 'controls' }" });
+    try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a,
+        \\error: controls.lua: gb[1].keys.x: gb has no x button; it has up, down, left, right, a, b, start or select
+        \\{s} and {s}: 1 error
+        \\
+    , .{ p, cp }), t.out.written());
+    // Fixed: ok, and one that doesn't require it gets a note.
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/controls.lua", .data = "return { gb = { { keys = { a = 'm' } } } }" });
+    try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} and {s}: ok\n", .{ p, cp }), t.out.written());
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/config.lua", .data = "return {}" });
+    try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
+    try testing.expect(std.mem.indexOf(u8, t.out.written(), "note: the config doesn't require \"controls\"") != null);
 }
 
 test "config check: output, warnings and errors; a file argument" {

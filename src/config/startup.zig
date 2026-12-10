@@ -35,11 +35,16 @@ pub const Startup = struct {
     output: []const u8 = "",
     /// Unknown keys in the file.
     warnings: []const []const u8 = &.{},
+    /// `controls.lua` beside the config in use, where the controls screen
+    /// saves (whether or not it exists yet); null when nothing would load
+    /// it (`--no-config`, no home directory, a command that doesn't play).
+    controls_path: ?[]const u8 = null,
 
     pub const File = union(enum) {
         /// The file that was run.
         read: []const u8,
-        /// No file was run; built-in defaults apply.
+        /// No file was run (the built-in config may have: `missing`);
+        /// built-in defaults apply.
         defaults: load.Loaded.Why,
         /// The command reads no config.
         not_read,
@@ -110,6 +115,9 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
         return .{ .ok = s };
     }
 
+    // The file named in a validation failure: the config, or with only the
+    // built-in config, controls.lua.
+    var invalid_path: ?[]const u8 = null;
     if (opts.readsConfig()) {
         const loaded = try load.load(io, arena, .{
             .explicit = opts.config_path,
@@ -117,17 +125,20 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
             .os = o.os,
             .env = o.env,
             .budget = o.budget,
+            .controls = playsGames(opts.command),
         });
         switch (loaded) {
             .defaults => |why| s.file = .{ .defaults = why },
             .failed => |f| return fail(&cfg, .{ .kind = .file, .path = f.path, .messages = try one(arena, f.message) }),
             .loaded => |l| {
-                s.file = .{ .read = l.path };
+                s.file = if (l.builtin) .{ .defaults = .{ .missing = l.path } } else .{ .read = l.path };
+                invalid_path = if (!l.builtin) l.path else if (l.controls != null) l.controls_path else null;
                 s.output = l.output;
+                s.controls_path = l.controls_path;
                 var validate_opts = schema_opts;
                 validate_opts.cross_check = false; // after the flags, below
-                const report = try schema.validate(&cfg, arena, l.value, validate_opts);
-                if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = l.path, .messages = report.errors });
+                const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), validate_opts);
+                if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = invalid_path orelse l.path, .messages = report.errors });
                 s.warnings = report.warnings;
                 if (opts.command == .run) schema.keepAllCommandKeys(&cfg);
             },
@@ -144,13 +155,19 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
         // From the file alone, or with a flag's help.
         const from_flag = cfg.source[comptime schema.find("input.leader").?] == .flag or
             cfg.source[comptime schema.find("input.mode_key").?] == .flag;
-        return fail(&cfg, if (from_flag or s.file != .read)
+        return fail(&cfg, if (from_flag or invalid_path == null)
             .{ .kind = .flags, .messages = clashes }
         else
-            .{ .kind = .invalid, .path = s.file.read, .messages = clashes });
+            .{ .kind = .invalid, .path = invalid_path.?, .messages = clashes });
     }
     s.cfg = cfg;
     return .{ .ok = s };
+}
+
+/// The commands that play games read `controls.lua` (`run` only to
+/// validate it: it keeps nothing of the config's controls).
+fn playsGames(c: cli.Command) bool {
+    return c == .play or c == .browse or c == .run;
 }
 
 fn fail(cfg: *Config, f: Failure) Result {
@@ -170,6 +187,7 @@ pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
     opts.video_renderer = cfg.video.renderer;
     opts.renderer_flag = cfg.source[comptime schema.find("video.renderer").?] == .flag;
     opts.status_line = cfg.status_line;
+    opts.mappings = cfg.mappings();
     const start_volume: ?u8 = switch (cfg.audio.volume) {
         .last => null,
         .pct => |p| p,
@@ -198,11 +216,12 @@ pub fn applyTo(cfg: *const Config, opts: *cli.Options) void {
 /// as a warning. Empty if there are none.
 pub fn startupNotice(arena: Allocator, s: *const Startup) Allocator.Error![]const u8 {
     var w: Writer.Allocating = .init(arena);
-    noticeText(s.warnings, s.cfg.input.leader, &w.writer) catch return error.OutOfMemory;
+    const all = s.cfg.mappings();
+    noticeText(s.warnings, s.cfg.input.leader, &all, &w.writer) catch return error.OutOfMemory;
     return w.written();
 }
 
-fn noticeText(warnings: []const []const u8, lead: leader.Key, w: *Writer) Writer.Error!void {
+fn noticeText(warnings: []const []const u8, lead: leader.Key, mappings: *const map.Mappings, w: *Writer) Writer.Error!void {
     if (warnings.len > 0) {
         try w.writeAll("config.lua: ");
         for (warnings, 0..) |x, i| {
@@ -210,9 +229,9 @@ fn noticeText(warnings: []const []const u8, lead: leader.Key, w: *Writer) Writer
             try w.writeAll(x);
         }
     }
-    // The built-in mappings until the config's are resolved (item 11).
-    const defaults = map.defaultMappings();
-    const found = leader.conflicts(lead, &defaults);
+    // Only built-in bindings can be left: one the config wrote on the
+    // leader is an error.
+    const found = leader.conflicts(lead, mappings);
     if (found.len == 0) return;
     for (found.slice()) |c| {
         var buf: [256]u8 = undefined;
@@ -244,8 +263,35 @@ pub fn logStartup(s: *const Startup) void {
         var w: Writer = .fixed(&buf);
         // Fills the buffer, then fails: the value is cut there.
         const cut = if (schema.show(&s.cfg, i, &w)) false else |_| true;
-        log.info("{s} = {s}{s} ({t})", .{ k.path, w.buffered(), if (cut) " ... (cut)" else "", s.cfg.source[i] });
+        var src_buf: [16]u8 = undefined;
+        const src = if (systemOf(i)) |sys|
+            @tagName(s.cfg.controls_from.get(sys))
+        else
+            std.fmt.bufPrint(&src_buf, "{t}", .{s.cfg.source[i]}) catch unreachable;
+        log.info("{s} = {s}{s} ({s})", .{ k.path, w.buffered(), if (cut) " ... (cut)" else "", src });
     }
+    logControls(s);
+}
+
+/// The system of `controls.<sys>`, by its index in `schema.keys`.
+fn systemOf(i: usize) ?map.System {
+    for (std.enums.values(map.System)) |sys| if (schema.controlsIndex(sys) == i) return sys;
+    return null;
+}
+
+/// Where remaps are saved, and the saves that won't take effect.
+fn logControls(s: *const Startup) void {
+    const p = s.controls_path orelse {
+        if (s.file != .not_read) log.info("controls: remaps are not saved (no config is read)", .{});
+        return;
+    };
+    log.info("controls: remaps are saved to {s}{s}", .{ p, if (s.cfg.controls_lua == null) " (not written yet)" else "" });
+    if (!s.cfg.requires_controls) {
+        log.warn("config.lua doesn't require \"controls\": remaps made in the controls screen last only until temui quits", .{});
+        return;
+    }
+    for (std.enums.values(map.System)) |sys| if (s.cfg.overridesControlsLua(sys))
+        log.warn("controls.{t}: config.lua overrides controls.lua: its remaps there don't apply", .{sys});
 }
 
 // ---- Tests --------------------------------------------------------------------
@@ -272,6 +318,11 @@ const Fixture = struct {
     fn writeConfig(f: *Fixture, source: []const u8) !void {
         try f.tmp.dir.createDirPath(testing.io, "temui");
         try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/config.lua", .data = source });
+    }
+
+    fn writeControls(f: *Fixture, source: []const u8) !void {
+        try f.tmp.dir.createDirPath(testing.io, "temui");
+        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/controls.lua", .data = source });
     }
 
     fn run(f: *Fixture, args: []const [:0]const u8) !Result {
@@ -561,4 +612,144 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
         "config.lua: input.leadr: unknown key, ignored (did you mean input.leader?); Leader q shadows: quit (menu, browser menu)",
         try startupNotice(a, &both),
     );
+    // A default binding the leader shadows is a notice; a remapped one no longer is.
+    try f.writeConfig("return { input = { leader = 'g' }, controls = require 'controls' }");
+    var shadow = (try f.run(&.{ "play", "g" })).ok;
+    defer shadow.deinit();
+    try testing.expect(std.mem.indexOf(u8, try startupNotice(a, &shadow), "select (game") != null);
+    try f.writeControls("return { snes = { { keys = { select = 'v' } } }, nes = { { keys = { select = 'v' } } }, gb = { { keys = { select = 'v' } } }, retropad = { { keys = { select = 'v' } } } }");
+    var moved = (try f.run(&.{ "play", "g" })).ok;
+    defer moved.deinit();
+    try testing.expect(std.mem.indexOf(u8, try startupNotice(a, &moved), "select (game") == null);
+}
+
+const gb_m = "return { gb = { { keys = { a = 'm' } } } }";
+
+fn gbA(cfg: *const Config) ?@import("../term/keys.zig").Key {
+    return cfg.controlsFor(.gb).controllers[0].keys.get(.a);
+}
+
+test "controls.lua: picked up without a config.lua; --no-config ignores it; core doesn't read it" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    // No file yet: defaults, and where a remap would go.
+    var none = (try f.run(&.{ "play", "g" })).ok;
+    defer none.deinit();
+    try testing.expect(none.file.defaults == .missing);
+    try testing.expect(std.mem.endsWith(u8, none.controls_path.?, "controls.lua"));
+    try testing.expectEqual(null, none.cfg.controls_lua);
+    try testing.expect(none.cfg.requires_controls);
+
+    try f.writeControls(gb_m);
+    var r = (try f.run(&.{ "play", "g" })).ok;
+    defer r.deinit();
+    try testing.expect(r.file.defaults == .missing);
+    try testing.expect(gbA(&r.cfg).?.eql(.{ .char = 'm' }));
+    try testing.expectEqual(Config.ControlsFrom.@"controls.lua", r.cfg.controls_from.get(.gb));
+    try testing.expectEqual(Config.ControlsFrom.default, r.cfg.controls_from.get(.snes));
+    try testing.expect(r.cfg.inControlsLua(.gb) and !r.cfg.inControlsLua(.snes));
+    try testing.expect(!r.cfg.overridesControlsLua(.gb));
+    var opts = cli.parse(&.{ "play", "g" }).ok;
+    applyTo(&r.cfg, &opts);
+    try testing.expect(opts.mappings.get(.gb).controllers[0].keys.get(.a).?.eql(.{ .char = 'm' }));
+
+    var n = (try f.run(&.{ "play", "g", "--no-config" })).ok;
+    defer n.deinit();
+    try testing.expectEqual(null, n.controls_path);
+    try testing.expect(gbA(&n.cfg).?.eql(.{ .char = 'l' }));
+
+    try f.writeControls("error('broken')");
+    var c = (try f.run(&.{ "core", "list" })).ok;
+    defer c.deinit();
+    // `run` reads it (and fails on it), but keeps nothing of the controls.
+    try testing.expectEqual(Failure.Kind.file, (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).err.kind);
+    try f.writeControls(gb_m);
+    var run = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
+    defer run.deinit();
+    try testing.expect(gbA(&run.cfg).?.eql(.{ .char = 'l' }));
+}
+
+test "controls.lua: a broken file is exit 2 with file:line, required or not" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.writeControls("return {\n  gb = ,\n}");
+    for ([_]?[]const u8{ null, "return {}", "return { controls = require 'controls' }" }) |config| {
+        if (config) |c| try f.writeConfig(c);
+        const r = try f.run(&.{ "play", "g" });
+        try testing.expectEqual(Failure.Kind.file, r.err.kind);
+        try testing.expect(std.mem.endsWith(u8, r.err.path, "controls.lua"));
+        try testing.expect(std.mem.indexOf(u8, try Fixture.message(r), "\n  controls.lua:2: ") != null);
+    }
+}
+
+test "controls.lua: an invalid value is reported once, against controls.lua, required or not" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.writeControls("return { gb = { { keys = { x = 'm' } } }, gbc = {} }");
+    const want_err = "controls.lua: gb[1].keys.x: gb has no x button; it has up, down, left, right, a, b, start or select";
+    for ([_]?[]const u8{ null, "return { controls = require 'controls' }", "return {}" }) |config| {
+        if (config) |c| try f.writeConfig(c);
+        const r = try f.run(&.{ "play", "g" });
+        try testing.expectEqual(Failure.Kind.invalid, r.err.kind);
+        try testing.expectEqual(1, r.err.messages.len);
+        try testing.expectEqualStrings(want_err, r.err.messages[0]);
+        // With only the built-in config, the error names controls.lua.
+        try testing.expectEqual(config == null, std.mem.endsWith(u8, r.err.path, "controls.lua"));
+    }
+    // Warnings once, too.
+    try f.writeControls("return { gbc = {} }");
+    var w = (try f.run(&.{ "play", "g" })).ok;
+    defer w.deinit();
+    try testing.expectEqual(1, w.warnings.len);
+    try testing.expectEqualStrings("controls.lua: gbc: unknown key, ignored (did you mean gb?)", w.warnings[0]);
+}
+
+test "controls.lua: not required, and overridden by the config" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.writeControls("return { gb = { { keys = { a = 'm' } } }, nes = { { keys = { a = 'n' } } } }");
+    try f.writeConfig("return { audio = { step = 30 } }");
+    var not_req = (try f.run(&.{ "play", "g" })).ok;
+    defer not_req.deinit();
+    try testing.expect(!not_req.cfg.requires_controls);
+    try testing.expect(gbA(&not_req.cfg).?.eql(.{ .char = 'l' }));
+    // Not "overrides": nothing requires it at all.
+    try testing.expect(!not_req.cfg.overridesControlsLua(.gb));
+    try testing.expect(not_req.cfg.inControlsLua(.gb));
+
+    try f.writeConfig(
+        \\local c = require "controls"
+        \\c.gb = { { keys = { a = "z" } } }
+        \\return { controls = c }
+    );
+    var over = (try f.run(&.{ "play", "g" })).ok;
+    defer over.deinit();
+    try testing.expect(over.cfg.requires_controls);
+    try testing.expect(gbA(&over.cfg).?.eql(.{ .char = 'z' }));
+    try testing.expectEqual(Config.ControlsFrom.config, over.cfg.controls_from.get(.gb));
+    try testing.expect(over.cfg.overridesControlsLua(.gb));
+    try testing.expectEqual(Config.ControlsFrom.@"controls.lua", over.cfg.controls_from.get(.nes));
+    try testing.expect(!over.cfg.overridesControlsLua(.nes));
+    try testing.expect(!over.cfg.overridesControlsLua(.snes));
+}
+
+test "controls.lua: reserved keys, after the flags" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.writeControls(gb_m);
+    // A flag makes its binding the leader: named with the flag.
+    const r = try f.run(&.{ "play", "g", "--input.leader", "m" });
+    try testing.expectEqual(Failure.Kind.flags, r.err.kind);
+    try testing.expectEqual(1, r.err.messages.len);
+    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader (--input.leader)", r.err.messages[0]);
+    // In the config: an error against the config, still naming controls.lua's binding.
+    try f.writeConfig("return { input = { leader = 'm' }, controls = require 'controls' }");
+    const c = try f.run(&.{ "play", "g" });
+    try testing.expectEqual(Failure.Kind.invalid, c.err.kind);
+    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader", c.err.messages[0]);
+    // A config binding of its own is named as the config's.
+    try f.writeConfig("return { input = { leader = 'm' }, controls = { snes = { { keys = { b = 'm' } } } } }");
+    try f.writeControls("return {}");
+    const own = try f.run(&.{ "play", "g" });
+    try testing.expectEqualStrings("controls.snes[1].keys.b: \"m\" is the leader", own.err.messages[0]);
 }

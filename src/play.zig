@@ -93,7 +93,7 @@ pub fn run(
 
     const clock = game.clock();
     var fx: Modes.Effects = .{};
-    const mapping = p.system.defaults();
+    const mapping = opts.mappings.get(p.system);
     log.info("controls: {t}", .{p.system});
     var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .mapping = &mapping, .game_name = std.fs.path.stem(p.rom) });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
