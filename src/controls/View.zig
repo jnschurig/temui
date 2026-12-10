@@ -4,17 +4,17 @@
 //!
 //!   ` Controls                                                         `
 //!   ` config.lua doesn't require "controls": remaps here last only …   `  (a warning, when one applies)
-//!   ` SNES     │ Controller 1 │ Controller 2 │                         `
-//!   ` NES      ├──────────────┴──────────────┴─────────────────────────`
-//!   ` Game Boy │ Up      e                                             `
-//!   ` RetroPad │ A       unbound                                       `
-//!   `          │ ...                                                   `
+//!   ` System   │ Controller 1 │ Controller 2 │                         `
+//!   `──────────┼──────────────┴──────────────┴─────────────────────────`
+//!   ` SNES     │ Up      e                                             `
+//!   ` NES      │ Down    unbound                                       `
+//!   ` Game Boy │ ...                                                   `
 //!   ` CONTROLS  ?: help  Esc: back  Space: close     Zelda · paused    `
 //!
-//! The systems are a pane on the left, the selected one highlighted. In the
-//! system list that pane is all there is; opening a system adds its
-//! controller pane on the right, past a divider, and going back to the list
-//! closes it. "config.lua overrides controls.lua" shows under the warning
+//! The systems are a pane on the left under a `System` header that lines
+//! up with the tabs, the selected one highlighted, and a divider. In the
+//! system list the pane to its right is empty; opening a system fills it
+//! with the system's controllers, and going back to the list empties it. "config.lua overrides controls.lua" shows under the warning
 //! when it is true of the selected system. The binding prompt,
 //! confirmations, errors and help are boxes over it; a box with no room
 //! puts its text on the status line.
@@ -61,6 +61,8 @@ pub const Config = struct {
 };
 
 pub const title = "Controls";
+/// The systems pane's header, beside the tabs.
+pub const system_header = "System";
 pub const unbound_text = "unbound";
 
 /// Columns of the systems pane (` Game Boy `), and of a view row's button
@@ -159,20 +161,31 @@ fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
         try l.end();
         row += 1;
     }
-    const pane_rows = last -| row;
+    // Below the headers (`System` and the tabs) and their rule.
+    const list_rows = (last -| row) -| 2;
     const systems = std.enums.values(map.System);
-    const sys_scroll = scrollFor(@backingInt(s.system), pane_rows);
-    // Below the tabs and their rule.
-    const btn_scroll = scrollFor(s.row, pane_rows -| 2);
+    const sys_scroll = scrollFor(@backingInt(s.system), list_rows);
+    const btn_scroll = scrollFor(s.row, list_rows);
     var i: usize = 0;
     while (row < last) : ({
         row += 1;
         i += 1;
     }) {
         var l: Line = try .body(w, g, row);
-        const at = sys_scroll + i;
-        if (at < systems.len) try systemCell(&l, s, systems[at]);
+        switch (i) {
+            0 => try l.plain(" " ++ system_header),
+            1 => {
+                l.pad = "─";
+                try l.padTo(systems_cols);
+                l.pad = " ";
+            },
+            else => {
+                const at = sys_scroll + i - 2;
+                if (at < systems.len) try systemCell(&l, s, systems[at]);
+            },
+        }
         try l.padTo(systems_cols);
+        // The divider stays in the list, with the controller pane empty.
         if (s.layer == .view) switch (i) {
             0 => try tabsRow(&l, s),
             1 => try ruleRow(&l, s),
@@ -182,7 +195,7 @@ fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
                 const buttons = s.system.buttons();
                 if (b < buttons.len) try buttonRow(&l, s, buttons[b], b == s.row);
             },
-        };
+        } else try l.plain(if (i == 1) "┤" else "│");
         try l.end();
     }
 }
@@ -233,11 +246,11 @@ fn tabsRow(l: *Line, s: *const Screen) Writer.Error!void {
     }
 }
 
-/// `├──────────────┴──────────────┴────…`: the line under the tabs, to the
-/// pane's edge.
+/// `┼──────────────┴──────────────┴────…`: the line under the tabs, to the
+/// pane's edge, continuing the one under `System`.
 fn ruleRow(l: *Line, s: *const Screen) Writer.Error!void {
     const cells = tabCells(l, s);
-    try l.plain("├");
+    try l.plain("┼");
     for (0..s.mapping().len) |_| {
         for (0..cells) |_| try l.plain("─");
         try l.plain("┴");
@@ -442,22 +455,25 @@ test "system list: a pane of system names, the selection; the status line" {
     h.openAt(null);
     try h.render();
     try testing.expectEqualStrings(" Controls", h.trimmed(1));
-    try testing.expectEqualStrings(" SNES", h.trimmed(2));
-    try testing.expectEqualStrings(" NES", h.trimmed(3));
-    try testing.expectEqualStrings(" Game Boy", h.trimmed(4));
-    try testing.expectEqualStrings(" RetroPad", h.trimmed(5));
-    try testing.expectEqualStrings("", h.trimmed(6));
-    // The highlight spans the pane only, with no controller pane beside it.
-    try testing.expect(h.rowSelected(2, 1, 10));
-    try testing.expect(!h.term.at(2, 11).bg);
-    try testing.expect(!h.rowSelected(3, 1, 10));
+    try testing.expectEqualStrings(" System   │", h.trimmed(2));
+    try testing.expectEqualStrings("──────────┤", h.trimmed(3));
+    try testing.expectEqualStrings(" SNES     │", h.trimmed(4));
+    try testing.expectEqualStrings(" NES      │", h.trimmed(5));
+    try testing.expectEqualStrings(" Game Boy │", h.trimmed(6));
+    try testing.expectEqualStrings(" RetroPad │", h.trimmed(7));
+    try testing.expectEqualStrings("          │", h.trimmed(8));
+    // The highlight spans the pane only; the divider stays, the pane beside
+    // it empty.
+    try testing.expect(h.rowSelected(4, 1, 10));
+    try testing.expect(!h.term.at(4, 11).bg);
+    try testing.expect(!h.rowSelected(5, 1, 10));
     try testing.expect(std.mem.startsWith(u8, h.line(10), " CONTROLS  ?: help  Esc: back  Space: close"));
 
     h.char('j');
     h.char('j');
     try h.render();
-    try testing.expect(h.rowSelected(4, 1, 10));
-    try testing.expect(!h.rowSelected(2, 1, 10));
+    try testing.expect(h.rowSelected(6, 1, 10));
+    try testing.expect(!h.rowSelected(4, 1, 10));
 
     // config.lua overriding controls.lua is noted for the selected system.
     const gb = h.store.systems.getPtr(.gb);
@@ -466,10 +482,10 @@ test "system list: a pane of system names, the selection; the status line" {
     gb.saved = map.System.gb.defaults();
     try h.render();
     try testing.expectEqualStrings(" " ++ Screen.overridden_text, h.trimmed(2));
-    try testing.expectEqualStrings(" SNES", h.trimmed(3));
+    try testing.expectEqualStrings(" System   │", h.trimmed(3));
     h.char('k');
     try h.render();
-    try testing.expectEqualStrings(" SNES", h.trimmed(2));
+    try testing.expectEqualStrings(" System   │", h.trimmed(2));
 }
 
 test "system view: the systems pane stays, a divider, tabs, button rows, the selection" {
@@ -478,16 +494,17 @@ test "system view: the systems pane stays, a divider, tabs, button rows, the sel
     h.openAt(.nes);
     try h.render();
     try testing.expectEqualStrings(" Controls", h.trimmed(1));
-    try testing.expectEqualStrings(" SNES     │ Controller 1 │ Controller 2 │", h.trimmed(2));
-    try testing.expectEqualStrings(" NES      ├──────────────┴──────────────┴─────────", h.trimmed(3));
-    try testing.expectEqualStrings(" Game Boy │ Up      e", h.trimmed(4));
-    try testing.expectEqualStrings(" RetroPad │ Down    d", h.trimmed(5));
-    try testing.expectEqualStrings("          │ Left    s", h.trimmed(6));
+    try testing.expectEqualStrings(" System   │ Controller 1 │ Controller 2 │", h.trimmed(2));
+    try testing.expectEqualStrings("──────────┼──────────────┴──────────────┴─────────", h.trimmed(3));
+    try testing.expectEqualStrings(" SNES     │ Up      e", h.trimmed(4));
+    try testing.expectEqualStrings(" NES      │ Down    d", h.trimmed(5));
+    try testing.expectEqualStrings(" Game Boy │ Left    s", h.trimmed(6));
+    try testing.expectEqualStrings(" RetroPad │ Right   f", h.trimmed(7));
     try testing.expectEqualStrings("          │ Select  g", h.trimmed(11));
     try testing.expectEqualStrings("          │", h.trimmed(12));
     // The system stays highlighted; the current tab and button row too.
-    try testing.expect(h.rowSelected(3, 1, 10));
-    try testing.expect(!h.term.at(3, 11).bg);
+    try testing.expect(h.rowSelected(5, 1, 10));
+    try testing.expect(!h.term.at(5, 11).bg);
     try testing.expect(h.term.at(2, 13).bg and !h.term.at(2, 28).bg);
     try testing.expect(h.rowSelected(4, 12, 50));
     try testing.expect(!h.term.at(4, 11).bg);
@@ -497,7 +514,7 @@ test "system view: the systems pane stays, a divider, tabs, button rows, the sel
     h.char('j');
     try h.render();
     try testing.expect(h.term.at(2, 28).bg and !h.term.at(2, 13).bg);
-    try testing.expectEqualStrings(" RetroPad │ Down    unbound", h.trimmed(5));
+    try testing.expectEqualStrings(" NES      │ Down    unbound", h.trimmed(5));
     try testing.expect(h.term.at(5, 21).dim and !h.term.at(5, 13).dim);
     try testing.expect(h.rowSelected(5, 12, 50));
     try testing.expect(!h.rowSelected(4, 12, 50));
@@ -509,17 +526,18 @@ test "system view: the systems pane stays, a divider, tabs, button rows, the sel
     h.char('j');
     h.named(.backspace);
     try h.render();
-    try testing.expectEqualStrings(" RetroPad │ Down    ↑", h.trimmed(5));
-    try testing.expectEqualStrings("          │ Left    unbound", h.trimmed(6));
+    try testing.expectEqualStrings(" NES      │ Down    ↑", h.trimmed(5));
+    try testing.expectEqualStrings(" Game Boy │ Left    unbound", h.trimmed(6));
 
     // Back to the list: the controller pane closes.
     h.char('h');
     try h.render();
-    try testing.expectEqualStrings(" SNES", h.trimmed(2));
-    try testing.expectEqualStrings(" NES", h.trimmed(3));
-    try testing.expectEqualStrings(" Game Boy", h.trimmed(4));
-    try testing.expectEqualStrings("", h.trimmed(6));
-    try testing.expect(h.rowSelected(3, 1, 10));
+    try testing.expectEqualStrings(" System   │", h.trimmed(2));
+    try testing.expectEqualStrings("──────────┤", h.trimmed(3));
+    try testing.expectEqualStrings(" NES      │", h.trimmed(5));
+    try testing.expectEqualStrings(" RetroPad │", h.trimmed(7));
+    try testing.expectEqualStrings("          │", h.trimmed(8));
+    try testing.expect(h.rowSelected(5, 1, 10));
 }
 
 test "system view: short tab labels when the long ones don't fit" {
@@ -528,8 +546,8 @@ test "system view: short tab labels when the long ones don't fit" {
     h.openAt(.snes);
     h.char('a');
     try h.render();
-    try testing.expectEqualStrings(" SNES     │ 1 │ 2 │ 3 │", h.trimmed(2));
-    try testing.expectEqualStrings(" NES      ├───┴───┴───┴─────────────────", h.trimmed(3));
+    try testing.expectEqualStrings(" System   │ 1 │ 2 │ 3 │", h.trimmed(2));
+    try testing.expectEqualStrings("──────────┼───┴───┴───┴─────────────────", h.trimmed(3));
 }
 
 test "system view scrolls to keep the selected row in view" {
@@ -538,10 +556,10 @@ test "system view scrolls to keep the selected row in view" {
     h.openAt(.snes);
     for (0..11) |_| h.char('j');
     try h.render();
-    try testing.expectEqualStrings(" SNES     │ 1 │ 2 │", h.trimmed(2));
+    try testing.expectEqualStrings(" System   │ 1 │ 2 │", h.trimmed(2));
     try testing.expectEqualStrings("          │ Select  g", h.trimmed(8));
     try testing.expect(h.rowSelected(8, 12, 40));
-    try testing.expectEqualStrings(" Game Boy │ Y       j", h.trimmed(4));
+    try testing.expectEqualStrings(" SNES     │ Y       j", h.trimmed(4));
 }
 
 test "the prompt box: the question, a refusal under it, and the move question" {
@@ -604,7 +622,7 @@ test "warnings: not saved, not required, and the override note in the view" {
     h.openAt(null);
     try h.render();
     try testing.expectEqualStrings(" " ++ Screen.not_saved_text, h.trimmed(2));
-    try testing.expectEqualStrings(" SNES", h.trimmed(3));
+    try testing.expectEqualStrings(" System   │", h.trimmed(3));
 
     h.store.path = "/x/controls.lua";
     h.store.required = false;
@@ -652,13 +670,13 @@ test "too small, a box with no room on the status line, and a panel over a game"
     try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));
     try testing.expect(std.mem.startsWith(u8, h.line(p.row), hashes[0..10] ++ "┌─ Controls ──"));
     try testing.expect(std.mem.endsWith(u8, h.line(p.row), "──┐" ++ hashes[0..10]));
-    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 1), hashes[0..10] ++ "│ SNES     │ Controller 1 │ Controller 2 │ "));
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 1), hashes[0..10] ++ "│ System   │ Controller 1 │ Controller 2 │ "));
     try testing.expect(std.mem.endsWith(u8, h.line(p.row + 1), "│" ++ hashes[0..10]));
-    try testing.expect(std.mem.endsWith(u8, h.line(p.row + 2), "──┐" ++ hashes[0..10]) == false);
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 2), hashes[0..10] ++ "│──────────┼──────────────┴"));
     try testing.expect(std.mem.endsWith(u8, h.line(p.row + 2), "─│" ++ hashes[0..10]));
-    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 3), hashes[0..10] ++ "│ Game Boy │ Up      e"));
+    try testing.expect(std.mem.startsWith(u8, h.line(p.row + 3), hashes[0..10] ++ "│ SNES     │ Up      e"));
     try testing.expect(h.rowSelected(p.row + 3, p.col + 12, p.col + p.cols - 2));
-    try testing.expect(h.rowSelected(p.row + 2, p.col + 1, p.col + 10));
+    try testing.expect(h.rowSelected(p.row + 4, p.col + 1, p.col + 10));
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
     try testing.expect(h.lineHas(24, "Zel\\eda · paused"));
     // Boxes stay inside the panel.
