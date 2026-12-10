@@ -352,6 +352,7 @@ test {
     _ = @import("play/TestScreen.zig");
     _ = @import("controls/map.zig");
     _ = @import("controls/Store.zig");
+    _ = @import("controls/Screen.zig");
     _ = @import("play/FixedHold.zig");
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");
