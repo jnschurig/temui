@@ -139,14 +139,15 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
         if (try schema.applyText(&cfg, arena, st.key, st.text, st.flag, schema_opts)) |m| try errors.append(arena, m);
     }
     if (errors.items.len > 0) return fail(&cfg, .{ .kind = .flags, .messages = errors.items });
-    if (try schema.crossCheck(&cfg, arena)) |m| {
+    const clashes = try schema.crossCheck(&cfg, arena);
+    if (clashes.len > 0) {
         // From the file alone, or with a flag's help.
         const from_flag = cfg.source[comptime schema.find("input.leader").?] == .flag or
             cfg.source[comptime schema.find("input.mode_key").?] == .flag;
         return fail(&cfg, if (from_flag or s.file != .read)
-            .{ .kind = .flags, .messages = try one(arena, m) }
+            .{ .kind = .flags, .messages = clashes }
         else
-            .{ .kind = .invalid, .path = s.file.read, .messages = try one(arena, m) });
+            .{ .kind = .invalid, .path = s.file.read, .messages = clashes });
     }
     s.cfg = cfg;
     return .{ .ok = s };
@@ -239,7 +240,7 @@ pub fn logStartup(s: *const Startup) void {
     if (s.output.len > 0) while (lines.next()) |line| log.info("output: {s}", .{line});
     for (s.warnings) |w| log.warn("{s}", .{w});
     for (schema.keys, 0..) |k, i| {
-        var buf: [512]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         var w: Writer = .fixed(&buf);
         // Fills the buffer, then fails: the value is cut there.
         const cut = if (schema.show(&s.cfg, i, &w)) false else |_| true;
