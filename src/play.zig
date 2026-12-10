@@ -7,6 +7,10 @@
 //! frame, the next present, the status-line check, the per-second stats log,
 //! the `--duration` end, a key or a resize.
 //!
+//! Leader `c` opens the controls screen (`controls/Host.zig`) over the
+//! paused game: until it closes, keys go to it and it does the drawing, and
+//! the game doesn't tick.
+//!
 //! Startup order: the terminal (`play/Terminal.zig`: detection, renderer
 //! choice, the session with stdio contained), and only then the core, so
 //! anything it prints while loading is contained. Teardown runs in reverse:
@@ -24,6 +28,9 @@ const cli = @import("cli.zig");
 const host = @import("libretro/host.zig");
 const Game = @import("play/Game.zig");
 const Modes = @import("play/Modes.zig");
+const map = @import("controls/map.zig");
+const ControlsHost = @import("controls/Host.zig");
+const keys = @import("term/keys.zig");
 const Terminal = @import("play/Terminal.zig");
 const overlay = @import("play/overlay.zig");
 const stdio = @import("play/stdio.zig");
@@ -92,9 +99,24 @@ pub fn run(
 
     const clock = game.clock();
     var fx: Modes.Effects = .{};
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .game_name = std.fs.path.stem(p.rom) });
+    // Leader `c`; games play with its store's mappings, so a remap applies
+    // at once.
+    var controls: ControlsHost = undefined;
+    const ws = term.window();
+    controls.init(gpa, io, opts.controls, .{ .leader = p.leader, .mode_key = p.mode_key }, .{
+        .cols = ws.cols,
+        .rows = ws.rows,
+        .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
+        .layout = opts.status_line.browser,
+        .icons = term.icons,
+    });
+    defer controls.deinit();
+    log.info("controls: {t}", .{p.system});
+    const name = std.fs.path.stem(p.rom);
+    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .mapping = controls.mapping(p.system), .game_name = name });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
     const decoder = &term.decoder;
+    var sess: Session = .{ .game = &game, .modes = &modes, .fx = &fx, .controls = &controls, .store = &store, .term = &term, .diag = diag, .system = p.system, .name = name };
 
     const start = clock.now();
     const end_ns: ?i96 = if (p.duration_s) |s| start + @as(i96, @intFromFloat(s * ns_per_s)) else null;
@@ -106,13 +128,25 @@ pub fn run(
             break;
         };
 
-        try game.tick(now, modes.view(), diag);
+        // The controls screen is drawn over the paused game, which doesn't
+        // tick until it closes.
+        var deadline: ?i96 = null;
+        if (controls.isOpen()) {
+            if (sess.dirty) {
+                controls.draw(&game, term.window()) catch |err| {
+                    diag.set("drawing failed: {t}", .{err});
+                    return err;
+                };
+                sess.dirty = false;
+            }
+        } else {
+            try game.tick(now, modes.view(), diag);
+            deadline = game.deadline(clock.now());
+            deadline = Game.earliest(deadline, modes.nextDeadline());
+        }
         store.tick(now);
 
-        const after = clock.now();
-        var deadline = game.deadline(after);
         deadline = Game.earliest(deadline, end_ns);
-        deadline = Game.earliest(deadline, modes.nextDeadline());
         deadline = Game.earliest(deadline, store.deadline());
         if (!is_windows) deadline = Game.earliest(deadline, decoder.deadline());
 
@@ -126,27 +160,29 @@ pub fn run(
             log.info("terminal input closed; quitting", .{});
             break;
         }
-        if (wake.resized) try game.resize(term.events.winSize(), diag);
+        if (wake.resized) {
+            if (term.events.winSize()) |w| controls.resize(w.cols, w.rows);
+            if (controls.isOpen()) sess.dirty = true else try game.resize(term.events.winSize(), diag);
+        }
         if (wake.stdio_ready) if (term.drainPtr()) |d| d.drain(stdio.LogSink{});
 
         const t = clock.now();
         if (is_windows) {
-            for (wake.keys) |in| {
-                if (outcome(game.handle(&modes, in, t, &fx), &game, &store, &term, t)) break :loop;
-            }
+            for (wake.keys) |in| if (try sess.key(in, t)) break :loop;
         } else {
             // Raw bytes, for recording terminals' key sequences as test
             // fixtures (`--verbose`).
             if (wake.input.len > 0) log.debug("input: \"{f}\"", .{std.ascii.hexEscape(wake.input, .lower)});
             var it = decoder.feed(wake.input, t);
-            while (it.next()) |in| {
-                if (outcome(game.handle(&modes, in, t, &fx), &game, &store, &term, t)) break :loop;
+            while (it.next()) |in| if (try sess.key(in, t)) break :loop;
+            if (decoder.expire(t)) |in| if (try sess.key(in, t)) break :loop;
+            if (term.afterKeys(&modes, game.engine.paused(), t, &fx) and controls.isOpen()) {
+                controls.view.cfg.flag = modes.view().flag;
+                sess.dirty = true;
             }
-            if (decoder.expire(t)) |in| modes.handle(in, t, game.engine.paused(), &fx);
-            _ = term.afterKeys(&modes, game.engine.paused(), t, &fx);
         }
-        modes.tick(t, &fx);
-        if (outcome(game.applyEffects(&fx, t), &game, &store, &term, t)) break :loop;
+        if (!controls.isOpen()) modes.tick(t, &fx);
+        if (sess.outcome(game.applyEffects(&fx, t), t)) break :loop;
     }
 
     const now = clock.now();
@@ -169,11 +205,60 @@ fn remember(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     store.launched(null, abs_rom, abs_core);
 }
 
-/// Acts on what applying `Modes`' effects asked for. Returns true to quit.
-fn outcome(o: Game.Outcome, game: *const Game, store: *state.Store, term: *Terminal, t: i96) bool {
-    if (o.recheck_keyboard) term.recheckKeyboard(t);
-    if (o.audio_changed) if (game.audioLevel()) |l| store.setAudio(l, t);
-    // `play` has no browser: `Config.browser` is false, so `e` is unbound.
-    std.debug.assert(!o.open_browser);
-    return o.quit;
-}
+/// Where keys go: the controls screen while it is open, else the game.
+const Session = struct {
+    game: *Game,
+    modes: *Modes,
+    fx: *Modes.Effects,
+    controls: *ControlsHost,
+    store: *state.Store,
+    term: *Terminal,
+    diag: *host.Diagnostic,
+    system: map.System,
+    name: []const u8,
+    /// The controls screen must be drawn again.
+    dirty: bool = false,
+
+    /// One key. Returns true to quit.
+    fn key(s: *Session, in: keys.Input, t: i96) !bool {
+        if (s.controls.isOpen()) return s.controlsOutcome(s.controls.handle(in, t), t);
+        return s.outcome(s.game.handle(s.modes, in, t, s.fx), t);
+    }
+
+    /// Acts on what applying `Modes`' effects asked for. Returns true to
+    /// quit.
+    fn outcome(s: *Session, o: Game.Outcome, t: i96) bool {
+        if (o.recheck_keyboard) s.term.recheckKeyboard(t);
+        if (o.audio_changed) if (s.game.audioLevel()) |l| s.store.setAudio(l, t);
+        // `play` has no browser: `Config.browser` is false, so `e` is unbound.
+        std.debug.assert(!o.open_browser);
+        if (o.quit) return true;
+        if (o.open_controls) {
+            // `Modes` stays in its mode: closing returns to it.
+            const v = s.modes.view();
+            s.controls.view.cfg.flag = v.flag;
+            const origin: ControlsHost.Origin = if (v.mode == .game) .game_mode else .tui_mode;
+            const over: ControlsHost.Over = .{ .engine = &s.game.engine, .name = s.name, .system = s.system };
+            const opened = s.controls.open(origin, over, t);
+            std.debug.assert(opened.closed == null);
+            s.dirty = true;
+        }
+        return false;
+    }
+
+    /// Acts on what a key to the controls screen asked for. Returns true
+    /// to quit.
+    fn controlsOutcome(s: *Session, o: ControlsHost.Outcome, t: i96) !bool {
+        if (o.redraw) s.dirty = true;
+        if (o.closed == null) return false;
+        s.dirty = false;
+        // A full repaint over the panel, at the window's size now.
+        s.game.resumeView(s.term.window()) catch |err| {
+            s.diag.set("drawing failed: {t}", .{err});
+            return err;
+        };
+        // Ctrl-C: the quit prompt, as from the game.
+        if (o.handoff) |e| return s.outcome(s.game.handle(s.modes, .{ .key = e }, t, s.fx), t);
+        return false;
+    }
+};

@@ -25,7 +25,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 08 | [TUI shell and ROM browser](roadmap/08-tui-shell-and-rom-browser.md) | MVP | 05, 06, 07 | ☑ |
 | 09 | [Audio](roadmap/09-audio.md) | MVP | 05 | ☑ 2026-12-04 |
 | 10 | [Config (Lua)](roadmap/10-config.md) | MVP | 05, 06, 08 | ☑ 2026-12-08 |
-| 11 | [Game control mapping](roadmap/11-game-control-mapping.md) | MVP | 06, 10 | ☐ |
+| 11 | [Game control mapping](roadmap/11-game-control-mapping.md) | MVP | 06, 10 | ☑ 2026-12-09 |
 | 25 | [Persistence](roadmap/25-persistence.md) | MVP | 10 | ☐ |
 | 12 | [Control protocol and registry](roadmap/12-control-protocol-and-registry.md) | next | 05 | ☐ |
 | 13 | [Attach / detach viewer](roadmap/13-attach-detach-viewer.md) | next | 09, 12 | ☐ |
@@ -42,6 +42,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 24 | [Crisp scaling](roadmap/24-crisp-scaling.md) | next | 04 | ☐ |
 | 26 | [Status line truncation](roadmap/26-status-line-truncation.md) | next | 06 | ☐ |
 | 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12 | ☐ |
+| 28 | [First-run config offer](roadmap/28-first-run-config-offer.md) | next | 10, 11 | ☐ |
 
 ---
 
@@ -206,3 +207,9 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 27 · Lua scripting API
 - **Goal:** Lua scripts that run alongside a game: frame and event hooks, memory access, input injection, overlays. **Decisions:** D6, D8. **Acceptance sketch:** a script shows a RAM value in an overlay each frame; a runaway script is stopped without freezing the game. **Seed:** [roadmap/27-lua-scripting-api.md](roadmap/27-lua-scripting-api.md)
+
+### 28 · First-run config offer
+- **Goal:** bare `temui` without a config offers, once, to create one (remembered in `state.json`).
+- **Decisions:** D11, D15.
+- **Acceptance sketch:** shown once on a first start; declining sticks across restarts; accepting writes what `config init` writes; never in `play` or `run`.
+- **Seed:** [roadmap/28-first-run-config-offer.md](roadmap/28-first-run-config-offer.md)

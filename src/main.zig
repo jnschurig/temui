@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
     });
     startup.logStartup(&started);
 
-    startup.applyTo(cfg, &opts);
+    startup.applyTo(&started, &opts);
     if (opts.command == .play or opts.command == .browse)
         opts.startup_notice = try startup.startupNotice(init.arena.allocator(), &started);
 
@@ -142,6 +142,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (code != 0) return code;
         },
         .play => {
+            opts.play.system = .forRom(opts.play.rom, opts.play.core);
             opts.play.core = try resolveCore(init, cores_dir, opts.play.core, opts.play.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             var summary_buf: [256]u8 = undefined;
@@ -158,7 +159,12 @@ pub fn main(init: std.process.Init) !u8 {
             try stdout.writeAll(summary.buffered());
         },
         .config => {
-            const code = try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env }, stdout, stderr);
+            // init asks before replacing files only when someone can answer.
+            const tty = try std.Io.File.stdin().isTty(io) and try std.Io.File.stderr().isTty(io);
+            const code = try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{
+                .env = env,
+                .confirm = if (tty) askOnTerminal else null,
+            }, stdout, stderr);
             try stdout.flush();
             try stderr.flush();
             return code;
@@ -193,6 +199,18 @@ fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const 
         cores_dir orelse "(unavailable: home directory not set)",
         config_path orelse "(unavailable: home directory not set)",
     );
+}
+
+/// `config init`'s question: written to stderr, answered on stdin; `y`
+/// (or `yes`, any case) is yes, anything else (EOF too) no.
+fn askOnTerminal(io: std.Io, question: []const u8) bool {
+    var ew: std.Io.File.Writer = .initStreaming(.stderr(), io, &.{});
+    ew.interface.writeAll(question) catch return false;
+    var buf: [256]u8 = undefined;
+    var r: std.Io.File.Reader = .initStreaming(.stdin(), io, &buf);
+    const line = (r.interface.takeDelimiter('\n') catch return false) orelse return false;
+    const answer = std.mem.trim(u8, line, " \t\r");
+    return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
 }
 
 /// `--core` (or the ROM's extension) as a library path, or null after
@@ -332,7 +350,11 @@ test {
     _ = @import("play/statusline.zig");
     _ = @import("play/boxes.zig");
     _ = @import("play/TestScreen.zig");
-    _ = @import("play/bindings.zig");
+    _ = @import("controls/map.zig");
+    _ = @import("controls/Store.zig");
+    _ = @import("controls/Screen.zig");
+    _ = @import("controls/View.zig");
+    _ = @import("controls/Host.zig");
     _ = @import("play/FixedHold.zig");
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");

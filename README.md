@@ -25,7 +25,7 @@ It ships as one binary for Linux, macOS and Windows on x86_64 and aarch64, with 
 
 ## Status
 
-Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard and sound (see [Playing a game](#playing-a-game)). There is no saving yet; temui remembers only the audio level, the last ROM and the last launch directory. Settings live in a Lua config file (see [Configuration](#configuration)). The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
+Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard and sound (see [Playing a game](#playing-a-game)). There is no game saving yet; temui remembers only the audio level, the last ROM, the last launch directory and the controls you remap (see [Controls](#controls)). Settings live in a Lua config file (see [Configuration](#configuration)). The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
 
 - [Architecture decisions](docs/decisions.md): what was chosen and why (D1–D15).
 - [Roadmap](docs/roadmap.md): ordered work items, each with a seed prompt in [`docs/roadmap/`](docs/roadmap/).
@@ -109,7 +109,7 @@ It takes `--core`, `--renderer`, `--keyboard`, `--mode-key`, `--overlay` and `--
 | `R` | Re-read the directory |
 | `i` | Back to the loaded game (Esc too, once nothing is left to close) |
 | `?` | Help (in a prompt, `?` is typed instead) |
-| Space (the leader) | The menu: these actions, "back to game" when a game is loaded, and `q` quit |
+| Space (the leader) | The menu: these actions, `c` [controls](#controls), "back to game" when a game is loaded, and `q` quit |
 
 Enter on a ROM launches it with its system's core. If that core isn't installed, temui asks, then installs it as `temui core install` does (see [Cores](#cores)), showing progress; Esc cancels. Once a game is running, `e` in TUI mode goes back to the browser and pauses the game, which stays loaded. The browser then opens as a panel over the game, which shows dimmed around it (and, with kitty graphics, darker still behind the list). `i`, or Esc once nothing is left to close, returns to it, resuming it only if it was running. Launching a different ROM asks first, since its progress isn't saved. Quitting asks first, as in `play`.
 
@@ -150,17 +150,17 @@ The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY
 
 temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first. Space (the leader, `input.leader` in the [config](#configuration)) opens the leader menu in either mode; in game mode the game stays bright and in game mode, its buttons released until the menu closes.
 
-Game mode, one RetroPad for SNES, NES and Game Boy alike (remapping arrives in roadmap 11):
+Game mode, controller 1's default keys (see [Controls](#controls) to change them):
 
-| Key | RetroPad |
-| --- | --- |
-| `e` `s` `d` `f` | Up, Left, Down, Right |
-| `l` `k` `i` `j` | A, B, X, Y (a SNES diamond: X top, Y left, B bottom, A right) |
-| `a` `;` | L, R |
-| `h` | Start |
-| `g` | Select |
-| `+` or `=`, `-`, `0` | Faster, slower, normal speed, as in TUI mode (not RetroPad buttons) |
-| Space | The leader menu, staying in game mode (not a RetroPad button) |
+| Key | NES, Game Boy | SNES, RetroPad |
+| --- | --- | --- |
+| `e` `s` `d` `f` | Up, Left, Down, Right | same |
+| `l` `k` | A, B | same |
+| `i` `j` | — | X, Y (a SNES diamond: X top, Y left, B bottom, A right) |
+| `a` `;` | — | L, R |
+| `h` `g` | Start, Select | same |
+| `+` or `=`, `-`, `0` | Faster, slower, normal speed, as in TUI mode (not buttons) | same |
+| Space | The leader menu, staying in game mode (not a button) | same |
 
 Keys are matched by the character they type, with Shift ignored, and never with Ctrl, Alt or Super held. On a non-US layout, Ctrl-] may be awkward to type or not reach the terminal at all: pick another chord with `--mode-key` (`input.mode_key` in the config).
 
@@ -174,7 +174,7 @@ TUI mode:
 | `o` | Show / hide the detailed stats |
 | `i`, Enter, the mode key | Back to the game |
 | `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
-| Space | The leader menu: lists these keys, `a` audio, `r` reset and `q` quit; Space or Esc closes it |
+| Space | The leader menu: lists these keys, `a` audio, `c` [controls](#controls), `r` reset and `q` quit; Space or Esc closes it |
 
 **Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 points (`audio.step`), `j` (or ↓) lowers it (either one also unmutes, stepping from the volume kept while muted), and Esc or Space closes it. The volume and mute are remembered between runs (100 %, unmuted, the first time); `audio.volume = 60` starts at 60 % instead. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
 
@@ -194,12 +194,46 @@ On exit temui prints a summary (`N frames in S s: emu X fps, presented Y fps`, t
 
 **Windows:** `play` is built and tested in CI only, not run in a real console. Pacing uses a high-resolution waitable timer, resizes come from console window events, and keys are read as console key events with real releases. Output that a core writes to stdout or stderr is **not** contained on Windows yet and can corrupt the display.
 
+## Controls
+
+Each system has its own controls: `snes`, `nes`, `gb` (Game Boy and Game Boy Color) and `retropad`, the full RetroPad, for a ROM whose extension temui doesn't know, played with a core given as a path (the test core, for one). The system comes from `--core` when it names a system or a known core, else from the ROM's extension. A system has one or more **controllers**; controller 1 is the core's first port, controller 2 its second, and so on. Each button of a controller has at most one key, or none, and a key is bound to at most one button of a system.
+
+| System | Buttons | Controllers (default, max) |
+| --- | --- | --- |
+| `snes` | Up, Down, Left, Right, A, B, X, Y, L, R, Start, Select | 2, 5 (multitap) |
+| `nes` | Up, Down, Left, Right, A, B, Start, Select | 2, 4 (Four Score) |
+| `gb` | the same as `nes` | 1, 2 (SameBoy's link mode; with gambatte controller 2 does nothing) |
+| `retropad` | the same as `snes` | 1, 8 |
+
+Controller 1 starts with the keys above; the other controllers start unbound. A controller beyond the console's own count reaches the core's port, but whether the core reads it (snes9x's multitap, for one) is the core's choice: temui doesn't select port devices yet.
+
+**The controls screen.** Space `c` opens it, from the browser (at the list of systems) or over a game (at the game's system), drawn like the browser: a panel over a loaded game, which pauses while it is open and resumes on close if it was running. Closing it returns where it was opened. Every change applies at once, to the running game too, and is saved at once.
+
+| Key | |
+| --- | --- |
+| `j` `k`, ↓ ↑ | Down, up |
+| `l`, →, Enter | Open the system (in the list) |
+| `H` `L`, Shift-Tab Tab | The previous, next controller (tabs across the top) |
+| Enter | Bind the selected button: press the key. Esc cancels |
+| Backspace, Delete | Unbind the selected button |
+| `a` | Add a controller, unbound (up to the system's maximum) |
+| `d` | Remove the last controller (asks first when it has bindings; at least one stays) |
+| `R` | Reset the system to the built-in controls, taking it out of `controls.lua` (asks first) |
+| `h`, ← | Back to the list of systems |
+| `?` | Help |
+| Esc | Back one layer; closes the screen from the list |
+| Space (the leader) | Close the screen, from anywhere but the binding prompt |
+
+In the binding prompt, a key that can't be bound is refused with the reason, and the prompt waits for another. Bindable: printable characters, Space (when it isn't the leader), Enter, Tab, Backspace, the arrows, Home, End, PgUp, PgDn, Insert, Delete, F1–F12, and Left and Right Shift. Not: Esc, Ctrl-C, the leader, the mode key, the speed keys (`+`, `=`, `-`, `0`), Ctrl, Alt, Super or Caps Lock alone, or a chord (a key with Ctrl, Alt or Super). A leader or mode key that is a Ctrl chord arriving as a plain key without the kitty keyboard protocol (Ctrl-I as Tab, Ctrl-M as Enter, …) also reserves that key. A key already bound to another button asks to move it there, leaving that button unbound. Left and Right Shift can be captured only where the terminal reports a modifier pressed alone (the kitty keyboard protocol, the Windows console), not on `--keyboard legacy`.
+
+**`controls.lua`.** temui saves the remaps to `controls.lua` beside the config in use (`config.lua`'s directory, or `--config`'s), a Lua module returning a table of the same shape as the config's `controls` section. `config.lua` loads it with `controls = require "controls"`; with no `config.lua` at all, temui loads it itself. With `--no-config`, remaps last only until temui quits, and the screen says so; it also warns when `config.lua` doesn't require `"controls"`, and marks a system whose `config.lua` value overrides `controls.lua`'s. temui rewrites the file whole on each change, through a temporary file and a rename, keeping the values you edit by hand but not your comments. A save that fails (a read-only directory, a full disk) keeps the change for the session and says so in a box. Two temui processes saving at once: the last write wins.
+
 ## Configuration
 
-temui reads one config file when it starts, `config.lua`: a [Lua](https://www.lua.org/) file that returns a table. Every key is optional, and with no file temui uses its defaults. Changes apply at the next start.
+temui reads one config file when it starts, `config.lua`: a [Lua](https://www.lua.org/) file that returns a table. Every key is optional, and with no file temui uses its defaults. Changes apply at the next start. temui never writes `config.lua`; the controls you remap go in `controls.lua` beside it, which `config.lua` loads (see [Controls](#controls)).
 
 ```sh
-temui config init                 # write a commented template with every key at its default
+temui config init                 # write config.lua and controls.lua templates (--force: replace them)
 temui config check                # validate it (exit 1 on errors); or check another file
 temui config path                 # print the path and whether it exists
 temui --no-config                 # ignore it for this run
@@ -213,6 +247,7 @@ temui play game.sfc --config ~/temui-demo.lua
 
 ```lua
 return {
+  controls = require "controls",  -- the remaps made in the controls screen
   roms = { dir = "~/roms", open_last = true },
   input = { leader = ",", mode_key = "ctrl-g" },
   audio = { volume = "last", step = 10 },
@@ -238,14 +273,28 @@ return {
 | `emulation.speed` | `1` | Starting speed: a multiple such as `0.25` or `4`, or `"max"` |
 | `status_line.icons` | `"auto"` | `"nerdfont"` (󰕾/󰖁 for the audio), `"ascii"`, or `"auto"`: Nerd Font icons in Ghostty, Rex, kitty 0.36+ and WezTerm, which ship the symbols |
 | `status_line.game`, `status_line.browser` | the layouts shown by `config init` | Component lists for `left`, `center` and `right` (a segment left out keeps its default): `mode`, `flags`, `hint`, `game`, `audio`, `counts`, `detailed_stats`, `basic_stats` |
+| `controls.snes`, `controls.nes`, `controls.gb`, `controls.retropad` | the [defaults](#controls) | The system's controllers, a list of `{ keys = { button = key } }` (see below) |
 | `log.level` | `"info"` | `debug`, `info`, `warn` or `err` |
 | `cores.buildbot_url` | the libretro nightly buildbot | Where cores are downloaded from (see [Cores](#cores)); `TEMUI_BUILDBOT_URL` overrides it |
+
+**Controls.** Each `controls.<system>` key replaces that system's controls wholesale: the list's length is the controller count (1 to the system's maximum), and a button a controller leaves out is unbound. Buttons are `up`, `down`, `left`, `right`, `a`, `b`, `x`, `y`, `l`, `r`, `start` and `select` (the ones the system has). Keys are `space`, one printable character, `f1`–`f12`, `enter`, `tab`, `backspace`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete` and `lshift`, `rshift` (case-insensitive; a letter is the same key either case). A reserved key (the leader, the mode key, a speed key, Esc), a key that can't be bound, or one key on two buttons is an error naming the key path (`controls.snes[2].keys.a: …`, or `controls.lua: snes[2].keys.a: …` for the file temui writes). A reserved key in `controls.lua` is only a warning, since the reserved key acts first and the binding does nothing: it gets there when the leader changes after a remap was saved, or covers a default key. A shifted US symbol (`!`, `:`, …) is a warning: it matches only where the terminal reports that character itself. To combine the screen's remaps with your own, change the table `require` returns:
+
+```lua
+local controls = require "controls"
+controls.nes = controls.nes or {
+  { keys = { up = "e", down = "d", left = "s", right = "f", a = "l", b = "k", start = "h", select = "g" } },
+  { keys = { up = "up", down = "down", left = "left", right = "right", a = "m", b = "n" } },
+}
+return { controls = controls }
+```
+
+**`config init`** writes two files: `config.lua`, with every key at its default commented out and `controls = require "controls"` in effect, and `controls.lua`, with every system's defaults commented out and the reserved keys listed. If either exists, on a terminal it names them and asks once (`y` replaces, anything else changes nothing and exits 1); without a terminal it refuses (exit 1) unless you pass `--force`. Replacing renames each existing file to a backup first (`config.lua.bak`, or the first free `config.lua.1.bak`, `config.lua.2.bak`, …), so no backup is overwritten, and prints each backup's path.
 
 **On the command line,** every key with a simple value is also a flag named by its path, which beats the file for that run: `temui --emulation.speed 2`, `temui play game.sfc --audio.volume=40 --input.leader f1`. Booleans take a value (`--roms.open_last true`). `play` and bare `temui` take every key; `run` and `core` take only `--log.level` and `--cores.buildbot_url`. The older flags still work: `--speed`, `--present-fps`, `--renderer`, `--mode-key` and `--verbose` (`--log.level debug`). `temui --help` lists the keys. Order of precedence: flags, then the file, then the defaults; the log records each value and where it came from.
 
 **Errors.** A config with a syntax or runtime error (shown as `file:line: message`), or a value of the wrong type (`input.leader: expected a key name …, got 42`), stops temui before it touches the terminal, with every error listed on stderr and exit code 2. A key temui doesn't know is only a warning, with the nearest known key suggested: it goes to the log, `temui config check` and a notice in the status line, so a config written for a newer temui still loads. On the command line an unknown key is an error. `temui run` checks the whole file but uses only `log.level` and `cores.buildbot_url` from it, so your config can't change a scripted run.
 
-**Lua.** The standard libraries are available (it is your own code, as in Neovim or WezTerm), so a config can compute values and read the environment (`os.getenv`). `require("keys")` loads `keys.lua` or `keys/init.lua` from the config's own directory, and nowhere else; C modules can't be loaded. `print` and `io.write` go to the log, never the screen. A config that runs longer than 1 s is stopped with an error. Two limits: files a config opens itself (`io.open`, `dofile`) go through C's `fopen`, so a path with non-ASCII characters may fail on Windows; and a blocking call (`os.execute`, `io.popen`, reading stdin) isn't covered by the 1 s limit.
+**Lua.** The standard libraries are available (it is your own code, as in Neovim or WezTerm), so a config can compute values and read the environment (`os.getenv`). `require("keys")` loads `keys.lua` or `keys/init.lua` from the config's own directory, and nowhere else; C modules can't be loaded. `require "controls"` returns `{}` while there is no `controls.lua`, so a config can load it before the first remap. A `controls.lua` with errors stops temui as `config.lua` would (exit 2), even when `config.lua` doesn't require it, and is never overwritten. `print` and `io.write` go to the log, never the screen. A config that runs longer than 1 s is stopped with an error. Two limits: files a config opens itself (`io.open`, `dofile`) go through C's `fopen`, so a path with non-ASCII characters may fail on Windows; and a blocking call (`os.execute`, `io.popen`, reading stdin) isn't covered by the 1 s limit.
 
 **State.** What temui remembers by itself (the last launch directory, the last ROM played and its core, the audio level and mute) goes in `state.json`, never in `config.lua`, in the per-user state directory: `$XDG_STATE_HOME/temui` (default `~/.local/state/temui`), `~/Library/Application Support/temui`, or `%LOCALAPPDATA%\temui`. It is safe to delete. `temui run` never reads or writes it. An older `browser-state.json` there is still read for the directory, and left in place.
 

@@ -495,6 +495,72 @@ test "play reads a config file, a dotted flag beats it, and a broken one stops b
     }
 }
 
+test "play: a key bound in the controls screen presses its button, persists in controls.lua, and reaches controller 2" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.lua", .data = "return { controls = require \"controls\" }\n" });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(dir);
+    const config = try std.fs.path.joinZ(gpa, &.{ dir, "config.lua" });
+    defer gpa.free(config);
+    // `legacy`: game input on without detection, in game mode. The test
+    // core is played as `retropad`, opened at its view; A is the fifth row
+    // (Up Down Left Right A). `h` goes up to the list, Esc closes; `m`,
+    // unbound by default, then presses A (RetroPad id 8: 0x0100). Space q
+    // Enter quits.
+    const args = [_][:0]const u8{ "--duration", "30", "--keyboard", "legacy", "--verbose", "--config", config };
+    {
+        var r = try runPlay(gpa, &args, &.{
+            .{ .bytes = " " },
+            .{ .bytes = "c", .log = "info(input): menu opened" },
+            .{ .bytes = "jjjj\r", .log = "info(controls): controls opened at retropad" },
+            .{ .bytes = "m", .out = "Press a key for controller 1 A" },
+            .{ .bytes = "h\x1b", .log = "info(controls): retropad: controller 1 a bound to m" },
+            .{ .bytes = "m", .log = "info(controls): controls closed: back to game_mode, game running" },
+            .{ .bytes = " ", .log = "temui test core: port 0 buttons 0x0100" },
+            .{ .bytes = "q", .log = "info(input): menu opened" },
+            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+        });
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.log_text, "info(controls): saved the controls to ");
+    }
+    const saved = try tmp.dir.readFileAlloc(testing.io, "controls.lua", gpa, .limited(1 << 16));
+    defer gpa.free(saved);
+    if (!std.mem.startsWith(u8, saved, "-- controls.lua: game controls remapped in temui's controls screen.")) {
+        std.debug.print("controls.lua:\n{s}\n", .{saved});
+        return error.TestUnexpectedResult;
+    }
+    {
+        // Persisted: `m` presses A at once. Then controller 2: `a` adds
+        // it, `L` its tab, A bound to `n`, which reaches port 1.
+        var r = try runPlay(gpa, &args, &.{
+            .{ .bytes = "m" },
+            .{ .bytes = " ", .log = "temui test core: port 0 buttons 0x0100" },
+            .{ .bytes = "c", .log = "info(input): menu opened" },
+            .{ .bytes = "a", .log = "info(controls): controls opened at retropad" },
+            .{ .bytes = "Ljjjj\r", .log = "info(controls): retropad: controller 2 added" },
+            .{ .bytes = "n", .out = "Press a key for controller 2 A" },
+            .{ .bytes = "h\x1b", .log = "info(controls): retropad: controller 2 a bound to n" },
+            .{ .bytes = "n", .log = "info(controls): controls closed: back to game_mode, game running" },
+            .{ .bytes = " ", .log = "temui test core: port 1 buttons 0x0100" },
+            .{ .bytes = "q", .log = "info(input): menu opened" },
+            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+        });
+        defer r.deinit(gpa);
+        if (r.exitCode() != 0) {
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+        try expectContains(r.log_text, "a = \"m\", b = \"k\", x = \"i\", y = \"j\", l = \"a\", r = \";\", start = \"h\", select = \"g\" } } } (controls.lua)");
+    }
+}
+
 test "play: a configured leader opens the menu and names itself; one that shadows a binding says so" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

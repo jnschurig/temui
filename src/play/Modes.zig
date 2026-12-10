@@ -3,7 +3,8 @@
 //! paused state are passed in, and nothing here touches the engine, the
 //! terminal or the viewer.
 //!
-//! The model is vim's. Game mode is insert mode: keys go to the bindings.
+//! The model is vim's. Game mode is insert mode: keys go to the game's
+//! mapping (`map.Mapping`), each controller to its port.
 //! The *mode key* (Esc where it is unambiguous, and a Ctrl chord, Ctrl-]
 //! by default, everywhere) leaves it for TUI mode, which is normal mode:
 //! direct keys. The leader (`input.leader`, Space by default) opens the
@@ -33,7 +34,7 @@
 const std = @import("std");
 const keys = @import("../term/keys.zig");
 const host = @import("../libretro/host.zig");
-const bindings = @import("bindings.zig");
+const map = @import("../controls/map.zig");
 const Engine = @import("Engine.zig");
 const FixedHold = @import("FixedHold.zig");
 const leader = @import("leader.zig");
@@ -63,12 +64,17 @@ pub const Config = struct {
     /// The leader (`input.leader`): opens and closes the menus, ahead of
     /// every other binding.
     leader: leader.Key = .space,
-    table: []const bindings.Binding = &bindings.default,
+    /// The running game's mapping. Read on every key and frame, so a change
+    /// made through the pointer applies at once.
+    mapping: *const map.Mapping = &default_mapping,
     /// The game's name, for the reset prompt.
     game_name: []const u8 = "",
     /// Running under the ROM browser (bare `temui`): `e` returns to it.
     browser: bool = false,
 };
+
+/// What a `Config` without a game's mapping plays with (tests).
+const default_mapping = map.System.retropad.defaults();
 
 pub const Mode = enum { game, tui };
 pub const Modal = enum { none, quit_prompt, reset_prompt, input_lost };
@@ -100,6 +106,8 @@ pub const Effect = union(enum) {
     recheck_keyboard,
     /// Show the ROM browser over the paused game (`Config.browser` only).
     open_browser,
+    /// Show the controls screen (leader `c`) over the game.
+    open_controls,
     /// The audio menu's keys.
     audio: AudioCmd,
 };
@@ -107,7 +115,8 @@ pub const Effect = union(enum) {
 pub const AudioCmd = enum { toggle_mute, volume_up, volume_down };
 
 pub const Effects = struct {
-    buf: [16]Effect = undefined,
+    /// Room for a `set_input` per port and the rest.
+    buf: [map.max_controllers + 16]Effect = undefined,
     len: usize = 0,
 
     pub fn push(e: *Effects, x: Effect) void {
@@ -125,7 +134,7 @@ pub const Effects = struct {
     }
 };
 
-pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, game, browser, reset, quit, mute, volume_up, volume_down };
+pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, controls, game, browser, reset, quit, mute, volume_up, volume_down };
 
 /// Which menu is open.
 pub const Menu = enum { leader, audio };
@@ -134,7 +143,8 @@ pub const MenuItem = struct {
     key: u8,
     label: []const u8,
     action: Action,
-    /// Also a direct key in TUI mode. Quit and reset are in the menu only.
+    /// Also a direct key in TUI mode. Quit, reset, audio and controls are
+    /// in the menu only.
     direct: bool = true,
 };
 
@@ -147,6 +157,7 @@ pub const all_items = [_]MenuItem{
     .{ .key = '0', .label = "normal speed", .action = .reset_speed },
     .{ .key = 'o', .label = "detailed stats", .action = .toggle_stats },
     .{ .key = 'a', .label = "audio", .action = .audio_menu, .direct = false },
+    .{ .key = 'c', .label = "controls", .action = .controls, .direct = false },
     .{ .key = 'i', .label = "back to game", .action = .game },
     .{ .key = 'e', .label = "ROM browser", .action = .browser },
     .{ .key = 'r', .label = "reset", .action = .reset, .direct = false },
@@ -256,8 +267,8 @@ held: [max_held]keys.Key = undefined,
 held_len: usize = 0,
 /// Legacy path, game mode only.
 hold: FixedHold = .{},
-/// The buttons last sent with `set_input`.
-sent: host.Buttons = @splat(false),
+/// The buttons last sent with `set_input`, per port.
+sent: [map.max_controllers]host.Buttons = @splat(@splat(false)),
 /// Disabled path: a recheck is out (`recheck_keyboard`).
 rechecking: bool = false,
 /// The reset prompt's text, built when it opens (`m` is at its final
@@ -276,17 +287,18 @@ pub fn init(config: Config) Modes {
 }
 
 /// Starts a fresh game (one launched from the ROM browser) named
-/// `game_name`: game mode, or TUI mode with game input disabled, with no
-/// menu, box or held key. The input path learned so far (a recheck's
-/// result) carries over.
-pub fn prepareLaunch(m: *Modes, game_name: []const u8) void {
+/// `game_name`, played with `mapping`: game mode, or TUI mode with game
+/// input disabled, with no menu, box or held key. The input path learned
+/// so far (a recheck's result) carries over.
+pub fn prepareLaunch(m: *Modes, game_name: []const u8, mapping: *const map.Mapping) void {
     m.config.game_name = game_name;
+    m.config.mapping = mapping;
     m.mode = if (m.path == .disabled) .tui else .game;
     m.menu_open = null;
     m.modal = .none;
     m.transient = null;
     m.releaseAll();
-    m.sent = @splat(false);
+    m.sent = @splat(@splat(false));
     log.info("new game: {t} mode", .{m.mode});
 }
 
@@ -392,9 +404,9 @@ pub fn view(m: *const Modes) View {
     };
 }
 
-/// The buttons the core sees from the next frame.
-pub fn buttons(m: *const Modes) host.Buttons {
-    return m.sent;
+/// The buttons the core sees on `port` from the next frame.
+pub fn buttons(m: *const Modes, port: u8) host.Buttons {
+    return m.sent[port];
 }
 
 fn menu(m: *const Modes) []const MenuItem {
@@ -411,8 +423,10 @@ fn directItems(m: *const Modes) []const MenuItem {
 }
 
 fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) void {
-    // Modifier keys on their own (kitty flag 8 reports them) never act.
-    if (e.key == .named and e.key.named.isModifier()) return;
+    // Modifier keys on their own (kitty flag 8 reports them) never act,
+    // unless one is a game binding (Left/Right Shift) in game mode with
+    // nothing open over it.
+    if (e.key == .named and e.key.named.isModifier() and !m.gameModifier(e)) return;
 
     if (e.isCtrlC()) {
         if (e.kind == .press) m.ctrlC(now, out);
@@ -440,6 +454,11 @@ fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) vo
         .game => m.gameKey(e, now, out),
         .tui => if (e.kind == .press) m.tuiKey(e, paused, out),
     }
+}
+
+fn gameModifier(m: *const Modes, e: keys.Event) bool {
+    if (m.mode != .game or m.modal != .none or m.menu_open != null) return false;
+    return m.config.mapping.lookup(e) != null or (e.kind == .release and m.heldIndex(e.key) != null);
 }
 
 fn ctrlC(m: *Modes, now: i96, out: *Effects) void {
@@ -522,7 +541,7 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, out: *Effects) void {
         .kitty, .console => {
             // A release always lets go, even with a modifier held since the
             // press (which `lookup` would refuse): only bound keys are held.
-            if (e.kind != .release and bindings.lookup(m.config.table, e) == null) return;
+            if (e.kind != .release and m.config.mapping.lookup(e) == null) return;
             switch (e.kind) {
                 .press => if (m.heldIndex(e.key) == null and m.held_len < max_held) {
                     m.held[m.held_len] = normalized(e.key);
@@ -536,7 +555,7 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, out: *Effects) void {
             }
         },
         .legacy => {
-            if (bindings.lookup(m.config.table, e) == null) return;
+            if (m.config.mapping.lookup(e) == null) return;
             // `handle` has expired the holds that ran out.
             m.hold.press(normalized(e.key), now);
         },
@@ -629,6 +648,7 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
         .mute => out.push(.{ .audio = .toggle_mute }),
         .volume_up => out.push(.{ .audio = .volume_up }),
         .volume_down => out.push(.{ .audio = .volume_down }),
+        .controls => out.push(.open_controls),
         .game => m.enterGame(out),
         .browser => out.push(.open_browser),
         .reset => m.openResetPrompt(out),
@@ -636,7 +656,7 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
     }
     // Speed and pause show on the status line.
     switch (a) {
-        .game, .browser, .reset, .quit => {},
+        .game, .browser, .controls, .reset, .quit => {},
         else => out.push(.layers_changed),
     }
 }
@@ -762,9 +782,11 @@ fn heldIndex(m: *const Modes, k: keys.Key) ?usize {
     return null;
 }
 
-/// Emits `set_input` when the buttons the held keys press have changed.
+/// Emits one `set_input` per port whose buttons, as the held keys press
+/// them, have changed. Ports past the mapping's controllers read nothing
+/// pressed (a mapping that shrank lets go of them).
 fn syncButtons(m: *Modes, out: *Effects) void {
-    var b: host.Buttons = @splat(false);
+    var b: [map.max_controllers]host.Buttons = @splat(@splat(false));
     if (m.mode == .game and m.modal == .none and m.menu_open == null) {
         switch (m.path) {
             .kitty, .console => for (m.held[0..m.held_len]) |k| m.pressInto(&b, k),
@@ -772,13 +794,15 @@ fn syncButtons(m: *Modes, out: *Effects) void {
             .disabled => {},
         }
     }
-    if (std.mem.eql(bool, &b, &m.sent)) return;
-    m.sent = b;
-    out.push(.{ .engine = .{ .set_input = b } });
+    for (&b, &m.sent, 0..) |*now, *was, port| {
+        if (std.mem.eql(bool, now, was)) continue;
+        was.* = now.*;
+        out.push(.{ .engine = .{ .set_input = .{ .port = @intCast(port), .buttons = now.* } } });
+    }
 }
 
-fn pressInto(m: *const Modes, b: *host.Buttons, k: keys.Key) void {
-    if (bindings.lookup(m.config.table, .{ .key = k })) |button| b[@backingInt(button)] = true;
+fn pressInto(m: *const Modes, b: *[map.max_controllers]host.Buttons, k: keys.Key) void {
+    if (m.config.mapping.lookup(.{ .key = k })) |s| b[s.port][@backingInt(s.button)] = true;
 }
 
 fn normalized(k: keys.Key) keys.Key {
@@ -792,7 +816,7 @@ fn normalized(k: keys.Key) keys.Key {
 
 const testing = std.testing;
 const ms = std.time.ns_per_ms;
-const Button = bindings.Button;
+const Button = map.Button;
 
 /// Drives a `Modes` with scripted inputs, applying pause and resume to its
 /// own `paused` as the engine would.
@@ -845,11 +869,19 @@ const Harness = struct {
     }
 
     fn down(h: *const Harness, b: Button) bool {
-        return h.m.buttons()[@backingInt(b)];
+        return h.downAt(0, b);
     }
 
+    fn downAt(h: *const Harness, port: u8, b: Button) bool {
+        return h.m.buttons(port)[@backingInt(b)];
+    }
+
+    /// Any button on any port.
     fn anyDown(h: *const Harness) bool {
-        return std.mem.indexOfScalar(bool, &h.m.buttons(), true) != null;
+        for (0..map.max_controllers) |port| {
+            if (std.mem.indexOfScalar(bool, &h.m.buttons(@intCast(port)), true) != null) return true;
+        }
+        return false;
     }
 };
 
@@ -918,6 +950,67 @@ test "kitty: press, hold and release drive the bound button" {
     try testing.expectEqual(0, h.key(named(.left_shift), 730).len);
 }
 
+test "controllers: each reaches its port; one set_input per changed port" {
+    var m = map.System.snes.defaults();
+    _ = m.bind(.{ .port = 1, .button = .a }, .{ .char = 'm' });
+    _ = m.bind(.{ .port = 1, .button = .up }, .{ .named = .up });
+    var h: Harness = .init(.{ .path = .kitty, .mapping = &m });
+    var fx = h.key(press('m'), 0);
+    try testing.expect(has(fx, .{ .engine = .{ .set_input = .{ .port = 1, .buttons = blk: {
+        var b: host.Buttons = @splat(false);
+        b[@backingInt(Button.a)] = true;
+        break :blk b;
+    } } } }));
+    try testing.expectEqual(1, fx.len);
+    try testing.expect(h.downAt(1, .a) and !h.down(.a));
+    _ = h.key(press('e'), 1);
+    _ = h.key(named(.up), 2);
+    try testing.expect(h.down(.up) and h.downAt(1, .up) and h.downAt(1, .a));
+    // Esc lets go of both ports: one set_input each.
+    fx = h.key(named(.escape), 3);
+    var n: usize = 0;
+    for (fx) |e| if (e == .engine and e.engine == .set_input) {
+        n += 1;
+        try testing.expect(std.mem.indexOfScalar(bool, &e.engine.set_input.buttons, true) == null);
+    };
+    try testing.expectEqual(2, n);
+    try testing.expect(!h.anyDown());
+
+    // A mapping that shrinks under a held key lets go of the port.
+    _ = h.key(named(.escape), 4);
+    _ = h.key(press('m'), 5);
+    try testing.expect(h.downAt(1, .a));
+    try m.removeLast();
+    _ = h.key(press('z'), 6);
+    try testing.expect(!h.downAt(1, .a));
+}
+
+test "kitty: a bound Left/Right Shift acts in game mode; unbound or elsewhere it doesn't" {
+    var m = map.System.snes.defaults();
+    _ = m.bind(.{ .port = 1, .button = .b }, .{ .named = .left_shift });
+    var h: Harness = .init(.{ .path = .kitty, .mapping = &m });
+    const shift: keys.Mods = .{ .shift = true };
+    _ = h.key(.{ .key = .{ .named = .left_shift }, .mods = shift }, 0);
+    try testing.expect(h.downAt(1, .b));
+    // Other keys still play while it's held: Shift is ignored.
+    _ = h.key(.{ .key = .{ .char = 'e' }, .shifted = 'E', .mods = shift }, 1);
+    try testing.expect(h.down(.up));
+    _ = h.key(.{ .key = .{ .named = .left_shift }, .kind = .release }, 2);
+    try testing.expect(!h.downAt(1, .b) and h.down(.up));
+    // Right Shift isn't bound: nothing.
+    _ = h.key(kind('e', .release), 3);
+    try testing.expectEqual(0, h.key(named(.right_shift), 4).len);
+    // With the menu open, the bound Shift does nothing (and doesn't close it).
+    _ = h.key(press(' '), 5);
+    try testing.expectEqual(0, h.key(named(.left_shift), 6).len);
+    try testing.expect(h.m.view().menu != null and !h.anyDown());
+    // In TUI mode neither.
+    _ = h.key(press(' '), 7);
+    _ = h.key(named(.escape), 8);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    try testing.expectEqual(0, h.key(named(.left_shift), 9).len);
+}
+
 test "kitty: Esc enters TUI mode and releases everything; its release is swallowed" {
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(press('e'), 0);
@@ -925,7 +1018,7 @@ test "kitty: Esc enters TUI mode and releases everything; its release is swallow
     try testing.expectEqual(Mode.tui, h.m.view().mode);
     try testing.expect(!h.anyDown());
     try testing.expect(has(fx, .layers_changed));
-    try testing.expect(has(fx, .{ .engine = .{ .set_input = @splat(false) } }));
+    try testing.expect(has(fx, .{ .engine = .{ .set_input = .{ .port = 0, .buttons = @splat(false) } } }));
     // The game keeps running: no pause.
     try testing.expect(!h.paused);
     try testing.expectEqual(0, h.key(.{ .key = .{ .named = .escape }, .kind = .repeat }, 20).len);
@@ -1359,7 +1452,7 @@ test "legacy: the fixed hold through Modes" {
     try testing.expectEqual(@as(?i96, 1100 * ms), h.m.nextDeadline());
     try testing.expectEqual(0, h.tickAt(1099).len);
     try testing.expect(h.down(.up));
-    try testing.expect(has(h.tickAt(1100), .{ .engine = .{ .set_input = @splat(false) } }));
+    try testing.expect(has(h.tickAt(1100), .{ .engine = .{ .set_input = .{ .port = 0, .buttons = @splat(false) } } }));
 
     // Hold: resent every 33 ms, continuous; released 100 ms after the last.
     var t: i96 = 2000;
@@ -1499,10 +1592,14 @@ test "switchToDisabled set off by Ctrl-C: the prompt stays, and the next Ctrl-C 
     try testing.expect(hasQuit(h.key(ctrl('c'), 10)));
 }
 
-test "every menu item has a distinct key; only quit, reset and audio are menu-only" {
+test "every menu item has a distinct key; only quit, reset, audio and controls are menu-only" {
     for (all_items, 0..) |a, i| {
         for (all_items[0..i]) |b| try testing.expect(a.key != b.key);
-        try testing.expectEqual(a.action != .quit and a.action != .reset and a.action != .audio_menu, a.direct);
+        const menu_only = switch (a.action) {
+            .quit, .reset, .audio_menu, .controls => true,
+            else => false,
+        };
+        try testing.expectEqual(!menu_only, a.direct);
     }
     for (audio_items, 0..) |a, i| {
         for (audio_items[0..i]) |b| try testing.expect(a.key != b.key);
@@ -1694,21 +1791,59 @@ test "browser: e opens it only with Config.browser, directly and from the menu" 
     try testing.expect(h.m.view().menu == null);
 }
 
+test "controls: c opens it from the menu in every variant and both modes, never directly" {
+    for ([_][]const MenuItem{ &menu_items, &menu_items_disabled, &menu_items_browser, &menu_items_browser_disabled }) |items|
+        try testing.expect(menuHas(items, .controls));
+    for ([_]bool{ false, true }) |browser| {
+        // TUI mode: not a direct key; from the menu it closes the menu.
+        var h: Harness = .init(.{ .path = .kitty, .browser = browser });
+        toTui(&h);
+        try testing.expectEqual(0, h.key(press('c'), 10).len);
+        _ = h.key(press(' '), 20);
+        var fx = h.key(press('c'), 30);
+        try testing.expect(has(fx, .open_controls));
+        try testing.expect(h.m.view().menu == null);
+        try testing.expectEqual(Mode.tui, h.m.view().mode);
+
+        // Game mode: the menu over it; buttons stay released, game mode stays.
+        var g: Harness = .init(.{ .path = .kitty, .browser = browser });
+        _ = g.key(press('e'), 0);
+        try testing.expect(g.down(.up));
+        _ = g.key(press(' '), 10);
+        try testing.expect(!g.anyDown());
+        fx = g.key(press('c'), 20);
+        try testing.expect(has(fx, .open_controls));
+        try testing.expectEqual(Mode.game, g.m.view().mode);
+        try testing.expect(g.m.view().menu == null and !g.anyDown());
+        // `e` still held: it doesn't act until pressed again.
+        _ = g.key(kind('e', .repeat), 30);
+        try testing.expect(!g.anyDown());
+    }
+}
+
 test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {
     var h: Harness = .init(.{ .path = .kitty, .browser = true });
     toTui(&h);
     _ = h.key(press(' '), 10);
-    h.m.prepareLaunch("Other");
+    // Another system's mapping: `m` is NES controller 2 A.
+    var nes = map.System.nes.defaults();
+    _ = nes.bind(.{ .port = 1, .button = .a }, .{ .char = 'm' });
+    h.m.prepareLaunch("Other", &nes);
     var v = h.m.view();
     try testing.expectEqual(Mode.game, v.mode);
     try testing.expect(v.menu == null and v.box == null);
     try testing.expect(!h.anyDown());
     try testing.expectEqualStrings("Other", h.m.config.game_name);
+    _ = h.key(press('m'), 20);
+    try testing.expect(h.m.buttons(1)[@backingInt(Button.a)]);
+    // NES has no X: `i` presses nothing.
+    _ = h.key(kind('m', .release), 21);
+    try testing.expectEqual(0, h.key(press('i'), 22).len);
 
     const prev = quietLogs();
     defer testing.log_level = prev;
     var d: Harness = .init(.{ .path = .disabled, .browser = true });
-    d.m.prepareLaunch("Other");
+    d.m.prepareLaunch("Other", &default_mapping);
     v = d.m.view();
     try testing.expectEqual(Mode.tui, v.mode);
     try testing.expectEqual(Flag.game_disabled, v.flag);
@@ -1722,7 +1857,7 @@ test "prepareLaunch keeps the path a recheck learned" {
     _ = h.key(press('i'), 0);
     try testing.expectEqual(Path.kitty, h.m.path);
     _ = h.key(named(.escape), 10);
-    h.m.prepareLaunch("Next");
+    h.m.prepareLaunch("Next", &default_mapping);
     try testing.expectEqual(Mode.game, h.m.view().mode);
     try testing.expectEqual(Flag.none, h.m.view().flag);
 }
@@ -1745,7 +1880,7 @@ test "game mode: Space opens the leader menu without leaving game mode, releases
         try testing.expect(h.down(.up));
         const fx = h.key(press(' '), 10);
         try testing.expect(has(fx, .layers_changed));
-        try testing.expect(has(fx, .{ .engine = .{ .set_input = @splat(false) } }));
+        try testing.expect(has(fx, .{ .engine = .{ .set_input = .{ .port = 0, .buttons = @splat(false) } } }));
         const v = h.m.view();
         try testing.expectEqual(Mode.game, v.mode);
         try testing.expect(!v.audio_menu and v.box == null);
@@ -1931,9 +2066,12 @@ test "disabled: Space in TUI mode still opens the menu as before" {
 
 test "leader: a configured leader opens and closes the menus in both modes, and Space reaches the game" {
     // Space on a button no default key presses.
-    const table = bindings.default ++ [_]bindings.Binding{.{ .key = .{ .char = ' ' }, .button = .l2 }};
+    // Space on retropad controller 2 L.
+    var table = default_mapping;
+    try table.addController();
+    _ = table.bind(.{ .port = 1, .button = .l }, .{ .char = ' ' });
     for ([_]leader.Key{ .{ .char = ',' }, .{ .function = 1 }, .{ .ctrl = 'g' }, .{ .ctrl_named = .tab } }) |lead| {
-        var h: Harness = .init(.{ .path = .kitty, .leader = lead, .table = &table });
+        var h: Harness = .init(.{ .path = .kitty, .leader = lead, .mapping = &table });
         const press_l = leader.event(lead);
         var release_l = press_l;
         release_l.kind = .release;
@@ -1948,9 +2086,9 @@ test "leader: a configured leader opens and closes the menus in both modes, and 
         _ = h.key(release_l, 4);
         // Space is a game key now.
         _ = h.key(press(' '), 5);
-        try testing.expect(h.down(.l2));
+        try testing.expect(h.downAt(1, .l));
         _ = h.key(kind(' ', .release), 6);
-        try testing.expect(!h.down(.l2));
+        try testing.expect(!h.downAt(1, .l));
 
         // TUI mode: the same, and the audio menu closes on it too.
         _ = h.key(ctrl(']'), 7);

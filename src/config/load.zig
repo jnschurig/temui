@@ -4,6 +4,13 @@
 //!
 //! The default file may be missing (built-in defaults apply); a file named by
 //! `--config` may not.
+//!
+//! `controls.lua` (item 11) is the module temui writes the controls screen's
+//! remaps to, beside the config in use. `require "controls"` is `return {}`
+//! until it exists. With `Options.controls`, the loader also runs it alone
+//! (its own value, for validation and for saving), and a missing default
+//! `config.lua` runs the built-in config, `return { controls = require
+//! "controls" }`, so remaps apply without a config.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,6 +22,13 @@ const path = @import("../browse/path.zig");
 const lua = @import("lua.zig");
 
 pub const file_name = "config.lua";
+
+/// The module temui writes remaps to, and its file.
+pub const controls_module = "controls";
+pub const controls_file = "controls.lua";
+
+/// What runs when there is no `config.lua` at the default path.
+pub const builtin_config = "return { controls = require \"controls\" }";
 
 /// The biggest config file read.
 pub const max_bytes = lua.max_module_bytes;
@@ -28,14 +42,18 @@ pub const Options = struct {
     env: paths.Env,
     /// The wall-clock time the config may run for.
     budget: Io.Duration = .fromSeconds(1),
+    /// Also run `controls.lua` alone, and the built-in config when the
+    /// default file is missing: for the commands that play games, and
+    /// `config check`.
+    controls: bool = false,
 };
 
 pub const Loaded = union(enum) {
     /// No file was run; built-in defaults apply.
     defaults: Why,
-    /// The file ran and returned `value`.
-    loaded: struct { path: []const u8, output: []const u8, value: lua.Value },
-    /// The file couldn't be read or run. `message` is `file:line: message`
+    /// The file (or the built-in config) ran and returned `value`.
+    loaded: Ran,
+    /// The file couldn't be read or run, or `controls.lua` couldn't. `message` is `file:line: message`
     /// for Lua errors (`file` relative to the config's directory), or what
     /// went wrong reading it.
     failed: struct { path: []const u8, output: []const u8, message: []const u8 },
@@ -43,11 +61,33 @@ pub const Loaded = union(enum) {
     pub const Why = union(enum) {
         /// `--no-config`.
         skipped,
-        /// No file at the default path.
+        /// No file at the default path (and `Options.controls` off).
         missing: []const u8,
         /// No home directory to find the default path from.
         no_home,
     };
+};
+
+pub const Ran = struct {
+    /// The config file; for the built-in config, the default path where
+    /// there is no file.
+    path: []const u8,
+    /// The built-in config ran: there is no `config.lua`.
+    builtin: bool = false,
+    output: []const u8,
+    value: lua.Value,
+    /// The modules the config asked for.
+    required: []const []const u8 = &.{},
+    /// `controls.lua` beside the config, whether or not it exists; null
+    /// without `Options.controls`.
+    controls_path: ?[]const u8 = null,
+    /// Its own value, run alone; null when there is no such file.
+    controls: ?lua.Value = null,
+
+    pub fn requires(r: Ran, module: []const u8) bool {
+        for (r.required) |m| if (std.mem.eql(u8, m, module)) return true;
+        return false;
+    }
 };
 
 /// The config file in use: `--config` (with `~` expanded) or the default
@@ -68,28 +108,69 @@ pub fn resolvePath(arena: Allocator, opts: Options) Allocator.Error!?[]const u8 
 pub fn load(io: Io, arena: Allocator, opts: Options) Allocator.Error!Loaded {
     if (opts.skip) return .{ .defaults = .skipped };
     const p = try resolvePath(arena, opts) orelse return .{ .defaults = .no_home };
-    const source = Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(max_bytes)) catch |err| {
-        const why: []const u8 = switch (err) {
-            error.FileNotFound => if (opts.explicit == null) return .{ .defaults = .{ .missing = p } } else "no such file",
-            error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => try std.fmt.allocPrint(arena, "larger than {d} KiB", .{max_bytes / 1024}),
-            error.IsDir => "is a directory",
-            error.NotDir => "a parent is not a directory",
-            error.AccessDenied, error.PermissionDenied => "permission denied",
-            else => try std.fmt.allocPrint(arena, "cannot read it: {t}", .{err}),
-        };
-        return .{ .failed = .{ .path = p, .output = "", .message = try std.fmt.allocPrint(arena, "{s}: {s}", .{ p, why }) } };
+    const dir = std.fs.path.dirname(p) orelse ".";
+    var builtin_ran = false;
+    const source = switch (try readFile(io, arena, p)) {
+        .bytes => |b| b,
+        .missing => if (opts.explicit != null)
+            return failedRead(arena, p, "no such file")
+        else if (opts.controls) blk: {
+            builtin_ran = true;
+            break :blk builtin_config;
+        } else return .{ .defaults = .{ .missing = p } },
+        .failed => |why| return failedRead(arena, p, why),
     };
+    var ran: Ran = .{ .path = p, .builtin = builtin_ran, .output = "", .value = .nil };
+    // controls.lua first: its own errors name it, not the config that
+    // requires it.
+    if (opts.controls) {
+        const cp = try std.fs.path.join(arena, &.{ dir, controls_file });
+        ran.controls_path = cp;
+        switch (try readFile(io, arena, cp)) {
+            .missing => {},
+            .failed => |why| return failedRead(arena, cp, why),
+            .bytes => |b| {
+                const res = try lua.run(io, arena, .{ .source = b, .name = controls_file, .module_dir = dir, .budget = opts.budget });
+                switch (res.outcome) {
+                    .value => |v| ran.controls = v,
+                    .failed => |m| return .{ .failed = .{ .path = cp, .output = res.output, .message = m } },
+                }
+            },
+        }
+    }
     const res = try lua.run(io, arena, .{
         .source = source,
-        .name = std.fs.path.basename(p),
-        .module_dir = std.fs.path.dirname(p) orelse ".",
+        .name = if (builtin_ran) "(built-in config)" else std.fs.path.basename(p),
+        .module_dir = dir,
+        .empty_modules = &.{controls_module},
         .budget = opts.budget,
     });
-    return switch (res.outcome) {
-        .value => |v| .{ .loaded = .{ .path = p, .output = res.output, .value = v } },
-        .failed => |m| .{ .failed = .{ .path = p, .output = res.output, .message = m } },
+    ran.output = res.output;
+    ran.required = res.required;
+    switch (res.outcome) {
+        .value => |v| ran.value = v,
+        .failed => |m| return .{ .failed = .{ .path = p, .output = res.output, .message = m } },
+    }
+    return .{ .loaded = ran };
+}
+
+const Read = union(enum) { bytes: []const u8, missing, failed: []const u8 };
+
+fn readFile(io: Io, arena: Allocator, p: []const u8) Allocator.Error!Read {
+    const bytes = Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(max_bytes)) catch |err| return switch (err) {
+        error.FileNotFound => .missing,
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => .{ .failed = try std.fmt.allocPrint(arena, "larger than {d} KiB", .{max_bytes / 1024}) },
+        error.IsDir => .{ .failed = "is a directory" },
+        error.NotDir => .{ .failed = "a parent is not a directory" },
+        error.AccessDenied, error.PermissionDenied => .{ .failed = "permission denied" },
+        else => .{ .failed = try std.fmt.allocPrint(arena, "cannot read it: {t}", .{err}) },
     };
+    return .{ .bytes = bytes };
+}
+
+fn failedRead(arena: Allocator, p: []const u8, why: []const u8) Allocator.Error!Loaded {
+    return .{ .failed = .{ .path = p, .output = "", .message = try std.fmt.allocPrint(arena, "{s}: {s}", .{ p, why }) } };
 }
 
 // ---- Tests --------------------------------------------------------------------
@@ -233,4 +314,55 @@ test "the budget applies" {
     try t.write("cfg/temui/config.lua", "while true do end");
     const got = (try load(testing.io, t.a(), .{ .env = try t.env("cfg"), .budget = .fromMilliseconds(50) })).failed;
     try testing.expect(std.mem.startsWith(u8, got.message, "config.lua:1: "));
+}
+
+test "controls: the built-in config runs without config.lua and picks up controls.lua" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const env = try t.env("cfg");
+    // No controls.lua either: `require` finds an empty module.
+    const empty = (try load(testing.io, t.a(), .{ .env = env, .controls = true })).loaded;
+    try testing.expect(empty.builtin);
+    try testing.expect(empty.requires(controls_module));
+    try testing.expectEqual(0, empty.value.get("controls").?.table.len);
+    try testing.expectEqual(null, empty.controls);
+    try testing.expect(std.mem.endsWith(u8, empty.controls_path.?, controls_file));
+
+    try t.write("cfg/temui/controls.lua", "return { gb = { { keys = { a = 'm' } } } }");
+    const got = (try load(testing.io, t.a(), .{ .env = env, .controls = true })).loaded;
+    try testing.expect(got.builtin);
+    try testing.expectEqualStrings("m", got.value.get("controls").?.get("gb").?.table[0].value.get("keys").?.get("a").?.string);
+    try testing.expect(got.controls.?.eql(got.value.get("controls").?));
+    // Without `controls` (core): defaults, as before.
+    try testing.expect((try load(testing.io, t.a(), .{ .env = env })).defaults == .missing);
+    // --no-config runs nothing.
+    try testing.expect((try load(testing.io, t.a(), .{ .env = env, .controls = true, .skip = true })).defaults == .skipped);
+}
+
+test "controls: controls.lua beside --config's file; a config that doesn't require it" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    try t.write("elsewhere/mine.lua", "return { audio = { step = 30 } }");
+    try t.write("elsewhere/controls.lua", "return { nes = {} }");
+    const got = (try load(testing.io, t.a(), .{ .explicit = try t.sub("elsewhere/mine.lua"), .env = .{}, .controls = true })).loaded;
+    try testing.expect(!got.builtin);
+    try testing.expect(!got.requires(controls_module));
+    try testing.expectEqualStrings(try t.sub("elsewhere" ++ std.fs.path.sep_str ++ "controls.lua"), got.controls_path.?);
+    try testing.expect(got.controls.?.get("nes") != null);
+}
+
+test "controls: a broken controls.lua fails, required or not, naming it" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const env = try t.env("cfg");
+    try t.write("cfg/temui/controls.lua", "return {\n  snes = ,\n}");
+    for ([_]?[]const u8{ null, "return {}", "return { controls = require 'controls' }" }) |config| {
+        if (config) |c| try t.write("cfg/temui/config.lua", c);
+        const got = (try load(testing.io, t.a(), .{ .env = env, .controls = true })).failed;
+        try testing.expect(std.mem.endsWith(u8, got.path, controls_file));
+        try testing.expect(std.mem.startsWith(u8, got.message, "controls.lua:2: "));
+    }
+    // Without `controls`, a config that doesn't require it never sees it.
+    try t.write("cfg/temui/config.lua", "return {}");
+    try testing.expect((try load(testing.io, t.a(), .{ .env = env })) == .loaded);
 }

@@ -97,6 +97,8 @@ pub const Effect = union(enum) {
     launch: []const u8,
     /// Return to the loaded game.
     resume_game,
+    /// Show the controls screen (leader `c`).
+    open_controls,
     /// The install confirmation was accepted: install, then launch.
     install,
     /// The install confirmation was declined: drop the launch.
@@ -149,6 +151,8 @@ pub const Action = enum {
     path,
     help,
     menu,
+    /// Space `c`: the controls screen.
+    controls,
     /// Esc: back out one layer.
     back,
     /// Space `q`: the quit prompt.
@@ -355,6 +359,7 @@ const all_menu_items = [_]MenuItem{
     .{ .key = 'R', .label = "re-read directory", .action = .reread },
     .{ .key = '~', .label = "ROM directory", .action = .roms_dir },
     .{ .key = '?', .label = "help", .action = .help },
+    .{ .key = 'c', .label = "controls", .action = .controls },
     .{ .key = 'i', .label = "back to game", .action = .back_to_game },
     .{ .key = 'q', .label = "quit", .action = .quit },
 };
@@ -844,6 +849,10 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
             b.menu_open = true;
             log.info("menu opened", .{});
             out.push(.redraw);
+        },
+        .controls => {
+            log.info("controls opened", .{});
+            out.push(.open_controls);
         },
         .back => try b.back(out),
         .quit => b.openBox(.quit, &Modes.quit_prompt_text, null, out),
@@ -2639,6 +2648,17 @@ test "the menu: browser actions, back to game when loaded, and q" {
     _ = try h.char(' ');
     try testing.expectEqual(@as(usize, menu_items_loaded.len), h.b.menu().len);
     try testing.expect(has(try h.char('i'), .resume_game));
+
+    // `c`: the controls screen, from the menu only, with or without a game.
+    try testing.expectEqual(@as(usize, 0), (try h.char('c')).len);
+    for ([_][]const MenuItem{ &menu_items, &menu_items_loaded }) |items| {
+        try testing.expect(for (items) |item| {
+            if (item.key == 'c' and item.action == .controls) break true;
+        } else false);
+    }
+    _ = try h.char(' ');
+    try testing.expect(has(try h.char('c'), .open_controls));
+    try testing.expect(!h.b.menu_open);
 }
 
 /// An event that `spec` matches.

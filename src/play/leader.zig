@@ -7,7 +7,7 @@
 const std = @import("std");
 const keys = @import("../term/keys.zig");
 const keyname = @import("../config/keyname.zig");
-const bindings = @import("bindings.zig");
+const map = @import("../controls/map.zig");
 const Modes = @import("Modes.zig");
 const Browser = @import("../browse/Browser.zig");
 
@@ -101,6 +101,10 @@ pub const Where = enum {
 pub const Conflict = struct {
     label: []const u8,
     where: std.EnumSet(Where) = .empty,
+    /// A game binding: its controller (0-based) and the systems whose
+    /// mapping has it there.
+    port: u8 = 0,
+    systems: std.EnumSet(map.System) = .empty,
 };
 
 pub const max_conflicts = 16;
@@ -114,26 +118,38 @@ pub const Conflicts = struct {
     }
 
     fn add(c: *Conflicts, label: []const u8, where: Where) void {
-        for (c.buf[0..c.len]) |*x| if (std.mem.eql(u8, x.label, label)) {
+        _ = c.entry(label, 0, where);
+    }
+
+    /// A game binding of `system`.
+    fn addGame(c: *Conflicts, s: map.Slot, system: map.System) void {
+        if (c.entry(@tagName(s.button), s.port, .game)) |x| x.systems.insert(system);
+    }
+
+    fn entry(c: *Conflicts, label: []const u8, port: u8, where: Where) ?*Conflict {
+        for (c.buf[0..c.len]) |*x| if (x.port == port and std.mem.eql(u8, x.label, label)) {
             x.where.insert(where);
-            return;
+            return x;
         };
-        if (c.len == max_conflicts) return;
-        c.buf[c.len] = .{ .label = label };
+        if (c.len == max_conflicts) return null;
+        c.buf[c.len] = .{ .label = label, .port = port };
         c.buf[c.len].where.insert(where);
         c.len += 1;
+        return &c.buf[c.len - 1];
     }
 };
 
-/// The bindings `k` shadows: game mode's speed keys and game bindings
-/// (`table`), TUI mode's keys, the leader and audio menus, the browser's
-/// keys and menu, and, for a leader that isn't printable, the browser's
-/// text prompts (a printable one is typed there).
-pub fn conflicts(k: Key, table: []const bindings.Binding) Conflicts {
+/// The bindings `k` shadows: game mode's speed keys and every system's game
+/// bindings (`mappings`), TUI mode's keys, the leader and audio menus, the
+/// browser's keys and menu, and, for a leader that isn't printable, the
+/// browser's text prompts (a printable one is typed there).
+pub fn conflicts(k: Key, mappings: *const map.Mappings) Conflicts {
     var out: Conflicts = .{};
     const e = event(k);
     if (Modes.speedKey(e)) |a| out.add(Modes.labelOf(a), .game);
-    if (bindings.lookup(table, e)) |b| out.add(@tagName(b), .game);
+    for (std.enums.values(map.System)) |s| {
+        if (mappings.getPtrConst(s).lookup(e)) |slot| out.addGame(slot, s);
+    }
     if (!e.mods.chord()) if (e.produced()) |c| {
         for (Modes.all_items) |item| if (Modes.itemMatches(item, c)) {
             if (item.direct) out.add(item.label, .tui);
@@ -159,14 +175,25 @@ pub fn formatConflicts(k: Key, list: []const Conflict, w: *std.Io.Writer) std.Io
     }
 }
 
-/// `faster (game, TUI, menu)`.
+/// `faster (game, TUI, menu)`. A game binding names its controller past
+/// the first, and its systems unless every system has it:
+/// `controller 2 a (game: snes, nes)`.
 pub fn formatConflict(c: Conflict, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (c.port > 0) try w.print("controller {d} ", .{c.port + 1});
     try w.print("{s} (", .{c.label});
     var it = c.where.iterator();
     var first = true;
     while (it.next()) |where| {
         if (!first) try w.writeAll(", ");
         try w.writeAll(where.name());
+        if (where == .game and c.systems.count() > 0 and c.systems.count() < std.enums.values(map.System).len) {
+            var sys = c.systems.iterator();
+            var sep: []const u8 = ": ";
+            while (sys.next()) |s| {
+                try w.print("{s}{t}", .{ sep, s });
+                sep = ", ";
+            }
+        }
         first = false;
     }
     try w.writeByte(')');
@@ -236,8 +263,13 @@ test "format: the UI's names" {
 }
 
 fn expectConflicts(leader: []const u8, want: []const u8) !void {
+    const all = map.defaultMappings();
+    return expectConflictsIn(leader, &all, want);
+}
+
+fn expectConflictsIn(leader: []const u8, all: *const map.Mappings, want: []const u8) !void {
     const k = parse(leader);
-    const c = conflicts(k, &bindings.default);
+    const c = conflicts(k, all);
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     if (c.len > 0) try formatConflicts(k, c.slice(), &w);
@@ -252,6 +284,7 @@ test "conflicts: what each leader shadows" {
     try expectConflicts("ctrl-g", "");
     try expectConflicts("k", "Leader k shadows: b (game); volume up (or ↑) (audio menu); up (browser)");
     try expectConflicts("q", "Leader q shadows: quit (menu, browser menu)");
+    try expectConflicts("c", "Leader c shadows: controls (menu, browser menu)");
     try expectConflicts("+", "Leader + shadows: faster (game, TUI, menu)");
     try expectConflicts("=", "Leader = shadows: faster (game, TUI, menu)");
     try expectConflicts("G", "Leader G shadows: select (game); last entry (browser)");
@@ -261,4 +294,15 @@ test "conflicts: what each leader shadows" {
     try expectConflicts("ctrl-w", "Leader Ctrl-W shadows: delete a path component (path prompt)");
     // Ctrl with a named key is its own key: plain Tab and Enter stay free.
     for ([_][]const u8{ "ctrl-tab", "ctrl-enter", "ctrl-backspace", "ctrl-esc" }) |k| try expectConflicts(k, "");
+}
+
+test "conflicts: per system and per controller" {
+    // `;` is R on SNES and the RetroPad only.
+    try expectConflicts(";", "Leader ; shadows: r (game: snes, retropad)");
+    var all = map.defaultMappings();
+    // NES controller 2 A on `,`, and SNES's `k` moved to controller 2.
+    _ = all.getPtr(.nes).bind(.{ .port = 1, .button = .a }, .{ .char = ',' });
+    try expectConflictsIn(",", &all, "Leader , shadows: controller 2 a (game: nes)");
+    _ = all.getPtr(.snes).bind(.{ .port = 1, .button = .b }, .{ .char = 'k' });
+    try expectConflictsIn("k", &all, "Leader k shadows: controller 2 b (game: snes); b (game: nes, gb, retropad); volume up (or ↑) (audio menu); up (browser)");
 }

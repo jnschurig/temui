@@ -55,6 +55,9 @@ const max_rom_bytes = 1 << 30;
 /// RetroPad buttons, indexed by `RETRO_DEVICE_ID_JOYPAD_*`.
 pub const Buttons = [16]bool;
 
+/// The ports the core can read; past these it reads nothing pressed.
+pub const max_ports = 8;
+
 pub const Frame = struct {
     width: usize,
     height: usize,
@@ -142,7 +145,8 @@ const State = struct {
     frame_w: usize = 0,
     frame_h: usize = 0,
     audio: std.ArrayList(i16) = .empty,
-    buttons: Buttons = @splat(false),
+    /// Per port; ports nobody set stay zero.
+    buttons: [max_ports]Buttons = @splat(@splat(false)),
     /// Set by a callback that could not allocate; returned by `runFrame`.
     oom: bool = false,
     /// A mid-game sample-rate change has been logged (it isn't followed).
@@ -399,9 +403,9 @@ pub fn drainAudio() []const i16 {
     return out;
 }
 
-/// Sets the RetroPad state the core reads on port 0.
-pub fn setInput(buttons: Buttons) void {
-    loaded().buttons = buttons;
+/// Sets the RetroPad state the core reads on `port` (below `max_ports`).
+pub fn setInput(port: u8, buttons: Buttons) void {
+    loaded().buttons[port] = buttons;
 }
 
 /// A core memory region (`RETRO_MEMORY_*`), or null if the core has none.
@@ -613,8 +617,8 @@ fn inputPoll() callconv(.c) void {}
 fn inputState(port: c_uint, device: c_uint, index: c_uint, id: c_uint) callconv(.c) i16 {
     _ = index;
     const s = &(state orelse return 0);
-    if (port != 0 or (device & c.RETRO_DEVICE_MASK) != c.RETRO_DEVICE_JOYPAD or id >= s.buttons.len) return 0;
-    return @intFromBool(s.buttons[id]);
+    if (port >= max_ports or (device & c.RETRO_DEVICE_MASK) != c.RETRO_DEVICE_JOYPAD or id >= @typeInfo(Buttons).array.len) return 0;
+    return @intFromBool(s.buttons[port][id]);
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -780,7 +784,7 @@ test "held button lights its box and appears in SRAM" {
     defer unload();
     var buttons: Buttons = @splat(false);
     buttons[c.RETRO_DEVICE_ID_JOYPAD_A] = true;
-    setInput(buttons);
+    setInput(0, buttons);
     try runFrame();
     _ = drainAudio();
 
@@ -796,10 +800,24 @@ test "held button lights its box and appears in SRAM" {
     try testing.expectEqual(@as(u16, 1) << @intCast(a), std.mem.readInt(u16, sram[4..6], .little));
     try testing.expectEqual(null, memory(c.RETRO_MEMORY_SYSTEM_RAM));
 
-    setInput(@splat(false));
+    setInput(0, @splat(false));
     try runFrame();
     try testing.expectEqual([3]u8{ 48, 48, 48 }, pixel(frame(), a * 16 + 5, box_y));
     try testing.expectEqual(0, std.mem.readInt(u16, sram[4..6], .little));
+}
+
+test "input: each port answers from its own state; past max_ports, nothing" {
+    try loadTestCore(&.{});
+    defer unload();
+    const a: c_uint = c.RETRO_DEVICE_ID_JOYPAD_A;
+    var buttons: Buttons = @splat(false);
+    buttons[a] = true;
+    setInput(max_ports - 1, buttons);
+    try testing.expectEqual(1, inputState(max_ports - 1, c.RETRO_DEVICE_JOYPAD, 0, a));
+    try testing.expectEqual(0, inputState(0, c.RETRO_DEVICE_JOYPAD, 0, a));
+    try testing.expectEqual(0, inputState(max_ports, c.RETRO_DEVICE_JOYPAD, 0, a));
+    try testing.expectEqual(0, inputState(max_ports - 1, c.RETRO_DEVICE_ANALOG, 0, a));
+    try testing.expectEqual(0, inputState(max_ports - 1, c.RETRO_DEVICE_JOYPAD, 0, 16));
 }
 
 test "pixel formats via the option, including the 0RGB1555 default" {
