@@ -354,6 +354,7 @@ test {
     _ = @import("controls/Store.zig");
     _ = @import("controls/Screen.zig");
     _ = @import("controls/View.zig");
+    _ = @import("controls/Host.zig");
     _ = @import("play/FixedHold.zig");
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");

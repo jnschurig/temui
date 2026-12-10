@@ -106,6 +106,8 @@ pub const Effect = union(enum) {
     recheck_keyboard,
     /// Show the ROM browser over the paused game (`Config.browser` only).
     open_browser,
+    /// Show the controls screen (leader `c`) over the game.
+    open_controls,
     /// The audio menu's keys.
     audio: AudioCmd,
 };
@@ -132,7 +134,7 @@ pub const Effects = struct {
     }
 };
 
-pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, game, browser, reset, quit, mute, volume_up, volume_down };
+pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, controls, game, browser, reset, quit, mute, volume_up, volume_down };
 
 /// Which menu is open.
 pub const Menu = enum { leader, audio };
@@ -141,7 +143,8 @@ pub const MenuItem = struct {
     key: u8,
     label: []const u8,
     action: Action,
-    /// Also a direct key in TUI mode. Quit and reset are in the menu only.
+    /// Also a direct key in TUI mode. Quit, reset, audio and controls are
+    /// in the menu only.
     direct: bool = true,
 };
 
@@ -154,6 +157,7 @@ pub const all_items = [_]MenuItem{
     .{ .key = '0', .label = "normal speed", .action = .reset_speed },
     .{ .key = 'o', .label = "detailed stats", .action = .toggle_stats },
     .{ .key = 'a', .label = "audio", .action = .audio_menu, .direct = false },
+    .{ .key = 'c', .label = "controls", .action = .controls, .direct = false },
     .{ .key = 'i', .label = "back to game", .action = .game },
     .{ .key = 'e', .label = "ROM browser", .action = .browser },
     .{ .key = 'r', .label = "reset", .action = .reset, .direct = false },
@@ -644,6 +648,7 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
         .mute => out.push(.{ .audio = .toggle_mute }),
         .volume_up => out.push(.{ .audio = .volume_up }),
         .volume_down => out.push(.{ .audio = .volume_down }),
+        .controls => out.push(.open_controls),
         .game => m.enterGame(out),
         .browser => out.push(.open_browser),
         .reset => m.openResetPrompt(out),
@@ -651,7 +656,7 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
     }
     // Speed and pause show on the status line.
     switch (a) {
-        .game, .browser, .reset, .quit => {},
+        .game, .browser, .controls, .reset, .quit => {},
         else => out.push(.layers_changed),
     }
 }
@@ -1587,10 +1592,14 @@ test "switchToDisabled set off by Ctrl-C: the prompt stays, and the next Ctrl-C 
     try testing.expect(hasQuit(h.key(ctrl('c'), 10)));
 }
 
-test "every menu item has a distinct key; only quit, reset and audio are menu-only" {
+test "every menu item has a distinct key; only quit, reset, audio and controls are menu-only" {
     for (all_items, 0..) |a, i| {
         for (all_items[0..i]) |b| try testing.expect(a.key != b.key);
-        try testing.expectEqual(a.action != .quit and a.action != .reset and a.action != .audio_menu, a.direct);
+        const menu_only = switch (a.action) {
+            .quit, .reset, .audio_menu, .controls => true,
+            else => false,
+        };
+        try testing.expectEqual(!menu_only, a.direct);
     }
     for (audio_items, 0..) |a, i| {
         for (audio_items[0..i]) |b| try testing.expect(a.key != b.key);
@@ -1780,6 +1789,36 @@ test "browser: e opens it only with Config.browser, directly and from the menu" 
     try testing.expect(menuHas(h.m.view().menu.?, .browser));
     try testing.expect(has(h.key(press('e'), 30), .open_browser));
     try testing.expect(h.m.view().menu == null);
+}
+
+test "controls: c opens it from the menu in every variant and both modes, never directly" {
+    for ([_][]const MenuItem{ &menu_items, &menu_items_disabled, &menu_items_browser, &menu_items_browser_disabled }) |items|
+        try testing.expect(menuHas(items, .controls));
+    for ([_]bool{ false, true }) |browser| {
+        // TUI mode: not a direct key; from the menu it closes the menu.
+        var h: Harness = .init(.{ .path = .kitty, .browser = browser });
+        toTui(&h);
+        try testing.expectEqual(0, h.key(press('c'), 10).len);
+        _ = h.key(press(' '), 20);
+        var fx = h.key(press('c'), 30);
+        try testing.expect(has(fx, .open_controls));
+        try testing.expect(h.m.view().menu == null);
+        try testing.expectEqual(Mode.tui, h.m.view().mode);
+
+        // Game mode: the menu over it; buttons stay released, game mode stays.
+        var g: Harness = .init(.{ .path = .kitty, .browser = browser });
+        _ = g.key(press('e'), 0);
+        try testing.expect(g.down(.up));
+        _ = g.key(press(' '), 10);
+        try testing.expect(!g.anyDown());
+        fx = g.key(press('c'), 20);
+        try testing.expect(has(fx, .open_controls));
+        try testing.expectEqual(Mode.game, g.m.view().mode);
+        try testing.expect(g.m.view().menu == null and !g.anyDown());
+        // `e` still held: it doesn't act until pressed again.
+        _ = g.key(kind('e', .repeat), 30);
+        try testing.expect(!g.anyDown());
+    }
 }
 
 test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {

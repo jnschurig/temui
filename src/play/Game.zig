@@ -68,6 +68,8 @@ pub const Outcome = struct {
     quit: bool = false,
     /// `e`: suspend this game and show the browser.
     open_browser: bool = false,
+    /// Leader `c`: show the controls screen over this game.
+    open_controls: bool = false,
     /// Ask the terminal for the kitty keyboard protocol again (POSIX).
     recheck_keyboard: bool = false,
     /// The volume or mute changed: `audioLevel` has the new one, to save.
@@ -76,6 +78,7 @@ pub const Outcome = struct {
     fn merge(a: *Outcome, b: Outcome) void {
         a.quit = a.quit or b.quit;
         a.open_browser = a.open_browser or b.open_browser;
+        a.open_controls = a.open_controls or b.open_controls;
         a.recheck_keyboard = a.recheck_keyboard or b.recheck_keyboard;
         a.audio_changed = a.audio_changed or b.audio_changed;
     }
@@ -329,6 +332,7 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         .recheck_keyboard => if (builtin.os.tag != .windows) out.merge(.{ .recheck_keyboard = true }),
         .quit => out.quit = true,
         .open_browser => out.open_browser = true,
+        .open_controls => out.open_controls = true,
     };
     return out;
 }

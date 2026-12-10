@@ -877,8 +877,9 @@ test "the menu is drawn, then closed with its cells repainted" {
     try testing.expectEqual('┌', h.screen.at(m.row, m.col).cp);
     var buf: [512]u8 = undefined;
     try testing.expect(contains(h.row(&buf, m.row + 1), "p  pause / resume"));
-    try testing.expect(contains(h.row(&buf, m.row + 9), "r  reset"));
-    try testing.expect(contains(h.row(&buf, m.row + 10), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.row + 8), "c  controls"));
+    try testing.expect(contains(h.row(&buf, m.row + 10), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.row + 11), "q  quit"));
 
     try v.update(viewSource(1, tui_view), &h.stats, 2);
     try testing.expectEqual(null, v.drawn.?.menu);
@@ -899,8 +900,8 @@ test "the menu draws the items the view gives: no way back to the game when disa
     var r = m.rect.row + 1;
     while (r < m.rect.row + m.rect.rows - 1) : (r += 1)
         try testing.expect(!contains(h.row(&buf, r), "back to game"));
-    try testing.expect(contains(h.row(&buf, m.rect.row + 8), "r  reset"));
-    try testing.expect(contains(h.row(&buf, m.rect.row + 9), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 9), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 10), "q  quit"));
 }
 
 test "the audio menu: its header, redrawn when the volume changes; the reason with no audio" {
@@ -970,6 +971,7 @@ test "a centered box over the menu; new frames keep clear of both" {
     try v.update(viewSource(2, menu_view), &h.stats, 18 * ms);
     for (m.row..m.row + m.rows) |r| try testing.expect(h.screen.at(@intCast(r), m.col).bg);
     try testing.expect(contains(h.row(&buf, m.row + 1), "p  pause / resume"));
+    try testing.expect(contains(h.row(&buf, m.row + 8), "c  controls"));
 
     // Both close: no stale cells.
     try v.update(viewSource(2, tui_view), &h.stats, 19 * ms);

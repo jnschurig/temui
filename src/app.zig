@@ -456,6 +456,8 @@ const App = struct {
                 },
                 .launch => |p| try a.launch(p),
                 .resume_game => try a.resumeGame(t),
+                // The controls screen is hosted from the next step on.
+                .open_controls => {},
                 .install => try a.startInstall(),
                 .install_declined => if (a.pending_launch) |pl| {
                     log.info("launch of {f} dropped: {s} not installed", .{ text.escaped(pl.rom), pl.core });

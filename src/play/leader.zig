@@ -284,6 +284,7 @@ test "conflicts: what each leader shadows" {
     try expectConflicts("ctrl-g", "");
     try expectConflicts("k", "Leader k shadows: b (game); volume up (or ↑) (audio menu); up (browser)");
     try expectConflicts("q", "Leader q shadows: quit (menu, browser menu)");
+    try expectConflicts("c", "Leader c shadows: controls (menu, browser menu)");
     try expectConflicts("+", "Leader + shadows: faster (game, TUI, menu)");
     try expectConflicts("=", "Leader = shadows: faster (game, TUI, menu)");
     try expectConflicts("G", "Leader G shadows: select (game); last entry (browser)");

@@ -800,10 +800,11 @@ test "boxes: menu, quit, an error with an escaped name, and help that scrolls" {
     try h.start("/r", &tree);
     try h.key(.char(' '));
     try h.render();
-    // Six items, anchored at the bottom of the rows above the status line.
-    try testing.expect(h.lineHas(4, "┌"));
-    try testing.expect(h.lineHas(5, "/  search"));
-    try testing.expect(h.lineHas(8, "~  ROM directory"));
+    // Seven items, anchored at the bottom of the rows above the status line.
+    try testing.expect(h.lineHas(3, "┌"));
+    try testing.expect(h.lineHas(4, "/  search"));
+    try testing.expect(h.lineHas(7, "~  ROM directory"));
+    try testing.expect(h.lineHas(9, "c  controls"));
     try testing.expect(h.lineHas(10, "q  quit"));
     try testing.expect(h.lineHas(11, "└"));
 
