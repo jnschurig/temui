@@ -317,6 +317,7 @@ test {
     _ = @import("saves/rom_hash.zig");
     _ = @import("saves/Writer.zig");
     _ = @import("saves/Sram.zig");
+    _ = @import("saves/States.zig");
     _ = @import("cores/store.zig");
     _ = @import("state.zig");
     _ = @import("cwd.zig");

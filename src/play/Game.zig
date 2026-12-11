@@ -30,6 +30,7 @@ const state = @import("../state.zig");
 const layout = @import("../saves/layout.zig");
 const Sram = @import("../saves/Sram.zig");
 const Writer = @import("../saves/Writer.zig");
+const States = @import("../saves/States.zig");
 
 const Game = @This();
 
@@ -136,6 +137,8 @@ const Saves = struct {
     writer: Writer,
     /// Null without SRAM, or when the file couldn't be read.
     sram: ?Sram = null,
+    /// Null when the ROM couldn't be hashed.
+    states: ?States = null,
     /// 0: no autosave checks.
     interval_ns: i96,
     /// The next autosave check.
@@ -290,6 +293,10 @@ fn startSaving(g: *Game, now: i96) error{OutOfMemory}!void {
         }
     } else log.info("saves: the core has no SRAM", .{});
     s.writer.start() catch |err| log.warn("saves: no writer thread ({t}); writing on the loop", .{err});
+    if (States.init(g.gpa, &s.root, &s.rom, &s.writer)) |st| {
+        s.states = st;
+        if (!States.supported()) log.info("saves: the core doesn't support save states", .{});
+    } else |err| log.warn("saves: no save states: the ROM couldn't be hashed ({t})", .{err});
     if (s.sram != null and s.interval_ns > 0) s.next_check = now + s.interval_ns;
 }
 
@@ -298,6 +305,7 @@ fn closeSaves(g: *Game) void {
     const s = if (g.saves) |*x| x else return;
     s.writer.deinit();
     if (s.sram) |*sr| sr.deinit();
+    if (s.states) |*st| st.deinit();
     s.root.close();
     g.saves = null;
 }
@@ -317,17 +325,60 @@ fn tickSaves(g: *Game, now: i96) void {
     const s = if (g.saves) |*x| x else return;
     while (s.writer.poll()) |r| {
         if (s.sram) |*sr| sr.onResult(&r);
-        // The writer logged it.
-        if (r.err) |err| switch (Sram.Tag.of(r.tag).kind) {
-            .sram => g.setNotice("Couldn't save SRAM ({t}); retrying", .{err}),
-            .sram_bak => g.setNotice("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
-            else => g.setNotice("Couldn't write {s} ({t})", .{ r.path(), err }),
-        };
+        // The writer logged failures.
+        switch (Sram.Tag.of(r.tag).kind) {
+            .state => if (s.states) |*st| {
+                var nb: States.Notice = undefined;
+                if (st.onResult(&r, &nb)) |n| g.setNotice("{s}", .{n});
+            },
+            .sram => if (r.err) |err| g.setNotice("Couldn't save SRAM ({t}); retrying", .{err}),
+            .sram_bak => if (r.err) |err| g.setNotice("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
+            _ => if (r.err) |err| g.setNotice("Couldn't write {s} ({t})", .{ r.path(), err }),
+        }
     }
     const due = s.next_check orelse return;
     if (now < due) return;
     g.writeSram();
     s.next_check = now + s.interval_ns;
+}
+
+/// The game's save states, or null (with a notice) when saving is off.
+fn statesOrNotice(g: *Game, verb: []const u8) ?*States {
+    if (g.saves) |*s| if (s.states) |*st| return st;
+    g.setNotice("Can't {s}: saving is off (see the log)", .{verb});
+    return null;
+}
+
+/// Saves a state; its notice comes when the writer reports it, or at once
+/// on failure.
+pub fn saveState(g: *Game, which: layout.Which) void {
+    const st = g.statesOrNotice("save") orelse return;
+    st.save(which) catch |err| {
+        var nb: States.Notice = undefined;
+        g.setNotice("{s}", .{States.saveFailedText(&nb, which, err)});
+    };
+}
+
+/// Loads a state, with a notice either way. A paused game shows it: one
+/// frame runs to draw it (its audio dropped), then the state is loaded
+/// again, so the next step or resume starts from the saved frame.
+pub fn loadState(g: *Game, which: layout.Which) void {
+    const st = g.statesOrNotice("load") orelse return;
+    var nb: States.Notice = undefined;
+    var l = st.load(which) catch |err| {
+        g.setNotice("{s}", .{States.loadFailedText(&nb, which, err)});
+        return;
+    };
+    defer l.deinit();
+    if (g.engine.paused()) {
+        g.engine.preview() catch |err| log.warn("saves: could not draw the loaded state: {t}", .{err});
+        l.reapply() catch |err| {
+            g.setNotice("{s}", .{States.loadFailedText(&nb, which, err)});
+            return;
+        };
+    }
+    g.viewer.statusChanged();
+    g.setNotice("{s}", .{States.loadedText(&nb, which, &l)});
 }
 
 fn setNotice(g: *Game, comptime fmt: []const u8, args: anytype) void {
@@ -856,4 +907,75 @@ test "a notice is shown after one already showing, and replaces our own" {
     h.g.setNotice("second", .{});
     try h.tick();
     try testing.expectEqualStrings("second", h.modes.view().notice.?);
+}
+
+/// Waits for the writer's results and ticks them into notices.
+fn settleSaves(h: *SaveHarness) !void {
+    h.g.saves.?.writer.drain();
+    try h.tick();
+}
+
+test "a state saved and loaded through the game, with its notices" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    h.g.saveState(.{ .slot = 3 });
+    try settleSaves(&h);
+    try testing.expectEqualStrings("Saved slot 3", h.modes.view().notice.?);
+    const saved = liveCounter();
+    h.g.engine.apply(.step, h.g.clock().now());
+    try h.tick();
+    h.g.loadState(.{ .slot = 4 });
+    try h.tick();
+    try testing.expectEqualStrings("slot 4 is empty", h.modes.view().notice.?);
+    h.g.loadState(.{ .slot = 3 });
+    try h.tick();
+    try testing.expectEqualStrings("Loaded slot 3", h.modes.view().notice.?);
+    try testing.expectEqual(saved, liveCounter());
+}
+
+test "a load while paused shows the state and leaves it exact" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    h.g.saveState(.quick);
+    const saved = liveCounter();
+    for (0..3) |_| {
+        h.g.engine.apply(.step, h.g.clock().now());
+        try h.tick();
+    }
+    const seq = h.g.engine.frameSeq();
+    h.g.loadState(.quick);
+    // One frame ran to draw it, then the state was loaded again.
+    try testing.expectEqual(seq + 1, h.g.engine.frameSeq());
+    try testing.expectEqual(saved, liveCounter());
+    h.g.engine.apply(.step, h.g.clock().now());
+    try h.tick();
+    try testing.expectEqual(saved + 1, liveCounter());
+}
+
+test "a core without save states, and saving off, say so" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .options = &.{.{ .key = "temui_test_serialize", .value = "off" }} });
+    h.g.saveState(.quick);
+    try h.tick();
+    try testing.expectEqualStrings("Can't save: this core doesn't support save states", h.modes.view().notice.?);
+    h.g.loadState(.quick);
+    try h.tick();
+    try testing.expectEqualStrings("Can't load: this core doesn't support save states", h.modes.view().notice.?);
+    h.stop();
+
+    const prev = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = prev;
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    try h.start(.{ .dir = try std.fmt.bufPrint(&pb, "{s}{c}file", .{ h.dir, std.fs.path.sep }) });
+    h.g.saveState(.quick);
+    try h.tick();
+    try testing.expectStringEndsWith(h.modes.view().notice.?, "Can't save: saving is off (see the log)");
 }

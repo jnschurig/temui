@@ -37,20 +37,31 @@ pub const Header = struct {
 
 /// Writes `h`'s header (its `payload_len` is `payload.len`) then `payload`.
 pub fn encode(w: *Io.Writer, h: Header, payload: []const u8) Io.Writer.Error!void {
+    var hp = h;
+    hp.payload_len = payload.len;
+    try encodeHeader(w, hp);
+    try w.writeAll(payload);
+}
+
+/// Writes `h`'s header only, `h.payload_len` included: `headerLen(h)` bytes.
+pub fn encodeHeader(w: *Io.Writer, h: Header) Io.Writer.Error!void {
     const name = h.core_name[0..@min(h.core_name.len, max_text)];
     const ver = h.core_version[0..@min(h.core_version.len, max_text)];
-    const header_len: u32 = @intCast(fixed_len + 2 + name.len + 2 + ver.len);
     try w.writeAll(magic);
     try w.writeInt(u32, version, .little);
-    try w.writeInt(u32, header_len, .little);
+    try w.writeInt(u32, @intCast(headerLen(h)), .little);
     try w.writeInt(i64, h.time, .little);
     try w.writeInt(u64, h.rom_hash, .little);
-    try w.writeInt(u64, payload.len, .little);
+    try w.writeInt(u64, h.payload_len, .little);
     try w.writeInt(u16, @intCast(name.len), .little);
     try w.writeAll(name);
     try w.writeInt(u16, @intCast(ver.len), .little);
     try w.writeAll(ver);
-    try w.writeAll(payload);
+}
+
+/// The encoded header's length for `h`'s core strings.
+pub fn headerLen(h: Header) usize {
+    return encodedLen(h, 0);
 }
 
 /// The encoded size of a state with `h`'s core strings and `payload_len`.
