@@ -141,7 +141,7 @@ pub fn run(
     };
     a.view = .init(view_cfg);
     // In place: the host must not move, and `a` doesn't.
-    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key }, .{
+    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key, .quick_save = b.quick_save, .quick_load = b.quick_load }, .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = view_cfg.basic_color,

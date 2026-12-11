@@ -103,7 +103,7 @@ pub fn run(
     // at once.
     var controls: ControlsHost = undefined;
     const ws = term.window();
-    controls.init(gpa, io, opts.controls, .{ .leader = p.leader, .mode_key = p.mode_key }, .{
+    controls.init(gpa, io, opts.controls, .{ .leader = p.leader, .mode_key = p.mode_key, .quick_save = p.quick_save, .quick_load = p.quick_load }, .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,

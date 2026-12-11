@@ -124,6 +124,10 @@ pub const Browse = struct {
     mode_key: KeyName = .ctrl_bracket,
     /// From the config's `input.leader`, set by `main`.
     leader: KeyName = .space,
+    /// From the config's `input.quick_save` and `input.quick_load`, set by
+    /// `main`.
+    quick_save: KeyName = .{ .ctrl = 's' },
+    quick_load: KeyName = .{ .ctrl = 'l' },
     /// From the config's `emulation.speed`, set by `main`.
     speed: Speed = .normal,
     /// From the config's `video.present_fps`, set by `main`; null: the
@@ -190,6 +194,9 @@ pub const Run = struct {
     dump_every: u64 = 1,
     system_dir: ?[]const u8 = null,
     save_dir: ?[]const u8 = null,
+    /// From the config's `saves.dir`, set by `main`: where `--state` finds
+    /// a state by name; null: the data directory.
+    saves_dir: ?[]const u8 = null,
     option_buf: [max_core_options]env.Override = undefined,
     option_len: usize = 0,
 
@@ -228,6 +235,10 @@ pub const Play = struct {
     mode_key: KeyName = .ctrl_bracket,
     /// From the config's `input.leader`, set by `main`.
     leader: KeyName = .space,
+    /// From the config's `input.quick_save` and `input.quick_load`, set by
+    /// `main`.
+    quick_save: KeyName = .{ .ctrl = 's' },
+    quick_load: KeyName = .{ .ctrl = 'l' },
     /// The system the game is played as (its mapping), set by `main` from
     /// `--core` and the ROM before `core` is resolved to a path.
     system: System = .retropad,
@@ -322,7 +333,7 @@ pub const Error = struct {
                 try w.print("temui: unknown option '{s}' (did you mean --{s}?)\n", .{ e.arg, e.value }),
             .table_key => try w.print("temui: option '{s}': its value is a table; set it in config.lua\n", .{e.arg}),
             .key_not_used => if (eql(e.value, "run") or eql(e.value, "core"))
-                try w.print("temui: option '{s}' has no effect with '{s}', which takes only {s}\n", .{ e.arg, e.value, all_command_flags })
+                try w.print("temui: option '{s}' has no effect with '{s}', which takes only {s}\n", .{ e.arg, e.value, if (eql(e.value, "run")) run_flags else core_flags })
             else
                 try w.print("temui: option '{s}' has no effect with '{s}'\n", .{ e.arg, e.value }),
             .too_many_sets => try w.print("temui: too many config-key options (at most {d})\n", .{max_sets}),
@@ -697,21 +708,28 @@ fn addSet(opts: *Options, key: usize, text: []const u8, flag: []const u8) ?Error
 fn keyUsedBy(cmd: Command, key: usize) bool {
     return switch (cmd) {
         .none, .play => true,
-        .run, .core => schema.keys[key].all_commands,
+        .run => schema.keys[key].all_commands or schema.keys[key].run_too,
+        .core => schema.keys[key].all_commands,
         .help, .version, .browse, .detect, .config => false,
     };
 }
 
-/// `--log.level and --cores.buildbot_url`: the keys `run` and `core` take.
-const all_command_flags = blk: {
-    var names: []const []const u8 = &.{};
-    for (schema.keys) |k| if (k.all_commands) {
-        names = names ++ &[_][]const u8{"--" ++ k.path};
-    };
-    var out: []const u8 = "";
-    for (names, 0..) |n, i| out = out ++ (if (i == 0) "" else if (i == names.len - 1) " and " else ", ") ++ n;
-    break :blk out;
-};
+/// `--log.level and --cores.buildbot_url`: the keys `core` takes.
+const core_flags = flagList(false);
+/// The keys `run` takes: `core`'s, and `saves.dir`.
+const run_flags = flagList(true);
+
+fn flagList(comptime run: bool) []const u8 {
+    comptime {
+        var names: []const []const u8 = &.{};
+        for (schema.keys) |k| if (k.all_commands or (run and k.run_too)) {
+            names = names ++ &[_][]const u8{"--" ++ k.path};
+        };
+        var out: []const u8 = "";
+        for (names, 0..) |n, i| out = out ++ (if (i == 0) "" else if (i == names.len - 1) " and " else ", ") ++ n;
+        return out;
+    }
+}
 
 const Dotted = struct {
     /// The key path: `emulation.speed`.
@@ -845,10 +863,10 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\  init                    Write commented templates of config.lua and controls.lua
         \\      --force             init: replace existing files without asking (backups kept)
         \\
-        \\Config keys as flags ('play' and bare 'temui' take every key; 'run' and 'core'
-        \\take {s}):
+        \\Config keys as flags ('play' and bare 'temui' take every key; 'run' takes
+        \\{s}; 'core' takes {s}):
         \\
-    , .{all_command_flags});
+    , .{ run_flags, core_flags });
     for (schema.keys) |k| {
         if (!k.flag) continue;
         try w.print("      --{s}", .{k.path});
@@ -1487,6 +1505,14 @@ test "dotted config flags: each command takes only the keys it uses" {
     a[6] = "--cores.buildbot_url";
     a[7] = "https://m.example";
     try testing.expect(parse(&a) == .ok);
+    // `run` takes `saves.dir` (for `--state`), `core` doesn't.
+    a[6] = "--saves.dir";
+    a[7] = "/s";
+    try testing.expectEqualStrings("/s", setText(&(parse(&a).ok), "saves.dir").?);
+    try expectErr(&.{ "core", "list", "--saves.dir=/s" }, .key_not_used, "--saves.dir");
+    a[6] = "--saves.resume";
+    a[7] = "false";
+    try expectErr(&a, .key_not_used, "--saves.resume");
     a[6] = "--emulation.speed";
     a[7] = "2";
     try expectErr(&a, .key_not_used, "--emulation.speed");
@@ -1506,7 +1532,8 @@ test "dotted config flag messages" {
         .{ .{ .kind = .unknown_key, .arg = "--emulation.sped", .value = "emulation.speed" }, "temui: unknown option '--emulation.sped' (did you mean --emulation.speed?)\n" },
         .{ .{ .kind = .unknown_key, .arg = "--x.y" }, "temui: unknown option '--x.y': no such config key\n" },
         .{ .{ .kind = .table_key, .arg = "--status_line.game" }, "temui: option '--status_line.game': its value is a table; set it in config.lua\n" },
-        .{ .{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "run" }, "temui: option '--emulation.speed' has no effect with 'run', which takes only --log.level and --cores.buildbot_url\n" },
+        .{ .{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "run" }, "temui: option '--emulation.speed' has no effect with 'run', which takes only --log.level, --cores.buildbot_url and --saves.dir\n" },
+        .{ .{ .kind = .key_not_used, .arg = "--saves.dir", .value = "core" }, "temui: option '--saves.dir' has no effect with 'core', which takes only --log.level and --cores.buildbot_url\n" },
         .{ .{ .kind = .key_not_used, .arg = "--log.level", .value = "detect" }, "temui: option '--log.level' has no effect with 'detect'\n" },
         .{ .{ .kind = .config_only, .arg = "--no-config" }, "temui: option '--no-config' is only valid with 'play', 'run', 'core' or bare 'temui'\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "config" }, "temui: config needs one of path, check or init\n" },
@@ -1569,7 +1596,7 @@ test "usage lists the config flags and commands" {
     var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "take --log.level and --cores.buildbot_url" }) |want| {
+    for ([_][]const u8{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "'run' takes\n--log.level, --cores.buildbot_url and --saves.dir; 'core' takes --log.level and --cores.buildbot_url", "      --saves.dir         Where saves", "      --input.quick_save  Writes the quick save state", "      --saves.autosave_interval Seconds" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;

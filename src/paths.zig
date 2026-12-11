@@ -1,4 +1,4 @@
-//! Default log, cores, state and config directories per OS. Pure: the environment is passed
+//! Default log, cores, state, data and config directories per OS. Pure: the environment is passed
 //! in, so every OS branch is testable on any host.
 
 const std = @import("std");
@@ -95,6 +95,33 @@ pub fn stateDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![
             }
             const home = nonEmpty(env.home) orelse return error.NoHomeDirectory;
             return join(gpa, '/', home, &.{ ".local", "state", "temui" });
+        },
+    }
+}
+
+/// Returns the per-user data directory, the default root of saves and save
+/// states (user data, unlike `stateDir`'s), allocated with `gpa`.
+/// - Linux (and other Unix): `$XDG_DATA_HOME/temui`, or
+///   `$HOME/.local/share/temui` when `XDG_DATA_HOME` is unset, empty or
+///   relative.
+/// - macOS: `$HOME/Library/Application Support/temui`
+/// - Windows: `%APPDATA%\temui` (roaming, like the config)
+pub fn dataDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
+    switch (os) {
+        .windows => {
+            const base = nonEmpty(env.app_data) orelse return error.NoHomeDirectory;
+            return join(gpa, '\\', base, &.{"temui"});
+        },
+        .macos => {
+            const home = nonEmpty(env.home) orelse return error.NoHomeDirectory;
+            return join(gpa, '/', home, &.{ "Library", "Application Support", "temui" });
+        },
+        else => {
+            if (nonEmpty(env.xdg_data_home)) |xdg| {
+                if (xdg[0] == '/') return join(gpa, '/', xdg, &.{"temui"});
+            }
+            const home = nonEmpty(env.home) orelse return error.NoHomeDirectory;
+            return join(gpa, '/', home, &.{ ".local", "share", "temui" });
         },
     }
 }
@@ -270,6 +297,41 @@ test "state: macos" {
 test "state: windows" {
     try expectState("C:\\L\\temui", .windows, .{ .local_app_data = "C:\\L\\", .user_profile = "C:\\Users\\a" });
     try testing.expectError(error.NoHomeDirectory, stateDir(testing.allocator, .windows, .{ .user_profile = "C:\\Users\\a" }));
+}
+
+fn expectData(want: []const u8, os: std.Target.Os.Tag, env: Env) !void {
+    const got = try dataDir(testing.allocator, os, env);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "data: linux uses XDG_DATA_HOME when absolute" {
+    try expectData("/xdg/temui", .linux, .{ .xdg_data_home = "/xdg", .home = "/home/a" });
+    try expectData("/xdg/temui", .linux, .{ .xdg_data_home = "/xdg/", .home = "/home/a" });
+    try expectData("/xdg/temui", .linux, .{ .xdg_data_home = "/xdg" });
+}
+
+test "data: linux falls back to HOME when XDG_DATA_HOME is unset, empty or relative" {
+    try expectData("/home/a/.local/share/temui", .linux, .{ .home = "/home/a" });
+    try expectData("/home/a/.local/share/temui", .linux, .{ .xdg_data_home = "", .home = "/home/a" });
+    try expectData("/home/a/.local/share/temui", .linux, .{ .xdg_data_home = "rel", .home = "/home/a/" });
+    // The other XDG variables don't move data.
+    try expectData("/home/a/.local/share/temui", .linux, .{ .xdg_state_home = "/s", .xdg_config_home = "/c", .home = "/home/a" });
+    try testing.expectError(error.NoHomeDirectory, dataDir(testing.allocator, .linux, .{}));
+    try testing.expectError(error.NoHomeDirectory, dataDir(testing.allocator, .linux, .{ .xdg_data_home = "rel" }));
+}
+
+test "data: macos" {
+    try expectData("/Users/a/Library/Application Support/temui", .macos, .{ .home = "/Users/a", .xdg_data_home = "/xdg" });
+    try expectData("/Users/a/Library/Application Support/temui", .macos, .{ .home = "/Users/a/" });
+    try testing.expectError(error.NoHomeDirectory, dataDir(testing.allocator, .macos, .{ .home = "" }));
+}
+
+test "data: windows uses APPDATA" {
+    try expectData("C:\\Users\\a\\AppData\\Roaming\\temui", .windows, .{ .app_data = "C:\\Users\\a\\AppData\\Roaming" });
+    try expectData("C:\\R\\temui", .windows, .{ .app_data = "C:\\R\\", .local_app_data = "C:\\L" });
+    try testing.expectError(error.NoHomeDirectory, dataDir(testing.allocator, .windows, .{ .local_app_data = "C:\\L" }));
+    try testing.expectError(error.NoHomeDirectory, dataDir(testing.allocator, .windows, .{ .app_data = "" }));
 }
 
 fn expectConfig(want: []const u8, os: std.Target.Os.Tag, env: Env) !void {

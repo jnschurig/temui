@@ -37,6 +37,13 @@ pub const Config = struct {
     leader: leader.Key = .space,
     /// `input.mode_key`: never bindable.
     mode_key: leader.Key = .ctrl_bracket,
+    /// `input.quick_save` and `input.quick_load`: never bindable.
+    quick_save: leader.Key = .{ .ctrl = 's' },
+    quick_load: leader.Key = .{ .ctrl = 'l' },
+
+    fn reserved(c: Config) keyname.Reserved {
+        return .{ .leader = c.leader, .mode_key = c.mode_key, .quick_save = c.quick_save, .quick_load = c.quick_load };
+    }
 };
 
 pub const not_saved_text = "--no-config: remaps here last only until temui quits";
@@ -688,7 +695,7 @@ fn capture(s: *Screen, e: keys.Event, out: *Effects) void {
     const modifier = k == .named and k.named.isModifier();
     if (e.mods.chord() and !modifier) return s.setMsg(chord_text, .{});
     if (keyname.bindable(k)) |why| return s.setMsg("{f}: {s}", .{ quoted(k), why });
-    if (keyname.reservedWhy(k, s.config.leader, s.config.mode_key)) |why|
+    if (keyname.reservedWhy(k, s.config.reserved())) |why|
         return s.setMsg("{f} can't be bound: it is {s}", .{ quoted(k), why });
     if (s.mapping().find(k)) |at| {
         if (at.port == p.slot.port and at.button == p.slot.button) {
@@ -970,6 +977,17 @@ test "prompt: refusals keep it waiting and say why" {
         try testing.expect(h.screen.overlay.? == .prompt);
         try testing.expectEqualStrings(c[1], h.msg());
     }
+    // The quick keys, as configured.
+    var q = try Harness.create(.{ .quick_save = .{ .function = 5 }, .quick_load = .{ .ctrl = 'h' } });
+    defer q.destroy();
+    q.openAt(.snes);
+    q.selectRow(.a);
+    _ = q.named(.enter);
+    _ = q.named(.f5);
+    try testing.expectEqualStrings("F5 can't be bound: it is the quick-save key", q.msg());
+    _ = q.named(.backspace);
+    try testing.expectEqualStrings("Backspace can't be bound: it is the quick-load key, as it arrives without the kitty keyboard protocol", q.msg());
+
     // Space is free with a `,` leader; the refusal message goes.
     _ = h.char(' ');
     try testing.expectEqual(null, h.screen.overlay);

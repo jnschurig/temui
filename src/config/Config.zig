@@ -25,6 +25,7 @@ emulation: Emulation = .{},
 status_line: StatusLine = .{},
 log: Log = .{},
 cores: Cores = .{},
+saves: Saves = .{},
 controls: Controls = .{},
 /// Per system, where `controls` came from.
 controls_from: std.EnumArray(map.System, ControlsFrom) = .initFill(.default),
@@ -52,6 +53,15 @@ pub const Input = struct {
     leader: keyname.Key = .space,
     /// Always a `.ctrl` chord.
     mode_key: keyname.Key = .ctrl_bracket,
+    /// A Ctrl chord or a function key: writes the quick save state.
+    quick_save: keyname.Key = .{ .ctrl = 's' },
+    /// A Ctrl chord or a function key: loads the quick save state.
+    quick_load: keyname.Key = .{ .ctrl = 'l' },
+
+    /// The keys a game binding can't take.
+    pub fn reserved(i: Input) keyname.Reserved {
+        return .{ .leader = i.leader, .mode_key = i.mode_key, .quick_save = i.quick_save, .quick_load = i.quick_load };
+    }
 };
 
 pub const Audio = struct {
@@ -137,6 +147,16 @@ pub const Cores = struct {
     buildbot_url: ?[]const u8 = null,
 };
 
+pub const Saves = struct {
+    /// The root of `saves/` and `states/`, `~` expanded and absolute; null:
+    /// the data directory (`paths.dataDir`).
+    dir: ?[]const u8 = null,
+    /// Seconds between SRAM checks; 0: write only on unload and exit.
+    autosave_interval: u32 = 10,
+    /// Write a resume state on quit and load it at the next launch.
+    @"resume": bool = true,
+};
+
 /// Game controls per system (item 11): a system's mapping is its built-in
 /// default until `config.lua` replaces it wholesale (`source` says which).
 pub const Controls = struct {
@@ -217,6 +237,11 @@ test "the defaults are today's behavior" {
     defer c.deinit();
     try std.testing.expect(c.input.leader.eql(.space));
     try std.testing.expect(c.input.mode_key.eql(.{ .ctrl = ']' }));
+    try std.testing.expect(c.input.quick_save.eql(.{ .ctrl = 's' }));
+    try std.testing.expect(c.input.quick_load.eql(.{ .ctrl = 'l' }));
+    try std.testing.expectEqual(null, c.saves.dir);
+    try std.testing.expectEqual(@as(u32, 10), c.saves.autosave_interval);
+    try std.testing.expect(c.saves.@"resume");
     try std.testing.expect(c.emulation.speed.eql(.normal));
     try std.testing.expectEqual(null, c.video.present_fps);
     try std.testing.expectEqual(null, c.video.renderer.default);

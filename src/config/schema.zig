@@ -55,6 +55,8 @@ pub const Key = struct {
     text: Text = .string,
     /// Used by `run` and `core` too; else only by `play` and bare `temui`.
     all_commands: bool = false,
+    /// Used by `run` too (not `core`): `saves.dir`, to resolve `--state`.
+    run_too: bool = false,
     /// Sets the key in `ctx.cfg` from `v`, or returns `error.Invalid`
     /// (with `ctx.detail` set for a problem inside a table).
     apply: *const fn (ctx: *Ctx, v: Value) Fail!void,
@@ -149,6 +151,8 @@ pub const keys = [_]Key{
         .expected = mode_key_expected,
         .apply = applyModeKey,
     },
+    quickKeyFor("input.quick_save", "Writes the quick save state, in game and TUI mode"),
+    quickKeyFor("input.quick_load", "Loads the quick save state, in game and TUI mode"),
     .{
         .path = "audio.volume",
         .doc = "\"last\": the remembered volume and mute; a number 0-100: start there, unmuted",
@@ -194,6 +198,21 @@ pub const keys = [_]Key{
         .all_commands = true,
         .apply = applyBuildbotUrl,
     },
+    .{
+        .path = "saves.dir",
+        .doc = "Where saves and save states live; nil: the data directory",
+        .expected = "an absolute path (~ expands)",
+        .run_too = true,
+        .apply = applySavesDir,
+    },
+    .{
+        .path = "saves.autosave_interval",
+        .doc = "Seconds between checks that write changed game saves (SRAM); 0: only on unload and quit",
+        .expected = std.fmt.comptimePrint("an integer from 0 to {d}", .{max_autosave_interval}),
+        .text = .number,
+        .apply = applyAutosaveInterval,
+    },
+    boolKey("saves.resume", "Quitting a game saves its state; its next launch resumes there"),
     controlsKey(.snes),
     controlsKey(.nes),
     controlsKey(.gb),
@@ -374,11 +393,11 @@ pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, f
     return null;
 }
 
-/// Resets every key that isn't `all_commands` to its default: what `run`
-/// keeps of a config file.
-pub fn keepAllCommandKeys(cfg: *Config) void {
+/// Resets every key that isn't `all_commands` or `run_too` to its
+/// default: what `run` keeps of a config file.
+pub fn keepRunKeys(cfg: *Config) void {
     const defaults: Config = .{};
-    inline for (keys, 0..) |k, i| if (!k.all_commands) {
+    inline for (keys, 0..) |k, i| if (!k.all_commands and !k.run_too) {
         field(k.path, cfg).* = get(k.path, &defaults);
         cfg.source[i] = .default;
     };
@@ -386,15 +405,24 @@ pub fn keepAllCommandKeys(cfg: *Config) void {
 }
 
 /// Checks across keys, once every key is applied: the messages, empty when
-/// there are none. The leader and the mode key must differ, and no game
-/// binding the config wrote may be a reserved key (the leader, the mode
-/// key, a speed key, Esc); the built-in bindings a leader shadows are only
+/// there are none. The leader, the mode key and the quick save and load
+/// keys must all differ, and no game binding the config wrote may be a
+/// reserved key (one of those, a speed key, Esc); the built-in bindings a leader shadows are only
 /// a notice (`leader.conflicts`), and controls.lua's are warnings
 /// (`shadowedInControlsLua`).
 pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    if (cfg.input.leader.eql(cfg.input.mode_key))
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "input.leader: the same key as input.mode_key ({f}); they must differ", .{cfg.input.leader}));
+    const in = &cfg.input;
+    const pairs = [_]struct { []const u8, keyname.Key, []const u8, keyname.Key }{
+        .{ "input.leader", in.leader, "input.mode_key", in.mode_key },
+        .{ "input.quick_save", in.quick_save, "input.leader", in.leader },
+        .{ "input.quick_save", in.quick_save, "input.mode_key", in.mode_key },
+        .{ "input.quick_load", in.quick_load, "input.leader", in.leader },
+        .{ "input.quick_load", in.quick_load, "input.mode_key", in.mode_key },
+        .{ "input.quick_load", in.quick_load, "input.quick_save", in.quick_save },
+    };
+    for (pairs) |p| if (p[1].eql(p[3]))
+        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}: the same key as {s} ({f}); they must differ", .{ p[0], p[2], p[1] }));
     for (std.enums.values(map.System)) |sys| {
         if (cfg.controls_from.get(sys) == .config)
             try reservedIn(cfg, scratch, &out, "controls.", @tagName(sys), cfg.controlsFor(sys), "");
@@ -421,17 +449,20 @@ pub fn shadowedInControlsLua(cfg: *const Config, scratch: Allocator) Allocator.E
 }
 
 fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]const u8), label: []const u8, sys_name: []const u8, m: *const map.Mapping, suffix: []const u8) Allocator.Error!void {
-    const lead_flag = cfg.source[comptime find("input.leader").?] == .flag;
-    const mode_flag = cfg.source[comptime find("input.mode_key").?] == .flag;
+    // A reserved key set by a flag is named, as the clash may be the flag's.
+    const by_flag = [_]struct { []const u8, []const u8 }{
+        .{ "the leader", "input.leader" },
+        .{ "the mode key", "input.mode_key" },
+        .{ "the quick-save key", "input.quick_save" },
+        .{ "the quick-load key", "input.quick_load" },
+    };
     for (m.slice(), 1..) |*c, n| for (m.system.buttons()) |b| {
         const k = c.keys.get(b) orelse continue;
-        const why = keyname.reservedWhy(k, cfg.input.leader, cfg.input.mode_key) orelse continue;
-        const flag: []const u8 = if (lead_flag and std.mem.startsWith(u8, why, "the leader"))
-            " (--input.leader)"
-        else if (mode_flag and std.mem.startsWith(u8, why, "the mode key"))
-            " (--input.mode_key)"
-        else
-            "";
+        const why = keyname.reservedWhy(k, cfg.input.reserved()) orelse continue;
+        var flag: []const u8 = "";
+        inline for (by_flag) |f| {
+            if (std.mem.startsWith(u8, why, f[0]) and cfg.source[comptime find(f[1]).?] == .flag) flag = " (--" ++ f[1] ++ ")";
+        }
         try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why, flag, suffix }));
     };
 }
@@ -622,6 +653,22 @@ pub fn modeKey(text: []const u8) ?keyname.Key {
     };
 }
 
+const quick_key_expected = "a Ctrl chord or a function key: \"ctrl-<key>\" (not \"ctrl-c\"), \"ctrl-<tab|enter|backspace|esc>\" or \"f1\" to \"f12\"";
+
+/// A quick save or load key: a Ctrl chord or a function key `keyname`
+/// accepts. A printable key would be typed in the explorer's prompt and
+/// taken from the game.
+pub fn quickKey(text: []const u8) ?keyname.Key {
+    const k = keyname.parse(text) orelse return null;
+    return switch (k) {
+        .ctrl, .ctrl_named, .function => k,
+        .char => null,
+    };
+}
+
+/// The largest `saves.autosave_interval`: a day.
+pub const max_autosave_interval = 86400;
+
 /// `"a", "b" or "c"`.
 fn choices(comptime E: type) []const u8 {
     return comptime blk: {
@@ -657,6 +704,28 @@ fn applyModeKey(ctx: *Ctx, v: Value) Fail!void {
 fn refusedKey(ctx: *Ctx, expected: []const u8, v: Value) Fail {
     ctx.detail = .{ .at = "", .expected = expected, .got = v, .why = keyname.refusedWhy(v.string) };
     return error.Invalid;
+}
+
+fn quickKeyFor(comptime p: []const u8, comptime doc: []const u8) Key {
+    const S = struct {
+        fn apply(ctx: *Ctx, v: Value) Fail!void {
+            if (v != .string) return error.Invalid;
+            field(p, ctx.cfg).* = quickKey(v.string) orelse return refusedKey(ctx, quick_key_expected, v);
+        }
+    };
+    return .{ .path = p, .doc = doc, .expected = quick_key_expected, .apply = S.apply };
+}
+
+fn applySavesDir(ctx: *Ctx, v: Value) Fail!void {
+    if (v != .string or v.string.len == 0 or std.mem.indexOfScalar(u8, v.string, 0) != null) return error.Invalid;
+    const p = try path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
+    const abs = if (ctx.opts.os == .windows) std.fs.path.isAbsoluteWindows(p) else std.fs.path.isAbsolutePosix(p);
+    if (!abs) return error.Invalid;
+    ctx.cfg.saves.dir = p;
+}
+
+fn applyAutosaveInterval(ctx: *Ctx, v: Value) Fail!void {
+    ctx.cfg.saves.autosave_interval = @intCast(integer(v, 0, max_autosave_interval) orelse return error.Invalid);
 }
 
 fn applyVolume(ctx: *Ctx, v: Value) Fail!void {
@@ -1049,6 +1118,8 @@ test "every key: its default" {
         .{ "roms.open_last", "false" },
         .{ "input.leader", "\"space\"" },
         .{ "input.mode_key", "\"ctrl-]\"" },
+        .{ "input.quick_save", "\"ctrl-s\"" },
+        .{ "input.quick_load", "\"ctrl-l\"" },
         .{ "audio.volume", "\"last\"" },
         .{ "audio.step", "20" },
         .{ "video.renderer", "\"auto\"" },
@@ -1059,6 +1130,9 @@ test "every key: its default" {
         .{ "status_line.browser", "{ left = { \"mode\", \"flags\", \"hint\" }, center = { \"game\" }, right = { \"counts\" } }" },
         .{ "log.level", "\"info\"" },
         .{ "cores.buildbot_url", "nil" },
+        .{ "saves.dir", "nil" },
+        .{ "saves.autosave_interval", "10" },
+        .{ "saves.resume", "true" },
         .{ "controls.snes", "{ { keys = { up = \"e\", down = \"d\", left = \"s\", right = \"f\", a = \"l\", b = \"k\", x = \"i\", y = \"j\", l = \"a\", r = \";\", start = \"h\", select = \"g\" } }, { keys = {} } }" },
         .{ "controls.nes", "{ { keys = { up = \"e\", down = \"d\", left = \"s\", right = \"f\", a = \"l\", b = \"k\", start = \"h\", select = \"g\" } }, { keys = {} } }" },
         .{ "controls.gb", "{ { keys = { up = \"e\", down = \"d\", left = \"s\", right = \"f\", a = \"l\", b = \"k\", start = \"h\", select = \"g\" } } }" },
@@ -1082,6 +1156,9 @@ test "every key: a valid value in the config" {
         .{ "input.leader", "'F1'", "\"f1\"" },
         .{ "input.leader", "'ctrl-g'", "\"ctrl-g\"" },
         .{ "input.mode_key", "'Ctrl-K'", "\"ctrl-k\"" },
+        .{ "input.quick_save", "'F5'", "\"f5\"" },
+        .{ "input.quick_save", "'ctrl+tab'", "\"ctrl-tab\"" },
+        .{ "input.quick_load", "'ctrl-o'", "\"ctrl-o\"" },
         .{ "audio.volume", "60", "60" },
         .{ "audio.volume", "0", "0" },
         .{ "audio.volume", "100 / 2", "50" },
@@ -1105,6 +1182,12 @@ test "every key: a valid value in the config" {
         .{ "log.level", "'err'", "\"err\"" },
         .{ "cores.buildbot_url", "'https://mirror.example/nightly/'", "\"https://mirror.example/nightly\"" },
         .{ "cores.buildbot_url", "''", "nil" },
+        .{ "saves.dir", "'~/saves'", "\"/h/saves\"" },
+        .{ "saves.dir", "'/abs/dir'", "\"/abs/dir\"" },
+        .{ "saves.autosave_interval", "0", "0" },
+        .{ "saves.autosave_interval", "86400", "86400" },
+        .{ "saves.autosave_interval", "60 / 2", "30" },
+        .{ "saves.resume", "false", "false" },
         .{ "controls.gb", "{ { keys = { a = 'L', start = 'Enter', select = 'rshift' } }, {} }", "{ { keys = { a = \"l\", start = \"enter\", select = \"rshift\" } }, { keys = {} } }" },
         .{ "controls.nes", "{ {}, { keys = { up = 'up', b = 'end', a = 'F5' } } }", "{ { keys = {} }, { keys = { up = \"up\", a = \"f5\", b = \"end\" } } }" },
         .{ "controls.retropad", "{ { keys = { a = \"'\", b = '\\\\' } } }", "{ { keys = { a = \"'\", b = \"\\\\\" } } }" },
@@ -1130,6 +1213,19 @@ test "every key: an invalid value in the config" {
         .{ "input.mode_key", "'f1'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"f1\"" },
         .{ "input.mode_key", "'ctrl+c'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl+c\" (reserved for quitting; it can't be used)" },
         .{ "input.mode_key", "'ctrl-tabs'", "input.mode_key: expected " ++ mode_key_expected ++ ", got \"ctrl-tabs\"" },
+        .{ "input.quick_save", "'s'", "input.quick_save: expected " ++ quick_key_expected ++ ", got \"s\"" },
+        .{ "input.quick_save", "'space'", "input.quick_save: expected " ++ quick_key_expected ++ ", got \"space\"" },
+        .{ "input.quick_load", "'ctrl-c'", "input.quick_load: expected " ++ quick_key_expected ++ ", got \"ctrl-c\" (reserved for quitting; it can't be used)" },
+        .{ "input.quick_load", "true", "input.quick_load: expected " ++ quick_key_expected ++ ", got true" },
+        .{ "saves.dir", "'rel/dir'", "saves.dir: expected an absolute path (~ expands), got \"rel/dir\"" },
+        .{ "saves.dir", "''", "saves.dir: expected an absolute path (~ expands), got \"\"" },
+        .{ "saves.dir", "1", "saves.dir: expected an absolute path (~ expands), got 1" },
+        .{ "saves.dir", "'~user/x'", "saves.dir: expected an absolute path (~ expands), got \"~user/x\"" },
+        .{ "saves.autosave_interval", "-1", "saves.autosave_interval: expected an integer from 0 to 86400, got -1" },
+        .{ "saves.autosave_interval", "86401", "saves.autosave_interval: expected an integer from 0 to 86400, got 86401" },
+        .{ "saves.autosave_interval", "1.5", "saves.autosave_interval: expected an integer from 0 to 86400, got 1.5" },
+        .{ "saves.autosave_interval", "'10'", "saves.autosave_interval: expected an integer from 0 to 86400, got \"10\"" },
+        .{ "saves.resume", "1", "saves.resume: expected true or false, got 1" },
         .{ "audio.volume", "101", "audio.volume: expected \"last\" or an integer from 0 to 100, got 101" },
         .{ "audio.volume", "50.5", "audio.volume: expected \"last\" or an integer from 0 to 100, got 50.5" },
         .{ "audio.volume", "'loud'", "audio.volume: expected \"last\" or an integer from 0 to 100, got \"loud\"" },
@@ -1175,6 +1271,11 @@ test "every flag key: valid and invalid text" {
         .{ "input.mode_key", "ctrl-m", "\"ctrl-m\"" },
         .{ "input.mode_key", "a", null },
         .{ "input.mode_key", "f1", null },
+        .{ "input.quick_save", "f12", "\"f12\"" },
+        .{ "input.quick_save", "ctrl-enter", "\"ctrl-enter\"" },
+        .{ "input.quick_save", ",", null },
+        .{ "input.quick_load", "Ctrl-L", "\"ctrl-l\"" },
+        .{ "input.quick_load", "f13", null },
         .{ "audio.volume", "40", "40" },
         .{ "audio.volume", "last", "\"last\"" },
         .{ "audio.volume", "-5", null },
@@ -1194,6 +1295,13 @@ test "every flag key: valid and invalid text" {
         .{ "log.level", "3", null },
         .{ "cores.buildbot_url", "https://m.example/x", "\"https://m.example/x\"" },
         .{ "cores.buildbot_url", "ftp://x", null },
+        .{ "saves.dir", "~", "\"/h\"" },
+        .{ "saves.dir", "/s/", "\"/s/\"" },
+        .{ "saves.dir", "s", null },
+        .{ "saves.autosave_interval", "5", "5" },
+        .{ "saves.autosave_interval", "max", null },
+        .{ "saves.resume", "false", "false" },
+        .{ "saves.resume", "no", null },
     };
     for (cases) |cs| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1300,6 +1408,21 @@ test "the leader and the mode key must differ" {
     try testing.expectEqual(1, (try crossCheck(&d.cfg, arena.allocator())).len);
 }
 
+test "the quick keys must differ from the leader, the mode key and each other" {
+    var c = try check("return { input = { leader = 'f5', quick_save = 'f5', quick_load = 'ctrl-]' } }");
+    defer c.deinit();
+    try expectReport(&c, &.{
+        "input.quick_save: the same key as input.leader (f5); they must differ",
+        "input.quick_load: the same key as input.mode_key (ctrl-]); they must differ",
+    }, &.{});
+    var d = try check("return { input = { quick_save = 'ctrl-l' } }");
+    defer d.deinit();
+    try expectReport(&d, &.{"input.quick_load: the same key as input.quick_save (ctrl-l); they must differ"}, &.{});
+    var e = try check("return { input = { quick_save = 'f5', quick_load = 'f9' } }");
+    defer e.deinit();
+    try expectReport(&e, &.{}, &.{});
+}
+
 const controls_expected = "a list of controllers, such as { " ++ controller_example ++ " }";
 
 test "controls: every error, with its key path" {
@@ -1327,6 +1450,13 @@ test "controls: every error, with its key path" {
         .{ "{ snes = { { keys = { a = 'space' } } } }", "controls.snes[1].keys.a: \"space\" is the leader" },
         .{ "{ snes = { { keys = { a = '=' } } } }", "controls.snes[1].keys.a: \"=\" is a speed key" },
     };
+    // A configured quick key is reserved too.
+    var q = try check("return { input = { quick_save = 'f5', quick_load = 'ctrl-h' }, controls = { snes = { { keys = { a = 'f5', b = 'backspace' } } } } }");
+    defer q.deinit();
+    try expectReport(&q, &.{
+        "controls.snes[1].keys.a: \"f5\" is the quick-save key",
+        "controls.snes[1].keys.b: \"backspace\" is the quick-load key, as it arrives without the kitty keyboard protocol",
+    }, &.{});
     for (cases) |cs| {
         var buf: [256]u8 = undefined;
         var c = try check(try std.fmt.bufPrint(&buf, "return {{ controls = {s} }}", .{cs[0]}));

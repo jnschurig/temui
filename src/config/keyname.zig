@@ -1,7 +1,8 @@
 //! Key names, as config and flags spell them: `space`, one printable
 //! character (`,`, `q`, `Q`), `f1`–`f12`, `ctrl-<key>` or `ctrl-<name>`
 //! (`ctrl-tab`, `ctrl-enter`, `ctrl-backspace`, `ctrl-esc`). Used by
-//! `input.leader` and `input.mode_key`. Words are case-insensitive
+//! `input.leader`, `input.mode_key`, `input.quick_save` and
+//! `input.quick_load`. Words are case-insensitive
 //! (`Space`, `F1`, `Ctrl-G`, `CTRL+TAB`); a single character is taken as
 //! is. `ctrl+` reads as `ctrl-`.
 
@@ -180,20 +181,31 @@ pub fn bindable(k: keys.Key) ?[]const u8 {
     };
 }
 
+/// The keys temui takes before a game binding: the leader, the mode key
+/// and the quick save and load keys.
+pub const Reserved = struct {
+    leader: Key = .space,
+    mode_key: Key = .ctrl_bracket,
+    quick_save: Key = .{ .ctrl = 's' },
+    quick_load: Key = .{ .ctrl = 'l' },
+};
+
 /// Null if `k` is free for a game binding, else what it is, to follow
-/// "is": "the leader", "a speed key". A Ctrl leader or mode key also takes
-/// the plain key it arrives as without the kitty keyboard protocol (Ctrl-I
-/// as Tab, Ctrl-H as Backspace, Ctrl-J and Ctrl-M as Enter, Ctrl-[ as Esc).
+/// "is": "the leader", "a speed key". A Ctrl key in `r` also takes the
+/// plain key it arrives as without the kitty keyboard protocol (Ctrl-I as
+/// Tab, Ctrl-H as Backspace, Ctrl-J and Ctrl-M as Enter, Ctrl-[ as Esc).
 /// `+`/`=`, `-` and `0` change the speed in game mode (D15).
-pub fn reservedWhy(k: keys.Key, lead: Key, mode_key: Key) ?[]const u8 {
+pub fn reservedWhy(k: keys.Key, r: Reserved) ?[]const u8 {
     if (k == .named and k.named == .escape) return "Esc, which leaves game mode and backs out of menus";
-    if (takes(lead, k)) |how| return switch (how) {
-        .itself => "the leader",
-        .legacy => "the leader, as it arrives without the kitty keyboard protocol",
+    const named = [_]struct { Key, []const u8, []const u8 }{
+        .{ r.leader, "the leader", "the leader, as it arrives without the kitty keyboard protocol" },
+        .{ r.mode_key, "the mode key", "the mode key, as it arrives without the kitty keyboard protocol" },
+        .{ r.quick_save, "the quick-save key", "the quick-save key, as it arrives without the kitty keyboard protocol" },
+        .{ r.quick_load, "the quick-load key", "the quick-load key, as it arrives without the kitty keyboard protocol" },
     };
-    if (takes(mode_key, k)) |how| return switch (how) {
-        .itself => "the mode key",
-        .legacy => "the mode key, as it arrives without the kitty keyboard protocol",
+    for (named) |n| if (takes(n[0], k)) |how| return switch (how) {
+        .itself => n[1],
+        .legacy => n[2],
     };
     if (k == .char) switch (k.char) {
         '+', '=', '-', '0' => return "a speed key",
@@ -202,7 +214,7 @@ pub fn reservedWhy(k: keys.Key, lead: Key, mode_key: Key) ?[]const u8 {
     return null;
 }
 
-/// How the leader or mode key `r` takes the plain key `k`, if it does.
+/// How the reserved key `r` takes the plain key `k`, if it does.
 fn takes(r: Key, k: keys.Key) ?enum { itself, legacy } {
     switch (r) {
         // An uppercase leader is Shift and the letter: the plain letter
@@ -394,23 +406,23 @@ test "bindable" {
 test "reservedWhy: Esc, the leader, the mode key, the speed keys" {
     const space: Key = .space;
     const cb: Key = .ctrl_bracket;
-    try testing.expectEqualStrings("the leader", reservedWhy(.{ .char = ' ' }, space, cb).?);
-    try testing.expect(reservedWhy(.{ .named = .escape }, space, cb) != null);
-    for ("+=-0") |c| try testing.expectEqualStrings("a speed key", reservedWhy(.{ .char = c }, space, cb).?);
-    try testing.expect(reservedWhy(.{ .char = 'l' }, space, cb) == null);
-    try testing.expect(reservedWhy(.{ .named = .enter }, space, cb) == null);
-    try testing.expect(reservedWhy(.{ .named = .tab }, space, cb) == null);
+    try testing.expectEqualStrings("the leader", reservedWhy(.{ .char = ' ' }, .{ .leader = space, .mode_key = cb }).?);
+    try testing.expect(reservedWhy(.{ .named = .escape }, .{ .leader = space, .mode_key = cb }) != null);
+    for ("+=-0") |c| try testing.expectEqualStrings("a speed key", reservedWhy(.{ .char = c }, .{ .leader = space, .mode_key = cb }).?);
+    try testing.expect(reservedWhy(.{ .char = 'l' }, .{ .leader = space, .mode_key = cb }) == null);
+    try testing.expect(reservedWhy(.{ .named = .enter }, .{ .leader = space, .mode_key = cb }) == null);
+    try testing.expect(reservedWhy(.{ .named = .tab }, .{ .leader = space, .mode_key = cb }) == null);
 
     // Another leader frees Space and takes its own key.
     const comma: Key = .{ .char = ',' };
-    try testing.expect(reservedWhy(.{ .char = ' ' }, comma, cb) == null);
-    try testing.expectEqualStrings("the leader", reservedWhy(.{ .char = ',' }, comma, cb).?);
-    try testing.expectEqualStrings("the leader", reservedWhy(.{ .named = .f1 }, .{ .function = 1 }, cb).?);
-    try testing.expect(reservedWhy(.{ .named = .f2 }, .{ .function = 1 }, cb) == null);
+    try testing.expect(reservedWhy(.{ .char = ' ' }, .{ .leader = comma, .mode_key = cb }) == null);
+    try testing.expectEqualStrings("the leader", reservedWhy(.{ .char = ',' }, .{ .leader = comma, .mode_key = cb }).?);
+    try testing.expectEqualStrings("the leader", reservedWhy(.{ .named = .f1 }, .{ .leader = .{ .function = 1 }, .mode_key = cb }).?);
+    try testing.expect(reservedWhy(.{ .named = .f2 }, .{ .leader = .{ .function = 1 }, .mode_key = cb }) == null);
     // An uppercase leader is Shift and the letter; the plain letter is free.
-    try testing.expect(reservedWhy(.{ .char = 'q' }, .{ .char = 'Q' }, cb) == null);
+    try testing.expect(reservedWhy(.{ .char = 'q' }, .{ .leader = .{ .char = 'Q' }, .mode_key = cb }) == null);
     // A Ctrl leader takes nothing plain, unless it arrives as a named key.
-    try testing.expect(reservedWhy(.{ .char = 'g' }, .{ .ctrl = 'g' }, cb) == null);
+    try testing.expect(reservedWhy(.{ .char = 'g' }, .{ .leader = .{ .ctrl = 'g' }, .mode_key = cb }) == null);
 }
 
 test "reservedWhy: a Ctrl key that arrives as a plain key without the kitty protocol" {
@@ -426,12 +438,24 @@ test "reservedWhy: a Ctrl key that arrives as a plain key without the kitty prot
         .{ .{ .ctrl_named = .backspace }, .backspace },
     };
     for (cases) |c| {
-        const why = reservedWhy(.{ .named = c[1] }, space, c[0]) orelse return error.TestUnexpectedResult;
+        const why = reservedWhy(.{ .named = c[1] }, .{ .leader = space, .mode_key = c[0] }) orelse return error.TestUnexpectedResult;
         if (c[1] != .escape) try testing.expectEqualStrings("the mode key, as it arrives without the kitty keyboard protocol", why);
     }
-    try testing.expectEqualStrings("the leader, as it arrives without the kitty keyboard protocol", reservedWhy(.{ .named = .tab }, .{ .ctrl = 'i' }, .ctrl_bracket).?);
+    try testing.expectEqualStrings("the leader, as it arrives without the kitty keyboard protocol", reservedWhy(.{ .named = .tab }, .{ .leader = .{ .ctrl = 'i' }, .mode_key = .ctrl_bracket }).?);
     // The default mode key takes no plain key.
-    try testing.expect(reservedWhy(.{ .char = ']' }, space, .ctrl_bracket) == null);
+    try testing.expect(reservedWhy(.{ .char = ']' }, .{ .leader = space, .mode_key = .ctrl_bracket }) == null);
+}
+
+test "reservedWhy: the quick save and load keys" {
+    // The defaults (Ctrl-S, Ctrl-L) take no plain key: `s` and `l` stay free.
+    try testing.expect(reservedWhy(.{ .char = 's' }, .{}) == null);
+    try testing.expect(reservedWhy(.{ .char = 'l' }, .{}) == null);
+    try testing.expectEqualStrings("the quick-save key", reservedWhy(.{ .named = .f5 }, .{ .quick_save = .{ .function = 5 } }).?);
+    try testing.expectEqualStrings("the quick-load key", reservedWhy(.{ .named = .f9 }, .{ .quick_load = .{ .function = 9 } }).?);
+    try testing.expectEqualStrings("the quick-save key, as it arrives without the kitty keyboard protocol", reservedWhy(.{ .named = .tab }, .{ .quick_save = .{ .ctrl = 'i' } }).?);
+    try testing.expectEqualStrings("the quick-load key, as it arrives without the kitty keyboard protocol", reservedWhy(.{ .named = .backspace }, .{ .quick_load = .{ .ctrl_named = .backspace } }).?);
+    // The leader is named first when keys overlap.
+    try testing.expectEqualStrings("the leader", reservedWhy(.{ .named = .f5 }, .{ .leader = .{ .function = 5 }, .quick_save = .{ .function = 5 } }).?);
 }
 
 test "usShifted" {
