@@ -13,9 +13,10 @@ const log = std.log.scoped(.atomic_file);
 /// may belong to a concurrent writer.
 pub const default_temp_max_age: Io.Duration = .fromSeconds(60 * 60);
 
-/// The longest final name `createTemp` takes: a core library's downloaded
-/// zip (`{64-byte core}_libretro.dylib.zip`) with room to spare.
-pub const max_name = 96;
+/// The longest final name `createTemp` takes: a named save state with its
+/// `.bak` suffix (`<160-byte name>.state.bak`, D11) with room to spare. Its
+/// temporary name stays under the usual 255-byte file name limit.
+pub const max_name = 200;
 
 /// A temporary file in `dir`. Write through `file`, `close` it (it is synced
 /// first), then `commit` it into place; `discard` it on any failure.

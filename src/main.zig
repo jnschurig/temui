@@ -309,6 +309,12 @@ test {
     _ = @import("cores/sig.zig");
     _ = @import("cores/pin.zig");
     _ = @import("atomic_file.zig");
+    _ = @import("saves/layout.zig");
+    _ = @import("saves/state_file.zig");
+    _ = @import("saves/names.zig");
+    _ = @import("saves/localtime.zig");
+    _ = @import("saves/rom_hash.zig");
+    _ = @import("saves/Writer.zig");
     _ = @import("cores/store.zig");
     _ = @import("state.zig");
     _ = @import("cwd.zig");

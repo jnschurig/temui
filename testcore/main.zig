@@ -12,7 +12,14 @@
 //!   port 0. When a port's buttons change it logs "temui test core: port N
 //!   buttons 0xMMMM" at debug level, so tests can wait for a press.
 //! - SRAM: 8 KiB; the frame counter (u32 LE) at 0, the input bitmasks (u16
-//!   LE) of port 0 at 4 and port 1 at 6.
+//!   LE) of port 0 at 4 and port 1 at 6. On the first frame after a load the
+//!   counter carries on from SRAM's (as a game reads its save), so a test can
+//!   see SRAM persist; with zeroed SRAM nothing changes. With the core option
+//!   `temui_test_sram=off` (default on) the core has no SRAM (size 0).
+//! - Save states: `retro_serialize` holds the frame counter, seed, tone phase
+//!   and SRAM. With the core option `temui_test_serialize=off` (default on)
+//!   `retro_serialize_size` is 0 and serializing and unserializing fail, as
+//!   in a core without save states.
 //! - Stdout: with the core option `temui_test_stdout_marker=on` (default off),
 //!   prints `stdout_marker` with C stdio on load, as real cores do (D13). Off
 //!   by default: in-process tests share the test runner's stdout, its IPC.
@@ -41,6 +48,8 @@ pub const marker_key = "temui_test_stdout_marker";
 pub const stdout_marker = "temui test core: stdout marker";
 pub const hang_key = "temui_test_hang_after";
 pub const tone_key = "temui_test_tone";
+pub const sram_key = "temui_test_sram";
+pub const serialize_key = "temui_test_serialize";
 
 extern "c" fn puts(s: [*:0]const u8) c_int;
 extern "c" fn usleep(us: c_uint) c_int;
@@ -93,6 +102,12 @@ const Game = struct {
     hang_after: u32,
     /// `temui_test_tone=off`: zero samples.
     silent: bool,
+    /// `temui_test_sram=off`: no SRAM.
+    no_sram: bool,
+    /// `temui_test_serialize=off`: no save states.
+    no_serialize: bool,
+    /// No frame has run since the load: the next one reads SRAM's counter.
+    fresh: bool,
     phase: u32,
     /// Each port's buttons on the last frame, to log changes.
     ports: [2]u16,
@@ -107,7 +122,7 @@ const save_version: u8 = 1;
 const save_size = 1 + 4 + 4 + 4 + sram_size;
 
 fn resetGame() void {
-    game = .{ .loaded = false, .format = .xrgb8888, .seed = 0, .frame = 0, .hang_after = 0, .silent = false, .phase = 0, .ports = @splat(0), .sram = @splat(0) };
+    game = .{ .loaded = false, .format = .xrgb8888, .seed = 0, .frame = 0, .hang_after = 0, .silent = false, .no_sram = false, .no_serialize = false, .fresh = false, .phase = 0, .ports = @splat(0), .sram = @splat(0) };
 }
 
 fn env(cmd: c_int, data: ?*anyopaque) bool {
@@ -134,6 +149,8 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
         .{ .key = marker_key, .value = "Print a marker on stdout at load; off|on" },
         .{ .key = hang_key, .value = "Hang forever after N frames (0 = never); 0|1|30|60|300" },
         .{ .key = tone_key, .value = "Play the 440 Hz tone (off: silent samples); on|off" },
+        .{ .key = sram_key, .value = "Have SRAM (off: none); on|off" },
+        .{ .key = serialize_key, .value = "Support save states (off: none); on|off" },
         .{ .key = null, .value = null },
     };
     _ = env(c.RETRO_ENVIRONMENT_SET_VARIABLES, @ptrCast(@constCast(&vars)));
@@ -246,6 +263,9 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     if (env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &t) and t.value != null) {
         game.silent = std.mem.eql(u8, std.mem.span(t.value), "off");
     }
+    game.no_sram = optionIs(sram_key, "off");
+    game.no_serialize = optionIs(serialize_key, "off");
+    game.fresh = true;
     game.loaded = true;
     log(c.RETRO_LOG_INFO, "temui test core: loaded %u bytes, crc32 %08x, format %s\n", .{
         @as(c_uint, @intCast(data.len)),
@@ -253,6 +273,11 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
         @as([*:0]const u8, @tagName(game.format)),
     });
     return true;
+}
+
+fn optionIs(key: [*:0]const u8, value: []const u8) bool {
+    var v: c.struct_retro_variable = .{ .key = key, .value = null };
+    return env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &v) and v.value != null and std.mem.eql(u8, std.mem.span(v.value), value);
 }
 
 export fn retro_load_game_special(game_type: c_uint, info: ?*const c.struct_retro_game_info, num_info: usize) bool {
@@ -292,6 +317,11 @@ export fn retro_run() void {
     }
     const buttons = ports[0];
 
+    // The host loads SRAM (or a state) between the load and the first frame.
+    if (game.fresh) {
+        game.fresh = false;
+        if (game.frame == 0) game.frame = std.mem.readInt(u32, game.sram[0..4], .little);
+    }
     game.frame +%= 1;
     std.mem.writeInt(u32, game.sram[0..4], game.frame, .little);
     std.mem.writeInt(u16, game.sram[4..6], ports[0], .little);
@@ -310,10 +340,11 @@ export fn retro_run() void {
 }
 
 export fn retro_serialize_size() usize {
-    return save_size;
+    return if (game.no_serialize) 0 else save_size;
 }
 
 export fn retro_serialize(data: ?*anyopaque, size: usize) bool {
+    if (game.no_serialize) return false;
     if (size < save_size) return false;
     const out = @as([*]u8, @ptrCast(data orelse return false))[0..save_size];
     out[0] = save_version;
@@ -325,6 +356,7 @@ export fn retro_serialize(data: ?*anyopaque, size: usize) bool {
 }
 
 export fn retro_unserialize(data: ?*const anyopaque, size: usize) bool {
+    if (game.no_serialize) return false;
     if (size != save_size) return false;
     const in = @as([*]const u8, @ptrCast(data orelse return false))[0..save_size];
     if (in[0] != save_version) return false;
@@ -332,6 +364,7 @@ export fn retro_unserialize(data: ?*const anyopaque, size: usize) bool {
     game.seed = std.mem.readInt(u32, in[5..9], .little);
     game.phase = std.mem.readInt(u32, in[9..13], .little);
     @memcpy(&game.sram, in[13..]);
+    game.fresh = false;
     return true;
 }
 
@@ -344,11 +377,11 @@ export fn retro_cheat_set(index: c_uint, enabled: bool, code: [*c]const u8) void
 }
 
 export fn retro_get_memory_data(id: c_uint) ?*anyopaque {
-    return if (id == c.RETRO_MEMORY_SAVE_RAM) &game.sram else null;
+    return if (id == c.RETRO_MEMORY_SAVE_RAM and !game.no_sram) &game.sram else null;
 }
 
 export fn retro_get_memory_size(id: c_uint) usize {
-    return if (id == c.RETRO_MEMORY_SAVE_RAM) sram_size else 0;
+    return if (id == c.RETRO_MEMORY_SAVE_RAM and !game.no_sram) sram_size else 0;
 }
 
 // ---- drawing ----------------------------------------------------------------
