@@ -27,6 +27,9 @@ const overlay = @import("overlay.zig");
 const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
 const state = @import("../state.zig");
+const layout = @import("../saves/layout.zig");
+const Sram = @import("../saves/Sram.zig");
+const Writer = @import("../saves/Writer.zig");
 
 const Game = @This();
 
@@ -61,6 +64,21 @@ pub const Config = struct {
     icons: statusline.Icons = .ascii,
     /// The session's stdio drain, if any: drained each tick and on stop.
     drain: ?*stdio.Drain = null,
+    /// Saving (D11); null: none (`run`).
+    saves: ?SavesConfig = null,
+    /// Where the viewer draws; null: the terminal.
+    output: ?Viewer.Output = null,
+};
+
+pub const SavesConfig = struct {
+    /// The save directory (`saves.dir`, else the data directory), absolute;
+    /// null: there is none (no home directory), so saving is off.
+    dir: ?[]const u8,
+    system: layout.System,
+    /// `saves.autosave_interval`; 0: SRAM is written only on reset, unload
+    /// and exit.
+    autosave_interval: u32 = 10,
+    @"resume": bool = true,
 };
 
 /// What the caller does after effects are applied.
@@ -100,6 +118,29 @@ no_audio: NoAudio,
 /// `no_audio`, formatted for the audio menu.
 no_audio_buf: [160]u8,
 no_audio_text: []const u8,
+/// Saving; null when it is off.
+saves: ?Saves,
+/// A status-line notice for `Modes`, shown at the next tick
+/// (`notice_pending`).
+notice_buf: [160]u8,
+notice_len: usize,
+notice_pending: bool,
+/// What `Modes` shows of ours: the notice, after another one already
+/// showing (`showNotice`). `Modes` keeps a slice of it.
+shown_buf: [512]u8,
+
+/// What saving needs while a game is loaded.
+const Saves = struct {
+    root: layout.Root,
+    rom: layout.Rom,
+    writer: Writer,
+    /// Null without SRAM, or when the file couldn't be read.
+    sram: ?Sram = null,
+    /// 0: no autosave checks.
+    interval_ns: i96,
+    /// The next autosave check.
+    next_check: ?i96 = null,
+};
 
 /// Why a game has no audio output.
 pub const NoAudio = union(enum) {
@@ -121,21 +162,28 @@ pub const NoAudio = union(enum) {
 /// Loads the core and ROM, then sets up the engine and viewer, in place.
 /// On failure `diag` says why and nothing stays loaded.
 pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *host.Diagnostic) !void {
+    g.io = io;
+    g.gpa = gpa;
+    g.drain = cfg.drain;
+    g.saves = null;
+    g.notice_len = 0;
+    g.notice_pending = false;
     const rom_dir = std.fs.path.dirname(cfg.rom_path) orelse ".";
+    // The core's own files go under `saves/<system>/` too.
+    const core_save_dir = if (cfg.saves) |sc| try g.openSaves(sc, cfg.rom_path) else null;
+    defer if (core_save_dir) |d| gpa.free(d);
+    errdefer g.closeSaves();
     try host.load(gpa, io, .{
         .core_path = cfg.core_path,
         .rom_path = cfg.rom_path,
         .system_dir = cfg.system_dir orelse rom_dir,
-        .save_dir = cfg.save_dir orelse rom_dir,
+        .save_dir = cfg.save_dir orelse core_save_dir orelse rom_dir,
         .options = cfg.options,
     }, diag);
     errdefer host.unload();
     // stderr is contained, so warnings go to the log only.
     for (host.optionWarnings()) |w| log.warn("{s}", .{w});
 
-    g.io = io;
-    g.gpa = gpa;
-    g.drain = cfg.drain;
     const clk = g.clock();
     g.engine = .init(clk, .{ .speed = cfg.speed, .paused = cfg.paused });
     try g.openAudio(cfg, clk.now());
@@ -150,7 +198,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.label = try std.fmt.allocPrint(gpa, "{s} · {s} {s}", .{ std.fs.path.stem(cfg.rom_path), si.name, si.version });
     errdefer gpa.free(g.label);
 
-    g.viewer = Viewer.init(gpa, io, cfg.choice, clk, .{ .writeFn = writeTerminal }, .{
+    g.viewer = Viewer.init(gpa, io, cfg.choice, clk, cfg.output orelse .{ .writeFn = writeTerminal }, .{
         .present_fps = present_fps,
         .detailed_stats = cfg.detailed_stats,
         .window = cfg.window,
@@ -161,22 +209,154 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
         return err;
     };
 
+    // SRAM before the first frame, `--paused`'s included.
+    try g.startSaving(clk.now());
+
     // `--paused` shows the first frame: one step, presented at once.
     if (cfg.paused) g.engine.apply(.step, clk.now());
     g.next_log = clk.now() + ns_per_s;
 }
 
-/// Removes the image, fades the audio out and closes its device, unloads
-/// the core (cores print in `retro_deinit` too), then flushes C stdio and
-/// drains the pipe into the log. The caller stops the watchdog first.
+/// Queues SRAM's last write, removes the image, fades the audio out and
+/// closes its device, unloads the core (cores print in `retro_deinit` too),
+/// flushes C stdio and drains the pipe into the log, then waits for the
+/// writes still pending. The caller stops the watchdog first.
 pub fn stop(g: *Game) void {
+    g.writeSram();
     g.viewer.deinit(g.engine.stats());
     g.closeAudio();
     host.unload();
     session.flushContained();
     if (g.drain) |d| d.drain(stdio.LogSink{});
+    g.closeSaves();
     g.gpa.free(g.label);
     g.* = undefined;
+}
+
+// ---- Saves ---------------------------------------------------------------
+
+/// Opens the save directory and creates `saves/<system>/` for `rom_path`.
+/// Returns that directory's absolute path (owned), for the core's own
+/// files. Any failure turns saving off, with a warning and a notice.
+fn openSaves(g: *Game, sc: SavesConfig, rom_path: []const u8) error{OutOfMemory}!?[]u8 {
+    const dir = sc.dir orelse {
+        g.savingOff("there is no data directory (no home directory) and saves.dir isn't set", .{});
+        return null;
+    };
+    const rom = layout.Rom.init(rom_path, sc.system) catch |err| {
+        g.savingOff("the ROM's file name can't be used ({t})", .{err});
+        return null;
+    };
+    var root = layout.Root.open(g.io, dir) catch |err| {
+        g.savingOff("cannot open the save directory {s}: {t}", .{ dir, err });
+        return null;
+    };
+    var pb: layout.PathBuf = undefined;
+    const sub = rom.sramDir(&pb);
+    var d = root.openDir(sub) catch |err| {
+        root.close();
+        g.savingOff("cannot create {s} in {s}: {t}", .{ sub, dir, err });
+        return null;
+    };
+    d.close(g.io);
+    const abs = std.fs.path.join(g.gpa, &.{ dir, sub }) catch |e| {
+        root.close();
+        return e;
+    };
+    g.saves = .{
+        .root = root,
+        .rom = rom,
+        .writer = .init(g.gpa, g.io, root.dir),
+        .interval_ns = @as(i96, sc.autosave_interval) * ns_per_s,
+    };
+    log.info("saves: in {s} as {t}/{s}", .{ dir, sc.system, rom.stem() });
+    return abs;
+}
+
+fn savingOff(g: *Game, comptime fmt: []const u8, args: anytype) void {
+    log.warn("saves: off: " ++ fmt, args);
+    g.setNotice("Saving is off: the save directory can't be used (see the log)", .{});
+}
+
+/// Loads SRAM, if the core has any, and starts the writer.
+fn startSaving(g: *Game, now: i96) error{OutOfMemory}!void {
+    const s = if (g.saves) |*x| x else return;
+    if (Sram.memory() != null) {
+        if (Sram.load(g.gpa, &s.root, &s.rom)) |sr| {
+            s.sram = sr;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => g.setNotice("The game's save couldn't be read ({t}); it won't be saved", .{err}),
+        }
+    } else log.info("saves: the core has no SRAM", .{});
+    s.writer.start() catch |err| log.warn("saves: no writer thread ({t}); writing on the loop", .{err});
+    if (s.sram != null and s.interval_ns > 0) s.next_check = now + s.interval_ns;
+}
+
+/// Waits for pending writes, then closes everything saving holds.
+fn closeSaves(g: *Game) void {
+    const s = if (g.saves) |*x| x else return;
+    s.writer.deinit();
+    if (s.sram) |*sr| sr.deinit();
+    s.root.close();
+    g.saves = null;
+}
+
+/// Queues a write of SRAM if it changed since the last one.
+fn writeSram(g: *Game) void {
+    const s = if (g.saves) |*x| x else return;
+    const sr = if (s.sram) |*x| x else return;
+    _ = sr.writeIfChanged(&s.writer) catch |err| {
+        log.warn("saves: could not queue the SRAM write: {t}", .{err});
+        g.setNotice("Couldn't save SRAM ({t})", .{err});
+    };
+}
+
+/// Takes in the writer's results, and checks SRAM when it is due.
+fn tickSaves(g: *Game, now: i96) void {
+    const s = if (g.saves) |*x| x else return;
+    while (s.writer.poll()) |r| {
+        if (s.sram) |*sr| sr.onResult(&r);
+        // The writer logged it.
+        if (r.err) |err| switch (Sram.Tag.of(r.tag).kind) {
+            .sram => g.setNotice("Couldn't save SRAM ({t}); retrying", .{err}),
+            .sram_bak => g.setNotice("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
+            else => g.setNotice("Couldn't write {s} ({t})", .{ r.path(), err }),
+        };
+    }
+    const due = s.next_check orelse return;
+    if (now < due) return;
+    g.writeSram();
+    s.next_check = now + s.interval_ns;
+}
+
+fn setNotice(g: *Game, comptime fmt: []const u8, args: anytype) void {
+    var w: std.Io.Writer = .fixed(&g.notice_buf);
+    // Cut to the buffer if long.
+    w.print(fmt, args) catch {};
+    g.notice_len = w.buffered().len;
+    g.notice_pending = true;
+}
+
+/// The notice set since the last call, if any.
+fn takeNotice(g: *Game) ?[]const u8 {
+    if (!g.notice_pending) return null;
+    g.notice_pending = false;
+    return g.notice_buf[0..g.notice_len];
+}
+
+/// Shows `text` in `modes`, after the notice already showing unless that
+/// one is ours (it replaces it), so a startup notice isn't lost.
+fn showNotice(g: *Game, modes: *Modes, text: []const u8, now: i96) void {
+    var w: std.Io.Writer = .fixed(&g.shown_buf);
+    if (modes.notice) |old| {
+        const ours = @intFromPtr(old.text.ptr) >= @intFromPtr(&g.shown_buf) and
+            @intFromPtr(old.text.ptr) < @intFromPtr(&g.shown_buf) + g.shown_buf.len;
+        if (!ours) w.print("{s}; ", .{old.text}) catch {};
+    }
+    // Cut to the buffer if long.
+    w.writeAll(text) catch {};
+    modes.showNotice(w.buffered(), now);
 }
 
 /// Opens the default output device at the loaded core's sample rate and
@@ -229,11 +409,15 @@ pub fn clock(g: *Game) Engine.Clock {
     return .{ .ctx = &g.io, .nowFn = awakeNow };
 }
 
-/// One iteration's work: runs the frames due, drains the core's stdio, and
-/// presents and redraws the boxes and status line as due. On failure `diag`
-/// says why.
-pub fn tick(g: *Game, now_in: i96, view: Modes.View, diag: *host.Diagnostic) !void {
+/// One iteration's work: takes in finished save writes and checks SRAM
+/// when due, runs the frames due, drains the core's stdio, and presents and
+/// redraws the boxes and status line as due. A notice goes to `modes`. On
+/// failure `diag` says why.
+pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void {
     var now = now_in;
+    g.tickSaves(now);
+    if (g.takeNotice()) |n| g.showNotice(modes, n, now);
+    const view = modes.view();
     _ = try g.engine.tick(now, engineBudget(now, g.viewer.next_present_ns, g.viewer.present_cost_ns));
     if (g.drain) |d| d.drain(stdio.LogSink{});
 
@@ -264,6 +448,8 @@ pub fn tick(g: *Game, now_in: i96, view: Modes.View, diag: *host.Diagnostic) !vo
 pub fn deadline(g: *const Game, now: i96) ?i96 {
     var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline(now);
     d = earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
+    if (g.saves) |s| d = earliest(d, s.next_check);
+    if (g.notice_pending) d = now;
     return earliest(d, g.next_log);
 }
 
@@ -309,6 +495,8 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
     var out: Outcome = .{};
     for (fx.slice()) |e| switch (e) {
         .engine => |cmd| {
+            // The game's save as it was, before the console resets.
+            if (cmd == .reset) g.writeSram();
             g.engine.apply(cmd, t);
             if (cmd != .set_input) g.viewer.statusChanged();
         },
@@ -460,4 +648,212 @@ test "engine budget: up to the next present, never less than the last present to
     try std.testing.expectEqual(16 * ms, engineBudget(0, 10 * ms, 16 * ms));
     // ...but never past the upper bound.
     try std.testing.expectEqual(20 * ms, engineBudget(50 * ms, 10 * ms, 80 * ms));
+}
+
+// ---- Saving, in process (test core, a temporary save directory) --------
+
+const lr = @import("libretro");
+const testing = std.testing;
+
+/// A `Game` on the test core with saving in a temporary directory, drawing
+/// nowhere and silent.
+const SaveHarness = struct {
+    tmp: testing.TmpDir,
+    dir: [:0]u8,
+    g: Game = undefined,
+    modes: Modes,
+    started: bool = false,
+
+    fn init(h: *SaveHarness) !void {
+        h.* = .{ .tmp = testing.tmpDir(.{}), .dir = undefined, .modes = .init(.{ .path = .kitty }) };
+        h.dir = try h.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    }
+
+    fn deinit(h: *SaveHarness) void {
+        if (h.started) h.g.stop();
+        testing.allocator.free(h.dir);
+        h.tmp.cleanup();
+    }
+
+    fn start(h: *SaveHarness, o: struct {
+        paused: bool = true,
+        dir: ?[]const u8 = null,
+        options: []const env.Override = &.{},
+    }) !void {
+        const opts = @import("test_options");
+        var diag: host.Diagnostic = .{};
+        try h.g.start(testing.allocator, testing.io, .{
+            .core_path = opts.test_core_path,
+            .rom_path = opts.testcore_rom,
+            .options = o.options,
+            .paused = o.paused,
+            .audio = false,
+            .choice = .{ .backend = .ascii, .ascii_color = .none, .cell_px = .{ .w = 10, .h = 20 } },
+            .window = .{ .cols = 40, .rows = 12, .px_w = 0, .px_h = 0 },
+            .saves = .{ .dir = o.dir orelse h.dir, .system = .other },
+            .output = .{ .writeFn = discard },
+        }, &diag);
+        h.started = true;
+        // The first iteration: a paused start's step runs.
+        try h.tick();
+    }
+
+    fn stop(h: *SaveHarness) void {
+        h.g.stop();
+        h.started = false;
+    }
+
+    fn tick(h: *SaveHarness) !void {
+        var diag: host.Diagnostic = .{};
+        try h.g.tick(h.g.clock().now(), &h.modes, &diag);
+    }
+
+    /// Makes the autosave check due, ticks, waits for the writes and takes
+    /// their results in. Returns how many SRAM writes were queued.
+    fn autosave(h: *SaveHarness) !u24 {
+        const s = &h.g.saves.?;
+        const before = s.sram.?.seq;
+        s.next_check = 0;
+        try h.tick();
+        s.writer.drain();
+        try h.tick();
+        return s.sram.?.seq -% before;
+    }
+
+    fn sram(h: *SaveHarness, name: []const u8) ![]u8 {
+        var pb: layout.PathBuf = undefined;
+        return h.tmp.dir.readFileAlloc(testing.io, layout.join(&pb, "saves/other", name), testing.allocator, .limited(1 << 20));
+    }
+
+    fn writeSramFile(h: *SaveHarness, counter: u32) ![8192]u8 {
+        var bytes: [8192]u8 = @splat(0);
+        std.mem.writeInt(u32, bytes[0..4], counter, .little);
+        try h.tmp.dir.createDirPath(testing.io, "saves/other");
+        try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/other/testcore.srm", .data = &bytes });
+        return bytes;
+    }
+
+    fn discard(_: ?*anyopaque, _: []const u8) error{WriteFailed}!void {}
+};
+
+fn counterOf(bytes: []const u8) u32 {
+    return std.mem.readInt(u32, bytes[0..4], .little);
+}
+
+fn liveCounter() u32 {
+    return counterOf(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+}
+
+test "SRAM is loaded before the first frame, --paused's included" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    _ = try h.writeSramFile(500);
+    try h.start(.{});
+    // The test core's frame counter picks up from SRAM: one step ran.
+    try testing.expectEqual(@as(u32, 501), liveCounter());
+}
+
+test "autosave writes once per change, never without one, and keeps the old file as .srm.bak" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    const before = try h.writeSramFile(500);
+    try h.start(.{});
+    // The paused start's step changed SRAM: one write (and the .bak).
+    try testing.expectEqual(@as(u24, 1), try h.autosave());
+    // Paused: no change, no write.
+    try testing.expectEqual(@as(u24, 0), try h.autosave());
+    const got = try h.sram("testcore.srm");
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(u32, 501), counterOf(got));
+    const bak = try h.sram("testcore.srm.bak");
+    defer testing.allocator.free(bak);
+    try testing.expectEqualSlices(u8, &before, bak);
+    try testing.expect(h.modes.view().notice == null);
+}
+
+test "reset and stop write SRAM; stop waits for the write" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    var fx: Modes.Effects = .{};
+    fx.push(.{ .engine = .reset });
+    const seq = h.g.saves.?.sram.?.seq;
+    _ = h.g.applyEffects(&fx, h.g.clock().now());
+    try testing.expectEqual(seq +% 1, h.g.saves.?.sram.?.seq);
+    // Two frames after the reset, then unload.
+    h.g.engine.apply(.step, h.g.clock().now());
+    try h.tick();
+    h.g.engine.apply(.step, h.g.clock().now());
+    try h.tick();
+    const live = liveCounter();
+    h.stop();
+    const got = try h.sram("testcore.srm");
+    defer testing.allocator.free(got);
+    try testing.expectEqual(live, counterOf(got));
+}
+
+test "an unusable save directory turns saving off with a notice; the game runs" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    const prev = testing.log_level;
+    testing.log_level = .err; // the warning is expected
+    defer testing.log_level = prev;
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const bad = try std.fmt.bufPrint(&pb, "{s}{c}file{c}saves", .{ h.dir, std.fs.path.sep, std.fs.path.sep });
+    try h.start(.{ .dir = bad });
+    try testing.expect(h.g.saves == null);
+    try h.tick();
+    try testing.expectStringStartsWith(h.modes.view().notice.?, "Saving is off");
+    try testing.expectEqual(@as(u32, 1), liveCounter());
+}
+
+test "a failed SRAM write shows a notice and is retried at the next check" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    const prev = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = prev;
+    try h.start(.{});
+    // A file where the directory was: the write fails.
+    try h.tmp.dir.deleteTree(testing.io, "saves/other");
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/other", .data = "" });
+    try testing.expectEqual(@as(u24, 1), try h.autosave());
+    try testing.expectStringStartsWith(h.modes.view().notice.?, "Couldn't save SRAM");
+    try h.tmp.dir.deleteFile(testing.io, "saves/other");
+    // Paused, so SRAM is as it was: written only because the last one failed.
+    try testing.expectEqual(@as(u24, 1), try h.autosave());
+    const got = try h.sram("testcore.srm");
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(u32, 1), counterOf(got));
+}
+
+test "a core without SRAM writes nothing" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .options = &.{.{ .key = "temui_test_sram", .value = "off" }} });
+    try testing.expect(h.g.saves.?.sram == null);
+    try testing.expectEqual(@as(?i96, null), h.g.saves.?.next_check);
+    h.stop();
+    try testing.expectError(error.FileNotFound, h.tmp.dir.statFile(testing.io, "saves/other/testcore.srm", .{}));
+}
+
+test "a notice is shown after one already showing, and replaces our own" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    h.modes.showNotice("config.lua: unknown key x", 0);
+    h.g.setNotice("first", .{});
+    try h.tick();
+    try testing.expectEqualStrings("config.lua: unknown key x; first", h.modes.view().notice.?);
+    h.g.setNotice("second", .{});
+    try h.tick();
+    try testing.expectEqualStrings("second", h.modes.view().notice.?);
 }

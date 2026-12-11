@@ -208,6 +208,7 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     p.quick_load = cfg.input.quick_load;
     p.volume_step = cfg.audio.step;
     p.volume = start_volume;
+    p.saves = cfg.saves;
     const b = &opts.browse;
     b.speed = cfg.emulation.speed;
     b.present_fps = cfg.video.present_fps;
@@ -220,6 +221,7 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
     b.open_last = cfg.roms.open_last;
+    b.saves = cfg.saves;
     opts.run.saves_dir = cfg.saves.dir;
 }
 

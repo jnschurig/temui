@@ -297,6 +297,9 @@ pub fn prepareLaunch(m: *Modes, game_name: []const u8, mapping: *const map.Mappi
     m.menu_open = null;
     m.modal = .none;
     m.transient = null;
+    // A notice belongs to the game it showed over (`Game`'s may point into
+    // the game stopped).
+    m.notice = null;
     m.releaseAll();
     m.sent = @splat(@splat(false));
     log.info("new game: {t} mode", .{m.mode});

@@ -143,6 +143,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .play => {
             opts.play.system = .forRom(opts.play.rom, opts.play.core);
+            opts.play.save_system = .forRom(opts.play.rom, opts.play.core);
             opts.play.core = try resolveCore(init, cores_dir, opts.play.core, opts.play.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             var summary_buf: [256]u8 = undefined;
@@ -315,6 +316,7 @@ test {
     _ = @import("saves/localtime.zig");
     _ = @import("saves/rom_hash.zig");
     _ = @import("saves/Writer.zig");
+    _ = @import("saves/Sram.zig");
     _ = @import("cores/store.zig");
     _ = @import("state.zig");
     _ = @import("cwd.zig");

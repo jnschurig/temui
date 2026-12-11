@@ -37,6 +37,7 @@ const stdio = @import("play/stdio.zig");
 const state = @import("state.zig");
 const working = @import("cwd.zig");
 const path = @import("browse/path.zig");
+const layout = @import("saves/layout.zig");
 
 const log = std.log.scoped(.play);
 const is_windows = builtin.os.tag == .windows;
@@ -70,6 +71,7 @@ pub fn run(
         store.deinit();
     }
     const level = store.startAudio(p.volume);
+    const save_dir = try layout.saveDir(arena_state.allocator(), p.saves.dir, env);
 
     var game: Game = undefined;
     try game.start(gpa, io, .{
@@ -91,6 +93,12 @@ pub fn run(
         .layout = opts.status_line.game,
         .icons = term.icons,
         .drain = term.drainPtr(),
+        .saves = .{
+            .dir = save_dir,
+            .system = p.save_system,
+            .autosave_interval = p.saves.autosave_interval,
+            .@"resume" = p.saves.@"resume",
+        },
     }, diag);
     defer game.stop();
     // Runs before the teardown above: nothing below may race the thread.
@@ -140,7 +148,7 @@ pub fn run(
                 sess.dirty = false;
             }
         } else {
-            try game.tick(now, modes.view(), diag);
+            try game.tick(now, &modes, diag);
             deadline = game.deadline(clock.now());
             deadline = Game.earliest(deadline, modes.nextDeadline());
         }

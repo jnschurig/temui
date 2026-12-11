@@ -10,6 +10,8 @@ const StatusLine = @import("config/Config.zig").StatusLine;
 const KeyName = @import("config/keyname.zig").Key;
 const map = @import("controls/map.zig");
 const ControlsStore = @import("controls/Store.zig");
+const SavesConfig = @import("config/Config.zig").Saves;
+const SaveSystem = @import("saves/layout.zig").System;
 const System = map.System;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
@@ -142,6 +144,8 @@ pub const Browse = struct {
     /// From the config's `roms.open_last`, set by `main`: launch the last
     /// ROM played at startup.
     open_last: bool = false,
+    /// From the config's `saves.*`, set by `main`.
+    saves: SavesConfig = .{},
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least
@@ -242,6 +246,10 @@ pub const Play = struct {
     /// The system the game is played as (its mapping), set by `main` from
     /// `--core` and the ROM before `core` is resolved to a path.
     system: System = .retropad,
+    /// The system its saves go under, set by `main` as `system` is.
+    save_system: SaveSystem = .other,
+    /// From the config's `saves.*`, set by `main`.
+    saves: SavesConfig = .{},
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
     system_dir: ?[]const u8 = null,

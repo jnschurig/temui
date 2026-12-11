@@ -35,6 +35,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cli = @import("cli.zig");
 const paths = @import("paths.zig");
+const layout = @import("saves/layout.zig");
 const log_mod = @import("log.zig");
 const host = @import("libretro/host.zig");
 const caps = @import("term/caps.zig");
@@ -106,6 +107,7 @@ pub fn run(
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
+    const save_dir = try layout.saveDir(arena, b.saves.dir, env);
 
     var a: App = .{
         .gpa = gpa,
@@ -123,6 +125,7 @@ pub fn run(
         .view = undefined,
         .out = .init(gpa),
         .store = &store,
+        .save_dir = save_dir,
         .cores_path = cores_path,
         .first = first,
         .cwd = cwd,
@@ -329,6 +332,8 @@ const App = struct {
     audio_level: ?state.Audio = null,
     /// Null without a home directory.
     cores_path: ?[]const u8,
+    /// Where saves go (`layout.saveDir`); null: nowhere, saving is off.
+    save_dir: ?[]const u8,
     /// Created by the first install.
     installer: ?Installer = null,
     pending_launch: ?PendingLaunch = null,
@@ -377,7 +382,7 @@ const App = struct {
                 // ticks until it closes.
                 if (a.controls_dirty) try a.drawControls();
             } else if (a.gameShown()) {
-                try a.game.tick(now_ns, a.modes.view(), a.diag);
+                try a.game.tick(now_ns, &a.modes, a.diag);
                 const after = a.now();
                 deadline = a.game.deadline(after);
                 deadline = earliest(deadline, a.modes.nextDeadline());
@@ -630,6 +635,12 @@ const App = struct {
             .layout = a.game_layout,
             .icons = a.term.icons,
             .drain = a.term.drainPtr(),
+            .saves = .{
+                .dir = a.save_dir,
+                .system = .forRom(rom, a.opts.core),
+                .autosave_interval = a.opts.saves.autosave_interval,
+                .@"resume" = a.opts.saves.@"resume",
+            },
         }, &diag) catch |e| {
             if (e == error.OutOfMemory) return e;
             const msg = if (diag.len > 0) diag.message() else @errorName(e);

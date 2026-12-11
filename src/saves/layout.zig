@@ -14,6 +14,7 @@ const std = @import("std");
 const Io = std.Io;
 const catalog = @import("../cores/catalog.zig");
 const atomic_file = @import("../atomic_file.zig");
+const paths = @import("../paths.zig");
 
 const log = std.log.scoped(.saves);
 
@@ -164,6 +165,20 @@ pub fn stateName(buf: *PathBuf, which: Which) []const u8 {
 /// `dir/name` in `buf`.
 pub fn join(buf: *PathBuf, dir: []const u8, name: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
+}
+
+/// The save directory: `configured` (`saves.dir`, absolute) if set, else
+/// the per-user data directory, allocated with `gpa`. Null when neither
+/// exists (no home directory), logged.
+pub fn saveDir(gpa: std.mem.Allocator, configured: ?[]const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?[]const u8 {
+    if (configured) |c| return try gpa.dupe(u8, c);
+    return paths.dataDir(gpa, @import("builtin").os.tag, paths.envFromProcess(env)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            log.warn("no data directory: {t}", .{err});
+            return null;
+        },
+    };
 }
 
 /// The save directory, open. Directories under it are created on demand,
