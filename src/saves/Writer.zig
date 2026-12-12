@@ -121,6 +121,13 @@ pub fn busy(w: *Writer) bool {
     return w.jobs.items.len > 0;
 }
 
+/// Whether jobs are queued or being written, or results wait for `poll`.
+pub fn pending(w: *Writer) bool {
+    w.mutex.lockUncancelable(w.io);
+    defer w.mutex.unlock(w.io);
+    return w.jobs.items.len > 0 or w.results.items.len > 0;
+}
+
 /// Blocks until every submitted job has finished.
 pub fn drain(w: *Writer) void {
     w.mutex.lockUncancelable(w.io);

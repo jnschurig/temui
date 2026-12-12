@@ -31,6 +31,9 @@ const layout = @import("../saves/layout.zig");
 const Sram = @import("../saves/Sram.zig");
 const Writer = @import("../saves/Writer.zig");
 const States = @import("../saves/States.zig");
+const Explorer = @import("../saves/Explorer.zig");
+const ExplorerView = @import("../saves/ExplorerView.zig");
+const BrowseView = @import("../browse/View.zig");
 
 const Game = @This();
 
@@ -69,6 +72,12 @@ pub const Config = struct {
     saves: ?SavesConfig = null,
     /// Where the viewer draws; null: the terminal.
     output: ?Viewer.Output = null,
+    /// The named-state explorer's keys (`input.leader`, `input.quick_save`
+    /// and `input.quick_load`).
+    explorer_keys: Explorer.Config = .{},
+    /// The explorer's status line (`status_line.browser`, as the controls
+    /// screen's).
+    panel_layout: statusline.Layout = statusline.browser_layout,
 };
 
 pub const SavesConfig = struct {
@@ -131,6 +140,33 @@ notice_pending: bool,
 shown_buf: [512]u8,
 /// The slots' times for the state menus, read as one opens.
 slot_times: [9]States.Slot,
+/// Where the viewer and the explorer draw.
+output: Viewer.Output,
+/// The window, as last known.
+window: caps.WinSize,
+/// The named-state explorer, hosted here so `play` and the app route to it
+/// through `handle`, `tick` and `resize` as they do to the game.
+ex: ExplorerHost,
+
+/// The explorer over this game (D15, roadmap 25). Opening it pauses a
+/// running game and lets go of every button; its backdrop is the dimmed
+/// still frame (`backdrop`). Closing it resumes the game only if it was
+/// running, and `Modes` is still in the mode it was opened from.
+const ExplorerHost = struct {
+    x: Explorer,
+    view: ExplorerView,
+    /// The frame being drawn, sent in one write.
+    out: std.Io.Writer.Allocating,
+    fx: Explorer.Effects = .{},
+    was_running: bool = false,
+    /// Draw it again at the next tick.
+    dirty: bool = false,
+    /// The game behind the panel must be drawn again (just opened, the
+    /// window changed size, a quick load).
+    backdrop_stale: bool = false,
+    /// Closed: repaint the game at the next tick.
+    repaint: bool = false,
+};
 
 /// What saving needs while a game is loaded.
 const Saves = struct {
@@ -174,6 +210,8 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.notice_len = 0;
     g.notice_pending = false;
     g.slot_times = @splat(.empty);
+    g.output = cfg.output orelse .{ .writeFn = writeTerminal };
+    g.window = cfg.window;
     const rom_dir = std.fs.path.dirname(cfg.rom_path) orelse ".";
     // The core's own files go under `saves/<system>/` too.
     const core_save_dir = if (cfg.saves) |sc| try g.openSaves(sc, cfg.rom_path) else null;
@@ -204,7 +242,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.label = try std.fmt.allocPrint(gpa, "{s} · {s} {s}", .{ std.fs.path.stem(cfg.rom_path), si.name, si.version });
     errdefer gpa.free(g.label);
 
-    g.viewer = Viewer.init(gpa, io, cfg.choice, clk, cfg.output orelse .{ .writeFn = writeTerminal }, .{
+    g.viewer = Viewer.init(gpa, io, cfg.choice, clk, g.output, .{
         .present_fps = present_fps,
         .detailed_stats = cfg.detailed_stats,
         .window = cfg.window,
@@ -217,6 +255,18 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
 
     // SRAM before the first frame, `--paused`'s included.
     try g.startSaving(clk.now());
+    g.ex = .{
+        .x = .init(gpa, cfg.explorer_keys),
+        .view = .init(.{
+            .cols = cfg.window.cols,
+            .rows = cfg.window.rows,
+            .basic_color = cfg.choice.backend == .ascii and cfg.choice.ascii_color == .none,
+            .layout = cfg.panel_layout,
+            .icons = cfg.icons,
+            .game = g.label[0..std.fs.path.stem(cfg.rom_path).len],
+        }),
+        .out = .init(gpa),
+    };
 
     // `--paused` shows the first frame: one step, presented at once.
     if (cfg.paused) g.engine.apply(.step, clk.now());
@@ -228,6 +278,8 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
 /// flushes C stdio and drains the pipe into the log, then waits for the
 /// writes still pending. The caller stops the watchdog first.
 pub fn stop(g: *Game) void {
+    g.ex.x.deinit();
+    g.ex.out.deinit();
     g.writeSram();
     g.viewer.deinit(g.engine.stats());
     g.closeAudio();
@@ -468,6 +520,15 @@ pub fn clock(g: *Game) Engine.Clock {
 /// redraws the boxes and status line as due. A notice goes to `modes`. On
 /// failure `diag` says why.
 pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void {
+    if (g.explorerOpen()) return g.tickExplorer(now_in, modes, diag);
+    if (g.ex.repaint) {
+        g.ex.repaint = false;
+        // A full repaint over the panel, at the window's size now.
+        g.resumeView(g.window) catch |err| {
+            diag.set("drawing failed: {t}", .{err});
+            return err;
+        };
+    }
     var now = now_in;
     g.tickSaves(now);
     if (g.takeNotice()) |n| g.showNotice(modes, n, now);
@@ -501,6 +562,8 @@ pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void 
 /// When the game next needs a tick: a frame, a present, the status line or
 /// the stats log. Unthrottled and running, frames are always due.
 pub fn deadline(g: *const Game, now: i96) ?i96 {
+    if (g.explorerOpen()) return g.explorerDeadline(now);
+    if (g.ex.repaint) return now;
     var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline(now);
     d = earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
     if (g.saves) |s| d = earliest(d, s.next_check);
@@ -510,6 +573,13 @@ pub fn deadline(g: *const Game, now: i96) ?i96 {
 
 /// The window changed size. On failure `diag` says why.
 pub fn resize(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
+    if (ws) |s| g.window = s;
+    if (g.explorerOpen()) {
+        g.ex.view.resize(g.window.cols, g.window.rows);
+        g.ex.backdrop_stale = true;
+        g.ex.dirty = true;
+        return;
+    }
     g.viewer.resize(ws, g.engine.stats()) catch |err| {
         diag.set("redrawing after a resize failed: {t}", .{err});
         return err;
@@ -535,11 +605,14 @@ pub fn backdrop(g: *Game, panel: Renderer.Rect, ws: ?caps.WinSize) !void {
 
 /// Shows the game again in `ws`: a full repaint on the next tick.
 pub fn resumeView(g: *Game, ws: ?caps.WinSize) !void {
+    if (ws) |s| g.window = s;
     try g.viewer.resize(ws, g.engine.stats());
 }
 
-/// Routes one key to the shared `Modes`, then applies its effects.
+/// Routes one key to the explorer while it is open, else to the shared
+/// `Modes`, then applies the effects.
 pub fn handle(g: *Game, modes: *Modes, in: keys.Input, t: i96, fx: *Modes.Effects) Outcome {
+    if (g.explorerOpen()) return g.explorerKey(modes, in, t, fx);
     modes.handle(in, t, g.engine.paused(), fx);
     return g.applyEffects(fx, t);
 }
@@ -588,11 +661,161 @@ fn applyState(g: *Game, cmd: Modes.StateCmd) void {
         .quick_save => g.saveState(.quick),
         .quick_load => g.loadState(.quick),
         .read_slots => g.readSlots(),
-        // The explorer comes with item 25's step 8.
-        .open_explorer => |d| log.info("saves: the {t} explorer isn't there yet", .{d}),
+        .open_explorer => |mode| g.openExplorer(mode, g.clock().now()),
     }
     g.viewer.statusChanged();
 }
+
+// ---- The named-state explorer ---------------------------------------------
+
+pub fn explorerOpen(g: *const Game) bool {
+    return g.ex.x.is_open;
+}
+
+/// Opens the explorer over this game (a notice instead when there are no
+/// save states to name). A running game is paused and every port let go of.
+fn openExplorer(g: *Game, mode: Explorer.Mode, t: i96) void {
+    const verb = switch (mode) {
+        .save => "save",
+        .load => "load",
+    };
+    const st = g.statesOrNotice(verb) orelse return;
+    if (!States.supported()) return g.setNotice("Can't {s}: this core doesn't support save states", .{verb});
+    const listing = st.listNamed(g.gpa) catch return g.setNotice("Can't open the named states: out of memory", .{});
+    const e = &g.ex;
+    e.was_running = !g.engine.paused();
+    if (e.was_running) g.engine.apply(.pause, t);
+    for (0..host.max_ports) |port| g.engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
+    e.view.resize(g.window.cols, g.window.rows);
+    e.backdrop_stale = true;
+    e.dirty = true;
+    e.repaint = false;
+    e.fx.clear();
+    e.x.open(mode, listing, .{ .ctx = g, .func = namedExists }, &e.fx) catch {
+        // It holds the listing; it frees it on the next open or `stop`.
+        e.x.is_open = false;
+        g.closeExplorer(t);
+        return g.setNotice("Can't open the named states: out of memory", .{});
+    };
+    log.info("saves: {t} explorer opened{s}", .{ mode, if (e.was_running) ": game paused" else "" });
+}
+
+fn namedExists(ctx: *anyopaque, name: []const u8) bool {
+    const g: *Game = @ptrCast(@alignCast(ctx));
+    return g.saves.?.states.?.namedExists(name);
+}
+
+/// One input to the open explorer, then its effects.
+fn explorerKey(g: *Game, modes: *Modes, in: keys.Input, t: i96, fx: *Modes.Effects) Outcome {
+    const e = &g.ex;
+    e.fx.clear();
+    e.x.handle(in, &e.fx) catch {
+        log.warn("saves: explorer: out of memory", .{});
+        e.dirty = true;
+    };
+    var out: Outcome = .{};
+    // By index: a delete's new listing adds a redraw. The names slice the
+    // explorer's memory, valid until it is next called.
+    var i: usize = 0;
+    while (i < e.fx.len) : (i += 1) switch (e.fx.buf[i]) {
+        .redraw => e.dirty = true,
+        .save => |name| g.saveState(.{ .named = name }),
+        .load => |name| g.loadState(.{ .named = name }),
+        .delete => |name| g.deleteNamed(name),
+        .closed => g.closeExplorer(t),
+        // Ctrl-C (closed already) for the quit prompt, or a quick key from
+        // the list (still open: the game behind it may have changed).
+        .handoff => |k| {
+            modes.handle(.{ .key = k }, t, g.engine.paused(), fx);
+            out.merge(g.applyEffects(fx, t));
+            if (g.explorerOpen()) {
+                e.backdrop_stale = true;
+                e.dirty = true;
+            }
+        },
+    };
+    return out;
+}
+
+/// Deletes a named state, then gives the explorer the new listing, with
+/// the result on its prompt line.
+fn deleteNamed(g: *Game, name: []const u8) void {
+    const st = &g.saves.?.states.?;
+    var mb: States.Notice = undefined;
+    var w: std.Io.Writer = .fixed(&mb);
+    // `name` is the listing's, freed by `setListing`: the message first.
+    if (st.deleteNamed(name)) {
+        w.print("Deleted '{s}'", .{name}) catch {};
+    } else |err| switch (err) {
+        error.Empty => w.print("'{s}' was already gone", .{name}) catch {},
+        else => w.print("Couldn't delete '{s}' ({t})", .{ name, err }) catch {},
+    }
+    const listing = st.listNamed(g.gpa) catch {
+        log.warn("saves: explorer: out of memory", .{});
+        return g.ex.x.setMessage(w.buffered(), &g.ex.fx);
+    };
+    g.ex.x.setListing(listing, &g.ex.fx) catch log.warn("saves: explorer: out of memory", .{});
+    g.ex.x.setMessage(w.buffered(), &g.ex.fx);
+}
+
+/// The explorer closed: the game runs again if it was running, and is
+/// repainted at the next tick.
+fn closeExplorer(g: *Game, t: i96) void {
+    const e = &g.ex;
+    if (e.was_running) g.engine.apply(.@"resume", t);
+    log.info("saves: explorer closed{s}", .{if (e.was_running) ", game running" else ""});
+    e.was_running = false;
+    e.dirty = false;
+    e.repaint = true;
+    g.viewer.statusChanged();
+}
+
+/// A tick while the explorer is open: the writer's results (their notices
+/// show on its status line), then a redraw if anything changed, over the
+/// dimmed still frame.
+fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void {
+    const e = &g.ex;
+    g.tickSaves(now);
+    if (g.takeNotice()) |n| {
+        g.showNotice(modes, n, now);
+        e.dirty = true;
+    }
+    const v = modes.view();
+    if (v.flag != e.view.cfg.flag or !std.meta.eql(v.notice, e.view.cfg.notice)) e.dirty = true;
+    e.view.cfg.flag = v.flag;
+    e.view.cfg.notice = v.notice;
+    if (!e.dirty) return;
+    e.dirty = false;
+    g.drawExplorer() catch |err| {
+        diag.set("drawing failed: {t}", .{err});
+        return err;
+    };
+}
+
+fn drawExplorer(g: *Game) !void {
+    const e = &g.ex;
+    const panel = BrowseView.panelFor(g.window.cols, g.window.rows);
+    if (e.backdrop_stale or !std.meta.eql(panel, e.view.cfg.panel)) {
+        if (panel) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
+    }
+    e.backdrop_stale = false;
+    e.view.cfg.panel = panel;
+    e.out.clearRetainingCapacity();
+    try e.view.draw(&e.out.writer, &e.x);
+    try g.output.writeFn(g.output.ctx, e.out.written());
+}
+
+/// While the explorer is open: a redraw or a notice due, the autosave
+/// check, and the writer's results (polled while it has work).
+fn explorerDeadline(g: *const Game, now: i96) ?i96 {
+    if (g.ex.dirty or g.notice_pending) return now;
+    const s = if (g.saves) |*x| x else return null;
+    // The writer's mutex is the only thing changed.
+    if (@constCast(&s.writer).pending()) return earliest(s.next_check, now + writer_poll_ns);
+    return s.next_check;
+}
+
+const writer_poll_ns: i96 = 20 * std.time.ns_per_ms;
 
 /// Reads the slots' times for a state menu (all empty when saving is off).
 fn readSlots(g: *Game) void {
@@ -1063,4 +1286,115 @@ test "quick keys through the game: no quick save, then Quick saved and Quick loa
     try h.tick();
     try testing.expectEqualStrings("Quick loaded", h.modes.view().notice.?);
     try testing.expectEqual(saved, liveCounter());
+}
+
+/// Types `s` into the game through `Modes` (the explorer while it is open).
+fn typeKeys(h: *SaveHarness, s: []const u8) void {
+    for (s) |c| pressKey(h, keys.Event.char(c));
+}
+
+test "the explorer from game mode: opening pauses the game, a name saves that frame, closing resumes" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .paused = false });
+    try testing.expectEqual(Modes.Mode.game, h.modes.view().mode);
+    try testing.expect(!h.g.engine.paused());
+
+    typeKeys(&h, " se");
+    try testing.expect(h.g.explorerOpen() and h.g.engine.paused());
+    try testing.expectEqual(Explorer.Mode.save, h.g.ex.x.mode);
+    // Paused: the frame doesn't move while it is open, and it draws.
+    try h.tick();
+    const saved = liveCounter();
+    try h.tick();
+    try testing.expectEqual(saved, liveCounter());
+    try testing.expect(h.g.ex.out.written().len > 0);
+
+    typeKeys(&h, "boss");
+    pressKey(&h, keys.Event.named(.enter));
+    try testing.expect(!h.g.explorerOpen() and !h.g.engine.paused());
+    try testing.expectEqual(Modes.Mode.game, h.modes.view().mode);
+    try settleSaves(&h);
+    try testing.expectEqualStrings("Saved 'boss'", h.modes.view().notice.?);
+
+    // Move on, then load it from the load explorer.
+    h.g.engine.apply(.pause, h.g.clock().now());
+    h.g.engine.apply(.step, h.g.clock().now());
+    try h.tick();
+    try testing.expect(liveCounter() != saved);
+    typeKeys(&h, " le");
+    try testing.expect(h.g.explorerOpen());
+    try testing.expectEqual(@as(usize, 1), h.g.ex.x.entries.len);
+    pressKey(&h, keys.Event.named(.enter));
+    try testing.expect(!h.g.explorerOpen());
+    // It was paused when opened: it stays paused.
+    try testing.expect(h.g.engine.paused());
+    try h.tick();
+    try testing.expectEqualStrings("Loaded 'boss'", h.modes.view().notice.?);
+    try testing.expectEqual(saved, liveCounter());
+}
+
+test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit prompt" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .paused = false });
+    h.g.saveState(.{ .named = "boss" });
+    h.g.saveState(.{ .named = "alpha" });
+    try settleSaves(&h);
+    // The mode key: TUI mode, which pauses.
+    pressKey(&h, .{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } });
+    try testing.expectEqual(Modes.Mode.tui, h.modes.view().mode);
+    try testing.expect(h.g.engine.paused());
+
+    typeKeys(&h, " le");
+    try testing.expect(h.g.explorerOpen());
+    try testing.expectEqual(@as(usize, 2), h.g.ex.x.entries.len);
+    // Delete the selected (newest) one: asked, then gone from the listing.
+    const first = try testing.allocator.dupe(u8, h.g.ex.x.selected().?.name);
+    defer testing.allocator.free(first);
+    pressKey(&h, keys.Event.char('d'));
+    pressKey(&h, keys.Event.named(.enter));
+    try testing.expectEqual(@as(usize, 1), h.g.ex.x.entries.len);
+    try testing.expect(!std.mem.eql(u8, first, h.g.ex.x.entries[0].name));
+    try testing.expectStringStartsWith(h.g.ex.x.message().?, "Deleted '");
+
+    // Esc closes: back to TUI mode, still paused.
+    pressKey(&h, keys.Event.named(.escape));
+    try testing.expect(!h.g.explorerOpen() and h.g.engine.paused());
+    try testing.expectEqual(Modes.Mode.tui, h.modes.view().mode);
+    try h.tick();
+
+    // Ctrl-C closes it and is handed to `Modes`: the quit prompt.
+    typeKeys(&h, " se");
+    try testing.expect(h.g.explorerOpen());
+    pressKey(&h, .{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true } });
+    try testing.expect(!h.g.explorerOpen());
+    try testing.expect(h.modes.view().box != null);
+}
+
+test "the quick keys in the explorer's list act on the game; it stays open" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    typeKeys(&h, " le");
+    try testing.expect(h.g.explorerOpen());
+    pressKey(&h, .{ .key = .{ .char = 's' }, .mods = .{ .ctrl = true } });
+    try testing.expect(h.g.explorerOpen());
+    try settleSaves(&h);
+    try testing.expectEqualStrings("Quick saved", h.modes.view().notice.?);
+    try testing.expectEqualStrings("Quick saved", h.g.ex.view.cfg.notice.?);
+}
+
+test "a core without save states opens no explorer" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .options = &.{.{ .key = "temui_test_serialize", .value = "off" }} });
+    typeKeys(&h, " se");
+    try testing.expect(!h.g.explorerOpen());
+    try h.tick();
+    try testing.expectEqualStrings("Can't save: this core doesn't support save states", h.modes.view().notice.?);
 }

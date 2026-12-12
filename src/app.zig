@@ -634,6 +634,8 @@ const App = struct {
             .window = a.term.window(),
             .layout = a.game_layout,
             .icons = a.term.icons,
+            .explorer_keys = .{ .leader = a.modes.config.leader, .quick_save = a.modes.config.quick_save, .quick_load = a.modes.config.quick_load },
+            .panel_layout = a.view.cfg.layout,
             .drain = a.term.drainPtr(),
             .saves = .{
                 .dir = a.save_dir,

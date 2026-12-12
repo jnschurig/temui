@@ -31,6 +31,8 @@ pub const Label = enum {
     tui,
     /// The controls screen (item 11).
     controls,
+    /// The named-state explorer (item 25).
+    states,
 
     pub fn fromMode(m: Modes.Mode) Label {
         return switch (m) {
@@ -41,7 +43,7 @@ pub const Label = enum {
 };
 
 pub const Component = enum {
-    /// `GAME`, `TUI`, `BROWSE`, `SEARCH`, `PATH` or `CONTROLS`.
+    /// `GAME`, `TUI`, `BROWSE`, `SEARCH`, `PATH`, `CONTROLS` or `STATES`.
     mode,
     /// `LEGACY` on the fixed-hold path, or `GAME MODE DISABLED` (an alert)
     /// with game input disabled.
@@ -53,7 +55,7 @@ pub const Component = enum {
     /// A box's text when the window is too small for the box, or a
     /// notice; else `Space: menu` in TUI mode, `?: help  Space: menu` in
     /// the browser, `?: help  Esc: back  Space: close` on the controls
-    /// screen (the leader's name in place of Space).
+    /// screen and the explorer (the leader's name in place of Space).
     hint,
     /// The ROM and core, e.g. `Super Metroid · Snes9x 1.63`, or the loaded
     /// game in the browser; hidden while the detailed stats are on.
@@ -226,6 +228,7 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
             .search => "SEARCH",
             .path => "PATH",
             .controls => "CONTROLS",
+            .states => "STATES",
         }),
         .flags => try w.writeAll(switch (st.flag) {
             .none => "",
@@ -248,7 +251,7 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
         } else switch (st.mode) {
             .tui => try w.print("{f}: menu", .{leader.fmt(st.leader)}),
             .browse => try w.print("?: help  {f}: menu", .{leader.fmt(st.leader)}),
-            .controls => try w.print("?: help  Esc: back  {f}: close", .{leader.fmt(st.leader)}),
+            .controls, .states => try w.print("?: help  Esc: back  {f}: close", .{leader.fmt(st.leader)}),
             .game, .search, .path => {},
         },
         .game => if (!st.detailed) {

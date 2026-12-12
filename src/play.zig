@@ -11,6 +11,9 @@
 //! paused game: until it closes, keys go to it and it does the drawing, and
 //! the game doesn't tick.
 //!
+//! The named-state explorer (leader `s` `e`, `l` `e`) is hosted by `Game`
+//! itself: keys, ticks and resizes reach it through `Game` as usual.
+//!
 //! Startup order: the terminal (`play/Terminal.zig`: detection, renderer
 //! choice, the session with stdio contained), and only then the core, so
 //! anything it prints while loading is contained. Teardown runs in reverse:
@@ -92,6 +95,8 @@ pub fn run(
         .window = term.window(),
         .layout = opts.status_line.game,
         .icons = term.icons,
+        .explorer_keys = .{ .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load },
+        .panel_layout = opts.status_line.browser,
         .drain = term.drainPtr(),
         .saves = .{
             .dir = save_dir,
