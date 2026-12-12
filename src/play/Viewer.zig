@@ -496,6 +496,7 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
         .game = src.game,
         .detailed = v.detailed_stats,
         .stats = src.status,
+        .held_pause = src.view.held_pause,
         .audio = switch (src.audio) {
             .none => .none,
             .on => |a| .{ .on = .{ .volume = a.volume, .muted = a.muted } },
@@ -835,6 +836,12 @@ test "the status line is rewritten only when its text changes" {
     v.statusChanged();
     try v.update(src, &h.stats, 2 * status_period_ns + 1);
     try testing.expect(contains(h.take(), "paused"));
+
+    // A pause held into game mode (`p`) says so.
+    src.view.held_pause = true;
+    v.statusChanged();
+    try v.update(src, &h.stats, 2 * status_period_ns + 2);
+    try testing.expect(contains(h.take(), "paused (p)"));
 }
 
 test "detailed stats toggle in the status line" {

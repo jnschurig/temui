@@ -121,7 +121,7 @@ pub fn run(
     defer controls.deinit();
     log.info("controls: {t}", .{p.system});
     const name = std.fs.path.stem(p.rom);
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .mapping = controls.mapping(p.system), .game_name = name });
+    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
     const decoder = &term.decoder;
     var sess: Session = .{ .game = &game, .modes = &modes, .fx = &fx, .controls = &controls, .store = &store, .term = &term, .diag = diag, .system = p.system, .name = name };

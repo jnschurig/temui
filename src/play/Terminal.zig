@@ -216,7 +216,7 @@ pub fn recheckKeyboard(t: *Terminal, now: i96) void {
 fn keyboardAnswer(answer: key_decoder.Answer, decoder: *key_decoder.Decoder, modes: *Modes, paused: bool, t: i96, fx: *Modes.Effects) void {
     if (modes.rechecking) {
         if (answer == .active) decoder.switchToKitty();
-        modes.recheckDone(answer == .active, t, fx);
+        modes.recheckDone(answer == .active, paused, t, fx);
         return;
     }
     switch (answer) {
