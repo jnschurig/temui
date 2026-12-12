@@ -54,6 +54,12 @@ pub fn style(basic_color: bool) []const u8 {
 /// Draws the box at `rect` (from `layout`): lines past the box are left
 /// out and long ones cut. Ends with SGR reset.
 pub fn draw(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basic_color: bool) !void {
+    return drawDimmed(w, rect, lines, basic_color, 0);
+}
+
+/// `draw`, with the lines whose bit is set in `dim` (bit 0: the first line)
+/// faint (SGR 2), unless `basic_color`, where they are plain.
+pub fn drawDimmed(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basic_color: bool, dim: u64) !void {
     std.debug.assert(rect.cols >= frame_cols and rect.rows >= frame_rows);
     const inner = rect.cols - frame_cols;
     try w.writeAll(style(basic_color));
@@ -67,8 +73,11 @@ pub fn draw(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basic_colo
         }
         try w.writeAll("│ ");
         const l = if (r - 1 < lines.len) lines[r - 1] else "";
+        const faint = !basic_color and r - 1 < 64 and dim & (@as(u64, 1) << @intCast(r - 1)) != 0;
+        if (faint) try w.writeAll("\x1b[2m");
         var n = try text.writeEscaped(w, l, inner, .{});
         while (n < inner) : (n += 1) try w.writeByte(' ');
+        if (faint) try w.writeAll("\x1b[22m");
         try w.writeAll(" │");
     }
     try w.writeAll(sgr.reset);
@@ -171,4 +180,18 @@ fn trimmed(line: []const u8, rect: Rect) []const u8 {
     const start = it.i;
     while (c < rect.col + rect.cols) : (c += 1) _ = it.nextCodepointSlice();
     return line[start..it.i];
+}
+
+test "drawDimmed: the marked lines are faint, unless basic colour" {
+    const lines = [_][]const u8{ "1  12-10 14:02", "2  empty" };
+    const rect = layout(&lines, .bottom, image).?;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try drawDimmed(&w, rect, &lines, false, 0b10);
+    const out = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, out, "\x1b[2m2  empty") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\x1b[2m1") == null);
+    w = .fixed(&buf);
+    try drawDimmed(&w, rect, &lines, true, 0b10);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[2m") == null);
 }

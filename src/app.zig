@@ -118,7 +118,7 @@ pub fn run(
         .controls = undefined,
         .diag = diag,
         .term = &term,
-        .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .browser = true }),
+        .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .quick_save = b.quick_save, .quick_load = b.quick_load, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
         .browser = .init(gpa, .{ .home = home(env), .leader = b.leader, .roms_dir = roms_dir }),

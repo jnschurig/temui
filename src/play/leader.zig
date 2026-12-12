@@ -78,6 +78,7 @@ pub const Where = enum {
     tui,
     menu,
     audio_menu,
+    state_menu,
     browser,
     browser_menu,
     search,
@@ -89,6 +90,7 @@ pub const Where = enum {
             .tui => "TUI",
             .menu => "menu",
             .audio_menu => "audio menu",
+            .state_menu => "state menu",
             .browser => "browser",
             .browser_menu => "browser menu",
             .search => "search",
@@ -140,7 +142,7 @@ pub const Conflicts = struct {
 };
 
 /// The bindings `k` shadows: game mode's speed keys and every system's game
-/// bindings (`mappings`), TUI mode's keys, the leader and audio menus, the
+/// bindings (`mappings`), TUI mode's keys, the leader, audio and state menus, the
 /// browser's keys and menu, and, for a leader that isn't printable, the
 /// browser's text prompts (a printable one is typed there).
 pub fn conflicts(k: Key, mappings: *const map.Mappings) Conflicts {
@@ -156,6 +158,7 @@ pub fn conflicts(k: Key, mappings: *const map.Mappings) Conflicts {
             out.add(item.label, .menu);
         };
         for (Modes.audio_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .audio_menu);
+        for (Modes.state_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .state_menu);
         for (Browser.menu_items_loaded) |item| if (item.key == c) out.add(item.label, .browser_menu);
     };
     if (Browser.bindingFor(&Browser.browse_keys, e)) |b| out.add(b.label, .browser);
@@ -285,6 +288,10 @@ test "conflicts: what each leader shadows" {
     try expectConflicts("k", "Leader k shadows: b (game); volume up (or ↑) (audio menu); up (browser)");
     try expectConflicts("q", "Leader q shadows: quit (menu, browser menu)");
     try expectConflicts("c", "Leader c shadows: controls (menu, browser menu)");
+    try expectConflicts("s", "Leader s shadows: left (game); save state (menu)");
+    try expectConflicts("l", "Leader l shadows: a (game); load state (menu); into directory (browser)");
+    try expectConflicts("1", "Leader 1 shadows: slot 1 (state menu)");
+    try expectConflicts("e", "Leader e shadows: up (game); ROM browser (TUI, menu); named states… (state menu)");
     try expectConflicts("+", "Leader + shadows: faster (game, TUI, menu)");
     try expectConflicts("=", "Leader = shadows: faster (game, TUI, menu)");
     try expectConflicts("G", "Leader G shadows: select (game); last entry (browser)");

@@ -129,6 +129,8 @@ notice_pending: bool,
 /// What `Modes` shows of ours: the notice, after another one already
 /// showing (`showNotice`). `Modes` keeps a slice of it.
 shown_buf: [512]u8,
+/// The slots' times for the state menus, read as one opens.
+slot_times: [9]States.Slot,
 
 /// What saving needs while a game is loaded.
 const Saves = struct {
@@ -171,6 +173,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.saves = null;
     g.notice_len = 0;
     g.notice_pending = false;
+    g.slot_times = @splat(.empty);
     const rom_dir = std.fs.path.dirname(cfg.rom_path) orelse ".";
     // The core's own files go under `saves/<system>/` too.
     const core_save_dir = if (cfg.saves) |sc| try g.openSaves(sc, cfg.rom_path) else null;
@@ -482,6 +485,7 @@ pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void 
         .view = view,
         .game = g.label,
         .audio = g.audioStatus(),
+        .slots = &g.slot_times,
     }, g.engine.stats(), now) catch |err| {
         diag.set("drawing failed: {t}", .{err});
         return err;
@@ -569,11 +573,33 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         },
         // Never on Windows: the console path always has releases.
         .recheck_keyboard => if (builtin.os.tag != .windows) out.merge(.{ .recheck_keyboard = true }),
+        .state => |cmd| g.applyState(cmd),
         .quit => out.quit = true,
         .open_browser => out.open_browser = true,
         .open_controls => out.open_controls = true,
     };
     return out;
+}
+
+fn applyState(g: *Game, cmd: Modes.StateCmd) void {
+    switch (cmd) {
+        .save_slot => |n| g.saveState(.{ .slot = n }),
+        .load_slot => |n| g.loadState(.{ .slot = n }),
+        .quick_save => g.saveState(.quick),
+        .quick_load => g.loadState(.quick),
+        .read_slots => g.readSlots(),
+        // The explorer comes with item 25's step 8.
+        .open_explorer => |d| log.info("saves: the {t} explorer isn't there yet", .{d}),
+    }
+    g.viewer.statusChanged();
+}
+
+/// Reads the slots' times for a state menu (all empty when saving is off).
+fn readSlots(g: *Game) void {
+    g.slot_times = @splat(.empty);
+    const s = if (g.saves) |*x| x else return;
+    const st = if (s.states) |*x| x else return;
+    g.slot_times = st.slotTimes();
 }
 
 /// The level to remember, or null without an audio output (nothing to
@@ -978,4 +1004,63 @@ test "a core without save states, and saving off, say so" {
     h.g.saveState(.quick);
     try h.tick();
     try testing.expectStringEndsWith(h.modes.view().notice.?, "Can't save: saving is off (see the log)");
+}
+
+/// Feeds a key press through `Modes` to the game.
+fn pressKey(h: *SaveHarness, e: keys.Event) void {
+    var fx: Modes.Effects = .{};
+    _ = h.g.handle(&h.modes, .{ .key = e }, h.g.clock().now(), &fx);
+}
+
+test "Space s 3 then Space l 3 restores; the menus show the slot's time" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    pressKey(&h, keys.Event.char(' '));
+    pressKey(&h, keys.Event.char('s'));
+    try testing.expect(h.g.slot_times[2] == .empty);
+    pressKey(&h, keys.Event.char('3'));
+    try testing.expect(h.modes.view().menu == null);
+    try settleSaves(&h);
+    try testing.expectEqualStrings("Saved slot 3", h.modes.view().notice.?);
+    const saved = liveCounter();
+    h.g.engine.apply(.step, h.g.clock().now());
+    try h.tick();
+    try testing.expect(liveCounter() != saved);
+    pressKey(&h, keys.Event.char(' '));
+    pressKey(&h, keys.Event.char('l'));
+    try testing.expect(h.g.slot_times[2] == .saved and h.g.slot_times[3] == .empty);
+    pressKey(&h, keys.Event.char('3'));
+    try h.tick();
+    try testing.expectEqualStrings("Loaded slot 3", h.modes.view().notice.?);
+    try testing.expectEqual(saved, liveCounter());
+    // An empty slot.
+    pressKey(&h, keys.Event.char(' '));
+    pressKey(&h, keys.Event.char('l'));
+    pressKey(&h, keys.Event.char('4'));
+    try h.tick();
+    try testing.expectEqualStrings("slot 4 is empty", h.modes.view().notice.?);
+}
+
+test "quick keys through the game: no quick save, then Quick saved and Quick loaded" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    const ctrl_s: keys.Event = .{ .key = .{ .char = 's' }, .mods = .{ .ctrl = true } };
+    const ctrl_l: keys.Event = .{ .key = .{ .char = 'l' }, .mods = .{ .ctrl = true } };
+    pressKey(&h, ctrl_l);
+    try h.tick();
+    try testing.expectEqualStrings("no quick save", h.modes.view().notice.?);
+    pressKey(&h, ctrl_s);
+    try settleSaves(&h);
+    try testing.expectEqualStrings("Quick saved", h.modes.view().notice.?);
+    const saved = liveCounter();
+    h.g.engine.apply(.step, h.g.clock().now());
+    try h.tick();
+    pressKey(&h, ctrl_l);
+    try h.tick();
+    try testing.expectEqualStrings("Quick loaded", h.modes.view().notice.?);
+    try testing.expectEqual(saved, liveCounter());
 }
