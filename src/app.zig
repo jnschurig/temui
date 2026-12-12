@@ -182,6 +182,7 @@ pub fn run(
     };
 
     a.loop() catch |e| {
+        // An error: no resume state (`shutdown` still writes SRAM).
         if (!a.reader.pending()) return e;
         // As below: a stuck read keeps `main` from tearing down `io`.
         const msg = if (diag.len > 0) diag.message() else @errorName(e);
@@ -193,6 +194,10 @@ pub fn run(
         std.debug.print("temui: {s}\n", .{msg});
         std.process.exit(1);
     };
+
+    // A graceful end (quit, input closed): the resume state, before
+    // `shutdown` unloads the game.
+    if (a.loaded != null) a.game.writeResume();
 
     if (a.reader.pending()) {
         // A thread may be inside a call that never returns (a hard NFS
@@ -588,7 +593,10 @@ const App = struct {
     /// owned).
     fn switchTo(a: *App, rom: []u8, core: []u8, installed: bool) !void {
         const stopped = a.loaded != null;
-        if (stopped) a.stopGame();
+        if (stopped) {
+            a.game.writeResume();
+            a.stopGame();
+        }
         try a.startGame(rom, core, installed, stopped);
     }
 
@@ -658,7 +666,7 @@ const App = struct {
         log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
         log.info("controls: {t}", .{system});
         try a.browser.setLoaded(rom, stem);
-        a.modes.prepareLaunch(stem, a.controls.mapping(system));
+        a.modes.prepareLaunch(stem, a.controls.mapping(system), a.game.quitResumes());
         // Clears the browser off the screen.
         a.game.resumeView(a.term.window()) catch |e| {
             a.diag.set("drawing failed: {t}", .{e});
@@ -682,6 +690,7 @@ const App = struct {
         a.game.stop();
         a.browser.clearLoaded();
         a.modes.config.game_name = "";
+        a.modes.config.quit_resumes = false;
         a.gpa.free(l.rom);
         a.gpa.free(l.core);
         a.gpa.free(l.stem);

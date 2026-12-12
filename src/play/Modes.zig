@@ -90,6 +90,9 @@ pub const Config = struct {
     /// TUI mode, and never reach the game.
     quick_save: leader.Key = .{ .ctrl = 's' },
     quick_load: leader.Key = .{ .ctrl = 'l' },
+    /// Quitting writes a resume state (D11): leader `q` quits at once and
+    /// one Ctrl-C quits, with no confirmation.
+    quit_resumes: bool = false,
 };
 
 /// What a `Config` without a game's mapping plays with (tests).
@@ -303,6 +306,8 @@ pub const View = struct {
     /// The game stays paused in game mode (`p`): the status line says
     /// `paused (p)`.
     held_pause: bool = false,
+    /// Quitting writes a resume state: the menu's `q` says so.
+    quit_resumes: bool = false,
 };
 
 const max_held = 16;
@@ -351,9 +356,10 @@ pub fn init(config: Config) Modes {
 /// `game_name`, played with `mapping`: game mode, or TUI mode with game
 /// input disabled, with no menu, box or held key. The input path learned
 /// so far (a recheck's result) carries over.
-pub fn prepareLaunch(m: *Modes, game_name: []const u8, mapping: *const map.Mapping) void {
+pub fn prepareLaunch(m: *Modes, game_name: []const u8, mapping: *const map.Mapping, quit_resumes: bool) void {
     m.config.game_name = game_name;
     m.config.mapping = mapping;
+    m.config.quit_resumes = quit_resumes;
     m.mode = if (m.path == .disabled) .tui else .game;
     m.held_pause = false;
     m.menu_open = null;
@@ -476,6 +482,7 @@ pub fn view(m: *const Modes) View {
         .leader = m.config.leader,
         .notice = if (m.notice) |n| n.text else null,
         .held_pause = m.held_pause,
+        .quit_resumes = m.config.quit_resumes,
     };
 }
 
@@ -544,6 +551,11 @@ fn gameModifier(m: *const Modes, e: keys.Event) bool {
 }
 
 fn ctrlC(m: *Modes, now: i96, out: *Effects) void {
+    if (m.config.quit_resumes) {
+        log.info("quit (Ctrl-C; the game resumes next time)", .{});
+        out.push(.quit);
+        return;
+    }
     if (m.modal == .quit_prompt) {
         log.info("quit confirmed (Ctrl-C at the prompt)", .{});
         out.push(.quit);
@@ -801,7 +813,10 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
         .game => m.enterGame(paused, out),
         .browser => out.push(.open_browser),
         .reset => m.openResetPrompt(out),
-        .quit => m.openModal(.quit_prompt, out),
+        .quit => if (m.config.quit_resumes) {
+            log.info("quit (the game resumes next time)", .{});
+            out.push(.quit);
+        } else m.openModal(.quit_prompt, out),
     }
     // Speed and pause show on the status line.
     switch (a) {
@@ -1442,6 +1457,43 @@ test "quit prompt: q then Enter or q quits, q then another key cancels and is co
     try testing.expect(hasQuit(h.key(ctrl('c'), 11)));
 }
 
+test "quit_resumes: leader q and one Ctrl-C quit at once, from every layer; prepareLaunch sets it per game" {
+    var h: Harness = .init(.{ .path = .kitty, .quit_resumes = true });
+    try testing.expect(h.m.view().quit_resumes);
+    _ = h.key(press(' '), 1);
+    try testing.expect(hasQuit(h.key(press('q'), 2)));
+    try testing.expect(h.m.view().box == null);
+    // One Ctrl-C: in game mode, in TUI mode, from a menu, at the reset prompt.
+    h = .init(.{ .path = .kitty, .quit_resumes = true });
+    try testing.expect(hasQuit(h.key(ctrl('c'), 0)));
+    h = .init(.{ .path = .kitty, .quit_resumes = true });
+    _ = h.key(named(.escape), 0);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    try testing.expect(hasQuit(h.key(ctrl('c'), 1)));
+    h = .init(.{ .path = .kitty, .quit_resumes = true });
+    _ = h.key(press(' '), 0);
+    _ = h.key(press('a'), 1);
+    try testing.expect(hasQuit(h.key(ctrl('c'), 2)));
+    h = .init(.{ .path = .kitty, .quit_resumes = true });
+    _ = h.key(press(' '), 0);
+    _ = h.key(press('r'), 1);
+    try testing.expect(h.m.view().box.?.modal);
+    try testing.expect(hasQuit(h.key(ctrl('c'), 2)));
+
+    // Per game: off keeps D15's prompts, on drops them.
+    h = .init(.{ .path = .kitty });
+    try testing.expect(!h.m.view().quit_resumes);
+    try testing.expect(!hasQuit(h.key(ctrl('c'), 0)));
+    h.m.prepareLaunch("next", &default_mapping, true);
+    try testing.expect(h.m.view().quit_resumes);
+    _ = h.key(press(' '), 1);
+    try testing.expect(hasQuit(h.key(press('q'), 2)));
+    h.m.prepareLaunch("other", &default_mapping, false);
+    _ = h.key(press(' '), 3);
+    try testing.expect(!hasQuit(h.key(press('q'), 4)));
+    try testing.expectEqualStrings(quit_prompt_text[0], h.m.view().box.?.lines[0]);
+}
+
 test "Ctrl-C: transient prompt, second press within 3 s quits, then it starts over" {
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(press('e'), 0);
@@ -1992,7 +2044,7 @@ test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {
     // Another system's mapping: `m` is NES controller 2 A.
     var nes = map.System.nes.defaults();
     _ = nes.bind(.{ .port = 1, .button = .a }, .{ .char = 'm' });
-    h.m.prepareLaunch("Other", &nes);
+    h.m.prepareLaunch("Other", &nes, false);
     var v = h.m.view();
     try testing.expectEqual(Mode.game, v.mode);
     try testing.expect(v.menu == null and v.box == null);
@@ -2007,7 +2059,7 @@ test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {
     const prev = quietLogs();
     defer testing.log_level = prev;
     var d: Harness = .init(.{ .path = .disabled, .browser = true });
-    d.m.prepareLaunch("Other", &default_mapping);
+    d.m.prepareLaunch("Other", &default_mapping, false);
     v = d.m.view();
     try testing.expectEqual(Mode.tui, v.mode);
     try testing.expectEqual(Flag.game_disabled, v.flag);
@@ -2021,7 +2073,7 @@ test "prepareLaunch keeps the path a recheck learned" {
     _ = h.key(press('i'), 0);
     try testing.expectEqual(Path.kitty, h.m.path);
     _ = h.key(named(.escape), 10);
-    h.m.prepareLaunch("Next", &default_mapping);
+    h.m.prepareLaunch("Next", &default_mapping, false);
     try testing.expectEqual(Mode.game, h.m.view().mode);
     try testing.expectEqual(Flag.none, h.m.view().flag);
 }
@@ -2360,7 +2412,7 @@ test "--paused holds the pause; a new game lets go of it" {
     _ = h.key(named(.escape), 10);
     try testing.expect(h.paused);
     var m = map.System.retropad.defaults();
-    h.m.prepareLaunch("next", &m);
+    h.m.prepareLaunch("next", &m, false);
     try testing.expect(!h.m.view().held_pause);
 }
 

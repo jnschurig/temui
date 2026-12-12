@@ -246,10 +246,16 @@ fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
             const slot = src.slots[item.key - '1'];
             if (slot == .empty and view.state_menu == .load) faint |= @as(u64, 1) << @intCast(n);
             break :blk slotLine(buf, item.key, slot);
-        } else std.fmt.bufPrint(buf, "{c}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
+        } else std.fmt.bufPrint(buf, "{c}  {s}", .{ item.key, labelFor(view, item) }) catch unreachable; // labels are short
         n += 1;
     }
     return .{ .lines = v.menu_lines[0..n], .dim = faint };
+}
+
+/// An item's label in `view`: quit says when the game resumes next time.
+fn labelFor(view: Modes.View, item: Modes.MenuItem) []const u8 {
+    if (item.action == .quit and view.quit_resumes) return "quit (resumes next time)";
+    return item.label;
 }
 
 /// `3  12-10 14:02`, `3  empty`, `3  unreadable`.
@@ -1154,4 +1160,14 @@ test "the state menus: a header, each slot's time or empty, empty slots faint in
     try testing.expectEqualStrings("save state", v.drawn.?.menu.?.lines[0]);
     try testing.expectEqual(@as(u64, 0), v.drawn.?.menu.?.dim);
     try testing.expect(!contains(h.take(), "\x1b[2m"));
+}
+
+test "the menu's quit says when the game resumes next time" {
+    const quit = Modes.all_items[Modes.all_items.len - 1];
+    try testing.expectEqual(Modes.Action.quit, quit.action);
+    var v: Modes.View = .{ .mode = .tui, .menu = &Modes.menu_items, .box = null };
+    try testing.expectEqualStrings("quit", labelFor(v, quit));
+    v.quit_resumes = true;
+    try testing.expectEqualStrings("quit (resumes next time)", labelFor(v, quit));
+    try testing.expectEqualStrings("reset", labelFor(v, Modes.all_items[Modes.all_items.len - 2]));
 }

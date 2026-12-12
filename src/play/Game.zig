@@ -181,6 +181,8 @@ const Saves = struct {
     interval_ns: i96,
     /// The next autosave check.
     next_check: ?i96 = null,
+    /// `saves.resume`.
+    @"resume": bool,
 };
 
 /// Why a game has no audio output.
@@ -268,6 +270,8 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
         .out = .init(gpa),
     };
 
+    // After SRAM, before `--paused`'s first frame, so that shows it.
+    g.loadResume();
     // `--paused` shows the first frame: one step, presented at once.
     if (cfg.paused) g.engine.apply(.step, clk.now());
     g.next_log = clk.now() + ns_per_s;
@@ -326,6 +330,7 @@ fn openSaves(g: *Game, sc: SavesConfig, rom_path: []const u8) error{OutOfMemory}
         .rom = rom,
         .writer = .init(g.gpa, g.io, root.dir),
         .interval_ns = @as(i96, sc.autosave_interval) * ns_per_s,
+        .@"resume" = sc.@"resume",
     };
     log.info("saves: in {s} as {t}/{s}", .{ dir, sc.system, rom.stem() });
     return abs;
@@ -395,6 +400,39 @@ fn tickSaves(g: *Game, now: i96) void {
     if (now < due) return;
     g.writeSram();
     s.next_check = now + s.interval_ns;
+}
+
+/// Whether quitting writes a resume state: `saves.resume` is on, saving is
+/// on, and the core can save states. Then quitting needs no confirmation.
+pub fn quitResumes(g: *const Game) bool {
+    const s = g.saves orelse return false;
+    return s.@"resume" and s.states != null and States.supported();
+}
+
+/// Queues the resume state's write, when quitting resumes (`quitResumes`).
+/// Every graceful exit or unload calls it before `stop`, which then writes
+/// SRAM and waits for both; an exit on an error doesn't.
+pub fn writeResume(g: *Game) void {
+    if (!g.quitResumes()) return;
+    g.saves.?.states.?.save(.@"resume") catch |err| {
+        var nb: States.Notice = undefined;
+        log.warn("saves: no resume state: {s}", .{States.saveFailedText(&nb, .@"resume", err)});
+    };
+}
+
+/// Loads the resume state, if there is one and `quitResumes`. One that
+/// fails its checks is left as it is (the next quit replaces it), with a
+/// notice, and the game starts fresh.
+fn loadResume(g: *Game) void {
+    if (!g.quitResumes()) return;
+    var nb: States.Notice = undefined;
+    var l = g.saves.?.states.?.load(.@"resume") catch |err| switch (err) {
+        // Logged.
+        error.Empty => return,
+        else => return g.setNotice("{s}; starting fresh", .{States.loadFailedText(&nb, .@"resume", err)}),
+    };
+    defer l.deinit();
+    g.setNotice("{s}", .{States.loadedText(&nb, .@"resume", &l)});
 }
 
 /// The game's save states, or null (with a notice) when saving is off.
@@ -979,6 +1017,7 @@ const SaveHarness = struct {
         paused: bool = true,
         dir: ?[]const u8 = null,
         options: []const env.Override = &.{},
+        @"resume": bool = true,
     }) !void {
         const opts = @import("test_options");
         var diag: host.Diagnostic = .{};
@@ -990,7 +1029,7 @@ const SaveHarness = struct {
             .audio = false,
             .choice = .{ .backend = .ascii, .ascii_color = .none, .cell_px = .{ .w = 10, .h = 20 } },
             .window = .{ .cols = 40, .rows = 12, .px_w = 0, .px_h = 0 },
-            .saves = .{ .dir = o.dir orelse h.dir, .system = .other },
+            .saves = .{ .dir = o.dir orelse h.dir, .system = .other, .@"resume" = o.@"resume" },
             .output = .{ .writeFn = discard },
         }, &diag);
         h.started = true;
@@ -1397,4 +1436,77 @@ test "a core without save states opens no explorer" {
     try testing.expect(!h.g.explorerOpen());
     try h.tick();
     try testing.expectEqualStrings("Can't save: this core doesn't support save states", h.modes.view().notice.?);
+}
+
+// ---- Resume (roadmap 25, step 9) ------------------------------------------
+
+const resume_path = "states/other/testcore/resume.state";
+
+fn stepFrames(h: *SaveHarness, n: usize) !void {
+    for (0..n) |_| {
+        h.g.engine.apply(.step, h.g.clock().now());
+        try h.tick();
+    }
+}
+
+test "a resume state written at quit is loaded at the next start, after SRAM; it stays, and the next one keeps it as .bak" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    try stepFrames(&h, 2);
+    const saved = liveCounter();
+    try testing.expect(h.g.quitResumes());
+    h.g.writeResume();
+    // SRAM moves on past the resume point before the unload writes it.
+    try stepFrames(&h, 3);
+    h.stop();
+    _ = try h.tmp.dir.statFile(testing.io, resume_path, .{});
+
+    // SRAM (later), then the resume state (earlier), then `--paused`'s step.
+    try h.start(.{});
+    try testing.expectEqual(saved + 1, liveCounter());
+    try testing.expectEqualStrings("Resumed", h.modes.view().notice.?);
+    const first = try h.tmp.dir.readFileAlloc(testing.io, resume_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(first);
+
+    h.g.writeResume();
+    h.stop();
+    const bak = try h.tmp.dir.readFileAlloc(testing.io, resume_path ++ ".bak", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bak);
+    try testing.expectEqualSlices(u8, first, bak);
+}
+
+test "a resume state that fails its checks is left as it is; the game starts fresh with a notice" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    const prev = testing.log_level;
+    testing.log_level = .err; // the refusal is logged as a warning
+    defer testing.log_level = prev;
+    try h.tmp.dir.createDirPath(testing.io, "states/other/testcore");
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = resume_path, .data = "not a state" });
+    try h.start(.{});
+    try testing.expectEqual(@as(u32, 1), liveCounter());
+    try testing.expectEqualStrings("Can't load the resume state: not a temui save state; starting fresh", h.modes.view().notice.?);
+    const got = try h.tmp.dir.readFileAlloc(testing.io, resume_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("not a state", got);
+}
+
+test "saves.resume off, or a core without save states: no resume state, and quitting asks" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .@"resume" = false });
+    try testing.expect(!h.g.quitResumes());
+    h.g.writeResume();
+    h.stop();
+    try testing.expectError(error.FileNotFound, h.tmp.dir.statFile(testing.io, resume_path, .{}));
+
+    try h.start(.{ .options = &.{.{ .key = "temui_test_serialize", .value = "off" }} });
+    try testing.expect(!h.g.quitResumes());
+    h.g.writeResume();
+    h.stop();
+    try testing.expectError(error.FileNotFound, h.tmp.dir.statFile(testing.io, resume_path, .{}));
 }

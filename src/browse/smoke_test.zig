@@ -269,13 +269,13 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
         .{ .bytes = "l", .log = "debug(app): input: \"k\"" },
         .{ .bytes = "\r", .log = read_done },
         .{ .bytes = "\r", .log = "info(browse): box: switch_game" },
-        // Space r Enter resets; Space q Enter quits.
+        // Space r Enter resets; Space q quits at once (the game resumes
+        // next time).
         .{ .bytes = " ", .log = "info(input): new game: tui mode" },
         .{ .bytes = "r", .log = "info(input): menu opened" },
         .{ .bytes = "\r", .log = "info(input): box: reset_prompt" },
         .{ .bytes = " ", .log = "info(play): reset" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
-        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);
@@ -304,6 +304,7 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
         return error.TestUnexpectedResult;
     }
     try expectContains(log_text, "info(input): reset confirmed");
+    try expectContains(log_text, "info(input): quit (the game resumes next time)");
     try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): stopping {s}\n", .{inner}));
 
     const saved = try t.loadState(gpa);
@@ -337,11 +338,11 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try t.saveState(gpa, .{ .last_rom = .{ .path = mario, .core = core } });
 
     // No `--core`: the saved one. Game input is disabled, so the game
-    // starts in TUI mode; Space q Enter quits.
+    // starts in TUI mode; Space q quits at once (the game resumes next
+    // time).
     var r = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
         .{ .bytes = " ", .log = "info(input): new game: tui mode" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
-        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);

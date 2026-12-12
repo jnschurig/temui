@@ -126,7 +126,7 @@ pub fn run(
     defer controls.deinit();
     log.info("controls: {t}", .{p.system});
     const name = std.fs.path.stem(p.rom);
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused });
+    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused, .quit_resumes = game.quitResumes() });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
     const decoder = &term.decoder;
     var sess: Session = .{ .game = &game, .modes = &modes, .fx = &fx, .controls = &controls, .store = &store, .term = &term, .diag = diag, .system = p.system, .name = name };
@@ -197,6 +197,10 @@ pub fn run(
         if (!controls.isOpen()) modes.tick(t, &fx);
         if (sess.outcome(game.applyEffects(&fx, t), t)) break :loop;
     }
+
+    // A graceful end (quit, `--duration`, input closed): `stop` then
+    // writes SRAM and waits for both. An error return skips it.
+    game.writeResume();
 
     const now = clock.now();
     var buf: [overlay.max_len]u8 = undefined;
