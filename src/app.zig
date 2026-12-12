@@ -181,22 +181,28 @@ pub fn run(
         if (a.gameShown() and notice.len > 0) a.modes.showNotice(notice, a.now());
     };
 
-    a.loop() catch |e| {
-        // An error: no resume state (`shutdown` still writes SRAM).
-        if (!a.reader.pending()) return e;
-        // As below: a stuck read keeps `main` from tearing down `io`.
-        const msg = if (diag.len > 0) diag.message() else @errorName(e);
-        log.err("browser failed: {s}; a directory read is still running: exiting without waiting for it", .{msg});
-        a.shutdown();
-        term.leave();
-        term_up = false;
-        log_mod.deinit();
-        std.debug.print("temui: {s}\n", .{msg});
-        std.process.exit(1);
-    };
+    if (a.loop()) |_| {} else |e| {
+        if (session.terminationRequested()) {
+            // After SIGHUP the terminal is gone and a draw fails: still a
+            // graceful end, so the saves are written below.
+            log.info("{t} after a termination signal; ending gracefully", .{e});
+        } else {
+            // An error: no resume state (`shutdown` still writes SRAM).
+            if (!a.reader.pending()) return e;
+            // As below: a stuck read keeps `main` from tearing down `io`.
+            const msg = if (diag.len > 0) diag.message() else @errorName(e);
+            log.err("browser failed: {s}; a directory read is still running: exiting without waiting for it", .{msg});
+            a.shutdown();
+            term.leave();
+            term_up = false;
+            log_mod.deinit();
+            std.debug.print("temui: {s}\n", .{msg});
+            std.process.exit(1);
+        }
+    }
 
-    // A graceful end (quit, input closed): the resume state, before
-    // `shutdown` unloads the game.
+    // A graceful end (quit, input closed, a termination signal): the resume
+    // state, before `shutdown` unloads the game.
     if (a.loaded != null) a.game.writeResume();
 
     if (a.reader.pending()) {
@@ -207,6 +213,8 @@ pub fn run(
         term.leave();
         term_up = false;
         log_mod.deinit();
+        // The exit status still names a termination signal.
+        session.reraiseTermination();
         std.process.exit(0);
     }
     a.reader.deinit();
@@ -372,6 +380,9 @@ const App = struct {
     fn loop(a: *App) !void {
         const decoder = &a.term.decoder;
         while (true) {
+            // Checked first: once a termination signal came, nothing more
+            // is drawn.
+            if (session.terminationRequested()) return log.info("termination signal; quitting", .{});
             const now_ns = a.now();
             a.store.tick(now_ns);
             try a.pollReader(now_ns);
@@ -405,6 +416,7 @@ const App = struct {
                 a.diag.set("waiting for input failed: {t}", .{err});
                 return err;
             };
+            if (wake.terminate) return log.info("termination signal; quitting", .{});
             if (wake.eof) {
                 log.info("terminal input closed; quitting", .{});
                 return;

@@ -77,6 +77,13 @@ pub fn main(init: std.process.Init) !u8 {
     defer started.deinit();
     const cfg = &started.cfg;
 
+    // After a graceful termination (`play` and the browser), the last thing
+    // done, after the summary and with the log closed (deferred below, so
+    // run before this): the signal is raised again, so the exit status still
+    // names it. On every return path, errors included: after SIGHUP the
+    // summary's write to the gone terminal fails.
+    defer session.reraiseTermination();
+
     log.init(init.gpa, io, .{
         .level = cfg.log.level,
         .log_file = opts.log_file,

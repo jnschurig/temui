@@ -457,6 +457,139 @@ fn onSignal(sig: posix.SIG) callconv(.c) void {
     _ = c.raise(sig);
 }
 
+// ---------------------------------------------------------------- graceful termination
+//
+// SIGTERM and SIGHUP (Windows: console close, logoff, shutdown) can end the
+// run gracefully, so the game's saves are written. While enabled, the first
+// one only records itself (`termination`), wakes the loop (`wake_fd`) and,
+// on POSIX, arms a 1 s `alarm`. The loop then tears down as on quit, and
+// `main` ends with `reraiseTermination`, so the exit status still names the
+// signal. A second termination signal, or the alarm (a loop stuck in a
+// core), takes today's path: restore and die at once. Crash signals never
+// come here.
+
+/// The termination being handled: a POSIX signal number, or a Windows
+/// console control type plus one; 0 for none. Set once, by the handler.
+var termination: std.atomic.Value(u32) = .init(0);
+/// Whether a termination is handled gracefully (`enableGracefulTermination`).
+var graceful: std.atomic.Value(bool) = .init(false);
+/// Where the loop is woken: its self-pipe's write end (POSIX) or an event
+/// (Windows). Written before `graceful` is set.
+var wake_fd: Fd = undefined;
+var graceful_installed = false;
+/// Windows: set by `reraiseTermination` once the teardown is done; the
+/// console handler waits on it.
+var done_event: if (is_windows) ?win.HANDLE else void = if (is_windows) null else {};
+
+/// Makes SIGTERM and SIGHUP (Windows: console close, logoff, shutdown)
+/// graceful from now on: the first wakes the loop through `wake` (a byte
+/// written to a pipe on POSIX, `SetEvent` on Windows) and
+/// `terminationRequested` turns true. Call with a session active; undo with
+/// `disableGracefulTermination` before `wake` is closed. A signal that was
+/// ignored (SIGHUP under nohup) stays ignored.
+pub fn enableGracefulTermination(wake: Fd) void {
+    std.debug.assert(handlers_installed);
+    wake_fd = wake;
+    graceful.store(true, .release);
+    if (graceful_installed) return;
+    graceful_installed = true;
+    if (is_windows) {
+        done_event = CreateEventW(null, .TRUE, .FALSE, null);
+        return;
+    }
+    const act: posix.Sigaction = .{
+        .handler = .{ .handler = onTerminate },
+        .mask = posix.sigemptyset(),
+        // The handler returns: restart the core's interrupted syscalls, as
+        // for SIGWINCH. The loop's `poll` still wakes on the pipe.
+        .flags = posix.SA.RESTART,
+    };
+    for ([_]posix.SIG{ .TERM, .HUP }) |sig| {
+        var cur: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &cur);
+        if (cur.handler.handler != posix.SIG.IGN) posix.sigaction(sig, &act, null);
+    }
+    const alarm_act: posix.Sigaction = .{
+        .handler = .{ .handler = onAlarm },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(.ALRM, &alarm_act, null);
+}
+
+/// From now on a termination signal restores and ends the process at once
+/// (a termination already taken stays recorded). Call before the wake fd
+/// is closed.
+pub fn disableGracefulTermination() void {
+    graceful.store(false, .release);
+}
+
+/// Whether a termination signal (Windows: a console close) asked the run
+/// to end. The loop stops at once and tears down; `main` then calls
+/// `reraiseTermination`.
+pub fn terminationRequested() bool {
+    return termination.load(.acquire) != 0;
+}
+
+/// Takes `code` as the termination to handle gracefully, if graceful
+/// termination is on and none was taken yet. Async-signal-safe.
+fn claimTermination(code: u32) bool {
+    if (!graceful.load(.acquire)) return false;
+    return termination.cmpxchgStrong(0, code, .acq_rel, .acquire) == null;
+}
+
+/// Ends the process by the termination it took, after the teardown: the
+/// terminal restored, the signal's default action restored and the signal
+/// raised, so the exit status names it. Windows: tells the console
+/// handler the teardown is done (it then lets the process end) and
+/// returns. Without a termination, does nothing.
+pub fn reraiseTermination() void {
+    const n = termination.load(.acquire);
+    if (n == 0) return;
+    if (is_windows) {
+        if (done_event) |e| _ = SetEvent(e);
+        return;
+    }
+    _ = alarm(0);
+    restore();
+    dieBy(@fromBackingInt(@intCast(n)));
+}
+
+/// Raises `sig` with its default action. Async-signal-safe.
+fn dieBy(sig: posix.SIG) noreturn {
+    const dfl: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(sig, &dfl, null);
+    var set = posix.sigemptyset();
+    posix.sigaddset(&set, sig);
+    posix.sigprocmask(posix.SIG.UNBLOCK, &set, null);
+    _ = c.raise(sig);
+    c._exit(128 + @as(u8, @intCast(@backingInt(sig))));
+}
+
+fn onTerminate(sig: posix.SIG) callconv(.c) void {
+    const saved_errno = c._errno().*;
+    defer c._errno().* = saved_errno;
+    if (!claimTermination(@intCast(@backingInt(sig)))) return onSignal(sig);
+    // A full pipe: a wake is pending already.
+    _ = c.write(wake_fd, "t", 1);
+    _ = alarm(1);
+}
+
+/// The graceful teardown didn't finish within the second: restore (without
+/// blocking on a terminal that stopped reading) and die by the signal.
+fn onAlarm(_: posix.SIG) callconv(.c) void {
+    const n = termination.load(.acquire);
+    if (n == 0) return;
+    restoreBestEffort();
+    dieBy(@fromBackingInt(@intCast(n)));
+}
+
+extern "c" fn alarm(seconds: c_uint) c_uint;
+
 /// Result of `pollInput`.
 pub const Input = struct {
     /// Bytes read (a prefix of the caller's buffer); empty on timeout.
@@ -544,9 +677,31 @@ fn enterWindows(vt_input: bool) EnterError!void {
     _ = SetConsoleOutputCP(CP_UTF8);
 }
 
+const CTRL_CLOSE_EVENT: win.DWORD = 2;
+const CTRL_LOGOFF_EVENT: win.DWORD = 5;
+const CTRL_SHUTDOWN_EVENT: win.DWORD = 6;
+
+extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: win.BOOL, initial: win.BOOL, name: ?[*:0]const u16) callconv(.winapi) ?win.HANDLE;
+extern "kernel32" fn SetEvent(event: win.HANDLE) callconv(.winapi) win.BOOL;
+extern "kernel32" fn WaitForSingleObject(handle: win.HANDLE, ms: win.DWORD) callconv(.winapi) win.DWORD;
+
+/// Whether a console control event ends the session, so it may be handled
+/// gracefully: close, logoff and shutdown (Ctrl-C and Ctrl-Break are keys
+/// in raw mode).
+fn ctrlTerminates(ctrl: win.DWORD) bool {
+    return ctrl == CTRL_CLOSE_EVENT or ctrl == CTRL_LOGOFF_EVENT or ctrl == CTRL_SHUTDOWN_EVENT;
+}
+
 /// Ctrl-C (if processed input is on), Ctrl-Break, close, logoff, shutdown:
-/// restore, then let the default handler terminate the process.
-fn onCtrl(_: win.DWORD) callconv(.winapi) win.BOOL {
+/// restore, then let the default handler terminate the process. With
+/// graceful termination on, a close, logoff or shutdown first wakes the
+/// loop and waits up to 1 s for its teardown (`reraiseTermination`). The
+/// handler runs on its own thread.
+fn onCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
+    if (ctrlTerminates(ctrl) and claimTermination(ctrl + 1)) {
+        _ = SetEvent(wake_fd);
+        if (done_event) |e| _ = WaitForSingleObject(e, 1000);
+    }
     restore();
     return .FALSE;
 }
@@ -765,6 +920,150 @@ test "a signal restores, then takes its previous action; crashes are caught" {
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings(string_terminator ++ leave_alt, try readAll(fds[0], &buf));
 }
+
+test "claimTermination: only while enabled, and only the first" {
+    // Pure state: runs on every OS (the Windows console handler's choice).
+    defer {
+        graceful.store(false, .release);
+        termination.store(0, .release);
+    }
+    try testing.expect(!claimTermination(15));
+    try testing.expect(!terminationRequested());
+    graceful.store(true, .release);
+    try testing.expect(claimTermination(15));
+    try testing.expect(terminationRequested());
+    // A second one falls through to the immediate exit.
+    try testing.expect(!claimTermination(1));
+    try testing.expectEqual(@as(u32, 15), termination.load(.acquire));
+    // Disabled: a recorded termination stays recorded.
+    disableGracefulTermination();
+    try testing.expect(terminationRequested());
+}
+
+test "ctrlTerminates: close, logoff and shutdown, not Ctrl-C or Ctrl-Break" {
+    try testing.expect(ctrlTerminates(CTRL_CLOSE_EVENT));
+    try testing.expect(ctrlTerminates(CTRL_LOGOFF_EVENT));
+    try testing.expect(ctrlTerminates(CTRL_SHUTDOWN_EVENT));
+    try testing.expect(!ctrlTerminates(0)); // CTRL_C_EVENT
+    try testing.expect(!ctrlTerminates(1)); // CTRL_BREAK_EVENT
+}
+
+/// What a forked child running a graceful session reports back.
+const GracefulChild = struct {
+    status: u32,
+    /// What the child wrote to its "terminal".
+    term: []u8,
+    /// What it wrote to the wake fd, then (after `|`) its own report.
+    wake: []u8,
+};
+
+/// Forks a child with a fake session on a pipe and graceful termination on,
+/// runs `body` in it, and returns how it ended.
+fn runGraceful(body: *const fn (report: c.fd_t) void, term_buf: []u8, wake_buf: []u8) !GracefulChild {
+    var term: [2]c.fd_t = undefined;
+    var wake: [2]c.fd_t = undefined;
+    if (c.pipe(&term) != 0 or c.pipe(&wake) != 0) return error.PipeFailed;
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.close(term[0]);
+        _ = c.close(wake[0]);
+        out_fd = term[1];
+        saved = null;
+        cleanup = buildStrings(.{}, &enter_buf, &cleanup_buf).cleanup;
+        kitty_pushed.store(false, .release);
+        active.store(true, .release);
+        handlers_installed = false;
+        graceful_installed = false;
+        installHandlers();
+        enableGracefulTermination(wake[1]);
+        // Reports go after the handler's byte, on the same pipe.
+        body(wake[1]);
+        c._exit(3);
+    }
+    _ = c.close(term[1]);
+    _ = c.close(wake[1]);
+    defer _ = c.close(term[0]);
+    defer _ = c.close(wake[0]);
+    var status: c_int = 0;
+    if (c.waitpid(pid, &status, 0) != pid) return error.WaitFailed;
+    return .{ .status = @bitCast(status), .term = try readToEof(term[0], term_buf), .wake = try readToEof(wake[0], wake_buf) };
+}
+
+fn expectKilledBy(sig: posix.SIG, status: u32) !void {
+    try testing.expect(posix.W.IFSIGNALED(status));
+    try testing.expectEqual(sig, posix.W.TERMSIG(status));
+}
+
+test "graceful SIGTERM: recorded, wakes the loop, then the re-raise ends by it" {
+    if (is_windows) return error.SkipZigTest;
+    var tb: [256]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    const r = try runGraceful(struct {
+        fn body(report: c.fd_t) void {
+            _ = c.raise(.TERM);
+            // Still running, with the termination recorded and the session up.
+            const ok = terminationRequested() and isActive();
+            _ = c.write(report, if (ok) "|ok" else "|bad", if (ok) 3 else 4);
+            reraiseTermination();
+        }
+    }.body, &tb, &wb);
+    try expectKilledBy(.TERM, r.status);
+    try testing.expectEqualStrings("t|ok", r.wake);
+    // The re-raise restored the terminal.
+    try testing.expectEqualStrings(string_terminator ++ leave_alt, r.term);
+}
+
+test "graceful SIGHUP: a second termination signal ends at once" {
+    if (is_windows) return error.SkipZigTest;
+    var tb: [256]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    const r = try runGraceful(struct {
+        fn body(report: c.fd_t) void {
+            _ = c.raise(.HUP);
+            _ = c.write(report, "|1", 2);
+            _ = c.raise(.TERM);
+            _ = c.write(report, "|2", 2);
+        }
+    }.body, &tb, &wb);
+    try expectKilledBy(.TERM, r.status);
+    try testing.expectEqualStrings("t|1", r.wake);
+    try testing.expectEqualStrings(string_terminator ++ leave_alt, r.term);
+}
+
+test "graceful termination: a loop that doesn't finish dies by the signal after the alarm" {
+    if (is_windows) return error.SkipZigTest;
+    var tb: [256]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    const r = try runGraceful(struct {
+        fn body(_: c.fd_t) void {
+            _ = c.raise(.TERM);
+            // Stuck: only the alarm ends this.
+            while (true) _ = pause();
+        }
+    }.body, &tb, &wb);
+    try expectKilledBy(.TERM, r.status);
+    try testing.expectEqualStrings("t", r.wake);
+    try testing.expectEqualStrings(string_terminator ++ leave_alt, r.term);
+}
+
+test "graceful termination disabled: SIGTERM restores and ends at once" {
+    if (is_windows) return error.SkipZigTest;
+    var tb: [256]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    const r = try runGraceful(struct {
+        fn body(report: c.fd_t) void {
+            disableGracefulTermination();
+            _ = c.raise(.TERM);
+            _ = c.write(report, "|after", 6);
+        }
+    }.body, &tb, &wb);
+    try expectKilledBy(.TERM, r.status);
+    try testing.expectEqualStrings("", r.wake);
+    try testing.expectEqualStrings(string_terminator ++ leave_alt, r.term);
+}
+
+extern "c" fn pause() c_int;
 
 test "restore without a session does nothing" {
     try testing.expect(!isActive());

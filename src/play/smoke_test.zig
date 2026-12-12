@@ -34,6 +34,12 @@ pub const Step = struct {
     log: ?[]const u8 = null,
     /// Bytes the pty output must gain.
     out: ?[]const u8 = null,
+    /// Sent to the child after `bytes`.
+    signal: ?posix.SIG = null,
+    /// Close the pty master after `bytes`: the terminal goes away, and the
+    /// kernel sends the child (its session leader) SIGHUP. Nothing more is
+    /// read from it.
+    close_pty: bool = false,
 };
 
 pub const Run = struct {
@@ -124,9 +130,11 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     for (spawn.env, 1..) |e, i| envp[i] = e.ptr;
     envp[spawn.env.len + 1] = null;
 
-    const master = posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
+    var master = posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
     if (master < 0) return error.OpenPtFailed;
-    defer _ = c.close(master);
+    defer if (master >= 0) {
+        _ = c.close(master);
+    };
     if (grantpt(master) != 0 or unlockpt(master) != 0) return error.PtyFailed;
     var slave_buf: [128]u8 = undefined;
     const slave = try std.fmt.bufPrintSentinel(&slave_buf, "{s}", .{ptsname(master) orelse return error.PtyFailed}, 0);
@@ -192,10 +200,21 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
                 out_mark = out.items.len;
                 log_mark = log_now.?.len;
                 if (c.write(master, st.bytes.ptr, st.bytes.len) != @as(isize, @intCast(st.bytes.len))) return error.WriteFailed;
+                if (st.signal) |sig| _ = c.kill(pid, sig);
+                if (st.close_pty) {
+                    _ = c.close(master);
+                    master = -1;
+                }
                 next_step += 1;
                 since = now();
             }
         };
+        if (master < 0) {
+            // The terminal is gone: only the exit is left to wait for.
+            if (c.waitpid(pid, &status, c.W.NOHANG) == pid) break;
+            std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+            continue;
+        }
         var pfd = [1]c.pollfd{.{ .fd = master, .events = c.POLL.IN, .revents = 0 }};
         const ready = c.poll(&pfd, 1, 10);
         var got = false;
@@ -594,4 +613,91 @@ test "play: a configured leader opens the menu and names itself; one that shadow
         try expectContains(r.log_text, "warning(config): input.leader k shadows b (game)");
         try expectContains(r.out.items, "Leader k shadows");
     }
+}
+
+/// A temp directory for `--saves.dir`, so no test touches the user's own.
+const SavesDir = struct {
+    tmp: testing.TmpDir,
+    path: [:0]u8,
+
+    fn init(gpa: std.mem.Allocator) !SavesDir {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const p = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+        defer gpa.free(p);
+        return .{ .tmp = tmp, .path = try gpa.dupeSentinel(u8, p, 0) };
+    }
+
+    fn deinit(s: *SavesDir, gpa: std.mem.Allocator) void {
+        gpa.free(s.path);
+        s.tmp.cleanup();
+    }
+
+    fn exists(s: *SavesDir, sub: []const u8) bool {
+        _ = s.tmp.dir.statFile(testing.io, sub, .{}) catch return false;
+        return true;
+    }
+};
+
+const sram_file = "saves/other/testcore.srm";
+const resume_file = "states/other/testcore/resume.state";
+
+fn expectKilledBy(r: *const Run, sig: posix.SIG) !void {
+    if (!posix.W.IFSIGNALED(r.status) or posix.W.TERMSIG(r.status) != sig) {
+        std.debug.print("expected death by SIG{t}\n", .{sig});
+        r.dump();
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "play: SIGTERM writes the resume state and SRAM, prints the summary, then ends by the signal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // Sent once the game has run a second, so SRAM has changed.
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .signal = .TERM },
+    });
+    defer r.deinit(gpa);
+    try expectKilledBy(&r, .TERM);
+    try expectContains(r.log_text, "termination signal; quitting");
+    try testing.expect(sd.exists(sram_file));
+    try testing.expect(sd.exists(resume_file));
+    // The terminal restored, then the summary.
+    const out = r.out.items;
+    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    _ = try summaryFrames(out, leave);
+}
+
+test "play: the terminal going away (SIGHUP) still writes the resume state and SRAM" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .close_pty = true },
+    });
+    defer r.deinit(gpa);
+    try expectKilledBy(&r, .HUP);
+    try testing.expect(sd.exists(sram_file));
+    try testing.expect(sd.exists(resume_file));
+}
+
+test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", "temui_test_hang_after=30" }, &.{
+        .{ .bytes = "", .log = "temui test core: hanging after 30 frames", .signal = .TERM },
+    });
+    defer r.deinit(gpa);
+    try expectKilledBy(&r, .TERM);
+    const out = r.out.items;
+    // The terminal restored; no summary, and no resume state (the loop
+    // never got to serialize).
+    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    try testing.expectError(error.NoSummary, summaryFrames(out, leave));
+    try testing.expect(!sd.exists(resume_file));
 }
