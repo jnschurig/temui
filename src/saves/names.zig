@@ -70,12 +70,9 @@ pub fn fits(name: []const u8, cp: u21) bool {
     return chars + 1 <= max_chars;
 }
 
-/// Names compare case-insensitively, folding ASCII only, on every OS.
-pub fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(a, b);
-}
-
-/// `prefix` starts `name`, case-insensitively (ASCII folding).
+/// `prefix` starts `name`, case-insensitively (ASCII folding), for Tab
+/// completion. Whether two names are one file is the filesystem's call
+/// (`States.namedExists`).
 pub fn startsWithIgnoreCase(name: []const u8, prefix: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(name, prefix);
 }
@@ -149,9 +146,9 @@ test "fits counts characters and bytes" {
     try testing.expect(!fits(comptime rep("ボ", 53), 0x30DC));
 }
 
-test "names compare case-insensitively, ASCII only" {
-    try testing.expect(eqlIgnoreCase("Boss", "bOSS"));
-    try testing.expect(!eqlIgnoreCase("État", "état"));
+test "prefixes match case-insensitively, ASCII only" {
+    try testing.expect(startsWithIgnoreCase("Boss", "bOSS"));
+    try testing.expect(!startsWithIgnoreCase("État", "ét"));
     try testing.expect(startsWithIgnoreCase("Boss fight", "bo"));
     try testing.expect(!startsWithIgnoreCase("Bo", "boss"));
 }

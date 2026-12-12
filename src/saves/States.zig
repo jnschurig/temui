@@ -407,6 +407,31 @@ pub fn freeNamed(gpa: std.mem.Allocator, list: []Named) void {
     gpa.free(list);
 }
 
+/// Whether a save under `name` would replace a file, after the pending
+/// writes. The filesystem decides: on a case-insensitive one "Boss" finds
+/// "boss". An error other than "not found" counts as existing (logged), so
+/// the explorer asks rather than overwriting without a word.
+pub fn namedExists(s: *States, name: []const u8) bool {
+    s.writer.drain();
+    var db: layout.PathBuf = undefined;
+    const sub = s.rom.namedDir(&db);
+    var nb: layout.PathBuf = undefined;
+    const file = layout.stateName(&nb, .{ .named = name });
+    var dir = (s.root.openExisting(sub) catch |err| {
+        log.warn("could not open {s}: {t}", .{ sub, err });
+        return true;
+    }) orelse return false;
+    defer dir.close(s.root.io);
+    _ = dir.statFile(s.root.io, file, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => {
+            log.warn("could not check {s}/{s}: {t}", .{ sub, file, err });
+            return true;
+        },
+    };
+    return true;
+}
+
 /// Deletes a named state by renaming it to `<name>.state.bak` (replacing
 /// an older one), so one delete can be undone by hand, as one overwrite
 /// can. `error.Empty` when there is none.
@@ -732,4 +757,19 @@ test "listing with no states yet is empty" {
     defer freeNamed(testing.allocator, list);
     try testing.expectEqual(@as(usize, 0), list.len);
     try testing.expectError(error.Empty, f.s.deleteNamed("x"));
+}
+
+test "namedExists asks the filesystem, so its case rules decide" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    try testing.expect(!f.s.namedExists("boss")); // no named directory yet
+    const bytes = try f.stateBytes(.{});
+    defer testing.allocator.free(bytes);
+    try f.writeState(.{ .named = "boss" }, bytes);
+    try testing.expect(f.s.namedExists("boss"));
+    try testing.expect(!f.s.namedExists("other"));
+    // "BOSS" is the same file exactly when the filesystem folds case.
+    const folds = if (f.tmp.dir.statFile(testing.io, "states/other/Game/named/BOSS.state", .{})) |_| true else |_| false;
+    try testing.expectEqual(folds, f.s.namedExists("BOSS"));
 }
