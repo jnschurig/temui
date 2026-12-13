@@ -141,7 +141,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
                 const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), validate_opts);
                 if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = invalid_path orelse l.path, .messages = report.errors });
                 s.warnings = report.warnings;
-                if (opts.command == .run) schema.keepRunKeys(&cfg);
+                if (opts.command == .run or opts.command == .saves) schema.keepRunKeys(&cfg);
             },
         }
     }
@@ -223,6 +223,7 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     b.open_last = cfg.roms.open_last;
     b.saves = cfg.saves;
     opts.run.saves_dir = cfg.saves.dir;
+    opts.saves.dir = cfg.saves.dir;
 }
 
 /// The status-line notice `play` and the browser show once at startup: the

@@ -20,6 +20,7 @@ const config_load = @import("config/load.zig");
 const config_command = @import("config/command.zig");
 const layout = @import("saves/layout.zig");
 const States = @import("saves/States.zig");
+const saves_import = @import("saves/import.zig");
 const browse_path = @import("browse/path.zig");
 
 pub const std_options: std.Options = .{
@@ -184,6 +185,16 @@ pub fn main(init: std.process.Init) !u8 {
             try stderr.flush();
             return code;
         },
+        .saves => {
+            // Asks before replacing a save only when someone can answer.
+            const tty = try std.Io.File.stdin().isTty(io) and try std.Io.File.stderr().isTty(io);
+            const arena = init.arena.allocator();
+            const dir = try layout.saveDir(arena, opts.saves.dir, init.environ_map);
+            const code = try saves_import.run(io, arena, &opts.saves, dir, if (tty) askOnTerminal else null, stdout, stderr);
+            try stdout.flush();
+            try stderr.flush();
+            return code;
+        },
         .core => {
             const code = try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr);
             try stdout.flush();
@@ -220,7 +231,7 @@ fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const 
     );
 }
 
-/// `config init`'s question: written to stderr, answered on stdin; `y`
+/// `config init`'s and `saves import`'s question: written to stderr, answered on stdin; `y`
 /// (or `yes`, any case) is yes, anything else (EOF too) no.
 fn askOnTerminal(io: std.Io, question: []const u8) bool {
     var ew: std.Io.File.Writer = .initStreaming(.stderr(), io, &.{});
@@ -397,6 +408,7 @@ test {
     _ = @import("saves/States.zig");
     _ = @import("saves/Explorer.zig");
     _ = @import("saves/ExplorerView.zig");
+    _ = saves_import;
     _ = @import("cores/store.zig");
     _ = @import("state.zig");
     _ = @import("cwd.zig");

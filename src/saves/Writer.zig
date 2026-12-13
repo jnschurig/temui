@@ -190,21 +190,29 @@ fn elapsed(io: Io, t0: Io.Timestamp) u64 {
 }
 
 fn writeJob(io: Io, root: Io.Dir, job: Job) !void {
-    var dir = try root.createDirPathOpen(io, job.dir, .{});
+    return writeFile(io, root, job.dir, job.name, job.bytes, job.keep_bak);
+}
+
+/// What a job does, on the calling thread: writes `bytes` to `dir/name`
+/// under `root` atomically (creating `dir`), first keeping the file it
+/// replaces as `<name>.bak` when `keep_bak`. `saves import` uses it
+/// directly.
+pub fn writeFile(io: Io, root: Io.Dir, dir_path: []const u8, name: []const u8, bytes: []const u8, keep_bak: bool) !void {
+    var dir = try root.createDirPathOpen(io, dir_path, .{});
     defer dir.close(io);
-    var t = try atomic_file.createTemp(io, dir, job.name);
+    var t = try atomic_file.createTemp(io, dir, name);
     errdefer t.discard();
     var buf: [64 * 1024]u8 = undefined;
     var fw = t.file.writer(io, &buf);
-    fw.interface.writeAll(job.bytes) catch return fw.err.?;
+    fw.interface.writeAll(bytes) catch return fw.err.?;
     fw.interface.flush() catch return fw.err.?;
     try t.close();
-    if (job.keep_bak) {
+    if (keep_bak) {
         // Old → .bak, then temp → final: a crash in between leaves the
         // state under .bak, never nothing.
         var bak_buf: [atomic_file.max_name + 4]u8 = undefined;
-        const bak = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{job.name}) catch unreachable;
-        dir.rename(job.name, dir, bak, io) catch |err| switch (err) {
+        const bak = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{name}) catch unreachable;
+        dir.rename(name, dir, bak, io) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return atomic_file.inUse(Io.Dir.RenameError, err),
         };

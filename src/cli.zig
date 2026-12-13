@@ -19,13 +19,16 @@ const System = map.System;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
-pub const Command = enum { none, help, version, browse, run, detect, play, core, config };
+pub const Command = enum { none, help, version, browse, run, detect, play, core, config, saves };
 
 /// `temui core <sub>`.
 pub const CoreSub = enum { install, list, update, remove };
 
 /// `temui config <sub>`.
 pub const ConfigSub = enum { path, check, init };
+
+/// `temui saves <sub>`.
+pub const SavesSub = enum { import };
 
 /// `play --keyboard`: the input path. Ignored on Windows (console input).
 pub const Keyboard = enum { auto, kitty, legacy };
@@ -82,6 +85,8 @@ pub const Options = struct {
     browse: Browse = .{},
     /// Set when `command == .config`.
     config: ConfigCmd = .{},
+    /// Set when `command == .saves`.
+    saves: SavesCmd = .{},
     set_buf: [max_sets]Set = undefined,
     set_len: usize = 0,
 
@@ -94,7 +99,7 @@ pub const Options = struct {
     /// Whether the command reads `config.lua`.
     pub fn readsConfig(self: *const Options) bool {
         return switch (self.command) {
-            .browse, .play, .run, .core => true,
+            .browse, .play, .run, .core, .saves => true,
             .none, .help, .version, .detect, .config => false,
         };
     }
@@ -108,6 +113,19 @@ pub const ConfigCmd = struct {
     /// `init --force`: replace existing files (after backing them up)
     /// without asking.
     force: bool = false,
+};
+
+/// `temui saves import <rom> [<srm>] [--force]`.
+pub const SavesCmd = struct {
+    sub: SavesSub = .import,
+    rom: []const u8 = "",
+    /// The SRAM file to copy; null: `<rom dir>/<rom>.srm`.
+    srm: ?[]const u8 = null,
+    /// Replace an existing save (kept as `.srm.bak`) without asking.
+    force: bool = false,
+    /// From the config's `saves.dir`, set by `main`; null: the data
+    /// directory.
+    dir: ?[]const u8 = null,
 };
 
 /// Bare `temui`: the ROM browser. The options a launched game takes from
@@ -344,7 +362,7 @@ pub const Error = struct {
             .run_only, .detect_only, .play_only, .core_only, .config_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
             .invalid_choice => try w.print("temui: option '{s}' needs one of kitty, halfblock, ascii, auto; got '{s}'\n", .{ e.arg, e.value }),
             .invalid_subcommand => {
-                const subs = if (eql(e.arg, "config")) "path, check or init" else "install, list, update or remove";
+                const subs = if (eql(e.arg, "config")) "path, check or init" else if (eql(e.arg, "saves")) "import" else "install, list, update or remove";
                 if (e.value.len == 0)
                     try w.print("temui: {s} needs one of {s}\n", .{ e.arg, subs })
                 else
@@ -355,8 +373,8 @@ pub const Error = struct {
             else
                 try w.print("temui: unknown option '{s}' (did you mean --{s}?)\n", .{ e.arg, e.value }),
             .table_key => try w.print("temui: option '{s}': its value is a table; set it in config.lua\n", .{e.arg}),
-            .key_not_used => if (eql(e.value, "run") or eql(e.value, "core"))
-                try w.print("temui: option '{s}' has no effect with '{s}', which takes only {s}\n", .{ e.arg, e.value, if (eql(e.value, "run")) run_flags else core_flags })
+            .key_not_used => if (eql(e.value, "run") or eql(e.value, "saves") or eql(e.value, "core"))
+                try w.print("temui: option '{s}' has no effect with '{s}', which takes only {s}\n", .{ e.arg, e.value, if (eql(e.value, "core")) core_flags else run_flags })
             else
                 try w.print("temui: option '{s}' has no effect with '{s}'\n", .{ e.arg, e.value }),
             .too_many_sets => try w.print("temui: too many config-key options (at most {d})\n", .{max_sets}),
@@ -420,8 +438,9 @@ const Where = enum {
     core_install_update,
     /// `core update` only.
     core_update,
-    /// `config init` only; the subcommand is checked after parsing.
-    config_init,
+    /// `config init` and `saves import`; the subcommand is checked after
+    /// parsing.
+    force,
     /// The commands that read a config, and `config`.
     config_path,
     /// The commands that read a config.
@@ -437,9 +456,9 @@ const Where = enum {
             .detect => c == .detect,
             .detect_play_browse => c == .detect or c == .play or c == .none,
             .core_install_update, .core_update => c == .core,
-            .config_init => c == .config,
-            .config_path => c == .none or c == .play or c == .run or c == .core or c == .config,
-            .reads_config => c == .none or c == .play or c == .run or c == .core,
+            .force => c == .config or c == .saves,
+            .config_path => c == .none or c == .play or c == .run or c == .core or c == .config or c == .saves,
+            .reads_config => c == .none or c == .play or c == .run or c == .core or c == .saves,
         };
     }
 
@@ -458,7 +477,7 @@ const Where = enum {
             .play, .play_browse => .play_only,
             .detect, .detect_play_browse => .detect_only,
             .core_install_update, .core_update => .core_only,
-            .config_path, .reads_config, .config_init => .config_only,
+            .config_path, .reads_config, .force => .config_only,
         };
     }
 };
@@ -474,7 +493,7 @@ fn whereOf(name: []const u8) ?Where {
         .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
         .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
         .{ "--check", .core_update },           .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
-        .{ "--force", .config_init },          .{ "--state", .run_play },
+        .{ "--force", .force },                 .{ "--state", .run_play },
     };
     for (table) |e| if (eql(e[0], name)) return e[1];
     return null;
@@ -492,9 +511,9 @@ fn validWith(name: []const u8) []const u8 {
         .detect_play_browse => "'detect', 'play' or bare 'temui'",
         .core_install_update => "'core install' or 'core update'",
         .core_update => "'core update'",
-        .config_path => "'play', 'run', 'core', 'config' or bare 'temui'",
-        .reads_config => "'play', 'run', 'core' or bare 'temui'",
-        .config_init => "'config init'",
+        .config_path => "'play', 'run', 'core', 'config', 'saves' or bare 'temui'",
+        .reads_config => "'play', 'run', 'core', 'saves' or bare 'temui'",
+        .force => "'config init' or 'saves import'",
     };
 }
 
@@ -508,6 +527,8 @@ pub fn parse(args: []const [:0]const u8) Result {
     var frames_set = false;
     var core_sub: ?CoreSub = null;
     var config_sub: ?ConfigSub = null;
+    var saves_sub: ?SavesSub = null;
+    var force = false;
     // The first option of each kind and its position, so that once the
     // command is known the earliest misplaced one is reported.
     const Seen = struct { name: []const u8, pos: usize };
@@ -541,7 +562,7 @@ pub fn parse(args: []const [:0]const u8) Result {
         } else if (eql(arg, "--check")) {
             opts.core.check = true;
         } else if (eql(arg, "--force")) {
-            opts.config.force = true;
+            force = true;
         } else if (matchValued(arg)) |m| {
             const value = m.inline_value orelse blk: {
                 i += 1;
@@ -613,8 +634,18 @@ pub fn parse(args: []const [:0]const u8) Result {
             if (addSet(&opts, k, value, d.flag)) |e| return .{ .err = e };
         } else if (arg.len > 1 and arg[0] == '-') {
             return .{ .err = .{ .kind = .unknown_option, .arg = arg } };
-        } else if (cmd == .none and (eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core") or eql(arg, "config"))) {
+        } else if (cmd == .none and (eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core") or eql(arg, "config") or eql(arg, "saves"))) {
             cmd = std.meta.stringToEnum(Command, arg).?;
+            continue;
+        } else if (cmd == .saves and saves_sub == null) {
+            saves_sub = std.meta.stringToEnum(SavesSub, arg) orelse
+                return .{ .err = .{ .kind = .invalid_subcommand, .arg = "saves", .value = arg } };
+            continue;
+        } else if (cmd == .saves and opts.saves.rom.len == 0) {
+            opts.saves.rom = arg;
+            continue;
+        } else if (cmd == .saves and opts.saves.srm == null) {
+            opts.saves.srm = arg;
             continue;
         } else if (cmd == .config and config_sub == null) {
             config_sub = std.meta.stringToEnum(ConfigSub, arg) orelse
@@ -711,9 +742,16 @@ pub fn parse(args: []const [:0]const u8) Result {
         },
         .config => {
             opts.config.sub = config_sub orelse return .{ .err = .{ .kind = .invalid_subcommand, .arg = "config" } };
-            if (opts.config.sub != .init) if (first.get(.config_init)) |seen|
+            if (opts.config.sub != .init) if (first.get(.force)) |seen|
                 return .{ .err = .{ .kind = .config_only, .arg = seen.name } };
+            opts.config.force = force;
             opts.command = .config;
+        },
+        .saves => {
+            opts.saves.sub = saves_sub orelse return .{ .err = .{ .kind = .invalid_subcommand, .arg = "saves" } };
+            if (opts.saves.rom.len == 0) return missingRequired("<rom>", "saves import");
+            opts.saves.force = force;
+            opts.command = .saves;
         },
         .help, .version, .browse => unreachable,
     }
@@ -745,7 +783,7 @@ fn addSet(opts: *Options, key: usize, text: []const u8, flag: []const u8) ?Error
 fn keyUsedBy(cmd: Command, key: usize) bool {
     return switch (cmd) {
         .none, .play => true,
-        .run => schema.keys[key].all_commands or schema.keys[key].run_too,
+        .run, .saves => schema.keys[key].all_commands or schema.keys[key].run_too,
         .core => schema.keys[key].all_commands,
         .help, .version, .browse, .detect, .config => false,
     };
@@ -753,7 +791,7 @@ fn keyUsedBy(cmd: Command, key: usize) bool {
 
 /// `--log.level and --cores.buildbot_url`: the keys `core` takes.
 const core_flags = flagList(false);
-/// The keys `run` takes: `core`'s, and `saves.dir`.
+/// The keys `run` and `saves` take: `core`'s, and `saves.dir`.
 const run_flags = flagList(true);
 
 fn flagList(comptime run: bool) []const u8 {
@@ -812,6 +850,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\       temui core list
         \\       temui core remove <system|core>...
         \\       temui config path | check [<file>] | init [--force]
+        \\       temui saves import <rom> [<srm>] [--force]
         \\
         \\Options:
         \\  -h, --help              Show this help and exit
@@ -905,8 +944,13 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\  init                    Write commented templates of config.lua and controls.lua
         \\      --force             init: replace existing files without asking (backups kept)
         \\
-        \\Config keys as flags ('play' and bare 'temui' take every key; 'run' takes
-        \\{s}; 'core' takes {s}):
+        \\Saves commands (saves and states live under saves.dir, else the data directory):
+        \\  import <rom> [<srm>]    Copy an SRAM file (default: <rom>.srm beside the ROM) in as
+        \\                          the ROM's save; temui reads and writes that copy from then on
+        \\      --force             Replace an existing save without asking (kept as .srm.bak)
+        \\
+        \\Config keys as flags ('play' and bare 'temui' take every key; 'run' and
+        \\'saves' take {s}; 'core' takes {s}):
         \\
     , .{ run_flags, core_flags });
     for (schema.keys) |k| {
@@ -1621,7 +1665,7 @@ test "dotted config flag messages" {
         .{ .{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "run" }, "temui: option '--emulation.speed' has no effect with 'run', which takes only --log.level, --cores.buildbot_url and --saves.dir\n" },
         .{ .{ .kind = .key_not_used, .arg = "--saves.dir", .value = "core" }, "temui: option '--saves.dir' has no effect with 'core', which takes only --log.level and --cores.buildbot_url\n" },
         .{ .{ .kind = .key_not_used, .arg = "--log.level", .value = "detect" }, "temui: option '--log.level' has no effect with 'detect'\n" },
-        .{ .{ .kind = .config_only, .arg = "--no-config" }, "temui: option '--no-config' is only valid with 'play', 'run', 'core' or bare 'temui'\n" },
+        .{ .{ .kind = .config_only, .arg = "--no-config" }, "temui: option '--no-config' is only valid with 'play', 'run', 'core', 'saves' or bare 'temui'\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "config" }, "temui: config needs one of path, check or init\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "config", .value = "x" }, "temui: unknown config command 'x'; expected path, check or init\n" },
     };
@@ -1673,16 +1717,51 @@ test "config: subcommands" {
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try (Error{ .kind = .config_only, .arg = "--force" }).write(&w);
-    try testing.expect(std.mem.startsWith(u8, w.buffered(), "temui: option '--force' is only valid with 'config init'\n"));
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "temui: option '--force' is only valid with 'config init' or 'saves import'\n"));
     // `config` is a ROM after `play`.
     try testing.expectEqualStrings("config", (try expectPlay(&.{ "play", "config" })).play.rom);
+}
+
+test "saves import: arguments, --force and the keys it takes" {
+    const a = parse(&.{ "saves", "import", "/r/G.sfc" }).ok;
+    try testing.expectEqual(Command.saves, a.command);
+    try testing.expectEqual(SavesSub.import, a.saves.sub);
+    try testing.expectEqualStrings("/r/G.sfc", a.saves.rom);
+    try testing.expectEqual(null, a.saves.srm);
+    try testing.expect(!a.saves.force);
+    try testing.expect(a.readsConfig());
+    const b = parse(&.{ "--force", "saves", "import", "G.sfc", "old/G.srm", "--saves.dir", "/s", "-v" }).ok;
+    try testing.expectEqualStrings("old/G.srm", b.saves.srm.?);
+    try testing.expect(b.saves.force);
+    try testing.expect(!b.config.force);
+    try testing.expectEqualStrings("/s", setText(&b, "saves.dir").?);
+    try testing.expect(isVerbose(&b));
+    try testing.expect(parse(&.{ "saves", "import", "G.sfc", "--no-config" }) == .ok);
+    try testing.expect(parse(&.{ "saves", "import", "G.sfc", "--config", "c.lua" }) == .ok);
+    try expectErr(&.{"saves"}, .invalid_subcommand, "saves");
+    try expectErr(&.{ "saves", "export" }, .invalid_subcommand, "saves");
+    try expectErr(&.{ "saves", "import" }, .missing_required, "<rom>");
+    try expectErr(&.{ "saves", "import", "a", "b", "c" }, .unexpected_argument, "c");
+    try expectErr(&.{ "saves", "import", "a", "--overlay" }, .play_only, "--overlay");
+    try expectErr(&.{ "saves", "import", "a", "--state", "1" }, .run_only, "--state");
+    try expectErr(&.{ "saves", "import", "a", "--emulation.speed", "2" }, .key_not_used, "--emulation.speed");
+    try expectErr(&.{ "config", "path", "--force" }, .config_only, "--force");
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try (Error{ .kind = .invalid_subcommand, .arg = "saves", .value = "export" }).write(&w);
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "temui: unknown saves command 'export'; expected import\n"));
+    w = .fixed(&buf);
+    try (Error{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "saves" }).write(&w);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "which takes only --log.level, --cores.buildbot_url and --saves.dir") != null);
+    // `saves` is a ROM after `play`.
+    try testing.expectEqualStrings("saves", (try expectPlay(&.{ "play", "saves" })).play.rom);
 }
 
 test "usage lists the config flags and commands" {
     var buf: [16384]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "'run' takes\n--log.level, --cores.buildbot_url and --saves.dir; 'core' takes --log.level and --cores.buildbot_url", "      --saves.dir         Where saves", "      --input.quick_save  Writes the quick save state", "      --saves.autosave_interval Seconds" }) |want| {
+    for ([_][]const u8{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "'run' and\n'saves' take --log.level, --cores.buildbot_url and --saves.dir; 'core' takes --log.level and --cores.buildbot_url", "temui saves import <rom> [<srm>] [--force]", "  import <rom> [<srm>]    Copy an SRAM file", "      --saves.dir         Where saves", "      --input.quick_save  Writes the quick save state", "      --saves.autosave_interval Seconds" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;
