@@ -894,13 +894,18 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\
         \\Play keys: game mode sends keys to the game; the mode key (Esc where the
         \\terminal reports releases, and Ctrl-] everywhere) toggles TUI mode, which
-        \\dims the game.
+        \\dims and pauses the game.
         \\  Game:  e s d f  Up Left Down Right   l k i j  A B X Y   a ;  L R
         \\         h  Start   g  Select   + - 0  Faster, slower, normal speed
-        \\  TUI:   p  Pause / resume       .  Step one frame    o  Detailed stats
+        \\  TUI:   p  Stay paused in game mode   .  Step one frame (also in game
+        \\         mode while paused)   o  Detailed stats
         \\         + or =  Faster          -  Slower            0  Normal speed
         \\         i, Enter  Back to game  Space  Menu (q: quit)   Esc  Back out
-        \\  Quit:  Space q q (or Enter), or Ctrl-C twice. Stuck: Ctrl-C twice quits (exit 130).
+        \\  Saves: Space s / Space l, then 1-9 (a slot) or e (named states);
+        \\         Ctrl-S / Ctrl-L quick save and load (--input.quick_save, quick_load)
+        \\  Quit:  Space q, or Ctrl-C: at once while a resume state is written
+        \\         (saves.resume), else Space q q (or Enter), or Ctrl-C twice.
+        \\         Stuck: Ctrl-C twice quits (exit 130).
         \\  Space is the leader (--input.leader): it opens the menu in every mode.
         \\Game input needs key releases: the kitty keyboard protocol (Ghostty, kitty,
         \\WezTerm, Rex, foot) or Windows. Elsewhere (tmux, Terminal.app) it is
