@@ -246,11 +246,27 @@ pub const Root = struct {
     /// sweeps its stale temporary files (best effort, logged).
     pub fn openDir(r: *const Root, sub: []const u8) !Io.Dir {
         const d = try r.dir.createDirPathOpen(r.io, sub, .{ .open_options = .{ .iterate = true } });
+        r.sweep(d, sub);
+        return d;
+    }
+
+    /// Sweeps `sub`'s stale temporary files if it exists, without creating
+    /// it (best effort, logged): for directories written through the
+    /// `Writer`, which doesn't sweep.
+    pub fn sweepExisting(r: *const Root, sub: []const u8) void {
+        var d = (r.openExisting(sub) catch |err| {
+            log.warn("could not open {s} to sweep it: {t}", .{ sub, err });
+            return;
+        }) orelse return;
+        defer d.close(r.io);
+        r.sweep(d, sub);
+    }
+
+    fn sweep(r: *const Root, d: Io.Dir, sub: []const u8) void {
         const now = Io.Timestamp.now(r.io, .real);
         _ = atomic_file.sweepTemps(r.io, d, now, atomic_file.default_temp_max_age) catch |err| {
             log.warn("could not sweep temporary files in {s}: {t}", .{ sub, err });
         };
-        return d;
     }
 
     /// Opens `sub` if it exists (no creating, no sweep), for reading.
@@ -390,4 +406,30 @@ test "Root creates directories and sweeps stale temporaries" {
     defer d2.close(testing.io);
     try testing.expectError(error.FileNotFound, d2.statFile(testing.io, t.name(), .{}));
     try testing.expectEqual(@as(?Io.Dir, null), try root.openExisting("states/nes"));
+}
+
+test "sweepExisting sweeps stale temporaries and creates nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: Root = .{ .io = testing.io, .dir = tmp.dir };
+    root.sweepExisting("states/snes/Missing");
+    try testing.expectEqual(@as(?Io.Dir, null), try root.openExisting("states/snes/Missing"));
+
+    try tmp.dir.createDirPath(testing.io, "states/snes/Game");
+    var d = (try root.openExisting("states/snes/Game")).?;
+    defer d.close(testing.io);
+    var stale = try atomic_file.createTemp(testing.io, d, "resume.state");
+    try stale.close();
+    var fresh = try atomic_file.createTemp(testing.io, d, "slot1.state");
+    try fresh.close();
+    const old = Io.Timestamp.now(testing.io, .real).subDuration(.fromSeconds(2 * 60 * 60));
+    {
+        const f = try d.openFile(testing.io, stale.name(), .{ .mode = .read_write });
+        defer f.close(testing.io);
+        try f.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = old } });
+    }
+    root.sweepExisting("states/snes/Game");
+    try testing.expectError(error.FileNotFound, d.statFile(testing.io, stale.name(), .{}));
+    // A temporary under the age limit may be a write in progress: kept.
+    _ = try d.statFile(testing.io, fresh.name(), .{});
 }

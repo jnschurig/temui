@@ -48,7 +48,8 @@ pub fn run(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const 
         return fail(err, "no save directory: saves.dir isn't set and there is no home directory", .{});
     var db: layout.PathBuf = undefined;
     const sram_dir = r.sramDir(&db);
-    const target = try std.fs.path.join(arena, &.{ dir_path, sram_dir, srm_name });
+    // For messages: native separators (`sram_dir` uses `/`, which every OS opens).
+    const target = try std.fs.path.join(arena, &.{ dir_path, "saves", @tagName(r.system), srm_name });
     var bb: layout.PathBuf = undefined;
     const bak = r.sramBakName(&bb);
 
@@ -125,8 +126,13 @@ const Fixture = struct {
         f.tmp.cleanup();
     }
 
+    /// `<base>/<sub>`, with `sub`'s `/` as the native separator, as
+    /// messages show paths.
     fn path(f: *Fixture, sub: []const u8) ![]const u8 {
-        return std.fs.path.join(f.arena.allocator(), &.{ f.base, sub });
+        const a = f.arena.allocator();
+        const native = try a.dupe(u8, sub);
+        std.mem.replaceScalar(u8, native, '/', std.fs.path.sep);
+        return std.fs.path.join(a, &.{ f.base, native });
     }
 
     fn write(f: *Fixture, sub: []const u8, data: []const u8) !void {

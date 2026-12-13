@@ -90,11 +90,18 @@ pub fn submit(w: *Writer, tag: u32, dir: []const u8, name: []const u8, bytes: []
     errdefer w.gpa.free(n);
     const job: Job = .{ .tag = tag, .dir = d, .name = n, .bytes = bytes, .keep_bak = keep_bak };
     if (w.thread == null) {
+        // Room for the result first: once `job.deinit` runs, nothing here
+        // may fail (the errdefers above would free its buffers again).
+        {
+            w.mutex.lockUncancelable(w.io);
+            defer w.mutex.unlock(w.io);
+            try w.results.ensureUnusedCapacity(w.gpa, 1);
+        }
         const r = w.perform(job);
         job.deinit(w.gpa);
         w.mutex.lockUncancelable(w.io);
         defer w.mutex.unlock(w.io);
-        try w.results.append(w.gpa, r);
+        w.results.appendAssumeCapacity(r);
         return;
     }
     w.mutex.lockUncancelable(w.io);
@@ -207,17 +214,26 @@ pub fn writeFile(io: Io, root: Io.Dir, dir_path: []const u8, name: []const u8, b
     fw.interface.writeAll(bytes) catch return fw.err.?;
     fw.interface.flush() catch return fw.err.?;
     try t.close();
+    var bak_buf: [atomic_file.max_name + 4]u8 = undefined;
+    const bak = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{name}) catch unreachable;
+    var moved = false;
     if (keep_bak) {
         // Old → .bak, then temp → final: a crash in between leaves the
         // state under .bak, never nothing.
-        var bak_buf: [atomic_file.max_name + 4]u8 = undefined;
-        const bak = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{name}) catch unreachable;
-        dir.rename(name, dir, bak, io) catch |err| switch (err) {
+        if (dir.rename(name, dir, bak, io)) |_| {
+            moved = true;
+        } else |err| switch (err) {
             error.FileNotFound => {},
             else => return atomic_file.inUse(Io.Dir.RenameError, err),
-        };
+        }
     }
-    try t.commit();
+    t.commit() catch |err| {
+        // The new bytes are lost (the temp is discarded); put the old file
+        // back under its name rather than leave only the .bak.
+        if (moved) dir.rename(bak, dir, name, io) catch |e|
+            log.err("could not restore {s} from {s}: {t}", .{ name, bak, e });
+        return err;
+    };
 }
 
 // ---- Thread priority -----------------------------------------------------
@@ -349,4 +365,18 @@ test "without a thread, submit writes at once" {
     try w.submit(5, "s", "a", try dupe("now"), false);
     try expectFile(tmp.dir, "s/a", "now");
     try testing.expectEqual(@as(u32, 5), w.poll().?.tag);
+}
+
+fn submitWithoutThread(gpa: std.mem.Allocator, root: Io.Dir) !void {
+    var w: Writer = .init(gpa, testing.io, root);
+    defer w.deinit();
+    try w.submit(1, "s", "oom", try gpa.dupe(u8, "x"), false);
+}
+
+test "without a thread, running out of memory frees each buffer once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Fails each allocation in turn, the result slot's included; a double
+    // free or a leak fails the test.
+    try testing.checkAllAllocationFailures(testing.allocator, submitWithoutThread, .{tmp.dir});
 }

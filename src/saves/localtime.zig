@@ -7,9 +7,20 @@ const builtin = @import("builtin");
 
 pub const Buf = [11]u8;
 
+/// The last second of 9999 (UTC). A state's time comes from its file, so
+/// anything outside 1970–9999 is damage, shown as `unknown`.
+const max_unix_s = 253_402_300_799;
+
+/// What a time outside that range shows, in the same shape.
+pub const unknown = "??-?? ??:??";
+
 /// `unix_s` as `MM-DD HH:MM` in local time, or in UTC if the local time
 /// can't be found.
 pub fn format(buf: *Buf, unix_s: i64) []const u8 {
+    if (unix_s < 0 or unix_s > max_unix_s) {
+        @memcpy(buf, unknown);
+        return buf;
+    }
     const t = local(unix_s) orelse utc(unix_s);
     return std.fmt.bufPrint(buf, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ t.month, t.day, t.hour, t.minute }) catch unreachable;
 }
@@ -112,6 +123,16 @@ test "UTC parts" {
     // 2025-12-10 14:02:00 UTC.
     const p = utc(1_765_375_320);
     try testing.expectEqual(Parts{ .month = 12, .day = 10, .hour = 14, .minute = 2 }, p);
+}
+
+test "a time outside 1970-9999 shows as unknown, never overflowing" {
+    var buf: Buf = undefined;
+    for ([_]i64{ -1, std.math.minInt(i64), max_unix_s + 1, std.math.maxInt(i64), 1 << 62 }) |t|
+        try testing.expectEqualStrings(unknown, format(&buf, t));
+    // The edges themselves format.
+    try testing.expectEqual(@as(usize, 11), format(&buf, 0).len);
+    try testing.expect(!std.mem.eql(u8, unknown, format(&buf, max_unix_s)));
+    try testing.expectEqual(Parts{ .month = 12, .day = 31, .hour = 23, .minute = 59 }, utc(max_unix_s));
 }
 
 test "local time has the shape MM-DD HH:MM" {

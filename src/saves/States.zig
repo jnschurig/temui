@@ -60,6 +60,10 @@ const Kind = std.meta.Tag(layout.Which);
 /// The ROM hash comes from the ROM's bytes as the host loaded them, else
 /// from its file.
 pub fn init(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout.Rom, writer: *Writer) !States {
+    // Temporaries a killed run left behind (the writer doesn't sweep).
+    var db: layout.PathBuf = undefined;
+    root.sweepExisting(rom.stateDir(&db, .{ .slot = 1 }));
+    root.sweepExisting(rom.namedDir(&db));
     return .{ .gpa = gpa, .root = root, .rom = rom, .writer = writer, .rom_hash = try romHash(root.io) };
 }
 
@@ -390,8 +394,10 @@ pub const Named = struct {
 pub fn listNamed(s: *States, gpa: std.mem.Allocator) error{OutOfMemory}![]Named {
     s.writer.drain();
     var list: std.ArrayList(Named) = .empty;
-    errdefer freeNamed(gpa, list.items);
-    errdefer list.deinit(gpa);
+    errdefer {
+        for (list.items) |n| gpa.free(n.name);
+        list.deinit(gpa);
+    }
     var db: layout.PathBuf = undefined;
     const sub = s.rom.namedDir(&db);
     var dir = (s.root.openExisting(sub) catch |err| {
