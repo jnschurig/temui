@@ -18,6 +18,9 @@ const catalog = @import("cores/catalog.zig");
 const startup = @import("config/startup.zig");
 const config_load = @import("config/load.zig");
 const config_command = @import("config/command.zig");
+const layout = @import("saves/layout.zig");
+const States = @import("saves/States.zig");
+const browse_path = @import("browse/path.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -151,6 +154,10 @@ pub fn main(init: std.process.Init) !u8 {
         .play => {
             opts.play.system = .forRom(opts.play.rom, opts.play.core);
             opts.play.save_system = .forRom(opts.play.rom, opts.play.core);
+            if (opts.play.state) |st| switch (try resolveState(init, env, st, opts.play.rom, opts.play.core, opts.play.saves.dir, stderr)) {
+                .file => |f| opts.play.state_file = f,
+                .exit => |code| return code,
+            };
             opts.play.core = try resolveCore(init, cores_dir, opts.play.core, opts.play.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             var summary_buf: [256]u8 = undefined;
@@ -184,6 +191,10 @@ pub fn main(init: std.process.Init) !u8 {
             return code;
         },
         .run => {
+            if (opts.run.state) |st| switch (try resolveState(init, env, st, opts.run.rom, opts.run.core, opts.run.saves_dir, stderr)) {
+                .file => |f| opts.run.state_file = f,
+                .exit => |code| return code,
+            };
             opts.run.core = try resolveCore(init, cores_dir, opts.run.core, opts.run.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             run.run(init.gpa, io, &opts.run, stdout, stderr, &diag) catch |err| {
@@ -247,6 +258,65 @@ fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const
         },
         else => return err,
     };
+}
+
+const StateFile = union(enum) {
+    /// Absolute, and it exists.
+    file: []const u8,
+    /// Why not was printed: exit with this.
+    exit: u8,
+};
+
+/// `--state`'s file for `rom`, or the exit status after printing why there
+/// is none: 2 for a path that is still relative once `~` expands, 1 for a
+/// missing file. Runs before the terminal and the core: a failed check
+/// needs the core, so `play` and `run` report that themselves.
+/// `core_arg` is `--core` as given, which places the ROM's system as
+/// for its saves.
+fn resolveState(init: std.process.Init, env: paths.Env, arg: cli.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
+    const arena = init.arena.allocator();
+    const os = builtin.os.tag;
+    const file = switch (arg) {
+        .path => |p| blk: {
+            const x = try browse_path.expandHome(arena, p, paths.homeDir(os, env), os);
+            if (!std.fs.path.isAbsolute(x)) {
+                try stderr.print("temui: option '--state': '{s}' is a relative path (no home directory for ~); use an absolute path or a state name\n", .{p});
+                try stderr.flush();
+                return .{ .exit = 2 };
+            }
+            break :blk x;
+        },
+        .which => |w| blk: {
+            const dir = try layout.saveDir(arena, saves_dir, init.environ_map) orelse {
+                try stderr.print("temui: --state {f}: no save directory: saves.dir isn't set and there is no home directory\n", .{w});
+                try stderr.flush();
+                return .{ .exit = 1 };
+            };
+            const r = layout.Rom.init(rom, .forRom(rom, core_arg)) catch |err| {
+                try stderr.print("temui: --state {f}: the ROM's file name can't be used for saves ({t})\n", .{ w, err });
+                try stderr.flush();
+                return .{ .exit = 1 };
+            };
+            break :blk try layout.statePath(arena, dir, &r, w);
+        },
+    };
+    _ = std.Io.Dir.cwd().statFile(init.io, file, .{}) catch |err| {
+        switch (err) {
+            error.FileNotFound => switch (arg) {
+                .which => |w| {
+                    var nb: States.Notice = undefined;
+                    try stderr.print("temui: {s} (no {s})\n", .{ States.loadFailedText(&nb, w, error.Empty), file });
+                },
+                .path => try stderr.print("temui: cannot load the state {s}: there is no such file\n", .{file}),
+            },
+            else => try stderr.print("temui: cannot load the state {s}: {t}\n", .{ file, err }),
+        }
+        std.log.err("--state: {s}: {t}", .{ file, err });
+        try stderr.flush();
+        return .{ .exit = 1 };
+    };
+    std.log.info("--state: {s}", .{file});
+    return .{ .file = file };
 }
 
 /// `temui core ...`: the exit status.

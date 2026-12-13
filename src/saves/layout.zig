@@ -15,6 +15,7 @@ const Io = std.Io;
 const catalog = @import("../cores/catalog.zig");
 const atomic_file = @import("../atomic_file.zig");
 const paths = @import("../paths.zig");
+const names = @import("names.zig");
 
 const log = std.log.scoped(.saves);
 
@@ -167,6 +168,50 @@ pub fn join(buf: *PathBuf, dir: []const u8, name: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
 }
 
+/// `--state`'s value: a state file, or one of the ROM's states.
+pub const StateArg = union(enum) {
+    /// Absolute, or `~` followed by a separator (or alone): expanded and
+    /// checked again by the caller, which knows the home directory.
+    path: []const u8,
+    /// `1`–`9`, `quick`, or a named state.
+    which: Which,
+
+    pub const Error = error{
+        /// Neither absolute nor a name: holds a separator, or ends in
+        /// `.state` (a file in the working directory, most likely).
+        RelativePath,
+        /// Otherwise not a usable state name (`names.validate`).
+        BadName,
+    };
+
+    /// `text` as `--state` reads it, on `os`.
+    pub fn parse(text: []const u8, os: std.Target.Os.Tag) Error!StateArg {
+        const win = os == .windows;
+        const isSep = struct {
+            fn f(ch: u8, w: bool) bool {
+                return ch == '/' or (w and ch == '\\');
+            }
+        }.f;
+        if (text.len > 0 and text[0] == '~' and (text.len == 1 or isSep(text[1], win))) return .{ .path = text };
+        const abs = if (win) std.fs.path.isAbsoluteWindows(text) else std.fs.path.isAbsolutePosix(text);
+        if (abs) return .{ .path = text };
+        const seps: []const u8 = if (win) "/\\:" else "/\\";
+        if (std.mem.indexOfAny(u8, text, seps) != null or std.mem.endsWith(u8, text, state_ext)) return error.RelativePath;
+        if (text.len == 1 and text[0] >= '1' and text[0] <= '9') return .{ .which = .{ .slot = text[0] - '0' } };
+        if (std.mem.eql(u8, text, "quick")) return .{ .which = .quick };
+        if (names.validate(text) != null) return error.BadName;
+        return .{ .which = .{ .named = text } };
+    }
+};
+
+/// The file a state name means for `rom`, under the save directory
+/// `save_dir` (absolute). Allocated with `gpa`.
+pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, which: Which) error{OutOfMemory}![]u8 {
+    var db: PathBuf = undefined;
+    var nb: PathBuf = undefined;
+    return std.fs.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
+}
+
 /// The save directory: `configured` (`saves.dir`, absolute) if set, else
 /// the per-user data directory, allocated with `gpa`. Null when neither
 /// exists (no home directory), logged.
@@ -271,6 +316,51 @@ test "the longest names fit atomic_file" {
     var b: PathBuf = undefined;
     const r = try Rom.init("/r/" ++ comptime rep("x", max_stem) ++ ".sfc", .snes);
     try testing.expect(r.sramBakName(&b).len <= atomic_file.max_name);
+}
+
+test "--state's value: a path, a slot, quick, or a name; a relative path is refused" {
+    const P = StateArg;
+    const ok = struct {
+        fn f(text: []const u8, os: std.Target.Os.Tag) !P {
+            return P.parse(text, os);
+        }
+    }.f;
+    try testing.expectEqualStrings("/s/a.state", (try ok("/s/a.state", .linux)).path);
+    try testing.expectEqualStrings("~/a.state", (try ok("~/a.state", .macos)).path);
+    try testing.expectEqualStrings("~", (try ok("~", .linux)).path);
+    try testing.expectEqualStrings("C:\\s\\a.state", (try ok("C:\\s\\a.state", .windows)).path);
+    try testing.expectEqualStrings("~\\a.state", (try ok("~\\a.state", .windows)).path);
+    for (1..10) |n| {
+        const text = [_]u8{'0' + @as(u8, @intCast(n))};
+        try testing.expect((try ok(&text, .linux)).which.eql(.{ .slot = @intCast(n) }));
+    }
+    try testing.expect((try ok("quick", .linux)).which.eql(.quick));
+    try testing.expect((try ok("boss fight", .linux)).which.eql(.{ .named = "boss fight" }));
+    // Not a slot: a name.
+    try testing.expect((try ok("10", .linux)).which.eql(.{ .named = "10" }));
+    try testing.expect((try ok("0", .linux)).which.eql(.{ .named = "0" }));
+    try testing.expect((try ok("resume", .linux)).which.eql(.{ .named = "resume" }));
+    for ([_][]const u8{ "a/b.state", "./a", "a.state", "~user/a", "a\\b" }) |t| {
+        try testing.expectError(error.RelativePath, P.parse(t, .linux));
+    }
+    try testing.expectError(error.RelativePath, P.parse("C:a.state", .windows));
+    for ([_][]const u8{ "", ".hidden", "trailing.", "a*b", "a\x01" }) |t| {
+        try testing.expectError(error.BadName, P.parse(t, .linux));
+    }
+}
+
+test "a state name's file for a ROM" {
+    const r = try Rom.init("/roms/Game.sfc", .snes);
+    for ([_]struct { Which, []const u8 }{
+        .{ .{ .slot = 3 }, "/d/states/snes/Game/slot3.state" },
+        .{ .quick, "/d/states/snes/Game/quick.state" },
+        .{ .{ .named = "boss" }, "/d/states/snes/Game/named/boss.state" },
+    }) |c| {
+        const p = try statePath(testing.allocator, "/d", &r, c[0]);
+        defer testing.allocator.free(p);
+        if (@import("builtin").os.tag == .windows) continue;
+        try testing.expectEqualStrings(c[1], p);
+    }
 }
 
 test "which formats for notices" {

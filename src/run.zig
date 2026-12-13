@@ -5,10 +5,11 @@ const std = @import("std");
 const cli = @import("cli.zig");
 const host = @import("libretro/host.zig");
 const ppm = @import("ppm.zig");
+const States = @import("saves/States.zig");
 
 const log = std.log.scoped(.run);
 
-pub const Error = host.LoadError || error{ DumpFailed, OutOfMemory };
+pub const Error = host.LoadError || error{ DumpFailed, StateLoadFailed, OutOfMemory };
 
 /// Runs `opts`. On error, `diag` holds a one-line reason for the user.
 /// stdout gets only the summary line; warnings go to `stderr` and the log.
@@ -34,6 +35,7 @@ pub fn run(
         log.warn("{s}", .{w});
         stderr.print("temui: warning: {s}\n", .{w}) catch {};
     }
+    if (opts.state_file) |p| try loadState(gpa, io, p, stderr, diag);
     stderr.flush() catch {};
 
     var dump_dir: ?std.Io.Dir = if (opts.dump_ppm) |path|
@@ -61,6 +63,21 @@ pub fn run(
     stdout.print("{s} {s}: {d} frames, {d}x{d}, {s}\n", .{
         info.name, info.version, opts.frames, f.width, f.height, host.pixelFormat().name(),
     }) catch {};
+}
+
+/// `--state`: loads the state file `p` (absolute) before frame 1. Nothing
+/// is written, the state included.
+fn loadState(gpa: std.mem.Allocator, io: std.Io, p: []const u8, stderr: *std.Io.Writer, diag: *host.Diagnostic) error{StateLoadFailed}!void {
+    const hash = States.romHash(io) catch |err| {
+        diag.set("cannot load the state {s}: the ROM couldn't be read ({t})", .{ p, err });
+        return error.StateLoadFailed;
+    };
+    var l = States.loadFile(gpa, io, std.Io.Dir.cwd(), p, hash, "--state") catch |err| {
+        diag.set("cannot load the state {s}: {s}", .{ p, States.loadFailedReason(err) });
+        return error.StateLoadFailed;
+    };
+    defer l.deinit();
+    if (l.version_differs) stderr.print("temui: warning: {s} was saved by another version of the core; loaded anyway\n", .{p}) catch {};
 }
 
 fn dumpFrame(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, i: u64, diag: *host.Diagnostic) error{DumpFailed}!void {
@@ -209,5 +226,104 @@ test "frame 60 matches the committed golden for each pixel format" {
             std.debug.print("{s}: frame 60 differs from the golden; see testdata/golden/README.md\n", .{format});
             return error.TestExpectedEqual;
         }
+    }
+}
+
+/// Writes a state of the test core after `frames` frames to `sub` in
+/// `dir`, with the ROM hash changed by `hash_delta`.
+fn writeTestState(dir: std.Io.Dir, sub: []const u8, frames: u64, hash_delta: u64) !void {
+    const o = @import("test_options");
+    const rom_dir = std.fs.path.dirname(o.testcore_rom) orelse ".";
+    var diag: host.Diagnostic = .{};
+    try host.load(testing.allocator, testing.io, .{ .core_path = o.test_core_path, .rom_path = o.testcore_rom, .system_dir = rom_dir, .save_dir = rom_dir }, &diag);
+    defer host.unload();
+    for (0..frames) |_| try host.runFrame();
+    const payload = try testing.allocator.alloc(u8, host.serializeSize());
+    defer testing.allocator.free(payload);
+    try host.serialize(payload);
+    const si = host.systemInfo();
+    const bytes = try @import("saves/state_file.zig").encodeAlloc(testing.allocator, .{
+        .time = 1,
+        .rom_hash = (try States.romHash(testing.io)) +% hash_delta,
+        .payload_len = payload.len,
+        .core_name = si.name,
+        .core_version = si.version,
+    }, payload);
+    defer testing.allocator.free(bytes);
+    try dir.writeFile(testing.io, .{ .sub_path = sub, .data = bytes });
+}
+
+/// Runs `opts`, dumping only the last frame into `t`'s `sub`; returns it.
+fn lastFrame(t: *TmpPath, opts: *cli.Run, sub: []const u8) ![]u8 {
+    opts.dump_ppm = t.join(sub);
+    opts.dump_every = opts.frames;
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    var diag: host.Diagnostic = .{};
+    try run(testing.allocator, testing.io, opts, &out, &err, &diag);
+    var pb: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&pb, "{s}/frame-{d:0>6}.ppm", .{ sub, opts.frames });
+    return t.tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .limited(1 << 20));
+}
+
+test "run --state starts from the state: its frames follow the saved one" {
+    var t: TmpPath = .init();
+    defer t.tmp.cleanup();
+    try writeTestState(t.tmp.dir, "at10.state", 10, 0);
+    const file = try t.tmp.dir.realPathFileAlloc(testing.io, "at10.state", testing.allocator);
+    defer testing.allocator.free(file);
+
+    var with = testRun(5);
+    with.state_file = file;
+    const got = try lastFrame(&t, &with, "with");
+    defer testing.allocator.free(got);
+    var straight = testRun(15);
+    const want = try lastFrame(&t, &straight, "straight");
+    defer testing.allocator.free(want);
+    try testing.expectEqualSlices(u8, want, got);
+    // Not where a fresh run of 5 frames ends.
+    var fresh = testRun(5);
+    const other = try lastFrame(&t, &fresh, "fresh");
+    defer testing.allocator.free(other);
+    try testing.expect(!std.mem.eql(u8, want, other));
+    // Nothing was written beside the state.
+    var dir = try t.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var it = dir.iterate();
+    var files: usize = 0;
+    while (try it.next(testing.io)) |e| {
+        if (e.kind == .file) files += 1;
+    }
+    try testing.expectEqual(1, files);
+}
+
+test "run --state: a missing or refused state fails with the reason" {
+    const prev = testing.log_level;
+    testing.log_level = .err; // refusals are logged as warnings
+    defer testing.log_level = prev;
+    var t: TmpPath = .init();
+    defer t.tmp.cleanup();
+    try writeTestState(t.tmp.dir, "other.state", 3, 1);
+    const dir = try t.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    var out_buf: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "other.state", "other.state: from a different ROM" },
+        .{ "gone.state", "gone.state: there is no such file" },
+    }) |c| {
+        const file = try std.fs.path.join(testing.allocator, &.{ dir, c[0] });
+        defer testing.allocator.free(file);
+        var opts = testRun(1);
+        opts.state_file = file;
+        var diag: host.Diagnostic = .{};
+        try testing.expectError(error.StateLoadFailed, run(testing.allocator, testing.io, &opts, &out, &err, &diag));
+        try testing.expectStringStartsWith(diag.message(), "cannot load the state ");
+        try testing.expectStringEndsWith(diag.message(), c[1]);
+        try testing.expect(!host.isLoaded());
     }
 }

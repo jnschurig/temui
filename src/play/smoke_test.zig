@@ -701,3 +701,75 @@ test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" 
     try testing.expectError(error.NoSummary, summaryFrames(out, leave));
     try testing.expect(!sd.exists(resume_file));
 }
+
+/// Runs `temui run --headless` on the test core for one frame on a pty,
+/// with `extra` arguments.
+fn runRun(gpa: std.mem.Allocator, sd: *const SavesDir, extra: []const [:0]const u8) !Run {
+    const o = @import("test_options");
+    const log_path = try std.fs.path.joinZ(gpa, &.{ sd.path, "run.log" });
+    defer gpa.free(log_path);
+    const rom = try gpa.dupeSentinel(u8, o.testcore_rom, 0);
+    defer gpa.free(rom);
+    const core = try gpa.dupeSentinel(u8, o.test_core_path, 0);
+    defer gpa.free(core);
+    var args: std.ArrayList([:0]const u8) = .empty;
+    defer args.deinit(gpa);
+    try args.appendSlice(gpa, &.{ "run", "--headless", "--rom", rom, "--core", core, "--frames", "1", "--log-file", log_path, "--no-config", "--saves.dir", sd.path });
+    try args.appendSlice(gpa, extra);
+    return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, &.{});
+}
+
+fn expectExit(r: *const Run, code: u8) !void {
+    if (r.exitCode() == code) return;
+    std.debug.print("expected exit {d}\n", .{code});
+    r.dump();
+    return error.TestUnexpectedResult;
+}
+
+test "--state: a bad value exits 2, a missing state 1, before the terminal; a refused one 1, after restoring it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    try sd.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "not a state" });
+    const bad = try std.fs.path.joinZ(gpa, &.{ sd.path, "bad.state" });
+    defer gpa.free(bad);
+
+    for ([_]struct { []const [:0]const u8, u8, []const u8 }{
+        .{ &.{ "--state", "saves/a.state" }, 2, "'saves/a.state' is a relative path; use an absolute path or a state name" },
+        // The child has no HOME, so ~ can't expand.
+        .{ &.{ "--state", "~/a.state" }, 2, "'~/a.state' is a relative path (no home directory for ~)" },
+        .{ &.{ "--state", "3" }, 1, "temui: slot 3 is empty (no " },
+        .{ &.{ "--state", "boss" }, 1, "temui: no state named 'boss' (no " },
+        .{ &.{ "--state", bad }, 1, "bad.state: not a temui save state" },
+    }) |case| {
+        var r = try runRun(gpa, &sd, case[0]);
+        defer r.deinit(gpa);
+        try expectExit(&r, case[1]);
+        try expectContains(r.out.items, case[2]);
+    }
+    {
+        var r = try runRun(gpa, &sd, &.{ "--state", "3" });
+        defer r.deinit(gpa);
+        try expectContains(r.out.items, "/states/other/testcore/slot3.state)");
+    }
+
+    // `play`: a missing state is found before the terminal is touched.
+    {
+        var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", "quick" }, &.{});
+        defer r.deinit(gpa);
+        try expectExit(&r, 1);
+        try expectContains(r.out.items, "temui: no quick save (no ");
+        try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
+    }
+    // A refused one needs the core, loaded after the terminal: restored
+    // first, then the message.
+    {
+        var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", bad }, &.{});
+        defer r.deinit(gpa);
+        try expectExit(&r, 1);
+        const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+        try expectContains(r.out.items[leave..], "bad.state: not a temui save state");
+        try testing.expect(!sd.exists(resume_file));
+    }
+}

@@ -70,6 +70,9 @@ pub const Config = struct {
     drain: ?*stdio.Drain = null,
     /// Saving (D11); null: none (`run`).
     saves: ?SavesConfig = null,
+    /// `--state`: loaded after SRAM instead of the resume state. A failure
+    /// to load it fails the start.
+    state: ?StartState = null,
     /// Where the viewer draws; null: the terminal.
     output: ?Viewer.Output = null,
     /// The named-state explorer's keys (`input.leader`, `input.quick_save`
@@ -89,6 +92,14 @@ pub const SavesConfig = struct {
     /// and exit.
     autosave_interval: u32 = 10,
     @"resume": bool = true,
+};
+
+/// `--state`'s file.
+pub const StartState = struct {
+    /// Absolute.
+    path: []const u8,
+    /// As given, for the notice.
+    arg: layout.StateArg,
 };
 
 /// What the caller does after effects are applied.
@@ -254,6 +265,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
         diag.set("cannot start the {t} renderer: {t}", .{ cfg.choice.backend, err });
         return err;
     };
+    errdefer g.viewer.deinit(g.engine.stats());
 
     // SRAM before the first frame, `--paused`'s included.
     try g.startSaving(clk.now());
@@ -269,9 +281,13 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
         }),
         .out = .init(gpa),
     };
+    errdefer {
+        g.ex.x.deinit();
+        g.ex.out.deinit();
+    }
 
     // After SRAM, before `--paused`'s first frame, so that shows it.
-    g.loadResume();
+    if (cfg.state) |st| try g.loadStartState(st, diag) else g.loadResume();
     // `--paused` shows the first frame: one step, presented at once.
     if (cfg.paused) g.engine.apply(.step, clk.now());
     g.next_log = clk.now() + ns_per_s;
@@ -433,6 +449,31 @@ fn loadResume(g: *Game) void {
     };
     defer l.deinit();
     g.setNotice("{s}", .{States.loadedText(&nb, .@"resume", &l)});
+}
+
+/// Loads `--state`'s file in place of the resume state, which is left as
+/// it is. Any failure is the start's: `diag` says why.
+fn loadStartState(g: *Game, st: StartState, diag: *host.Diagnostic) error{StateLoadFailed}!void {
+    const known: ?u64 = if (g.saves) |s| if (s.states) |x| x.rom_hash else null else null;
+    const hash = known orelse States.romHash(g.io) catch |err| {
+        log.warn("saves: --state: the ROM couldn't be hashed: {t}", .{err});
+        diag.set("cannot load the state {s}: the ROM couldn't be read ({t})", .{ st.path, err });
+        return error.StateLoadFailed;
+    };
+    var l = States.loadFile(g.gpa, g.io, std.Io.Dir.cwd(), st.path, hash, "--state") catch |err| {
+        diag.set("cannot load the state {s}: {s}", .{ st.path, States.loadFailedReason(err) });
+        return error.StateLoadFailed;
+    };
+    defer l.deinit();
+    if (g.quitResumes()) log.info("saves: --state given, so the resume state isn't loaded (it stays until the next quit)", .{});
+    var nb: States.Notice = undefined;
+    switch (st.arg) {
+        .which => |w| g.setNotice("{s}", .{States.loadedText(&nb, w, &l)}),
+        .path => g.setNotice("Loaded {s}{s}", .{
+            std.fs.path.basename(st.path),
+            if (l.version_differs) " (saved by another version of the core)" else "",
+        }),
+    }
 }
 
 /// The game's save states, or null (with a notice) when saving is off.
@@ -1018,9 +1059,12 @@ const SaveHarness = struct {
         dir: ?[]const u8 = null,
         options: []const env.Override = &.{},
         @"resume": bool = true,
+        state: ?StartState = null,
+        diag: ?*host.Diagnostic = null,
     }) !void {
         const opts = @import("test_options");
-        var diag: host.Diagnostic = .{};
+        var own_diag: host.Diagnostic = .{};
+        const diag = o.diag orelse &own_diag;
         try h.g.start(testing.allocator, testing.io, .{
             .core_path = opts.test_core_path,
             .rom_path = opts.testcore_rom,
@@ -1031,7 +1075,8 @@ const SaveHarness = struct {
             .window = .{ .cols = 40, .rows = 12, .px_w = 0, .px_h = 0 },
             .saves = .{ .dir = o.dir orelse h.dir, .system = .other, .@"resume" = o.@"resume" },
             .output = .{ .writeFn = discard },
-        }, &diag);
+            .state = o.state,
+        }, diag);
         h.started = true;
         // The first iteration: a paused start's step runs.
         try h.tick();
@@ -1509,4 +1554,56 @@ test "saves.resume off, or a core without save states: no resume state, and quit
     h.g.writeResume();
     h.stop();
     try testing.expectError(error.FileNotFound, h.tmp.dir.statFile(testing.io, resume_path, .{}));
+}
+
+// ---- --state (roadmap 25, step 11) -----------------------------------------
+
+test "--state loads in place of the resume state, which is left as it is" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{});
+    try stepFrames(&h, 2);
+    const saved = liveCounter();
+    h.g.saveState(.{ .slot = 3 });
+    try stepFrames(&h, 2);
+    h.g.writeResume();
+    h.stop();
+    const before = try h.tmp.dir.readFileAlloc(testing.io, resume_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(before);
+
+    const file = try std.fs.path.join(testing.allocator, &.{ h.dir, "states/other/testcore/slot3.state" });
+    defer testing.allocator.free(file);
+    try h.start(.{ .state = .{ .path = file, .arg = .{ .which = .{ .slot = 3 } } } });
+    // The state, then `--paused`'s step.
+    try testing.expectEqual(saved + 1, liveCounter());
+    try testing.expectEqualStrings("Loaded slot 3", h.modes.view().notice.?);
+    const after = try h.tmp.dir.readFileAlloc(testing.io, resume_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+    h.stop();
+
+    // A path names the file in the notice.
+    try h.start(.{ .state = .{ .path = file, .arg = .{ .path = file } } });
+    try testing.expectEqualStrings("Loaded slot3.state", h.modes.view().notice.?);
+}
+
+test "a --state that fails its checks fails the start, and nothing stays loaded" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    const prev = testing.log_level;
+    testing.log_level = .err; // the refusal is logged as a warning
+    defer testing.log_level = prev;
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "not a state" });
+    const file = try std.fs.path.join(testing.allocator, &.{ h.dir, "bad.state" });
+    defer testing.allocator.free(file);
+    var diag: host.Diagnostic = .{};
+    try testing.expectError(error.StateLoadFailed, h.start(.{ .state = .{ .path = file, .arg = .{ .path = file } }, .diag = &diag }));
+    try testing.expect(!host.isLoaded());
+    try testing.expectStringEndsWith(diag.message(), "bad.state: not a temui save state");
+    // A missing file (gone since `main` checked it).
+    try h.tmp.dir.deleteFile(testing.io, "bad.state");
+    try testing.expectError(error.StateLoadFailed, h.start(.{ .state = .{ .path = file, .arg = .{ .path = file } }, .diag = &diag }));
+    try testing.expectStringEndsWith(diag.message(), "bad.state: there is no such file");
 }

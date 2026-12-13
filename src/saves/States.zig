@@ -60,8 +60,14 @@ const Kind = std.meta.Tag(layout.Which);
 /// The ROM hash comes from the ROM's bytes as the host loaded them, else
 /// from its file.
 pub fn init(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout.Rom, writer: *Writer) !States {
-    const hash = if (host.romData()) |d| @import("rom_hash.zig").ofBytes(d) else try @import("rom_hash.zig").ofFile(root.io, host.romPath());
-    return .{ .gpa = gpa, .root = root, .rom = rom, .writer = writer, .rom_hash = hash };
+    return .{ .gpa = gpa, .root = root, .rom = rom, .writer = writer, .rom_hash = try romHash(root.io) };
+}
+
+/// The loaded ROM's hash, as states record it: of its bytes as the host
+/// loaded them, else of its file.
+pub fn romHash(io: Io) !u64 {
+    const rh = @import("rom_hash.zig");
+    return if (host.romData()) |d| rh.ofBytes(d) else rh.ofFile(io, host.romPath());
 }
 
 pub fn deinit(s: *States) void {
@@ -204,57 +210,67 @@ pub const Loaded = struct {
 /// Waits for pending writes, reads `which`, checks it against the loaded
 /// game and unserializes it. Every refusal leaves the core as it was.
 pub fn load(s: *States, which: layout.Which) LoadError!Loaded {
-    if (!supported()) {
-        log.info("load {f}: the core doesn't support save states", .{which});
-        return error.Unsupported;
-    }
+    var lb: [names.max_bytes + 16]u8 = undefined;
+    const label = std.fmt.bufPrint(&lb, "{f}", .{which}) catch unreachable;
+    if (!supported()) return loadFile(s.gpa, s.root.io, s.root.dir, "", s.rom_hash, label);
     s.writer.drain();
     var db: layout.PathBuf = undefined;
     var nb: layout.PathBuf = undefined;
     var pb: layout.PathBuf = undefined;
     const p = layout.join(&pb, s.rom.stateDir(&db, which), layout.stateName(&nb, which));
-    const buf = s.root.dir.readFileAlloc(s.root.io, p, s.gpa, .limited(max_file)) catch |err| switch (err) {
+    return loadFile(s.gpa, s.root.io, s.root.dir, p, s.rom_hash, label);
+}
+
+/// Reads the state file `p` (relative to `dir`, or absolute), checks it
+/// against the loaded game (`rom_hash`, and the core) and unserializes it.
+/// Every refusal leaves the core as it was. `label` names it in the log.
+pub fn loadFile(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, p: []const u8, rom_hash: u64, label: []const u8) LoadError!Loaded {
+    if (!supported()) {
+        log.info("load {s}: the core doesn't support save states", .{label});
+        return error.Unsupported;
+    }
+    const buf = dir.readFileAlloc(io, p, gpa, .limited(max_file)) catch |err| switch (err) {
         error.FileNotFound => {
-            log.info("load {f}: no {s}", .{ which, p });
+            log.info("load {s}: no {s}", .{ label, p });
             return error.Empty;
         },
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => {
-            log.warn("load {f}: {s} is over {d} bytes: refused", .{ which, p, max_file });
+            log.warn("load {s}: {s} is over {d} bytes: refused", .{ label, p, max_file });
             return error.BadHeader;
         },
         else => {
-            log.warn("load {f}: could not read {s}: {t}", .{ which, p, err });
+            log.warn("load {s}: could not read {s}: {t}", .{ label, p, err });
             return error.ReadFailed;
         },
     };
-    errdefer s.gpa.free(buf);
-    const d = state_file.decodeHeader(buf) catch |err| return refuse(which, p, err);
-    state_file.checkLength(d, buf.len) catch |err| return refuse(which, p, err);
+    errdefer gpa.free(buf);
+    const d = state_file.decodeHeader(buf) catch |err| return refuse(label, p, err);
+    state_file.checkLength(d, buf.len) catch |err| return refuse(label, p, err);
     const si = host.systemInfo();
-    const c = state_file.check(d.header, .{ .rom_hash = s.rom_hash, .core_name = si.name, .core_version = si.version });
+    const c = state_file.check(d.header, .{ .rom_hash = rom_hash, .core_name = si.name, .core_version = si.version });
     switch (c) {
         .ok => {},
-        .core_version_differs => log.warn("load {f}: {s} was saved by {s} {s}; this is {s}: loading anyway", .{
-            which, p, d.header.core_name, d.header.core_version, si.version,
+        .core_version_differs => log.warn("load {s}: {s} was saved by {s} {s}; this is {s}: loading anyway", .{
+            label, p, d.header.core_name, d.header.core_version, si.version,
         }),
-        .other_rom => return refuse(which, p, error.OtherRom),
+        .other_rom => return refuse(label, p, error.OtherRom),
         .other_core => {
-            log.warn("load {f}: {s} was saved by {s}, not {s}", .{ which, p, d.header.core_name, si.name });
+            log.warn("load {s}: {s} was saved by {s}, not {s}", .{ label, p, d.header.core_name, si.name });
             return error.OtherCore;
         },
     }
     const payload = buf[d.header_len..];
     host.unserialize(payload) catch {
-        log.warn("load {f}: the core couldn't load {s} ({d} bytes)", .{ which, p, payload.len });
+        log.warn("load {s}: the core couldn't load {s} ({d} bytes)", .{ label, p, payload.len });
         return error.UnserializeFailed;
     };
-    log.info("load {f}: loaded {s} ({d} bytes)", .{ which, p, buf.len });
-    return .{ .gpa = s.gpa, .buf = buf, .payload = payload, .version_differs = c == .core_version_differs };
+    log.info("load {s}: loaded {s} ({d} bytes)", .{ label, p, buf.len });
+    return .{ .gpa = gpa, .buf = buf, .payload = payload, .version_differs = c == .core_version_differs };
 }
 
-fn refuse(which: layout.Which, p: []const u8, err: LoadError) LoadError {
-    log.warn("load {f}: {s} refused: {t}", .{ which, p, err });
+fn refuse(label: []const u8, p: []const u8, err: LoadError) LoadError {
+    log.warn("load {s}: {s} refused: {t}", .{ label, p, err });
     return err;
 }
 
@@ -274,7 +290,7 @@ pub fn loadedText(out: *Notice, which: layout.Which, l: *const Loaded) []const u
 pub fn loadFailedText(out: *Notice, which: layout.Which, err: LoadError) []const u8 {
     var w: Io.Writer = .fixed(out);
     const l: Label = .{ .w = which };
-    const why: []const u8 = switch (err) {
+    switch (err) {
         error.Empty => {
             switch (which) {
                 .slot => w.print("{f} is empty", .{l}) catch {},
@@ -285,6 +301,17 @@ pub fn loadFailedText(out: *Notice, which: layout.Which, err: LoadError) []const
             return w.buffered();
         },
         error.Unsupported => return "Can't load: this core doesn't support save states",
+        else => {},
+    }
+    w.print("Can't load {f}: {s}", .{ l, loadFailedReason(err) }) catch {};
+    return w.buffered();
+}
+
+/// Why a load failed, for a message that names the state itself.
+pub fn loadFailedReason(err: LoadError) []const u8 {
+    return switch (err) {
+        error.Empty => "there is no such file",
+        error.Unsupported => "this core doesn't support save states",
         error.BadHeader => "not a temui save state",
         error.Truncated => "the file is cut short",
         error.OtherRom => "from a different ROM",
@@ -293,8 +320,6 @@ pub fn loadFailedText(out: *Notice, which: layout.Which, err: LoadError) []const
         error.ReadFailed => "couldn't read the file (see the log)",
         error.OutOfMemory => "out of memory",
     };
-    w.print("Can't load {f}: {s}", .{ l, why }) catch {};
-    return w.buffered();
 }
 
 /// A state as notices name it: `slot 3`, `the quick save`, `the resume

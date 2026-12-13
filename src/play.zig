@@ -105,6 +105,7 @@ pub fn run(
             .autosave_interval = p.saves.autosave_interval,
             .@"resume" = p.saves.@"resume",
         },
+        .state = if (p.state_file) |f| .{ .path = f, .arg = p.state.? } else null,
     }, diag);
     defer game.stop();
     // Runs before the teardown above: nothing below may race the thread.

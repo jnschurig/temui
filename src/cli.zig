@@ -12,6 +12,9 @@ const map = @import("controls/map.zig");
 const ControlsStore = @import("controls/Store.zig");
 const SavesConfig = @import("config/Config.zig").Saves;
 const SaveSystem = @import("saves/layout.zig").System;
+pub const StateArg = @import("saves/layout.zig").StateArg;
+const state_names = @import("saves/names.zig");
+const builtin = @import("builtin");
 const System = map.System;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
@@ -201,6 +204,10 @@ pub const Run = struct {
     /// From the config's `saves.dir`, set by `main`: where `--state` finds
     /// a state by name; null: the data directory.
     saves_dir: ?[]const u8 = null,
+    /// `--state`, as parsed.
+    state: ?StateArg = null,
+    /// `--state`'s file (absolute), set by `main`.
+    state_file: ?[]const u8 = null,
     option_buf: [max_core_options]env.Override = undefined,
     option_len: usize = 0,
 
@@ -252,6 +259,10 @@ pub const Play = struct {
     saves: SavesConfig = .{},
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
+    /// `--state`, as parsed: loaded instead of the resume state.
+    state: ?StateArg = null,
+    /// `--state`'s file (absolute), set by `main`.
+    state_file: ?[]const u8 = null,
     system_dir: ?[]const u8 = null,
     save_dir: ?[]const u8 = null,
     option_buf: [max_core_options]env.Override = undefined,
@@ -319,6 +330,10 @@ pub const Error = struct {
         too_many_options,
         /// `--keyboard`'s `value` is not auto, kitty or legacy.
         invalid_keyboard,
+        /// `--state`'s `value` is a relative path.
+        relative_state,
+        /// `--state`'s `value` is not a usable state name.
+        invalid_state,
     };
 
     pub fn write(e: Error, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -352,6 +367,10 @@ pub const Error = struct {
             .malformed_option => try w.print("temui: option '{s}' needs <key>=<value>, got '{s}'\n", .{ e.arg, e.value }),
             .too_many_options => try w.print("temui: too many '{s}' options (at most {d})\n", .{ e.arg, max_core_options }),
             .invalid_keyboard => try w.print("temui: option '{s}' needs one of auto, kitty, legacy; got '{s}'\n", .{ e.arg, e.value }),
+            .relative_state => try w.print("temui: option '{s}': '{s}' is a relative path; use an absolute path or a state name\n", .{ e.arg, e.value }),
+            .invalid_state => try w.print("temui: option '{s}': '{s}' is not a state name: {s}\n", .{
+                e.arg, e.value, if (state_names.validate(e.value)) |p| p.message() else "use 1-9, quick, a name or an absolute path",
+            }),
         }
         try w.writeAll("Try 'temui --help' for more information.\n");
     }
@@ -363,7 +382,7 @@ pub const Result = union(enum) {
 };
 
 /// Options that take a value, as `--name value` or `--name=value`.
-const Valued = enum { log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key };
+const Valued = enum { log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state };
 
 fn valuedName(v: Valued) []const u8 {
     return switch (v) {
@@ -383,6 +402,7 @@ fn valuedName(v: Valued) []const u8 {
         .duration => "--duration",
         .keyboard => "--keyboard",
         .mode_key => "--mode-key",
+        .state => "--state",
     };
 }
 
@@ -454,7 +474,7 @@ fn whereOf(name: []const u8) ?Where {
         .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
         .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
         .{ "--check", .core_update },           .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
-        .{ "--force", .config_init },
+        .{ "--force", .config_init },          .{ "--state", .run_play },
     };
     for (table) |e| if (eql(e[0], name)) return e[1];
     return null;
@@ -543,6 +563,14 @@ pub fn parse(args: []const [:0]const u8) Result {
                 .save_dir => opts.run.save_dir = value,
                 .rom => opts.run.rom = value,
                 .dump_ppm => opts.run.dump_ppm = value,
+                .state => opts.run.state = StateArg.parse(value, builtin.os.tag) catch |err| return .{ .err = .{
+                    .kind = switch (err) {
+                        error.RelativePath => .relative_state,
+                        error.BadName => .invalid_state,
+                    },
+                    .arg = name,
+                    .value = value,
+                } },
                 .frames, .dump_every => {
                     // parseInt also accepts '+' and '_' separators; allow digits only.
                     const digits = for (value) |ch| {
@@ -657,6 +685,7 @@ pub fn parse(args: []const [:0]const u8) Result {
             p.core = opts.run.core;
             p.system_dir = opts.run.system_dir;
             p.save_dir = opts.run.save_dir;
+            p.state = opts.run.state;
             p.option_len = opts.run.option_len;
             @memcpy(p.option_buf[0..p.option_len], opts.run.options());
             opts.run = .{};
@@ -820,6 +849,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\                          ctrl-c (--input.mode_key)
         \\      --paused            Start paused, showing the first frame
         \\      --duration <s>      Quit after <s> seconds
+        \\      --state <state>     Start in this save state instead of the resume state
+        \\                          (see 'run'); the resume state is left as it is
         \\      --option, --system-dir, --save-dir   As for 'run'
         \\
         \\Play keys: game mode sends keys to the game; the mode key (Esc where the
@@ -853,6 +884,9 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --option <k>=<v>    Set a core option (repeatable)
         \\      --system-dir <dir>  The core's system (BIOS) directory (default: the ROM's)
         \\      --save-dir <dir>    The core's save directory (default: the ROM's)
+        \\      --state <state>     Load a save state before the first frame: 1-9 (a slot),
+        \\                          quick, a named state (under saves.dir for this ROM), or an
+        \\                          absolute path to a state file. Nothing is written
         \\
         \\Core commands (libretro cores from the nightly buildbot, pinned by SHA-256):
         \\  install <name>...       Download, verify and pin. <name> is a system (snes, nes,
@@ -1004,6 +1038,50 @@ test "run: required options and defaults" {
     try testing.expectEqual(null, r.system_dir);
     try testing.expectEqual(null, r.save_dir);
     try testing.expectEqual(0, r.options().len);
+}
+
+test "--state: run and play take a slot, quick, a name or an absolute path" {
+    var a = base_run ++ [_][:0]const u8{ "--state", "" };
+    a[a.len - 1] = "3";
+    try testing.expect((try expectRun(&a)).state.?.which.eql(.{ .slot = 3 }));
+    a[a.len - 1] = "boss fight";
+    try testing.expect((try expectRun(&a)).state.?.which.eql(.{ .named = "boss fight" }));
+    try testing.expectEqual(null, (try expectRun(&base_run)).state);
+
+    const p = (try expectPlay(&.{ "play", "g.sfc", "--state=quick" })).play;
+    try testing.expect(p.state.?.which.eql(.quick));
+    if (builtin.os.tag != .windows) {
+        const q = (try expectPlay(&.{ "play", "g.sfc", "--state", "/s/a.state" })).play;
+        try testing.expectEqualStrings("/s/a.state", q.state.?.path);
+        try testing.expectEqualStrings("~/a.state", (try expectPlay(&.{ "play", "g.sfc", "--state", "~/a.state" })).play.state.?.path);
+    }
+}
+
+test "--state: errors" {
+    try expectErr(&.{ "play", "g.sfc", "--state", "saves/a.state" }, .relative_state, "--state");
+    try expectErr(&.{ "play", "g.sfc", "--state", "a.state" }, .relative_state, "--state");
+    try expectErr(&.{ "play", "g.sfc", "--state", "a*b" }, .invalid_state, "--state");
+    try expectErr(&.{ "play", "g.sfc", "--state" }, .missing_value, "--state");
+    try expectErr(&.{ "play", "--state", "3" }, .missing_required, "<rom>");
+    try expectErr(&.{ "run", "--headless", "--frames", "1", "--state", "3" }, .missing_required, "--rom");
+    try expectErr(&.{ "--state", "3" }, .run_only, "--state");
+    try expectErr(&.{ "detect", "--state", "3" }, .run_only, "--state");
+
+    var help_buf: [16384]u8 = undefined;
+    var hw: std.Io.Writer = .fixed(&help_buf);
+    try usage(&hw, "/l", "/c", "/f");
+    try testing.expect(std.mem.indexOf(u8, hw.buffered(), "      --state <state>     Start in this save state instead of the resume state") != null);
+    try testing.expect(std.mem.indexOf(u8, hw.buffered(), "      --state <state>     Load a save state before the first frame: 1-9 (a slot),") != null);
+
+    var buf: [512]u8 = undefined;
+    for ([_]struct { Error, []const u8 }{
+        .{ .{ .kind = .relative_state, .arg = "--state", .value = "a/b.state" }, "temui: option '--state': 'a/b.state' is a relative path; use an absolute path or a state name\n" },
+        .{ .{ .kind = .invalid_state, .arg = "--state", .value = ".x" }, "temui: option '--state': '.x' is not a state name: names can't start with '.'\n" },
+    }) |c| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try c[0].write(&w);
+        try testing.expectEqualStrings(c[1], w.buffered()[0..c[1].len]);
+    }
 }
 
 test "run: every option, both value forms, any order" {
