@@ -66,7 +66,10 @@ pub const Run = struct {
 /// Runs `temui play --no-audio` on the test core on a pty, with `extra`
 /// arguments, writing `script` once the alternate screen is entered.
 /// `--no-audio` keeps pacing on the wall clock, so frame counts are
-/// deterministic whether or not the machine has an audio device.
+/// deterministic whether or not the machine has an audio device. The child
+/// has no `HOME` (`runTemui` passes only `TERM`), so without
+/// `--saves.dir` (a `SavesDir`) saving is off and quitting asks first: no
+/// run touches the user's own directories.
 fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !Run {
     return runPlayWith(gpa, false, extra, script);
 }
@@ -700,6 +703,107 @@ test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" 
     const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
     try testing.expectError(error.NoSummary, summaryFrames(out, leave));
     try testing.expect(!sd.exists(resume_file));
+}
+
+/// The test core's frame counter, as stored in its SRAM file.
+fn sramFrames(sd: *SavesDir) !u32 {
+    var buf: [16]u8 = undefined;
+    const got = try sd.tmp.dir.readFile(testing.io, sram_file, &buf);
+    if (got.len < 4) return error.ShortSram;
+    return std.mem.readInt(u32, got[0..4], .little);
+}
+
+fn expectExit0(r: *const Run) !void {
+    if (r.exitCode() == 0) return;
+    r.dump();
+    return error.TestUnexpectedResult;
+}
+
+test "play: SRAM persists across runs, and the game's frame counter continues from it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // No resume state, so only SRAM carries the counter over.
+    const args: []const [:0]const u8 = &.{ "--saves.dir", sd.path, "--saves.resume", "false", "--duration", "0.5" };
+    var first = try runPlay(gpa, args, &.{});
+    defer first.deinit(gpa);
+    try expectExit0(&first);
+    const f1 = try summaryFrames(first.out.items, 0);
+    try testing.expectEqual(f1, try sramFrames(&sd));
+    try expectContains(first.log_text, "info(saves): no saves/other/testcore.srm yet");
+
+    var second = try runPlay(gpa, args, &.{});
+    defer second.deinit(gpa);
+    try expectExit0(&second);
+    const f2 = try summaryFrames(second.out.items, 0);
+    try expectContains(second.log_text, "info(saves): loaded saves/other/testcore.srm (8192 bytes)");
+    try testing.expectEqual(f1 + f2, try sramFrames(&sd));
+    // The first write of the session kept what was on disk.
+    try testing.expect(sd.exists("saves/other/testcore.srm.bak"));
+}
+
+test "play: slots, quick keys and named states survive a restart; one Ctrl-C quits and the game resumes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // Game input is disabled (nothing answers detection), so play starts
+    // in TUI mode, which then doesn't pause, and keys arrive in legacy
+    // form: Ctrl-S is 0x13, Ctrl-L 0x0c.
+    const wrote = "info(saves): wrote states/other/testcore/";
+    var first = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        // Space s 3: slot 3.
+        .{ .bytes = " ", .log = "warning(input): game input disabled" },
+        .{ .bytes = "s", .log = "info(input): menu opened" },
+        .{ .bytes = "3", .log = "info(input): save_menu opened" },
+        // The quick save key.
+        .{ .bytes = "\x13", .log = wrote ++ "slot3.state (" },
+        // Space s e: the explorer, its prompt focused; save as "boss".
+        .{ .bytes = " ", .log = wrote ++ "quick.state (" },
+        .{ .bytes = "s", .log = "info(input): menu opened" },
+        .{ .bytes = "e", .log = "info(input): save_menu opened" },
+        .{ .bytes = "boss\r", .log = "info(play): saves: save explorer opened" },
+        // One Ctrl-C quits: the game resumes next time.
+        .{ .bytes = "\x03", .log = wrote ++ "named/boss.state (" },
+    });
+    defer first.deinit(gpa);
+    try expectExit0(&first);
+    try expectContains(first.log_text, "info(input): quit (Ctrl-C; the game resumes next time)");
+    try expectContains(first.log_text, wrote ++ "resume.state (");
+    try expectContains(first.log_text, "info(saves): wrote " ++ sram_file ++ " (");
+    for ([_][]const u8{ "slot3.state", "quick.state", "named/boss.state" }) |f| {
+        var buf: [128]u8 = undefined;
+        try testing.expect(sd.exists(try std.fmt.bufPrint(&buf, "states/other/testcore/{s}", .{f})));
+    }
+
+    const loaded = "info(saves): load ";
+    var second = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        // Resumed where it quit; then Space l 3.
+        .{ .bytes = " ", .log = loaded ++ "resume: loaded states/other/testcore/resume.state (" },
+        .{ .bytes = "l", .log = "info(input): menu opened" },
+        .{ .bytes = "3", .log = "info(input): load_menu opened" },
+        // The quick load key.
+        .{ .bytes = "\x0c", .log = loaded ++ "slot 3: loaded " },
+        // Space l e: the explorer's list, "boss" selected; Enter loads it.
+        .{ .bytes = " ", .log = loaded ++ "quick: loaded " },
+        .{ .bytes = "l", .log = "info(input): menu opened" },
+        .{ .bytes = "e", .log = "info(input): load_menu opened" },
+        .{ .bytes = "\r", .log = "info(play): saves: load explorer opened" },
+        // Space q quits at once.
+        .{ .bytes = " ", .log = loaded ++ "'boss': loaded " },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+    });
+    defer second.deinit(gpa);
+    try expectExit0(&second);
+    try expectContains(second.log_text, "info(input): quit (the game resumes next time)");
+    // The resume state stayed until this quit replaced it, keeping the
+    // old one.
+    try testing.expect(sd.exists(resume_file));
+    try testing.expect(sd.exists(resume_file ++ ".bak"));
+    // The game's menu offers the state items.
+    try expectContains(second.out.items, "save state");
+    try expectContains(second.out.items, "load state");
 }
 
 /// Runs `temui run --headless` on the test core for one frame on a pty,

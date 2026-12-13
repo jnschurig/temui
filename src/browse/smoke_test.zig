@@ -74,6 +74,21 @@ const Tree = struct {
         return std.Io.Dir.cwd().openDir(testing.io, sd, .{});
     }
 
+    /// Whether `sub` exists under the child's data directory (its saves).
+    fn savesHas(t: *Tree, gpa: std.mem.Allocator, sub: []const u8) !bool {
+        const home = try std.fmt.allocPrint(gpa, "{s}/home", .{t.root});
+        defer gpa.free(home);
+        const dd = try paths.dataDir(gpa, builtin.os.tag, .{ .home = home });
+        defer gpa.free(dd);
+        const p = try std.fs.path.join(gpa, &.{ dd, sub });
+        defer gpa.free(p);
+        _ = std.Io.Dir.cwd().statFile(testing.io, p, .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     /// Writes a state file, where the child will look for it.
     fn saveState(t: *Tree, gpa: std.mem.Allocator, st: state.State) !void {
         var d = try t.stateDir(gpa);
@@ -298,6 +313,17 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try expectContains(log_text, "info(browse): switch confirmed");
     try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): stopping {s}\n", .{mario}));
     try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with ", .{inner}));
+    // Switching wrote the first game's resume state and SRAM (the system
+    // is the extension's: the test core is no catalog core).
+    try expectContains(log_text, "info(play): saves: in ");
+    try expectContains(log_text, " as nes/mario\n");
+    const switched = std.mem.indexOf(u8, log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with ", .{inner})).?;
+    const mario_resume = std.mem.indexOf(u8, log_text, "info(saves): wrote states/nes/mario/resume.state (") orelse return error.NoResumeWrite;
+    const mario_srm = std.mem.indexOf(u8, log_text, "info(saves): wrote saves/nes/mario.srm (") orelse return error.NoSramWrite;
+    try testing.expect(mario_resume < switched and mario_srm < switched);
+    try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
+    try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
+    try testing.expect(try t.savesHas(gpa, "states/snes/inner/resume.state"));
     // The test core, loaded twice in one process.
     if (countOf(log_text, "info(libretro): loaded ") != 2) {
         std.debug.print("expected the core loaded twice:\n{s}\n", .{log_text});
@@ -355,6 +381,14 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try testing.expectEqualStrings(t.roms, saved.dir orelse return error.NothingSaved);
     try testing.expectEqualStrings(core, (saved.last_rom orelse return error.NothingSaved).core);
 
+    // Again: the game resumes where that run quit.
+    var again = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
+        .{ .bytes = " ", .log = "info(saves): load resume: loaded states/nes/mario/resume.state (" },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+    });
+    defer again.deinit(gpa);
+    try expectExit0(&again);
+
     // A ROM that is gone: the browser in its directory, with a notice.
     const gone = try std.fmt.allocPrint(gpa, "{s}/beta/gone.sfc", .{t.roms});
     defer gpa.free(gone);
@@ -368,9 +402,35 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try expectExit0(&m);
     try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "warning(app): roms.open_last: the last ROM {s} is missing; opening its directory", .{gone}));
     try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms}));
-    // The log is appended to: only the first run launched.
-    try testing.expectEqual(@as(usize, 1), countOf(m.log_text, "info(app): launched "));
+    // The log is appended to: only the first two runs launched.
+    try testing.expectEqual(@as(usize, 2), countOf(m.log_text, "info(app): launched "));
     try smoke.expectBetween(m.out.items, 0, m.out.items.len, "Last ROM gone.sfc is missing");
+}
+
+test "browser: its own leader menu has no save or load items; quitting from it still writes the resume state" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+
+    // Launch mario, back to the browser with `e`; Space s l do nothing
+    // there, so q still finds the quit item.
+    var r = try t.runWithCore(gpa, &.{
+        .{ .bytes = "jj", .log = read_done },
+        .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
+        .{ .bytes = "e", .log = "info(input): new game: tui mode" },
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "sl", .log = "info(browse): menu opened" },
+        .{ .bytes = "q", .log = "debug(app): input: \"sl\"" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
+    });
+    defer r.deinit(gpa);
+    try expectExit0(&r);
+    if (std.mem.indexOf(u8, r.log_text, "_menu opened") != null) return error.StateMenuOpened;
+    if (std.mem.indexOf(u8, r.out.items, "save state") != null) return error.SaveItemShown;
+    try expectContains(r.log_text, "info(saves): wrote states/nes/mario/resume.state (");
+    try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
+    try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
 }
 
 test "browser: a launch that fails shows why and loads nothing" {
