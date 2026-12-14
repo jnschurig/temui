@@ -486,6 +486,7 @@ const App = struct {
             return true;
         }
         if (o.open_browser) try a.openBrowser(t);
+        if (o.close_game) try a.closeGame(t);
         if (o.open_controls) {
             // `Modes` stays in its mode: closing returns to it.
             const origin: ControlsHost.Origin = if (a.modes.view().mode == .game) .game_mode else .tui_mode;
@@ -735,6 +736,29 @@ const App = struct {
         };
     }
 
+    /// Leader `q` `r`: write the resume state, unload the game, and show the
+    /// browser in the ROM's directory with the ROM selected.
+    fn closeGame(a: *App, t: i96) !void {
+        const l = a.loaded orelse return;
+        log.info("closing {f}", .{text.escaped(l.rom)});
+        // `stopGame` frees the ROM's path.
+        const p = path.parent(l.rom, os);
+        const dir = if (p) |x| try a.gpa.dupe(u8, x.dir) else null;
+        defer if (dir) |d| a.gpa.free(d);
+        const name = if (p) |x| try a.gpa.dupe(u8, x.child_name) else null;
+        errdefer if (name) |n| a.gpa.free(n);
+
+        a.game.writeResume();
+        a.stopGame();
+        a.view.cfg.flag = a.modes.view().flag;
+        if (a.browser.pending != null) {
+            a.reader.abandon();
+            a.browser.dropRead(&a.fx);
+        }
+        // The browser owns `name` from here.
+        if (dir) |d| try a.browser.open(d, .{ .name = name.? }, t, &a.fx);
+    }
+
     /// Back to the loaded game, running again if it was.
     fn resumeGame(a: *App, t: i96) !void {
         const l = &(a.loaded orelse return);
@@ -912,7 +936,7 @@ const App = struct {
             .done => |listing| {
                 const dir = a.browser.pending.?.path;
                 log.info("read {f}: {d} entries{s} in {d} ms", .{
-                    text.escaped(dir),                          listing.entries.len,
+                    text.escaped(dir),                             listing.entries.len,
                     if (listing.truncated) " (truncated)" else "", @divTrunc(t - a.read_since, ns_per_ms),
                 });
                 // A finished read is always accepted.

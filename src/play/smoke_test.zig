@@ -336,15 +336,15 @@ test "play --no-audio opens no device and says so" {
     try expectBetween(r.out.items, leave, r.out.items.len, "audio: none (turned off with --no-audio)");
 }
 
-test "play: the leader menu's quit, confirmed with Enter, quits normally" {
+test "play: the quit menu's q quits normally" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     // `auto`, and nothing answers detection: game input is disabled, so
-    // play starts in TUI mode. Space, q, Enter.
+    // play starts in TUI mode. Space, q, q.
     var r = try runPlay(gpa, &.{ "--duration", "15" }, &.{
         .{ .bytes = " " },
         .{ .bytes = "q", .log = "info(input): menu opened" },
-        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -357,7 +357,7 @@ test "play: the leader menu's quit, confirmed with Enter, quits normally" {
     // The flag, white on red.
     try expectBetween(r.out.items, 0, leave, "\x1b[97;41mGAME MODE DISABLED\x1b[0m");
     try expectContains(r.log_text, "info(input): menu opened");
-    try expectContains(r.log_text, "info(input): quit confirmed");
+    try expectContains(r.log_text, "info(input): quit (no resume state)");
     if (std.mem.indexOf(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
 }
 
@@ -366,7 +366,7 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
     const gpa = testing.allocator;
     // Nothing answers detection, so game input starts disabled. The script
     // answers the rechecks: DA1 alone (no protocol), then flags 15. Then
-    // the keys are kitty-form: Esc, Space, q, Enter.
+    // the keys are kitty-form: Esc, Space, q, q.
     var r = try runPlay(gpa, &.{ "--duration", "15", "--verbose" }, &.{
         .{ .bytes = "i" },
         .{ .bytes = "\x1b[?62c", .out = "\x1b[>15u\x1b[?u\x1b[c" },
@@ -375,7 +375,7 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
         .{ .bytes = "\x1b[27u\x1b[27;1:3u", .log = "info(input): mode: game" },
         .{ .bytes = "\x1b[32u", .log = "debug(input): key: escape (release)" },
         .{ .bytes = "\x1b[113u", .log = "info(input): menu opened" },
-        .{ .bytes = "\x1b[13u", .log = "info(input): box: quit_prompt" },
+        .{ .bytes = "\x1b[113u", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -393,7 +393,7 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
     try expectContains(r.log_text, "debug(input): game mode refused: game input disabled");
     try expectContains(r.log_text, "info(input): the kitty keyboard protocol is active: game input enabled");
     try expectContains(r.log_text, "info(input): mode: game");
-    try expectContains(r.log_text, "info(input): quit confirmed");
+    try expectContains(r.log_text, "info(input): quit (no resume state)");
     if (std.mem.indexOf(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
 }
 
@@ -406,7 +406,7 @@ test "play: a bracketed paste is discarded; the keys after it act" {
         .{ .bytes = "\x1b[200~ q\rp\x03\x03\x1b[201~" },
         .{ .bytes = " ", .log = "debug(input): paste: 6 bytes discarded" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
-        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -543,7 +543,7 @@ test "play: a key bound in the controls screen presses its button, persists in c
             .{ .bytes = "m", .log = "info(controls): controls closed: back to game_mode, game running" },
             .{ .bytes = " ", .log = "temui test core: port 0 buttons 0x0100" },
             .{ .bytes = "q", .log = "info(input): menu opened" },
-            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+            .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
         if (r.exitCode() != 0) {
@@ -572,7 +572,7 @@ test "play: a key bound in the controls screen presses its button, persists in c
             .{ .bytes = "n", .log = "info(controls): controls closed: back to game_mode, game running" },
             .{ .bytes = " ", .log = "temui test core: port 1 buttons 0x0100" },
             .{ .bytes = "q", .log = "info(input): menu opened" },
-            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+            .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
         if (r.exitCode() != 0) {
@@ -588,12 +588,12 @@ test "play: a configured leader opens the menu and names itself; one that shadow
     const gpa = testing.allocator;
     {
         // Game input is disabled (nothing answers detection): TUI mode,
-        // whose hint names the leader. `,` q Enter quits.
+        // whose hint names the leader. `,` q q quits.
         var r = try runPlay(gpa, &.{ "--duration", "15", "--input.leader", "," }, &.{
             .{ .bytes = " " },
             .{ .bytes = ",", .out = ",: menu" },
             .{ .bytes = "q", .log = "info(input): menu opened" },
-            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+            .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
         if (r.exitCode() != 0) {
@@ -603,7 +603,7 @@ test "play: a configured leader opens the menu and names itself; one that shadow
         // Space opened nothing: the only menu is the leader's.
         const first = std.mem.indexOf(u8, r.log_text, "info(input): menu opened").?;
         try testing.expect(std.mem.indexOfPos(u8, r.log_text, first + 1, "info(input): menu opened") == null);
-        try expectContains(r.log_text, "info(input): quit confirmed");
+        try expectContains(r.log_text, "info(input): quit (no resume state)");
         if (std.mem.indexOf(u8, r.log_text, "shadows") != null) return error.TestUnexpectedResult;
     }
     {
@@ -743,7 +743,7 @@ test "play: SRAM persists across runs, and the game's frame counter continues fr
     try testing.expect(sd.exists("saves/other/testcore.srm.bak"));
 }
 
-test "play: slots, quick keys and named states survive a restart; one Ctrl-C quits and the game resumes" {
+test "play: slots, quick keys and named states survive a restart; Ctrl-C twice quits and the game resumes" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sd: SavesDir = try .init(gpa);
@@ -764,12 +764,13 @@ test "play: slots, quick keys and named states survive a restart; one Ctrl-C qui
         .{ .bytes = "s", .log = "info(input): menu opened" },
         .{ .bytes = "e", .log = "info(input): save_menu opened" },
         .{ .bytes = "boss\r", .log = "info(play): saves: save explorer opened" },
-        // One Ctrl-C quits: the game resumes next time.
+        // Ctrl-C twice quits: the game resumes next time.
         .{ .bytes = "\x03", .log = wrote ++ "named/boss.state (" },
+        .{ .bytes = "\x03", .log = "info(input): Ctrl-C: press it again to quit" },
     });
     defer first.deinit(gpa);
     try expectExit0(&first);
-    try expectContains(first.log_text, "info(input): quit (Ctrl-C; the game resumes next time)");
+    try expectContains(first.log_text, "info(input): quit confirmed (second Ctrl-C)");
     try expectContains(first.log_text, wrote ++ "resume.state (");
     try expectContains(first.log_text, "info(saves): wrote " ++ sram_file ++ " (");
     for ([_][]const u8{ "slot3.state", "quick.state", "named/boss.state" }) |f| {
@@ -790,9 +791,10 @@ test "play: slots, quick keys and named states survive a restart; one Ctrl-C qui
         .{ .bytes = "l", .log = "info(input): menu opened" },
         .{ .bytes = "e", .log = "info(input): load_menu opened" },
         .{ .bytes = "\r", .log = "info(play): saves: load explorer opened" },
-        // Space q quits at once.
+        // Space q q quits.
         .{ .bytes = " ", .log = loaded ++ "'boss': loaded " },
         .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer second.deinit(gpa);
     try expectExit0(&second);

@@ -284,13 +284,14 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
         .{ .bytes = "l", .log = "debug(app): input: \"k\"" },
         .{ .bytes = "\r", .log = read_done },
         .{ .bytes = "\r", .log = "info(browse): box: switch_game" },
-        // Space r Enter resets; Space q quits at once (the game resumes
-        // next time).
+        // Space r Enter resets; Space q q quits (the game resumes next
+        // time).
         .{ .bytes = " ", .log = "info(input): new game: tui mode" },
         .{ .bytes = "r", .log = "info(input): menu opened" },
         .{ .bytes = "\r", .log = "info(input): box: reset_prompt" },
         .{ .bytes = " ", .log = "info(play): reset" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);
@@ -364,11 +365,11 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try t.saveState(gpa, .{ .last_rom = .{ .path = mario, .core = core } });
 
     // No `--core`: the saved one. Game input is disabled, so the game
-    // starts in TUI mode; Space q quits at once (the game resumes next
-    // time).
+    // starts in TUI mode; Space q q quits (the game resumes next time).
     var r = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
         .{ .bytes = " ", .log = "info(input): new game: tui mode" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     try expectExit0(&r);
@@ -381,13 +382,26 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try testing.expectEqualStrings(t.roms, saved.dir orelse return error.NothingSaved);
     try testing.expectEqualStrings(core, (saved.last_rom orelse return error.NothingSaved).core);
 
-    // Again: the game resumes where that run quit.
+    // Again: the game resumes where that run quit. Space q r closes it,
+    // writing the resume state, back to the browser with mario.nes
+    // selected and nothing loaded; then the browser's quit.
     var again = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
         .{ .bytes = " ", .log = "info(saves): load resume: loaded states/nes/mario/resume.state (" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "r", .log = "info(input): quit menu opened" },
+        .{ .bytes = " ", .log = read_done },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
     });
     defer again.deinit(gpa);
     try expectExit0(&again);
+    try expectContains(again.log_text, "info(input): close the game (it resumes next time)");
+    const closing = std.mem.indexOf(u8, again.log_text, try std.fmt.bufPrint(&buf, "info(app): closing {s}\n", .{mario})) orelse return error.NotClosed;
+    // From the close on, one stop and one resume write: nothing was loaded
+    // at the browser's quit.
+    const after = again.log_text[closing..];
+    try testing.expectEqual(1, countOf(after, "info(app): stopping "));
+    try testing.expectEqual(1, countOf(after, "info(saves): wrote states/nes/mario/resume.state ("));
 
     // A ROM that is gone: the browser in its directory, with a notice.
     const gone = try std.fmt.allocPrint(gpa, "{s}/beta/gone.sfc", .{t.roms});

@@ -177,7 +177,7 @@ TUI mode:
 | `o` | Show / hide the detailed stats |
 | `i`, Enter, the mode key | Back to the game |
 | `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
-| Space | The leader menu: lists these keys, `a` audio, `c` [controls](#controls), `s` save state, `l` load state, `r` reset and `q` quit; Space or Esc closes it |
+| Space | The leader menu: lists these keys, `a` audio, `c` [controls](#controls), `s` save state, `l` load state, `r` reset and `q` quit / close; Space or Esc closes it |
 
 **Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 points (`audio.step`), `j` (or ↓) lowers it (either one also unmutes, stepping from the volume kept while muted), and Esc or Space closes it. The volume and mute are remembered between runs (100 %, unmuted, the first time); `audio.volume = 60` starts at 60 % instead. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
 
@@ -185,7 +185,7 @@ The game runs only in game mode: TUI mode pauses it, and Space `p` in game mode 
 
 Space `r` presses the console's reset button, after a confirmation (progress since the last in-game save is lost). The game's save is written first. The game keeps its paused or running state.
 
-Quitting writes a resume state, so it doesn't ask: Space `q` or one Ctrl-C quits, and the next launch picks up there (see [Saves and states](#saves-and-states)). With `saves.resume = false`, or a core that can't save states, it asks first: Space `q` then Enter (or `q` again), or Ctrl-C twice within 3 s from anywhere (the first shows a prompt; the game keeps running meanwhile). If temui stops responding (a core stuck in a loop, or a terminal that stopped reading), two Ctrl-Cs quit at once with exit code 130.
+Space `q` opens the quit menu: `q` quits temui, and over a game launched from the ROM browser `r` closes the ROM and goes back to the browser. Ctrl-C twice within 3 s also quits, from anywhere (the first shows a prompt; the game keeps running meanwhile). Quitting or closing writes a resume state, and the next launch picks up there (see [Saves and states](#saves-and-states)). If temui stops responding (a core stuck in a loop, or a terminal that stopped reading), two Ctrl-Cs quit at once with exit code 130.
 
 **Game input needs key releases.** Holding a button means knowing when the key goes up, and only the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (Ghostty, kitty, WezTerm, Rex, foot) and the Windows console report releases. Elsewhere (tmux, Terminal.app, a terminal reached over a slow link) game input is **disabled**: `play` starts in TUI mode with a red `GAME MODE DISABLED` flag, and `i`, Enter and the mode key ask the terminal for the protocol again: if it is there, game mode starts; if not, a notice says why. Everything else (pause, speed, stats, the menu, quitting) works. If your terminal has the protocol but detection missed it, try `--keyboard kitty`. If the protocol stops working mid-game (keys start arriving without releases), temui asks the terminal whether the protocol is still on. If it is not, temui releases every button, pauses, and says so in a box; `i` checks again later.
 
@@ -221,7 +221,7 @@ temui keeps a game's own save (its battery-backed SRAM) and save states for you,
 
 From the save menu it opens with a name prompt: type a name and press Enter (it asks before replacing a state of that name). Tab completes the name from the list and pressing it again cycles through the matches (Shift-Tab backwards); ↑ ↓ move the selection; Esc leaves the prompt for the list. Names are up to 64 characters, and can't contain `/ \ : * ? " < > |`, start with `.`, or end with a space or `.`. Whether `Boss` and `boss` are one state is up to the filesystem (usually one on macOS and Windows, two on Linux).
 
-**Resume.** Quitting a game (Space `q`, Ctrl-C, closing the terminal window, `kill`) saves its state as `resume.state` and its game save, and the next time you open that ROM (`play`, the browser, `roms.open_last`) it starts there with a "Resumed" notice. Switching to another ROM in the browser does the same for the one you leave. `saves.resume = false` turns this off (and brings back the quit confirmations). `--state` starts somewhere else for one launch, leaving the resume state alone:
+**Resume.** Quitting a game (Space `q` `q`, Ctrl-C twice, closing the terminal window, `kill`) or closing it (Space `q` `r`) saves its state as `resume.state` and its game save, and the next time you open that ROM (`play`, the browser, `roms.open_last`) it starts there with a "Resumed" notice. Switching to another ROM in the browser does the same for the one you leave. `saves.resume = false` turns this off. `--state` starts somewhere else for one launch, leaving the resume state alone:
 
 ```sh
 temui play game.sfc --state 3             # slot 3

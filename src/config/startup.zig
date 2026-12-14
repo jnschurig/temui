@@ -632,7 +632,7 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
     var both = (try f.run(&.{ "play", "g" })).ok;
     defer both.deinit();
     try testing.expectEqualStrings(
-        "config.lua: input.leadr: unknown key, ignored (did you mean input.leader?); Leader q shadows: quit (menu, browser menu)",
+        "config.lua: input.leadr: unknown key, ignored (did you mean input.leader?); Leader q shadows: quit / close (menu); quit temui (quit menu); quit (browser menu)",
         try startupNotice(a, &both),
     );
     // A default binding the leader shadows is a notice; a remapped one no longer is.

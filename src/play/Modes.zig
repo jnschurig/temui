@@ -90,8 +90,7 @@ pub const Config = struct {
     /// TUI mode, and never reach the game.
     quick_save: leader.Key = .{ .ctrl = 's' },
     quick_load: leader.Key = .{ .ctrl = 'l' },
-    /// Quitting writes a resume state (D11): leader `q` quits at once and
-    /// one Ctrl-C quits, with no confirmation.
+    /// Quitting writes a resume state (D11): for the log.
     quit_resumes: bool = false,
 };
 
@@ -99,7 +98,7 @@ pub const Config = struct {
 const default_mapping = map.System.retropad.defaults();
 
 pub const Mode = enum { game, tui };
-pub const Modal = enum { none, quit_prompt, reset_prompt, input_lost };
+pub const Modal = enum { none, reset_prompt, input_lost };
 pub const Transient = struct {
     kind: enum { ctrl_c, game_disabled },
     /// When it goes away.
@@ -128,6 +127,8 @@ pub const Effect = union(enum) {
     recheck_keyboard,
     /// Show the ROM browser over the paused game (`Config.browser` only).
     open_browser,
+    /// Unload the game and show the ROM browser (`Config.browser` only).
+    close_game,
     /// Show the controls screen (leader `c`) over the game.
     open_controls,
     /// The audio menu's keys.
@@ -172,17 +173,17 @@ pub const Effects = struct {
     }
 };
 
-pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit, mute, volume_up, volume_down, slot, named_states };
+pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit_menu, quit, close_game, mute, volume_up, volume_down, slot, named_states };
 
 /// Which menu is open: the leader menu, or one it opens in its place.
-pub const Menu = enum { leader, audio, save, load };
+pub const Menu = enum { leader, audio, save, load, quit };
 
 pub const MenuItem = struct {
     key: u8,
     label: []const u8,
     action: Action,
-    /// Also a direct key in TUI mode. Quit, reset, audio, controls and the
-    /// state menus are in the menu only.
+    /// Also a direct key in TUI mode. The quit, audio, controls and state
+    /// menus and reset are in the menu only.
     direct: bool = true,
 };
 
@@ -201,7 +202,7 @@ pub const all_items = [_]MenuItem{
     .{ .key = 'i', .label = "back to game", .action = .game },
     .{ .key = 'e', .label = "ROM browser", .action = .browser },
     .{ .key = 'r', .label = "reset", .action = .reset, .direct = false },
-    .{ .key = 'q', .label = "quit", .action = .quit, .direct = false },
+    .{ .key = 'q', .label = "quit / close", .action = .quit_menu, .direct = false },
 };
 
 /// The leader menu, which doubles as on-screen help: `browser` adds the
@@ -251,14 +252,24 @@ pub const state_items = blk: {
     out[9] = .{ .key = 'e', .label = "named states…", .action = .named_states, .direct = false };
     break :blk out;
 };
+/// The quit menu (leader `q`): `q` quits, and under the ROM browser `r`
+/// closes the game and goes back to the browser. Either acts at once: the
+/// menu is the confirmation.
+pub const quit_items = [_]MenuItem{
+    .{ .key = 'q', .label = "quit temui", .action = .quit, .direct = false },
+};
+pub const quit_items_browser = quit_items ++ [_]MenuItem{
+    .{ .key = 'r', .label = "close ROM", .action = .close_game, .direct = false },
+};
 /// The longest menu, for the viewer's line buffers.
-pub const max_menu_items = @max(all_items.len, audio_items.len, state_items.len);
+pub const max_menu_items = @max(all_items.len, audio_items.len, state_items.len, quit_items_browser.len);
 
 pub const confirm_hint = "Enter to confirm, any other key cancels";
+/// The ROM browser's quit prompt.
 pub const quit_prompt_text = [_][]const u8{"Quit? Enter or q to confirm, any other key cancels"};
 
-/// The quit prompt's yes: Enter, or `q` again (the key that opened it from
-/// the leader menu, so `q` `q` quits), without Ctrl or Alt.
+/// The browser's quit prompt's yes: Enter, or `q` again (the key that
+/// opened it from the leader menu, so `q` `q` quits), without Ctrl or Alt.
 pub fn confirmsQuit(e: keys.Event) bool {
     if (e.mods.chord()) return false;
     return switch (e.key) {
@@ -306,8 +317,6 @@ pub const View = struct {
     /// The game stays paused in game mode (`p`): the status line says
     /// `paused (p)`.
     held_pause: bool = false,
-    /// Quitting writes a resume state: the menu's `q` says so.
-    quit_resumes: bool = false,
 };
 
 const max_held = 16;
@@ -449,7 +458,6 @@ pub fn nextDeadline(m: *const Modes) ?i96 {
 
 pub fn view(m: *const Modes) View {
     const box: ?Box = switch (m.modal) {
-        .quit_prompt => .{ .lines = &quit_prompt_text, .modal = true },
         .reset_prompt => .{ .lines = &m.reset_lines, .modal = true },
         .input_lost => .{ .lines = &input_lost_text, .modal = true },
         .none => if (m.transient) |t| .{
@@ -471,6 +479,7 @@ pub fn view(m: *const Modes) View {
             .leader => m.menu(),
             .audio => &audio_items,
             .save, .load => &state_items,
+            .quit => m.quitItems(),
         } else null,
         .audio_menu = m.menu_open == .audio,
         .state_menu = if (m.menu_open) |k| switch (k) {
@@ -482,13 +491,16 @@ pub fn view(m: *const Modes) View {
         .leader = m.config.leader,
         .notice = if (m.notice) |n| n.text else null,
         .held_pause = m.held_pause,
-        .quit_resumes = m.config.quit_resumes,
     };
 }
 
 /// The buttons the core sees on `port` from the next frame.
 pub fn buttons(m: *const Modes, port: u8) host.Buttons {
     return m.sent[port];
+}
+
+fn quitItems(m: *const Modes) []const MenuItem {
+    return if (m.config.browser) &quit_items_browser else &quit_items;
 }
 
 fn menu(m: *const Modes) []const MenuItem {
@@ -530,6 +542,7 @@ fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) vo
             .audio => m.audioKey(e, paused, out),
             .save => m.stateKey(.save, e, out),
             .load => m.stateKey(.load, e, out),
+            .quit => m.quitKey(e, paused, out),
         };
         return;
     }
@@ -551,16 +564,6 @@ fn gameModifier(m: *const Modes, e: keys.Event) bool {
 }
 
 fn ctrlC(m: *Modes, now: i96, out: *Effects) void {
-    if (m.config.quit_resumes) {
-        log.info("quit (Ctrl-C; the game resumes next time)", .{});
-        out.push(.quit);
-        return;
-    }
-    if (m.modal == .quit_prompt) {
-        log.info("quit confirmed (Ctrl-C at the prompt)", .{});
-        out.push(.quit);
-        return;
-    }
     if (m.transient) |t| if (t.kind == .ctrl_c and now < t.until) {
         log.info("quit confirmed (second Ctrl-C)", .{});
         out.push(.quit);
@@ -571,6 +574,7 @@ fn ctrlC(m: *Modes, now: i96, out: *Effects) void {
     if (m.modal == .input_lost) m.closeModal(out);
     m.menu_open = null;
     m.transient = .{ .kind = .ctrl_c, .until = now + ctrl_c_window_ns };
+    log.info("Ctrl-C: press it again to quit", .{});
     out.push(.layers_changed);
 }
 
@@ -578,13 +582,6 @@ fn dismissModal(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     const enter = e.key == .named and e.key.named == .enter and !e.mods.chord();
     switch (m.modal) {
         .none => unreachable,
-        .quit_prompt => if (confirmsQuit(e)) {
-            log.info("quit confirmed", .{});
-            out.push(.quit);
-        } else {
-            log.info("quit cancelled", .{});
-            m.closeModal(out);
-        },
         .reset_prompt => {
             m.closeModal(out);
             if (!enter) return log.info("reset cancelled", .{});
@@ -760,6 +757,21 @@ fn stateKey(m: *Modes, dir: StateDir, e: keys.Event, out: *Effects) void {
     }
 }
 
+/// The quit menu: `q` quits, `r` (under the browser) closes the game; Esc
+/// (or the leader, in `handleKey`) closes it.
+fn quitKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
+    if (e.mods.chord()) return;
+    switch (e.key) {
+        .named => |n| if (n == .escape) m.closeMenu(out),
+        .char => {
+            const c = keys.lower(e.produced().?);
+            const item = itemFor(m.quitItems(), c) orelse return;
+            m.closeMenu(out);
+            m.run(item.action, paused, out);
+        },
+    }
+}
+
 /// The quick save or load `e` is, if either.
 fn quickKey(m: *const Modes, e: keys.Event) ?StateCmd {
     if (leader.matches(m.config.quick_save, e)) return .quick_save;
@@ -813,14 +825,22 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
         .game => m.enterGame(paused, out),
         .browser => out.push(.open_browser),
         .reset => m.openResetPrompt(out),
-        .quit => if (m.config.quit_resumes) {
-            log.info("quit (the game resumes next time)", .{});
+        .quit_menu => {
+            m.menu_open = .quit;
+            log.info("quit menu opened", .{});
+        },
+        .quit => {
+            log.info("quit ({s})", .{if (m.config.quit_resumes) "the game resumes next time" else "no resume state"});
             out.push(.quit);
-        } else m.openModal(.quit_prompt, out),
+        },
+        .close_game => {
+            log.info("close the game{s}", .{if (m.config.quit_resumes) " (it resumes next time)" else ""});
+            out.push(.close_game);
+        },
     }
     // Speed and pause show on the status line.
     switch (a) {
-        .game, .browser, .controls, .reset, .quit => {},
+        .game, .browser, .controls, .reset, .quit, .close_game => {},
         else => out.push(.layers_changed),
     }
 }
@@ -1252,9 +1272,9 @@ test "Esc toggles on a press only, and backs out of the menu and a box first" {
     _ = h.key(named(.escape), 4);
     try testing.expect(h.m.view().menu == null);
     try testing.expectEqual(Mode.tui, h.m.view().mode);
-    // A box: Esc dismisses it (the quit prompt counts it as cancelled).
+    // A box: Esc dismisses it (the reset prompt counts it as cancelled).
     _ = h.key(press(' '), 5);
-    _ = h.key(press('q'), 6);
+    _ = h.key(press('r'), 6);
     try testing.expect(h.m.view().box != null);
     _ = h.key(named(.escape), 7);
     try testing.expect(h.m.view().box == null);
@@ -1403,95 +1423,77 @@ test "leader menu: opens on Space, runs an entry and closes, ignores other keys"
     try testing.expect(h.paused);
 }
 
-test "quit prompt: q then Enter or q quits, q then another key cancels and is consumed" {
+test "quit menu: leader q opens it; q quits, Esc and the leader close it, other keys do nothing" {
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(named(.escape), 0);
     _ = h.key(press(' '), 1);
     _ = h.key(press('q'), 2);
     var v = h.m.view();
-    try testing.expect(v.menu == null);
-    try testing.expect(v.box.?.modal);
-    try testing.expectEqualStrings(quit_prompt_text[0], v.box.?.lines[0]);
-    // No timeout.
-    try testing.expectEqual(0, h.tickAt(60_000).len);
-    try testing.expect(hasQuit(h.key(named(.enter), 60_001)));
+    try testing.expect(v.box == null);
+    try testing.expectEqual(@as(usize, quit_items.len), v.menu.?.len);
+    try testing.expectEqual(Action.quit, v.menu.?[0].action);
+    // `r` is under the browser only; a repeat, a release and a chord do
+    // nothing, and the menu stays.
+    for ([_]keys.Event{ press('r'), kind('q', .repeat), kind('q', .release), ctrl('q'), press('x') }, 3..) |e, t|
+        try testing.expect(!hasQuit(h.key(e, @intCast(t))));
+    try testing.expect(h.m.view().menu != null);
+    try testing.expect(hasQuit(h.key(press('q'), 10)));
 
-    // `q` again confirms, so `q` `q` quits; Ctrl-q and Alt-q don't.
-    for ([_]keys.Event{ ctrl('q'), .{ .key = .{ .char = 'q' }, .mods = .{ .alt = true } } }) |chord| {
-        h = .init(.{ .path = .kitty });
-        _ = h.key(named(.escape), 0);
-        _ = h.key(press(' '), 1);
-        _ = h.key(press('q'), 2);
-        try testing.expect(!hasQuit(h.key(chord, 3)));
-        try testing.expect(h.m.view().box == null);
-    }
+    // Esc and the leader close it, back to the mode it was opened from.
     h = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
-    _ = h.key(press(' '), 1);
-    _ = h.key(press('q'), 2);
-    // A repeat of the `q` that opened it doesn't confirm; a press does.
-    try testing.expectEqual(0, h.key(kind('q', .repeat), 3).len);
-    try testing.expect(hasQuit(h.key(press('q'), 4)));
-
-    h = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
-    _ = h.key(press(' '), 1);
-    _ = h.key(press('q'), 2);
-    // A modifier on its own doesn't cancel; a release doesn't either.
-    try testing.expectEqual(0, h.key(named(.left_shift), 3).len);
-    try testing.expectEqual(0, h.key(kind('q', .release), 4).len);
-    // `p` cancels and does not pause.
-    const fx = h.key(press('p'), 5);
-    try testing.expect(!hasQuit(fx) and !has(fx, .{ .engine = .pause }));
+    _ = h.key(press(' '), 0);
+    _ = h.key(press('q'), 1);
+    try testing.expect(!hasQuit(h.key(named(.escape), 2)));
     v = h.m.view();
-    try testing.expect(v.box == null and v.menu == null);
-    try testing.expectEqual(Mode.tui, v.mode);
-    // Esc cancels too.
-    _ = h.key(press(' '), 6);
-    _ = h.key(press('q'), 7);
-    try testing.expect(!hasQuit(h.key(named(.escape), 8)));
-    try testing.expect(h.m.view().box == null);
-    // Ctrl-C at the prompt confirms.
-    _ = h.key(press(' '), 9);
-    _ = h.key(press('q'), 10);
-    try testing.expect(hasQuit(h.key(ctrl('c'), 11)));
+    try testing.expect(v.menu == null and v.box == null);
+    try testing.expectEqual(Mode.game, v.mode);
+    _ = h.key(press(' '), 3);
+    _ = h.key(press('q'), 4);
+    _ = h.key(press(' '), 5);
+    try testing.expect(h.m.view().menu == null);
+
+    // Under the browser, `r` closes the game.
+    h = .init(.{ .path = .kitty, .browser = true });
+    _ = h.key(press(' '), 0);
+    _ = h.key(press('q'), 1);
+    try testing.expectEqual(@as(usize, quit_items_browser.len), h.m.view().menu.?.len);
+    const fx = h.key(press('r'), 2);
+    try testing.expect(has(fx, .close_game) and !hasQuit(fx));
+    try testing.expect(h.m.view().menu == null);
 }
 
-test "quit_resumes: leader q and one Ctrl-C quit at once, from every layer; prepareLaunch sets it per game" {
+test "quit_resumes: the quit menu still asks for q, and Ctrl-C still asks twice; prepareLaunch sets it per game" {
     var h: Harness = .init(.{ .path = .kitty, .quit_resumes = true });
-    try testing.expect(h.m.view().quit_resumes);
     _ = h.key(press(' '), 1);
-    try testing.expect(hasQuit(h.key(press('q'), 2)));
-    try testing.expect(h.m.view().box == null);
-    // One Ctrl-C: in game mode, in TUI mode, from a menu, at the reset prompt.
+    try testing.expect(!hasQuit(h.key(press('q'), 2)));
+    try testing.expect(hasQuit(h.key(press('q'), 3)));
+    // One Ctrl-C only prompts: in game mode, in TUI mode, from a menu, at
+    // the reset prompt.
     h = .init(.{ .path = .kitty, .quit_resumes = true });
-    try testing.expect(hasQuit(h.key(ctrl('c'), 0)));
+    try testing.expect(!hasQuit(h.key(ctrl('c'), 0)));
+    try testing.expectEqualStrings(ctrl_c_text[0], h.m.view().box.?.lines[0]);
     h = .init(.{ .path = .kitty, .quit_resumes = true });
     _ = h.key(named(.escape), 0);
-    try testing.expectEqual(Mode.tui, h.m.view().mode);
-    try testing.expect(hasQuit(h.key(ctrl('c'), 1)));
+    try testing.expect(!hasQuit(h.key(ctrl('c'), 1)));
     h = .init(.{ .path = .kitty, .quit_resumes = true });
     _ = h.key(press(' '), 0);
     _ = h.key(press('a'), 1);
-    try testing.expect(hasQuit(h.key(ctrl('c'), 2)));
+    try testing.expect(!hasQuit(h.key(ctrl('c'), 2)));
+    try testing.expect(h.m.view().menu == null);
     h = .init(.{ .path = .kitty, .quit_resumes = true });
     _ = h.key(press(' '), 0);
     _ = h.key(press('r'), 1);
     try testing.expect(h.m.view().box.?.modal);
-    try testing.expect(hasQuit(h.key(ctrl('c'), 2)));
+    try testing.expect(!hasQuit(h.key(ctrl('c'), 2)));
+    try testing.expect(hasQuit(h.key(ctrl('c'), 3)));
 
-    // Per game: off keeps D15's prompts, on drops them.
+    // Per game.
     h = .init(.{ .path = .kitty });
-    try testing.expect(!h.m.view().quit_resumes);
-    try testing.expect(!hasQuit(h.key(ctrl('c'), 0)));
+    try testing.expect(!h.m.config.quit_resumes);
     h.m.prepareLaunch("next", &default_mapping, true);
-    try testing.expect(h.m.view().quit_resumes);
-    _ = h.key(press(' '), 1);
-    try testing.expect(hasQuit(h.key(press('q'), 2)));
+    try testing.expect(h.m.config.quit_resumes);
     h.m.prepareLaunch("other", &default_mapping, false);
-    _ = h.key(press(' '), 3);
-    try testing.expect(!hasQuit(h.key(press('q'), 4)));
-    try testing.expectEqualStrings(quit_prompt_text[0], h.m.view().box.?.lines[0]);
+    try testing.expect(!h.m.config.quit_resumes);
 }
 
 test "Ctrl-C: transient prompt, second press within 3 s quits, then it starts over" {
@@ -1646,7 +1648,7 @@ test "disabled: a recheck answered with a modal box open enables game input but 
     h.recheck = null;
     _ = h.key(press('i'), 0);
     _ = h.key(press(' '), 1);
-    _ = h.key(press('q'), 2);
+    _ = h.key(press('r'), 2);
     try testing.expect(h.m.view().box.?.modal);
     h.out.clear();
     h.m.recheckDone(true, h.paused, 3 * ms, &h.out);
@@ -1804,11 +1806,11 @@ test "switchToDisabled set off by Ctrl-C: the prompt stays, and the next Ctrl-C 
     try testing.expect(hasQuit(h.key(ctrl('c'), 10)));
 }
 
-test "every menu item has a distinct key; only quit, reset, audio, controls and the state menus are menu-only" {
+test "every menu item has a distinct key; only the quit, audio, controls and state menus and reset are menu-only" {
     for (all_items, 0..) |a, i| {
         for (all_items[0..i]) |b| try testing.expect(a.key != b.key);
         const menu_only = switch (a.action) {
-            .quit, .reset, .audio_menu, .controls, .save_menu, .load_menu => true,
+            .quit_menu, .reset, .audio_menu, .controls, .save_menu, .load_menu => true,
             else => false,
         };
         try testing.expectEqual(!menu_only, a.direct);
@@ -1819,6 +1821,10 @@ test "every menu item has a distinct key; only quit, reset, audio, controls and 
     }
     for (state_items, 0..) |a, i| {
         for (state_items[0..i]) |b| try testing.expect(a.key != b.key);
+        try testing.expect(!a.direct);
+    }
+    for (quit_items_browser, 0..) |a, i| {
+        for (quit_items_browser[0..i]) |b| try testing.expect(a.key != b.key);
         try testing.expect(!a.direct);
     }
 }
@@ -1901,7 +1907,7 @@ test "menu variants: e only under the browser, i only with game input" {
     try testing.expect(menuHas(&menu_items_browser_disabled, .browser));
     for ([_][]const MenuItem{ &menu_items, &menu_items_disabled, &menu_items_browser, &menu_items_browser_disabled }) |items| {
         try testing.expect(menuHas(items, .reset));
-        try testing.expect(menuHas(items, .quit));
+        try testing.expect(menuHas(items, .quit_menu));
         try testing.expect(items.len <= max_menu_items);
     }
     try testing.expect(menuHas(&menu_items, .game) and menuHas(&menu_items_browser, .game));
@@ -2232,12 +2238,13 @@ test "game mode menu: a opens the audio menu over game mode; Esc returns to game
     }
 }
 
-test "game mode menu: q and r prompts end in game mode with no menu" {
-    // q, then a cancel key.
+test "game mode menu: the quit menu and the reset prompt end in game mode with no menu" {
+    // q, then `x` (nothing), then Esc.
     var h = openInGame(.kitty, false);
     _ = h.key(press('q'), 20);
-    try testing.expect(h.m.view().box.?.modal);
+    try testing.expect(h.m.view().menu != null and h.m.view().box == null);
     try testing.expect(!hasQuit(h.key(press('x'), 30)));
+    try testing.expect(!hasQuit(h.key(named(.escape), 35)));
     var v = h.m.view();
     try testing.expect(v.box == null and v.menu == null);
     try testing.expectEqual(Mode.game, v.mode);
@@ -2254,10 +2261,11 @@ test "game mode menu: q and r prompts end in game mode with no menu" {
     try testing.expect(v.box == null and v.menu == null);
     try testing.expectEqual(Mode.game, v.mode);
 
-    // q, then Enter quits.
+    // q q quits; Enter does nothing.
     h = openInGame(.kitty, false);
     _ = h.key(press('q'), 20);
-    try testing.expect(hasQuit(h.key(named(.enter), 30)));
+    try testing.expect(!hasQuit(h.key(named(.enter), 30)));
+    try testing.expect(hasQuit(h.key(press('q'), 31)));
 }
 
 test "game mode menu over a browser game: e opens the browser and stays in game mode" {
@@ -2591,9 +2599,9 @@ test "quick keys: configurable; a modal box or an open menu takes them" {
     try testing.expect(stateFx(h.key(ctrl('s'), 0)) == null);
     try testing.expectEqual(StateCmd.quick_save, stateFx(h.key(named(.f5), 1)).?);
     try testing.expectEqual(StateCmd.quick_load, stateFx(h.key(named(.f9), 2)).?);
-    // The quit prompt consumes it (and cancels).
+    // The reset prompt consumes it (and cancels).
     _ = h.key(press(' '), 3);
-    _ = h.key(press('q'), 4);
+    _ = h.key(press('r'), 4);
     try testing.expect(stateFx(h.key(named(.f5), 5)) == null);
     try testing.expect(h.m.view().box == null);
     // The menu takes it too.

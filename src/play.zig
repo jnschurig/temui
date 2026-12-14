@@ -262,8 +262,9 @@ const Session = struct {
     fn outcome(s: *Session, o: Game.Outcome, t: i96) bool {
         if (o.recheck_keyboard) s.term.recheckKeyboard(t);
         if (o.audio_changed) if (s.game.audioLevel()) |l| s.store.setAudio(l, t);
-        // `play` has no browser: `Config.browser` is false, so `e` is unbound.
-        std.debug.assert(!o.open_browser);
+        // `play` has no browser: `Config.browser` is false, so `e` and the
+        // quit menu's `r` are unbound.
+        std.debug.assert(!o.open_browser and !o.close_game);
         if (o.quit) return true;
         if (o.open_controls) {
             // `Modes` stays in its mode: closing returns to it.

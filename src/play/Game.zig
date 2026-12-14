@@ -107,6 +107,8 @@ pub const Outcome = struct {
     quit: bool = false,
     /// `e`: suspend this game and show the browser.
     open_browser: bool = false,
+    /// Leader `q` `r`: unload this game and show the browser.
+    close_game: bool = false,
     /// Leader `c`: show the controls screen over this game.
     open_controls: bool = false,
     /// Ask the terminal for the kitty keyboard protocol again (POSIX).
@@ -117,6 +119,7 @@ pub const Outcome = struct {
     fn merge(a: *Outcome, b: Outcome) void {
         a.quit = a.quit or b.quit;
         a.open_browser = a.open_browser or b.open_browser;
+        a.close_game = a.close_game or b.close_game;
         a.open_controls = a.open_controls or b.open_controls;
         a.recheck_keyboard = a.recheck_keyboard or b.recheck_keyboard;
         a.audio_changed = a.audio_changed or b.audio_changed;
@@ -728,6 +731,7 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         .state => |cmd| g.applyState(cmd),
         .quit => out.quit = true,
         .open_browser => out.open_browser = true,
+        .close_game => out.close_game = true,
         .open_controls => out.open_controls = true,
     };
     return out;
