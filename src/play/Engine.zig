@@ -255,6 +255,16 @@ fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
     return t;
 }
 
+/// Runs one frame only to show the core's current state (after a load
+/// while paused): its audio is dropped, and the schedule and stats don't
+/// count it. The caller loads the state again afterwards.
+pub fn preview(e: *Engine) error{OutOfMemory}!void {
+    e.sendInput();
+    try host.runFrame();
+    _ = host.drainAudio();
+    e.frame_seq += 1;
+}
+
 /// When the next frame is due; null when paused or unthrottled.
 pub fn nextDeadline(e: *const Engine, now: i96) ?i96 {
     if (e.audio_paced) {

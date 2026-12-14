@@ -1,11 +1,13 @@
 //! The play loop's one blocking call (D8): wait until a deadline, terminal
 //! input or a resize, whichever comes first. No busy-spinning.
 //!
-//! POSIX: `poll` on stdin, a SIGWINCH self-pipe and the stdio containment
-//! pipe, with the timeout floored to whole ms and the sub-ms rest slept with
-//! `nanosleep`. Windows: `WaitForMultipleObjects` on the console input
-//! handle and a high-resolution waitable timer; console `KEY_EVENT`s become
-//! `keys.Input`s (`console_keys.translate`, in `Wake.keys`), and
+//! POSIX: `poll` on stdin, a self-pipe (SIGWINCH, and a graceful
+//! termination: `session.enableGracefulTermination`) and the stdio
+//! containment pipe, with the timeout floored to whole ms and the sub-ms
+//! rest slept with `nanosleep`. Windows: `WaitForMultipleObjects` on the
+//! termination event, the console input handle and a high-resolution
+//! waitable timer; console `KEY_EVENT`s become `keys.Input`s
+//! (`console_keys.translate`, in `Wake.keys`), and
 //! `WINDOW_BUFFER_SIZE_EVENT` a resize.
 
 const std = @import("std");
@@ -64,6 +66,9 @@ pub const Wake = struct {
     resized: bool = false,
     /// The stdio pipe has data to drain.
     stdio_ready: bool = false,
+    /// A termination signal (Windows: a console close) asked the run to
+    /// end (`session.terminationRequested`): stop at once and tear down.
+    terminate: bool = false,
 };
 
 /// Most `keys.Input`s one wait returns; a record's extra repeats past it
@@ -78,8 +83,9 @@ records: [64]console_keys.InputRecord = undefined,
 key_buf: [max_keys]keys.Input = undefined,
 down: console_keys.DownSet = .empty,
 vk_to_char: console_keys.VkToChar = console_keys.systemVkToChar,
-/// Windows: the waitable timer.
+/// Windows: the waitable timer, and the event a graceful termination sets.
 timer: if (is_windows) win.HANDLE else void = undefined,
+term_event: if (is_windows) win.HANDLE else void = undefined,
 /// POSIX: the SIGWINCH self-pipe's read end and the previous action.
 winch_read: if (is_windows) void else c.fd_t = undefined,
 prev_winch: if (is_windows) void else posix.Sigaction = undefined,
@@ -92,6 +98,11 @@ pub fn init(io: Io, opts: Options) !Events {
         self.timer = CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) orelse
             // Before Windows 10 1803 (below D2's minimum): ~15 ms precision.
             CreateWaitableTimerExW(null, null, 0, TIMER_ALL_ACCESS) orelse return error.TimerFailed;
+        // Manual reset: once set, every later wait returns at once.
+        self.term_event = CreateEventW(null, .TRUE, .FALSE, null) orelse {
+            win.CloseHandle(self.timer);
+            return error.EventFailed;
+        };
     } else {
         if (winch_write >= 0) return error.AlreadyActive;
         var p: [2]c.fd_t = undefined;
@@ -119,6 +130,7 @@ pub fn init(io: Io, opts: Options) !Events {
 pub fn deinit(self: *Events) void {
     if (is_windows) {
         win.CloseHandle(self.timer);
+        win.CloseHandle(self.term_event);
     } else {
         posix.sigaction(.WINCH, &self.prev_winch, null);
         const w = winch_write;
@@ -128,11 +140,26 @@ pub fn deinit(self: *Events) void {
     }
 }
 
+/// What a graceful termination writes to or sets to wake the loop
+/// (`session.enableGracefulTermination`): the self-pipe's write end
+/// (POSIX), or the termination event (Windows).
+pub fn wakeFd(self: *const Events) Fd {
+    return if (is_windows) self.term_event else winch_write;
+}
+
 /// Waits until `deadline_ns` (on `Io.Clock.awake`; null: no deadline),
-/// terminal input, a resize or stdio data, whichever comes first. Never
-/// returns before the deadline when nothing else happened. EINTR counts as
-/// a wake (with nothing set). Input the handback holds is returned at once.
+/// terminal input, a resize, stdio data or a termination, whichever comes
+/// first. Never returns before the deadline when nothing else happened.
+/// EINTR counts as a wake (with nothing set). Input the handback holds is
+/// returned at once, and a termination already requested at once, alone.
 pub fn wait(self: *Events, deadline_ns: ?i96) !Wake {
+    if (session.terminationRequested()) return .{ .terminate = true };
+    var w = try self.waitHandback(deadline_ns);
+    w.terminate = session.terminationRequested();
+    return w;
+}
+
+fn waitHandback(self: *Events, deadline_ns: ?i96) !Wake {
     const hb = self.opts.handback orelse return self.waitInner(deadline_ns);
     const raw: []Raw = if (is_windows) &self.records else &self.buf;
     const n = hb.enterFn(hb.ctx, raw);
@@ -158,7 +185,8 @@ fn now(self: *const Events) i96 {
 
 const nonblock: c_int = if (is_windows) 0 else @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
 
-/// The self-pipe's write end, for the handler. -1 when no instance exists.
+/// The self-pipe's write end, for the handlers. -1 when no instance
+/// exists. SIGWINCH writes `w`; a graceful termination writes `t`.
 var winch_write: c.fd_t = -1;
 
 fn onWinch(_: posix.SIG) callconv(.c) void {
@@ -214,8 +242,12 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
     var wake: Wake = .{};
     if (fds[0].revents != 0) {
         var sink: [64]u8 = undefined;
-        while (c.read(self.winch_read, &sink, sink.len) > 0) {}
-        wake.resized = true;
+        while (true) {
+            const r = c.read(self.winch_read, &sink, sink.len);
+            if (r <= 0) break;
+            // `t` (a termination) only wakes: `wait` reports it.
+            if (std.mem.indexOfScalar(u8, sink[0..@intCast(r)], 'w') != null) wake.resized = true;
+        }
     }
     if (self.opts.in != null and fds[in_i].revents & c.POLL.NVAL != 0) return error.InputNotPollable;
     if (self.opts.in != null and fds[in_i].revents != 0) {
@@ -243,14 +275,18 @@ const InputRecord = console_keys.InputRecord;
 
 extern "kernel32" fn CreateWaitableTimerExW(attrs: ?*anyopaque, name: ?[*:0]const u16, flags: win.DWORD, access: win.DWORD) callconv(.winapi) ?win.HANDLE;
 extern "kernel32" fn SetWaitableTimer(timer: win.HANDLE, due: *const i64, period: i32, completion: ?*anyopaque, arg: ?*anyopaque, resume_: win.BOOL) callconv(.winapi) win.BOOL;
+extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: win.BOOL, initial: win.BOOL, name: ?[*:0]const u16) callconv(.winapi) ?win.HANDLE;
 extern "kernel32" fn CancelWaitableTimer(timer: win.HANDLE) callconv(.winapi) win.BOOL;
 extern "kernel32" fn WaitForMultipleObjects(count: win.DWORD, handles: [*]const win.HANDLE, wait_all: win.BOOL, ms: win.DWORD) callconv(.winapi) win.DWORD;
 extern "kernel32" fn GetNumberOfConsoleInputEvents(in: win.HANDLE, n: *win.DWORD) callconv(.winapi) win.BOOL;
 extern "kernel32" fn ReadConsoleInputW(in: win.HANDLE, records: [*]InputRecord, len: win.DWORD, read: *win.DWORD) callconv(.winapi) win.BOOL;
 
 fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
-    var handles: [2]win.HANDLE = undefined;
-    var n: win.DWORD = 0;
+    var handles: [3]win.HANDLE = undefined;
+    // First: `WaitForMultipleObjects` reports the lowest index signalled.
+    handles[0] = self.term_event;
+    var n: win.DWORD = 1;
+    const in_i = n;
     if (self.opts.in) |h| {
         handles[n] = h;
         n += 1;
@@ -268,12 +304,12 @@ fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
             n += 1;
         }
     }
-    if (n == 0) return if (ms == 0) .{} else error.NothingToWaitOn;
     const r = WaitForMultipleObjects(n, &handles, .FALSE, ms);
     if (deadline_ns != null) _ = CancelWaitableTimer(self.timer);
     if (r == WAIT_TIMEOUT) return .{};
     if (r >= n) return error.WaitFailed;
-    if (self.opts.in == null or r != WAIT_OBJECT_0) return .{};
+    // The termination event: `wait` reports it.
+    if (self.opts.in == null or r != WAIT_OBJECT_0 + in_i) return .{};
     return self.readConsole(self.opts.in.?);
 }
 

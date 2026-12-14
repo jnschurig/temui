@@ -429,6 +429,17 @@ pub fn unserialize(buf: []const u8) error{UnserializeFailed}!void {
     if (!loaded().sym.retro_unserialize(buf.ptr, buf.len)) return error.UnserializeFailed;
 }
 
+/// The ROM's bytes as handed to the core, or null when the core loads the
+/// file itself (`need_fullpath`).
+pub fn romData() ?[]const u8 {
+    return loaded().rom_data;
+}
+
+/// The ROM's path as given to `load`.
+pub fn romPath() []const u8 {
+    return loaded().rom_path;
+}
+
 pub fn systemInfo() SystemInfo {
     const s = loaded();
     return .{ .name = cstr(s.info.library_name), .version = cstr(s.info.library_version) };

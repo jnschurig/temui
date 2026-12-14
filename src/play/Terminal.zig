@@ -136,6 +136,9 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
         diag.set("cannot wait for terminal events: {t}", .{err});
         return err;
     };
+    // SIGTERM and SIGHUP (Windows: console close) now wake the loop, which
+    // tears down gracefully (saves included); `leave` undoes it.
+    session.enableGracefulTermination(t.events.wakeFd());
     t.decoder = .init(if (t.path == .kitty) .kitty else .legacy);
 }
 
@@ -154,11 +157,13 @@ const Why = struct {
     }
 };
 
-/// Stops the watchdog, then restores the terminal: events closed, C stdio
-/// flushed and drained into the log, session restored, pipe closed. Unload
-/// any core first.
+/// Stops the watchdog, then restores the terminal: termination signals
+/// back to ending the process at once, events closed, C stdio flushed and
+/// drained into the log, session restored, pipe closed. Unload any core
+/// first.
 pub fn leave(t: *Terminal) void {
     t.watchdog.stop();
+    session.disableGracefulTermination();
     t.events.deinit();
     session.flushContained();
     if (t.drain) |*d| d.finish(stdio.LogSink{});
@@ -216,7 +221,7 @@ pub fn recheckKeyboard(t: *Terminal, now: i96) void {
 fn keyboardAnswer(answer: key_decoder.Answer, decoder: *key_decoder.Decoder, modes: *Modes, paused: bool, t: i96, fx: *Modes.Effects) void {
     if (modes.rechecking) {
         if (answer == .active) decoder.switchToKitty();
-        modes.recheckDone(answer == .active, t, fx);
+        modes.recheckDone(answer == .active, paused, t, fx);
         return;
     }
     switch (answer) {

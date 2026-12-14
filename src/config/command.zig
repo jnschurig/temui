@@ -290,6 +290,24 @@ test "the template carries the mode key's note, as comments after its doc line" 
     try testing.expect(std.mem.indexOf(u8, aw.written(), want) != null);
 }
 
+test "the template has the saves keys and the quick keys" {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try template(&aw.writer);
+    for ([_][]const u8{
+        "    -- quick_save = \"ctrl-s\",",
+        "    -- quick_load = \"ctrl-l\",",
+        "  saves = {\n    -- Where saves and save states live; nil: the data directory\n    -- dir = nil,",
+        "    -- autosave_interval = 10,",
+        "    -- resume = true,",
+    }) |want| {
+        if (std.mem.indexOf(u8, aw.written(), want) == null) {
+            std.debug.print("template lacks '{s}'\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "the template is valid as written and with every key uncommented, and changes nothing" {
     var aw: Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();

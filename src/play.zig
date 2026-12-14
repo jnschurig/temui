@@ -11,6 +11,9 @@
 //! paused game: until it closes, keys go to it and it does the drawing, and
 //! the game doesn't tick.
 //!
+//! The named-state explorer (leader `s` `e`, `l` `e`) is hosted by `Game`
+//! itself: keys, ticks and resizes reach it through `Game` as usual.
+//!
 //! Startup order: the terminal (`play/Terminal.zig`: detection, renderer
 //! choice, the session with stdio contained), and only then the core, so
 //! anything it prints while loading is contained. Teardown runs in reverse:
@@ -37,6 +40,8 @@ const stdio = @import("play/stdio.zig");
 const state = @import("state.zig");
 const working = @import("cwd.zig");
 const path = @import("browse/path.zig");
+const layout = @import("saves/layout.zig");
+const session = @import("term/session.zig");
 
 const log = std.log.scoped(.play);
 const is_windows = builtin.os.tag == .windows;
@@ -70,6 +75,7 @@ pub fn run(
         store.deinit();
     }
     const level = store.startAudio(p.volume);
+    const save_dir = try layout.saveDir(arena_state.allocator(), p.saves.dir, env);
 
     var game: Game = undefined;
     try game.start(gpa, io, .{
@@ -90,7 +96,16 @@ pub fn run(
         .window = term.window(),
         .layout = opts.status_line.game,
         .icons = term.icons,
+        .explorer_keys = .{ .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load },
+        .panel_layout = opts.status_line.browser,
         .drain = term.drainPtr(),
+        .saves = .{
+            .dir = save_dir,
+            .system = p.save_system,
+            .autosave_interval = p.saves.autosave_interval,
+            .@"resume" = p.saves.@"resume",
+        },
+        .state = if (p.state_file) |f| .{ .path = f, .arg = p.state.? } else null,
     }, diag);
     defer game.stop();
     // Runs before the teardown above: nothing below may race the thread.
@@ -103,7 +118,7 @@ pub fn run(
     // at once.
     var controls: ControlsHost = undefined;
     const ws = term.window();
-    controls.init(gpa, io, opts.controls, .{ .leader = p.leader, .mode_key = p.mode_key }, .{
+    controls.init(gpa, io, opts.controls, .{ .leader = p.leader, .mode_key = p.mode_key, .quick_save = p.quick_save, .quick_load = p.quick_load }, .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
@@ -113,77 +128,23 @@ pub fn run(
     defer controls.deinit();
     log.info("controls: {t}", .{p.system});
     const name = std.fs.path.stem(p.rom);
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .mapping = controls.mapping(p.system), .game_name = name });
+    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused, .quit_resumes = game.quitResumes() });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
-    const decoder = &term.decoder;
-    var sess: Session = .{ .game = &game, .modes = &modes, .fx = &fx, .controls = &controls, .store = &store, .term = &term, .diag = diag, .system = p.system, .name = name };
-
     const start = clock.now();
     const end_ns: ?i96 = if (p.duration_s) |s| start + @as(i96, @intFromFloat(s * ns_per_s)) else null;
+    var sess: Session = .{ .game = &game, .modes = &modes, .fx = &fx, .controls = &controls, .store = &store, .term = &term, .diag = diag, .system = p.system, .name = name, .end_ns = end_ns };
 
-    loop: while (true) {
-        const now = clock.now();
-        if (end_ns) |e| if (now >= e) {
-            log.info("--duration reached", .{});
-            break;
-        };
+    sess.loop() catch |err| {
+        // After SIGHUP the terminal is gone and a draw fails: still a
+        // graceful end, so the saves are written.
+        if (!session.terminationRequested()) return err;
+        log.info("{t} after a termination signal; ending gracefully", .{err});
+    };
 
-        // The controls screen is drawn over the paused game, which doesn't
-        // tick until it closes.
-        var deadline: ?i96 = null;
-        if (controls.isOpen()) {
-            if (sess.dirty) {
-                controls.draw(&game, term.window()) catch |err| {
-                    diag.set("drawing failed: {t}", .{err});
-                    return err;
-                };
-                sess.dirty = false;
-            }
-        } else {
-            try game.tick(now, modes.view(), diag);
-            deadline = game.deadline(clock.now());
-            deadline = Game.earliest(deadline, modes.nextDeadline());
-        }
-        store.tick(now);
-
-        deadline = Game.earliest(deadline, end_ns);
-        deadline = Game.earliest(deadline, store.deadline());
-        if (!is_windows) deadline = Game.earliest(deadline, decoder.deadline());
-
-        try term.armWatchdog(diag);
-
-        const wake = term.events.wait(deadline) catch |err| {
-            diag.set("waiting for input failed: {t}", .{err});
-            return err;
-        };
-        if (wake.eof) {
-            log.info("terminal input closed; quitting", .{});
-            break;
-        }
-        if (wake.resized) {
-            if (term.events.winSize()) |w| controls.resize(w.cols, w.rows);
-            if (controls.isOpen()) sess.dirty = true else try game.resize(term.events.winSize(), diag);
-        }
-        if (wake.stdio_ready) if (term.drainPtr()) |d| d.drain(stdio.LogSink{});
-
-        const t = clock.now();
-        if (is_windows) {
-            for (wake.keys) |in| if (try sess.key(in, t)) break :loop;
-        } else {
-            // Raw bytes, for recording terminals' key sequences as test
-            // fixtures (`--verbose`).
-            if (wake.input.len > 0) log.debug("input: \"{f}\"", .{std.ascii.hexEscape(wake.input, .lower)});
-            var it = decoder.feed(wake.input, t);
-            while (it.next()) |in| if (try sess.key(in, t)) break :loop;
-            if (decoder.expire(t)) |in| if (try sess.key(in, t)) break :loop;
-            if (term.afterKeys(&modes, game.engine.paused(), t, &fx) and controls.isOpen()) {
-                controls.view.cfg.flag = modes.view().flag;
-                sess.dirty = true;
-            }
-        }
-        if (!controls.isOpen()) modes.tick(t, &fx);
-        if (sess.outcome(game.applyEffects(&fx, t), t)) break :loop;
-    }
+    // A graceful end (quit, `--duration`, input closed, a termination
+    // signal): `stop` then writes SRAM and waits for both. An error return
+    // skips it.
+    game.writeResume();
 
     const now = clock.now();
     var buf: [overlay.max_len]u8 = undefined;
@@ -216,8 +177,79 @@ const Session = struct {
     diag: *host.Diagnostic,
     system: map.System,
     name: []const u8,
+    /// `--duration`'s end, on the game's clock.
+    end_ns: ?i96,
     /// The controls screen must be drawn again.
     dirty: bool = false,
+
+    /// Runs until the user quits, `--duration` ends, input closes or a
+    /// termination signal comes. Each iteration runs the frames the engine
+    /// has due, drains the core's contained stdio into the log, lets the
+    /// viewer present, then waits for the earliest deadline, a key, a
+    /// resize or a termination.
+    fn loop(s: *Session) !void {
+        while (true) {
+            // Checked first: once a termination signal came, nothing more
+            // is drawn.
+            if (session.terminationRequested()) return log.info("termination signal; quitting", .{});
+            const now = s.game.clock().now();
+            if (s.end_ns) |e| if (now >= e) return log.info("--duration reached", .{});
+
+            // The controls screen is drawn over the paused game, which doesn't
+            // tick until it closes.
+            var deadline: ?i96 = null;
+            if (s.controls.isOpen()) {
+                if (s.dirty) {
+                    s.controls.draw(s.game, s.term.window()) catch |err| {
+                        s.diag.set("drawing failed: {t}", .{err});
+                        return err;
+                    };
+                    s.dirty = false;
+                }
+            } else {
+                try s.game.tick(now, s.modes, s.diag);
+                deadline = s.game.deadline(s.game.clock().now());
+                deadline = Game.earliest(deadline, s.modes.nextDeadline());
+            }
+            s.store.tick(now);
+
+            deadline = Game.earliest(deadline, s.end_ns);
+            deadline = Game.earliest(deadline, s.store.deadline());
+            if (!is_windows) deadline = Game.earliest(deadline, s.term.decoder.deadline());
+
+            try s.term.armWatchdog(s.diag);
+
+            const wake = s.term.events.wait(deadline) catch |err| {
+                s.diag.set("waiting for input failed: {t}", .{err});
+                return err;
+            };
+            if (wake.terminate) return log.info("termination signal; quitting", .{});
+            if (wake.eof) return log.info("terminal input closed; quitting", .{});
+            if (wake.resized) {
+                if (s.term.events.winSize()) |w| s.controls.resize(w.cols, w.rows);
+                if (s.controls.isOpen()) s.dirty = true else try s.game.resize(s.term.events.winSize(), s.diag);
+            }
+            if (wake.stdio_ready) if (s.term.drainPtr()) |d| d.drain(stdio.LogSink{});
+
+            const t = s.game.clock().now();
+            if (is_windows) {
+                for (wake.keys) |in| if (try s.key(in, t)) return;
+            } else {
+                // Raw bytes, for recording terminals' key sequences as test
+                // fixtures (`--verbose`).
+                if (wake.input.len > 0) log.debug("input: \"{f}\"", .{std.ascii.hexEscape(wake.input, .lower)});
+                var it = s.term.decoder.feed(wake.input, t);
+                while (it.next()) |in| if (try s.key(in, t)) return;
+                if (s.term.decoder.expire(t)) |in| if (try s.key(in, t)) return;
+                if (s.term.afterKeys(s.modes, s.game.engine.paused(), t, s.fx) and s.controls.isOpen()) {
+                    s.controls.view.cfg.flag = s.modes.view().flag;
+                    s.dirty = true;
+                }
+            }
+            if (!s.controls.isOpen()) s.modes.tick(t, s.fx);
+            if (s.outcome(s.game.applyEffects(s.fx, t), t)) return;
+        }
+    }
 
     /// One key. Returns true to quit.
     fn key(s: *Session, in: keys.Input, t: i96) !bool {
@@ -230,8 +262,9 @@ const Session = struct {
     fn outcome(s: *Session, o: Game.Outcome, t: i96) bool {
         if (o.recheck_keyboard) s.term.recheckKeyboard(t);
         if (o.audio_changed) if (s.game.audioLevel()) |l| s.store.setAudio(l, t);
-        // `play` has no browser: `Config.browser` is false, so `e` is unbound.
-        std.debug.assert(!o.open_browser);
+        // `play` has no browser: `Config.browser` is false, so `e` and the
+        // quit menu's `r` are unbound.
+        std.debug.assert(!o.open_browser and !o.close_game);
         if (o.quit) return true;
         if (o.open_controls) {
             // `Modes` stays in its mode: closing returns to it.

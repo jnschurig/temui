@@ -5,8 +5,9 @@
 //! the outcome once logging is up.
 //!
 //! `run` (headless, for scripts) reads the file but keeps only the keys
-//! every command uses (`log.level`, `cores.buildbot_url`), so a user's
-//! config can't change a scripted run's behavior.
+//! every command uses (`log.level`, `cores.buildbot_url`) and `saves.dir`
+//! (to find a `--state` by name), so a user's config can't change a
+//! scripted run's behavior.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -140,7 +141,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
                 const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), validate_opts);
                 if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = invalid_path orelse l.path, .messages = report.errors });
                 s.warnings = report.warnings;
-                if (opts.command == .run) schema.keepAllCommandKeys(&cfg);
+                if (opts.command == .run or opts.command == .saves) schema.keepRunKeys(&cfg);
             },
         }
     }
@@ -153,8 +154,10 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
     const clashes = try schema.crossCheck(&cfg, arena);
     if (clashes.len > 0) {
         // From the file alone, or with a flag's help.
-        const from_flag = cfg.source[comptime schema.find("input.leader").?] == .flag or
-            cfg.source[comptime schema.find("input.mode_key").?] == .flag;
+        var from_flag = false;
+        inline for (.{ "input.leader", "input.mode_key", "input.quick_save", "input.quick_load" }) |k| {
+            if (cfg.source[comptime schema.find(k).?] == .flag) from_flag = true;
+        }
         return fail(&cfg, if (from_flag or invalid_path == null)
             .{ .kind = .flags, .messages = clashes }
         else
@@ -184,8 +187,8 @@ fn one(arena: Allocator, m: []const u8) Allocator.Error![]const []const u8 {
     return out;
 }
 
-/// Copies what the config sets (flags included) into the `play` and browser
-/// options, the controls screen's store included.
+/// Copies what the config sets (flags included) into the `play`, browser
+/// and `run` options, the controls screen's store included.
 pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     const cfg = &s.cfg;
     opts.video_renderer = cfg.video.renderer;
@@ -201,18 +204,26 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     p.present_fps = cfg.video.present_fps;
     p.mode_key = cfg.input.mode_key;
     p.leader = cfg.input.leader;
+    p.quick_save = cfg.input.quick_save;
+    p.quick_load = cfg.input.quick_load;
     p.volume_step = cfg.audio.step;
     p.volume = start_volume;
+    p.saves = cfg.saves;
     const b = &opts.browse;
     b.speed = cfg.emulation.speed;
     b.present_fps = cfg.video.present_fps;
     b.mode_key = cfg.input.mode_key;
     b.leader = cfg.input.leader;
+    b.quick_save = cfg.input.quick_save;
+    b.quick_load = cfg.input.quick_load;
     b.volume_step = cfg.audio.step;
     b.volume = start_volume;
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
     b.open_last = cfg.roms.open_last;
+    b.saves = cfg.saves;
+    opts.run.saves_dir = cfg.saves.dir;
+    opts.saves.dir = cfg.saves.dir;
 }
 
 /// The status-line notice `play` and the browser show once at startup: the
@@ -400,13 +411,19 @@ test "--no-config and --config" {
     try testing.expectEqualStrings("40", try showOf(&c.cfg, "audio.step"));
 }
 
-test "run keeps only the keys every command uses" {
+test "run keeps only the keys every command uses, and saves.dir" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("return { emulation = { speed = 2 }, log = { level = 'warn' } }");
+    try f.writeConfig("return { emulation = { speed = 2 }, log = { level = 'warn' }, saves = { dir = '/s', resume = false } }");
     var r = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer r.deinit();
     try testing.expectEqualStrings("1", try showOf(&r.cfg, "emulation.speed"));
+    // `saves.dir` too, to find `--state` by name; not the other saves keys.
+    try testing.expectEqualStrings("\"/s\"", try showOf(&r.cfg, "saves.dir"));
+    try testing.expectEqualStrings("true", try showOf(&r.cfg, "saves.resume"));
+    var opts = cli.parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }).ok;
+    applyTo(&r, &opts);
+    try testing.expectEqualStrings("/s", opts.run.saves_dir.?);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("emulation.speed").?]);
     try testing.expectEqualStrings("\"warn\"", try showOf(&r.cfg, "log.level"));
     // `core` reads the whole file.
@@ -515,13 +532,13 @@ test "help and version: valid flags apply, bad ones don't stop them" {
     try testing.expectEqualStrings("1", try showOf(&h.cfg, "emulation.speed"));
 }
 
-test "applyTo: play and the browser get speed, present fps, mode key, renderer, buildbot URL and the roms keys" {
+test "applyTo: play and the browser get speed, present fps, mode key, quick keys, renderer, buildbot URL and the roms keys" {
     var f: Fixture = try .init();
     defer f.deinit();
     try f.writeConfig(
         \\return {
         \\  emulation = { speed = 2 }, video = { present_fps = 30, renderer = { wezterm = 'halfblock', default = 'ascii' } },
-        \\  input = { mode_key = 'ctrl-g' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
+        \\  input = { mode_key = 'ctrl-g', quick_save = 'f5', quick_load = 'f9' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
         \\  roms = { dir = '/r/roms', open_last = true },
         \\}
     );
@@ -535,6 +552,8 @@ test "applyTo: play and the browser get speed, present fps, mode key, renderer, 
         try testing.expectEqual(@as(?f64, 30), opts.browse.present_fps);
         try testing.expect(opts.play.mode_key.eql(.{ .ctrl = 'g' }));
         try testing.expect(opts.browse.mode_key.eql(.{ .ctrl = 'g' }));
+        for ([_]@import("keyname.zig").Key{ opts.play.quick_save, opts.browse.quick_save }) |k| try testing.expect(k.eql(.{ .function = 5 }));
+        for ([_]@import("keyname.zig").Key{ opts.play.quick_load, opts.browse.quick_load }) |k| try testing.expect(k.eql(.{ .function = 9 }));
         try testing.expectEqualStrings("https://mirror.example/nightly", opts.browse.buildbot_url.?);
         try testing.expectEqualStrings("/r/roms", opts.browse.roms_dir.?);
         try testing.expect(opts.browse.open_last);
@@ -613,7 +632,7 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
     var both = (try f.run(&.{ "play", "g" })).ok;
     defer both.deinit();
     try testing.expectEqualStrings(
-        "config.lua: input.leadr: unknown key, ignored (did you mean input.leader?); Leader q shadows: quit (menu, browser menu)",
+        "config.lua: input.leadr: unknown key, ignored (did you mean input.leader?); Leader q shadows: quit / close (menu); quit temui (quit menu); quit (browser menu)",
         try startupNotice(a, &both),
     );
     // A default binding the leader shadows is a notice; a remapped one no longer is.
@@ -767,4 +786,16 @@ test "controls.lua: reserved keys, after the flags, are warnings; the config's a
     try f.writeControls("return {}");
     const own = try f.run(&.{ "play", "g" });
     try testing.expectEqualStrings("controls.snes[1].keys.b: \"m\" is the leader", own.err.messages[0]);
+    // The quick keys, from the config or a flag.
+    try f.writeConfig("return { input = { quick_save = 'f5' }, controls = require 'controls' }");
+    try f.writeControls("return { gb = { { keys = { a = 'f5', b = 'f9' } } } }");
+    var q = (try f.run(&.{ "play", "g", "--input.quick_load", "f9" })).ok;
+    defer q.deinit();
+    try testing.expectEqual(2, q.warnings.len);
+    try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"f5\" is the quick-save key, so it does nothing", q.warnings[0]);
+    try testing.expectEqualStrings("controls.lua: gb[1].keys.b: \"f9\" is the quick-load key (--input.quick_load), so it does nothing", q.warnings[1]);
+    // A clash of the quick keys through a flag is a flag error.
+    const clash = try f.run(&.{ "play", "g", "--input.quick_load", "f5" });
+    try testing.expectEqual(Failure.Kind.flags, clash.err.kind);
+    try testing.expectEqualStrings("input.quick_load: the same key as input.quick_save (f5); they must differ", clash.err.messages[0]);
 }

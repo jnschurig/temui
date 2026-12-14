@@ -35,6 +35,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cli = @import("cli.zig");
 const paths = @import("paths.zig");
+const layout = @import("saves/layout.zig");
 const log_mod = @import("log.zig");
 const host = @import("libretro/host.zig");
 const caps = @import("term/caps.zig");
@@ -106,6 +107,7 @@ pub fn run(
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
+    const save_dir = try layout.saveDir(arena, b.saves.dir, env);
 
     var a: App = .{
         .gpa = gpa,
@@ -116,13 +118,14 @@ pub fn run(
         .controls = undefined,
         .diag = diag,
         .term = &term,
-        .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .browser = true }),
+        .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .quick_save = b.quick_save, .quick_load = b.quick_load, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
         .browser = .init(gpa, .{ .home = home(env), .leader = b.leader, .roms_dir = roms_dir }),
         .view = undefined,
         .out = .init(gpa),
         .store = &store,
+        .save_dir = save_dir,
         .cores_path = cores_path,
         .first = first,
         .cwd = cwd,
@@ -141,7 +144,7 @@ pub fn run(
     };
     a.view = .init(view_cfg);
     // In place: the host must not move, and `a` doesn't.
-    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key }, .{
+    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key, .quick_save = b.quick_save, .quick_load = b.quick_load }, .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = view_cfg.basic_color,
@@ -178,18 +181,29 @@ pub fn run(
         if (a.gameShown() and notice.len > 0) a.modes.showNotice(notice, a.now());
     };
 
-    a.loop() catch |e| {
-        if (!a.reader.pending()) return e;
-        // As below: a stuck read keeps `main` from tearing down `io`.
-        const msg = if (diag.len > 0) diag.message() else @errorName(e);
-        log.err("browser failed: {s}; a directory read is still running: exiting without waiting for it", .{msg});
-        a.shutdown();
-        term.leave();
-        term_up = false;
-        log_mod.deinit();
-        std.debug.print("temui: {s}\n", .{msg});
-        std.process.exit(1);
-    };
+    if (a.loop()) |_| {} else |e| {
+        if (session.terminationRequested()) {
+            // After SIGHUP the terminal is gone and a draw fails: still a
+            // graceful end, so the saves are written below.
+            log.info("{t} after a termination signal; ending gracefully", .{e});
+        } else {
+            // An error: no resume state (`shutdown` still writes SRAM).
+            if (!a.reader.pending()) return e;
+            // As below: a stuck read keeps `main` from tearing down `io`.
+            const msg = if (diag.len > 0) diag.message() else @errorName(e);
+            log.err("browser failed: {s}; a directory read is still running: exiting without waiting for it", .{msg});
+            a.shutdown();
+            term.leave();
+            term_up = false;
+            log_mod.deinit();
+            std.debug.print("temui: {s}\n", .{msg});
+            std.process.exit(1);
+        }
+    }
+
+    // A graceful end (quit, input closed, a termination signal): the resume
+    // state, before `shutdown` unloads the game.
+    if (a.loaded != null) a.game.writeResume();
 
     if (a.reader.pending()) {
         // A thread may be inside a call that never returns (a hard NFS
@@ -199,6 +213,8 @@ pub fn run(
         term.leave();
         term_up = false;
         log_mod.deinit();
+        // The exit status still names a termination signal.
+        session.reraiseTermination();
         std.process.exit(0);
     }
     a.reader.deinit();
@@ -329,6 +345,8 @@ const App = struct {
     audio_level: ?state.Audio = null,
     /// Null without a home directory.
     cores_path: ?[]const u8,
+    /// Where saves go (`layout.saveDir`); null: nowhere, saving is off.
+    save_dir: ?[]const u8,
     /// Created by the first install.
     installer: ?Installer = null,
     pending_launch: ?PendingLaunch = null,
@@ -362,6 +380,9 @@ const App = struct {
     fn loop(a: *App) !void {
         const decoder = &a.term.decoder;
         while (true) {
+            // Checked first: once a termination signal came, nothing more
+            // is drawn.
+            if (session.terminationRequested()) return log.info("termination signal; quitting", .{});
             const now_ns = a.now();
             a.store.tick(now_ns);
             try a.pollReader(now_ns);
@@ -377,7 +398,7 @@ const App = struct {
                 // ticks until it closes.
                 if (a.controls_dirty) try a.drawControls();
             } else if (a.gameShown()) {
-                try a.game.tick(now_ns, a.modes.view(), a.diag);
+                try a.game.tick(now_ns, &a.modes, a.diag);
                 const after = a.now();
                 deadline = a.game.deadline(after);
                 deadline = earliest(deadline, a.modes.nextDeadline());
@@ -395,6 +416,7 @@ const App = struct {
                 a.diag.set("waiting for input failed: {t}", .{err});
                 return err;
             };
+            if (wake.terminate) return log.info("termination signal; quitting", .{});
             if (wake.eof) {
                 log.info("terminal input closed; quitting", .{});
                 return;
@@ -464,6 +486,7 @@ const App = struct {
             return true;
         }
         if (o.open_browser) try a.openBrowser(t);
+        if (o.close_game) try a.closeGame(t);
         if (o.open_controls) {
             // `Modes` stays in its mode: closing returns to it.
             const origin: ControlsHost.Origin = if (a.modes.view().mode == .game) .game_mode else .tui_mode;
@@ -583,7 +606,10 @@ const App = struct {
     /// owned).
     fn switchTo(a: *App, rom: []u8, core: []u8, installed: bool) !void {
         const stopped = a.loaded != null;
-        if (stopped) a.stopGame();
+        if (stopped) {
+            a.game.writeResume();
+            a.stopGame();
+        }
         try a.startGame(rom, core, installed, stopped);
     }
 
@@ -629,7 +655,15 @@ const App = struct {
             .window = a.term.window(),
             .layout = a.game_layout,
             .icons = a.term.icons,
+            .explorer_keys = .{ .leader = a.modes.config.leader, .quick_save = a.modes.config.quick_save, .quick_load = a.modes.config.quick_load },
+            .panel_layout = a.view.cfg.layout,
             .drain = a.term.drainPtr(),
+            .saves = .{
+                .dir = a.save_dir,
+                .system = .forRom(rom, a.opts.core),
+                .autosave_interval = a.opts.saves.autosave_interval,
+                .@"resume" = a.opts.saves.@"resume",
+            },
         }, &diag) catch |e| {
             if (e == error.OutOfMemory) return e;
             const msg = if (diag.len > 0) diag.message() else @errorName(e);
@@ -645,7 +679,7 @@ const App = struct {
         log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
         log.info("controls: {t}", .{system});
         try a.browser.setLoaded(rom, stem);
-        a.modes.prepareLaunch(stem, a.controls.mapping(system));
+        a.modes.prepareLaunch(stem, a.controls.mapping(system), a.game.quitResumes());
         // Clears the browser off the screen.
         a.game.resumeView(a.term.window()) catch |e| {
             a.diag.set("drawing failed: {t}", .{e});
@@ -669,6 +703,7 @@ const App = struct {
         a.game.stop();
         a.browser.clearLoaded();
         a.modes.config.game_name = "";
+        a.modes.config.quit_resumes = false;
         a.gpa.free(l.rom);
         a.gpa.free(l.core);
         a.gpa.free(l.stem);
@@ -699,6 +734,29 @@ const App = struct {
             a.gpa.free(name);
             return e;
         };
+    }
+
+    /// Leader `q` `r`: write the resume state, unload the game, and show the
+    /// browser in the ROM's directory with the ROM selected.
+    fn closeGame(a: *App, t: i96) !void {
+        const l = a.loaded orelse return;
+        log.info("closing {f}", .{text.escaped(l.rom)});
+        // `stopGame` frees the ROM's path.
+        const p = path.parent(l.rom, os);
+        const dir = if (p) |x| try a.gpa.dupe(u8, x.dir) else null;
+        defer if (dir) |d| a.gpa.free(d);
+        const name = if (p) |x| try a.gpa.dupe(u8, x.child_name) else null;
+        errdefer if (name) |n| a.gpa.free(n);
+
+        a.game.writeResume();
+        a.stopGame();
+        a.view.cfg.flag = a.modes.view().flag;
+        if (a.browser.pending != null) {
+            a.reader.abandon();
+            a.browser.dropRead(&a.fx);
+        }
+        // The browser owns `name` from here.
+        if (dir) |d| try a.browser.open(d, .{ .name = name.? }, t, &a.fx);
     }
 
     /// Back to the loaded game, running again if it was.
@@ -878,7 +936,7 @@ const App = struct {
             .done => |listing| {
                 const dir = a.browser.pending.?.path;
                 log.info("read {f}: {d} entries{s} in {d} ms", .{
-                    text.escaped(dir),                          listing.entries.len,
+                    text.escaped(dir),                             listing.entries.len,
                     if (listing.truncated) " (truncated)" else "", @divTrunc(t - a.read_since, ns_per_ms),
                 });
                 // A finished read is always accepted.

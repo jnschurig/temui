@@ -111,7 +111,7 @@ It takes `--core`, `--renderer`, `--keyboard`, `--mode-key`, `--overlay` and `--
 | `?` | Help (in a prompt, `?` is typed instead) |
 | Space (the leader) | The menu: these actions, `c` [controls](#controls), "back to game" when a game is loaded, and `q` quit |
 
-Enter on a ROM launches it with its system's core. If that core isn't installed, temui asks, then installs it as `temui core install` does (see [Cores](#cores)), showing progress; Esc cancels. Once a game is running, `e` in TUI mode goes back to the browser and pauses the game, which stays loaded. The browser then opens as a panel over the game, which shows dimmed around it (and, with kitty graphics, darker still behind the list). `i`, or Esc once nothing is left to close, returns to it, resuming it only if it was running. Launching a different ROM asks first, since its progress isn't saved. Quitting asks first, as in `play`.
+Enter on a ROM launches it with its system's core. If that core isn't installed, temui asks, then installs it as `temui core install` does (see [Cores](#cores)), showing progress; Esc cancels. Once a game is running, `e` in TUI mode goes back to the browser and pauses the game, which stays loaded. The browser then opens as a panel over the game, which shows dimmed around it (and, with kitty graphics, darker still behind the list). `i`, or Esc once nothing is left to close, returns to it, resuming it only if it was running. Launching a different ROM asks first; the game you leave gets its resume state and save written (see [Saves and states](#saves-and-states)), so launching it again picks up where you were. Quitting works as in `play`.
 
 Directories are read in the background, so a slow network mount never freezes temui: after a moment a "Reading…" notice appears, and Esc gives up on it. If the remembered directory (or `roms.dir`) is gone or doesn't answer within 3 s, the browser opens the working directory instead and says so. The last launch directory is remembered in `state.json` (see [Configuration](#configuration)).
 
@@ -139,6 +139,7 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--no-audio` | Don't open an audio device: play silently, paced by the wall clock |
 | `--paused` | Start paused, showing the first frame |
 | `--duration <s>` | Quit after `<s>` seconds |
+| `--state <state>` | Start in this save state instead of the resume state: `1`–`9` (a slot), `quick`, a named state, or an absolute path to a state file (see [Saves and states](#saves-and-states)) |
 | `--renderer <name>` | `kitty`, `halfblock`, `ascii` or `auto` (default) |
 | `--keyboard <mode>` | `auto` (default: the kitty keyboard protocol if the terminal reports it, else game input is disabled), `kitty` (push the protocol even if detection didn't see it) or `legacy` (game input without releases, for automation: see below). Ignored on Windows, which always uses console input |
 | `--mode-key <chord>` | The Ctrl chord that switches between game mode and TUI mode (default `ctrl-]`): `ctrl-a`…`ctrl-z` (not `ctrl-c`), `ctrl-[`, `ctrl-]`, `ctrl-\`, `ctrl-^`, `ctrl-tab`, `ctrl-enter`, `ctrl-backspace` or `ctrl-esc` (`ctrl+` works too) |
@@ -148,7 +149,7 @@ The bottom row is a status line: the mode (`GAME` or `TUI`, plus a flag: `LEGACY
 
 ### Keys
 
-temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game keeps running, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first. Space (the leader, `input.leader` in the [config](#configuration)) opens the leader menu in either mode; in game mode the game stays bright and in game mode, its buttons released until the menu closes.
+temui is modal, like vim. `play` starts in **game mode** (vim's insert mode), where keys go to the game. The **mode key** switches to **TUI mode** (normal mode), where the game pauses, dimmed so it's clear it isn't taking input, and keys control temui. The mode key is Esc where the terminal reports key releases (the kitty keyboard protocol, the Windows console), and Ctrl-] everywhere, and it toggles: pressed in TUI mode, it goes back to the game. With the menu or a prompt open, Esc closes that first. Space (the leader, `input.leader` in the [config](#configuration)) opens the leader menu in either mode; in game mode the game stays bright and in game mode, its buttons released until the menu closes.
 
 Game mode, controller 1's default keys (see [Controls](#controls) to change them):
 
@@ -161,6 +162,8 @@ Game mode, controller 1's default keys (see [Controls](#controls) to change them
 | `h` `g` | Start, Select | same |
 | `+` or `=`, `-`, `0` | Faster, slower, normal speed, as in TUI mode (not buttons) | same |
 | Space | The leader menu, staying in game mode (not a button) | same |
+| Ctrl-S, Ctrl-L | Quick save, quick load (not buttons; see [Saves and states](#saves-and-states)) | same |
+| `.` | Step one frame, while paused (Space `p`); a button held meanwhile applies to the stepped frame | same |
 
 Keys are matched by the character they type, with Shift ignored, and never with Ctrl, Alt or Super held. On a non-US layout, Ctrl-] may be awkward to type or not reach the terminal at all: pick another chord with `--mode-key` (`input.mode_key` in the config).
 
@@ -168,19 +171,21 @@ TUI mode:
 
 | Key | |
 | --- | --- |
-| `p` | Pause / resume |
-| `.` | Step one frame (while paused) |
+| `p` | Stay paused when you go back to the game (the status line says `paused (p)`); `p` again undoes it |
+| `.` | Step one frame; hold it to step at the key-repeat rate |
 | `+` or `=`, `-`, `0` | Faster, slower, normal speed (0.25×, 0.5×, 1×, 2×, 4×, 8×, max) |
 | `o` | Show / hide the detailed stats |
 | `i`, Enter, the mode key | Back to the game |
 | `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
-| Space | The leader menu: lists these keys, `a` audio, `c` [controls](#controls), `r` reset and `q` quit; Space or Esc closes it |
+| Space | The leader menu: lists these keys, `a` audio, `c` [controls](#controls), `s` save state, `l` load state, `r` reset and `q` quit / close; Space or Esc closes it |
 
 **Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 points (`audio.step`), `j` (or ↓) lowers it (either one also unmutes, stepping from the volume kept while muted), and Esc or Space closes it. The volume and mute are remembered between runs (100 %, unmuted, the first time); `audio.volume = 60` starts at 60 % instead. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
 
-Space `r` presses the console's reset button, after a confirmation (progress since the last in-game save is lost). The game keeps its paused or running state.
+The game runs only in game mode: TUI mode pauses it, and Space `p` in game mode pauses or resumes it there. While it is paused, `.` steps one frame in either mode, so you can step through a game frame by frame, holding its buttons as you go. If game input is disabled (below), TUI mode doesn't pause, and `p` pauses and resumes the game.
 
-Quitting always asks first, because nothing is saved yet: Space `q` then Enter (or `q` again), or Ctrl-C twice within 3 s from anywhere (the first shows a prompt; the game keeps running meanwhile). If temui stops responding (a core stuck in a loop, or a terminal that stopped reading), two Ctrl-Cs quit at once with exit code 130.
+Space `r` presses the console's reset button, after a confirmation (progress since the last in-game save is lost). The game's save is written first. The game keeps its paused or running state.
+
+Space `q` opens the quit menu: `q` quits temui, and over a game launched from the ROM browser `r` closes the ROM and goes back to the browser. Ctrl-C twice within 3 s also quits, from anywhere (the first shows a prompt; the game keeps running meanwhile). Quitting or closing writes a resume state, and the next launch picks up there (see [Saves and states](#saves-and-states)). If temui stops responding (a core stuck in a loop, or a terminal that stopped reading), two Ctrl-Cs quit at once with exit code 130.
 
 **Game input needs key releases.** Holding a button means knowing when the key goes up, and only the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (Ghostty, kitty, WezTerm, Rex, foot) and the Windows console report releases. Elsewhere (tmux, Terminal.app, a terminal reached over a slow link) game input is **disabled**: `play` starts in TUI mode with a red `GAME MODE DISABLED` flag, and `i`, Enter and the mode key ask the terminal for the protocol again: if it is there, game mode starts; if not, a notice says why. Everything else (pause, speed, stats, the menu, quitting) works. If your terminal has the protocol but detection missed it, try `--keyboard kitty`. If the protocol stops working mid-game (keys start arriving without releases), temui asks the terminal whether the protocol is still on. If it is not, temui releases every button, pauses, and says so in a box; `i` checks again later.
 
@@ -193,6 +198,60 @@ Holding and releasing keys was verified in Ghostty and Rex, and game input disab
 On exit temui prints a summary (`N frames in S s: emu X fps, presented Y fps`, then an audio line with the device rate and the underrun and overrun counts). Resizing the terminal refits the picture. Anything a core prints to stdout or stderr goes to the log (as `core: stdio: …`), never to the screen; snes9x, for example, prints `Map_HiROMMap` while loading a HiROM game. Pacing and decoupling were measured in Ghostty and Rex: see [the verification results](docs/bench/05-play-loop.md).
 
 **Windows:** `play` is built and tested in CI only, not run in a real console. Pacing uses a high-resolution waitable timer, resizes come from console window events, and keys are read as console key events with real releases. Output that a core writes to stdout or stderr is **not** contained on Windows yet and can corrupt the display.
+
+## Saves and states
+
+temui keeps a game's own save (its battery-backed SRAM) and save states for you, so quitting never loses your place.
+
+**Game saves** load when the game starts and are written within 10 s of the game changing them (`saves.autosave_interval`), and again on reset, on switching ROMs and on quitting. So killing temui loses at most those few seconds of in-game saving. The files are raw `.srm`, the same as RetroArch's, so they copy in and out. A `.srm` beside the ROM isn't used: to bring one in, run `temui saves import game.sfc` (or `temui saves import game.sfc old/game.srm`); it says where saves now live, and asks before replacing a save there (`--force` doesn't ask).
+
+**Save states** freeze the whole console. Space `s` opens the save menu and Space `l` the load menu, in game or TUI mode: `1`–`9` save to or load that slot (each line shows when it was saved, or `empty`), and `e` opens the named states. Saving into a slot replaces what was there without asking. Ctrl-S quick-saves and Ctrl-L quick-loads, at once (`input.quick_save`, `input.quick_load`; each must be a Ctrl chord or a function key, and isn't sent to the game). The menus don't pause the game, so for an exact frame, pause first (Space `p`, or TUI mode) and step with `.`. A state is refused, with a notice, if it is from another ROM or another core, or the file is damaged; the game is left as it was.
+
+**Named states.** `e` in either menu opens a list of the game's named states, newest first, over the paused game:
+
+| Key | |
+| --- | --- |
+| `j` `k`, ↓ ↑, `g` `G`, Home End, PgDn PgUp, Ctrl-D Ctrl-U | Move |
+| `/` | Filter; Enter keeps it, Esc clears it |
+| Enter | Load the selected state (load menu), or save over it after asking (save menu) |
+| `n` | Type a new name (save menu) |
+| `d` | Delete the selected state (asks first) |
+| `?` | Help |
+| Esc, Space (the leader) | Close |
+
+From the save menu it opens with a name prompt: type a name and press Enter (it asks before replacing a state of that name). Tab completes the name from the list and pressing it again cycles through the matches (Shift-Tab backwards); ↑ ↓ move the selection; Esc leaves the prompt for the list. Names are up to 64 characters, and can't contain `/ \ : * ? " < > |`, start with `.`, or end with a space or `.`. Whether `Boss` and `boss` are one state is up to the filesystem (usually one on macOS and Windows, two on Linux).
+
+**Resume.** Quitting a game (Space `q` `q`, Ctrl-C twice, closing the terminal window, `kill`) or closing it (Space `q` `r`) saves its state as `resume.state` and its game save, and the next time you open that ROM (`play`, the browser, `roms.open_last`) it starts there with a "Resumed" notice. Switching to another ROM in the browser does the same for the one you leave. `saves.resume = false` turns this off. `--state` starts somewhere else for one launch, leaving the resume state alone:
+
+```sh
+temui play game.sfc --state 3             # slot 3
+temui play game.sfc --state boss          # the named state "boss"
+temui play game.sfc --state ~/states/x.state
+temui run --headless --rom game.sfc --frames 60 --state quick   # run reads states, never writes them
+```
+
+A missing or refused state is an error (exit 1), never a silent fresh start.
+
+**Where they live.** Under `saves.dir` if you set it, else the data directory:
+
+| OS | Directory |
+| --- | --- |
+| Linux | `$XDG_DATA_HOME/temui` (default `~/.local/share/temui`) |
+| macOS | `~/Library/Application Support/temui` |
+| Windows | `%APPDATA%\temui` |
+
+```
+saves/<system>/<rom>.srm                  the game save (system: snes, nes, gb, gbc; rom: the file name without its extension)
+states/<system>/<rom>/slot1.state …       slot1–slot9, quick, resume
+states/<system>/<rom>/named/<name>.state
+```
+
+Each file is written whole (to a temporary file, then renamed) on a background thread, so saving never stutters the game, and the file it replaces is kept beside it as `.bak` (`game.srm.bak` holds the save as it was when you started playing). To undo a save or a load, copy the `.bak` back by hand.
+
+Things to know:
+- Game saves are keyed by system and ROM file name, as in RetroArch: two ROMs with the same name share one.
+- A save state includes the game save. Loading an older state takes the game save back to that point too, and it is then written. After a crash, the next launch resumes from the last time you *quit*, so in-game saves made since then are replaced (`.srm.bak` still has them).
+- Two temui processes playing the same ROM: the last write wins.
 
 ## Controls
 
@@ -266,6 +325,7 @@ return {
 | `roms.open_last` | `false` | Bare `temui` launches the last ROM played (by the browser or `play`) in game mode. A ROM on the command line wins |
 | `input.leader` | `"space"` | The key that opens the menu, in every mode. It always wins over other bindings, and any binding it shadows is named in a notice at startup. A key name: `space`, one printable character (`,`), `f1`–`f12`, `ctrl-<key>` or `ctrl-tab`, `ctrl-enter`, `ctrl-backspace`, `ctrl-esc`; not Esc, Enter, Ctrl-C or the mode key |
 | `input.mode_key` | `"ctrl-]"` | The Ctrl chord that switches between game mode and TUI mode: `ctrl-a`…`ctrl-z` (not `ctrl-c`), `ctrl-[`, `ctrl-]`, `ctrl-\`, `ctrl-^`, `ctrl-tab`, `ctrl-enter`, `ctrl-backspace` or `ctrl-esc` (`ctrl+` works too). A chord with `i`, `h`, `j`, `m`, `[`, Tab, Enter, Backspace or Esc may already be a hotkey of your terminal or OS (Ctrl-Tab often switches tabs), or arrive as the plain key in terminals without the kitty keyboard protocol |
+| `input.quick_save`, `input.quick_load` | `"ctrl-s"`, `"ctrl-l"` | Quick save and quick load, in game and TUI mode: a Ctrl chord or `f1`–`f12`, different from the leader, the mode key and each other |
 | `audio.volume` | `"last"` | `"last"`: the volume and mute from the last run. A number 0–100: start there, unmuted (changes are still remembered, for `"last"`) |
 | `audio.step` | `20` | Percent per volume up or down press, 1–100; the volume stops at 0 and 100 |
 | `video.renderer` | `"auto"` | `kitty`, `halfblock`, `ascii` or `auto`; or a table of terminal = renderer with an optional `default`, matched case-insensitively on the terminal's name (XTVERSION, else `TERM_PROGRAM`) |
@@ -274,6 +334,9 @@ return {
 | `status_line.icons` | `"auto"` | `"nerdfont"` (󰕾/󰖁 for the audio), `"ascii"`, or `"auto"`: Nerd Font icons in Ghostty, Rex, kitty 0.36+ and WezTerm, which ship the symbols |
 | `status_line.game`, `status_line.browser` | the layouts shown by `config init` | Component lists for `left`, `center` and `right` (a segment left out keeps its default): `mode`, `flags`, `hint`, `game`, `audio`, `counts`, `detailed_stats`, `basic_stats` |
 | `controls.snes`, `controls.nes`, `controls.gb`, `controls.retropad` | the [defaults](#controls) | The system's controllers, a list of `{ keys = { button = key } }` (see below) |
+| `saves.dir` | the data directory | Where game saves and save states live (see [Saves and states](#saves-and-states)). `~` is expanded; it must be absolute |
+| `saves.autosave_interval` | `10` | Seconds between checks that write a changed game save, 0–86400; `0`: only on reset, switching ROMs and quitting |
+| `saves.resume` | `true` | Quitting saves the game's state, and its next launch resumes there; quitting then needs no confirmation |
 | `log.level` | `"info"` | `debug`, `info`, `warn` or `err` |
 | `cores.buildbot_url` | the libretro nightly buildbot | Where cores are downloaded from (see [Cores](#cores)); `TEMUI_BUILDBOT_URL` overrides it |
 
@@ -290,9 +353,9 @@ return { controls = controls }
 
 **`config init`** writes two files: `config.lua`, with every key at its default commented out and `controls = require "controls"` in effect, and `controls.lua`, with every system's defaults commented out and the reserved keys listed. If either exists, on a terminal it names them and asks once (`y` replaces, anything else changes nothing and exits 1); without a terminal it refuses (exit 1) unless you pass `--force`. Replacing renames each existing file to a backup first (`config.lua.bak`, or the first free `config.lua.1.bak`, `config.lua.2.bak`, …), so no backup is overwritten, and prints each backup's path.
 
-**On the command line,** every key with a simple value is also a flag named by its path, which beats the file for that run: `temui --emulation.speed 2`, `temui play game.sfc --audio.volume=40 --input.leader f1`. Booleans take a value (`--roms.open_last true`). `play` and bare `temui` take every key; `run` and `core` take only `--log.level` and `--cores.buildbot_url`. The older flags still work: `--speed`, `--present-fps`, `--renderer`, `--mode-key` and `--verbose` (`--log.level debug`). `temui --help` lists the keys. Order of precedence: flags, then the file, then the defaults; the log records each value and where it came from.
+**On the command line,** every key with a simple value is also a flag named by its path, which beats the file for that run: `temui --emulation.speed 2`, `temui play game.sfc --audio.volume=40 --input.leader f1`. Booleans take a value (`--roms.open_last true`). `play` and bare `temui` take every key; `run` and `saves` take only `--log.level`, `--cores.buildbot_url` and `--saves.dir`, and `core` only the first two. The older flags still work: `--speed`, `--present-fps`, `--renderer`, `--mode-key` and `--verbose` (`--log.level debug`). `temui --help` lists the keys. Order of precedence: flags, then the file, then the defaults; the log records each value and where it came from.
 
-**Errors.** A config with a syntax or runtime error (shown as `file:line: message`), or a value of the wrong type (`input.leader: expected a key name …, got 42`), stops temui before it touches the terminal, with every error listed on stderr and exit code 2. A key temui doesn't know is only a warning, with the nearest known key suggested: it goes to the log, `temui config check` and a notice in the status line, so a config written for a newer temui still loads. On the command line an unknown key is an error. `temui run` checks the whole file but uses only `log.level` and `cores.buildbot_url` from it, so your config can't change a scripted run.
+**Errors.** A config with a syntax or runtime error (shown as `file:line: message`), or a value of the wrong type (`input.leader: expected a key name …, got 42`), stops temui before it touches the terminal, with every error listed on stderr and exit code 2. A key temui doesn't know is only a warning, with the nearest known key suggested: it goes to the log, `temui config check` and a notice in the status line, so a config written for a newer temui still loads. On the command line an unknown key is an error. `temui run` checks the whole file but uses only `log.level`, `cores.buildbot_url` and `saves.dir` (to find a `--state`) from it, so your config can't change a scripted run.
 
 **Lua.** The standard libraries are available (it is your own code, as in Neovim or WezTerm), so a config can compute values and read the environment (`os.getenv`). `require("keys")` loads `keys.lua` or `keys/init.lua` from the config's own directory, and nowhere else; C modules can't be loaded. `require "controls"` returns `{}` while there is no `controls.lua`, so a config can load it before the first remap. A `controls.lua` with errors stops temui as `config.lua` would (exit 2), even when `config.lua` doesn't require it, and is never overwritten. `print` and `io.write` go to the log, never the screen. A config that runs longer than 1 s is stopped with an error. Two limits: files a config opens itself (`io.open`, `dofile`) go through C's `fopen`, so a path with non-ASCII characters may fail on Windows; and a blocking call (`os.execute`, `io.popen`, reading stdin) isn't covered by the 1 s limit.
 
@@ -307,7 +370,7 @@ temui run --headless --core snes9x --rom game.sfc --frames 600 \
     --dump-ppm frames/ --dump-every 60 --option snes9x_region=ntsc
 ```
 
-It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
+`--state <state>` starts it in a save state, as for `play`; `run` never reads or writes game saves or the resume state. It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
 
 ## Detecting the terminal
 
@@ -320,7 +383,7 @@ temui detect --json --renderer halfblock
 
 The terminal is in raw mode only while the queries run (at most about a second, usually a millisecond). When stdin or stdout isn't a terminal, nothing is sent and `auto` picks ASCII without colour. Windows consoles aren't queried: temui uses half-block there.
 
-If temui is killed with `SIGKILL` (`kill -9`) while it owns the screen, it can't restore the terminal. Run `reset` to recover. Other signals (`SIGINT`, `SIGTERM`, `SIGHUP`) and crashes restore it automatically.
+If temui is killed with `SIGKILL` (`kill -9`) while it owns the screen, it can't restore the terminal. Run `reset` to recover. Other signals (`SIGINT`, `SIGTERM`, `SIGHUP`) and crashes restore it automatically. `SIGTERM` and `SIGHUP` (closing the terminal window) first save the game and its resume state, as quitting does, unless that takes over a second or a second signal arrives.
 
 ## Logs
 

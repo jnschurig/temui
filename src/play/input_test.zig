@@ -31,7 +31,9 @@ const Rig = struct {
     fn initWith(r: *Rig, path: Modes.Path, mapping: ?*const map.Mapping) void {
         r.* = .{ .engine = undefined, .modes = undefined };
         r.engine = .init(r.fc.clock(), .{ .paused = true });
-        r.modes = .init(.{ .path = path });
+        // Held paused, as `--paused`: the engine stays paused through mode
+        // switches, and `frame` steps it.
+        r.modes = .init(.{ .path = path, .paused = true });
         if (mapping) |m| r.modes.config.mapping = m;
     }
 
@@ -181,4 +183,26 @@ test "kitty: a controller 2 key reaches port 1; controller 1 stays on port 0" {
     r.key(kind('m', .release));
     try testing.expectEqual(up, try r.frame(16));
     try testing.expectEqual(0, Engine.coreButtons(1));
+}
+
+test "kitty, paused in game mode: `.` steps one frame with the held buttons, and never reaches the core" {
+    try Engine.loadTestCore();
+    defer host.unload();
+    var m = map.System.retropad.defaults();
+    _ = m.bind(.{ .port = 0, .button = .a }, .{ .char = '.' });
+    var r: Rig = undefined;
+    r.initWith(.kitty, &m);
+    r.key(keys.Event.char('e'));
+    r.key(keys.Event.char('.'));
+    try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    try testing.expectEqual(up, Engine.coreButtons(0));
+    // A repeat steps once more; nothing ran in between.
+    try testing.expectEqual(0, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    r.key(kind('.', .repeat));
+    try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    r.key(kind('e', .release));
+    r.key(kind('.', .release));
+    r.key(keys.Event.char('.'));
+    try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    try testing.expectEqual(0, Engine.coreButtons(0));
 }

@@ -34,6 +34,12 @@ pub const Step = struct {
     log: ?[]const u8 = null,
     /// Bytes the pty output must gain.
     out: ?[]const u8 = null,
+    /// Sent to the child after `bytes`.
+    signal: ?posix.SIG = null,
+    /// Close the pty master after `bytes`: the terminal goes away, and the
+    /// kernel sends the child (its session leader) SIGHUP. Nothing more is
+    /// read from it.
+    close_pty: bool = false,
 };
 
 pub const Run = struct {
@@ -60,7 +66,10 @@ pub const Run = struct {
 /// Runs `temui play --no-audio` on the test core on a pty, with `extra`
 /// arguments, writing `script` once the alternate screen is entered.
 /// `--no-audio` keeps pacing on the wall clock, so frame counts are
-/// deterministic whether or not the machine has an audio device.
+/// deterministic whether or not the machine has an audio device. The child
+/// has no `HOME` (`runTemui` passes only `TERM`), so without
+/// `--saves.dir` (a `SavesDir`) saving is off and quitting asks first: no
+/// run touches the user's own directories.
 fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !Run {
     return runPlayWith(gpa, false, extra, script);
 }
@@ -124,9 +133,11 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     for (spawn.env, 1..) |e, i| envp[i] = e.ptr;
     envp[spawn.env.len + 1] = null;
 
-    const master = posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
+    var master = posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
     if (master < 0) return error.OpenPtFailed;
-    defer _ = c.close(master);
+    defer if (master >= 0) {
+        _ = c.close(master);
+    };
     if (grantpt(master) != 0 or unlockpt(master) != 0) return error.PtyFailed;
     var slave_buf: [128]u8 = undefined;
     const slave = try std.fmt.bufPrintSentinel(&slave_buf, "{s}", .{ptsname(master) orelse return error.PtyFailed}, 0);
@@ -192,10 +203,21 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
                 out_mark = out.items.len;
                 log_mark = log_now.?.len;
                 if (c.write(master, st.bytes.ptr, st.bytes.len) != @as(isize, @intCast(st.bytes.len))) return error.WriteFailed;
+                if (st.signal) |sig| _ = c.kill(pid, sig);
+                if (st.close_pty) {
+                    _ = c.close(master);
+                    master = -1;
+                }
                 next_step += 1;
                 since = now();
             }
         };
+        if (master < 0) {
+            // The terminal is gone: only the exit is left to wait for.
+            if (c.waitpid(pid, &status, c.W.NOHANG) == pid) break;
+            std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+            continue;
+        }
         var pfd = [1]c.pollfd{.{ .fd = master, .events = c.POLL.IN, .revents = 0 }};
         const ready = c.poll(&pfd, 1, 10);
         var got = false;
@@ -314,15 +336,15 @@ test "play --no-audio opens no device and says so" {
     try expectBetween(r.out.items, leave, r.out.items.len, "audio: none (turned off with --no-audio)");
 }
 
-test "play: the leader menu's quit, confirmed with Enter, quits normally" {
+test "play: the quit menu's q quits normally" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     // `auto`, and nothing answers detection: game input is disabled, so
-    // play starts in TUI mode. Space, q, Enter.
+    // play starts in TUI mode. Space, q, q.
     var r = try runPlay(gpa, &.{ "--duration", "15" }, &.{
         .{ .bytes = " " },
         .{ .bytes = "q", .log = "info(input): menu opened" },
-        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -335,7 +357,7 @@ test "play: the leader menu's quit, confirmed with Enter, quits normally" {
     // The flag, white on red.
     try expectBetween(r.out.items, 0, leave, "\x1b[97;41mGAME MODE DISABLED\x1b[0m");
     try expectContains(r.log_text, "info(input): menu opened");
-    try expectContains(r.log_text, "info(input): quit confirmed");
+    try expectContains(r.log_text, "info(input): quit (no resume state)");
     if (std.mem.indexOf(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
 }
 
@@ -344,7 +366,7 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
     const gpa = testing.allocator;
     // Nothing answers detection, so game input starts disabled. The script
     // answers the rechecks: DA1 alone (no protocol), then flags 15. Then
-    // the keys are kitty-form: Esc, Space, q, Enter.
+    // the keys are kitty-form: Esc, Space, q, q.
     var r = try runPlay(gpa, &.{ "--duration", "15", "--verbose" }, &.{
         .{ .bytes = "i" },
         .{ .bytes = "\x1b[?62c", .out = "\x1b[>15u\x1b[?u\x1b[c" },
@@ -353,7 +375,7 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
         .{ .bytes = "\x1b[27u\x1b[27;1:3u", .log = "info(input): mode: game" },
         .{ .bytes = "\x1b[32u", .log = "debug(input): key: escape (release)" },
         .{ .bytes = "\x1b[113u", .log = "info(input): menu opened" },
-        .{ .bytes = "\x1b[13u", .log = "info(input): box: quit_prompt" },
+        .{ .bytes = "\x1b[113u", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -371,7 +393,7 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
     try expectContains(r.log_text, "debug(input): game mode refused: game input disabled");
     try expectContains(r.log_text, "info(input): the kitty keyboard protocol is active: game input enabled");
     try expectContains(r.log_text, "info(input): mode: game");
-    try expectContains(r.log_text, "info(input): quit confirmed");
+    try expectContains(r.log_text, "info(input): quit (no resume state)");
     if (std.mem.indexOf(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
 }
 
@@ -384,7 +406,7 @@ test "play: a bracketed paste is discarded; the keys after it act" {
         .{ .bytes = "\x1b[200~ q\rp\x03\x03\x1b[201~" },
         .{ .bytes = " ", .log = "debug(input): paste: 6 bytes discarded" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
-        .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
@@ -521,7 +543,7 @@ test "play: a key bound in the controls screen presses its button, persists in c
             .{ .bytes = "m", .log = "info(controls): controls closed: back to game_mode, game running" },
             .{ .bytes = " ", .log = "temui test core: port 0 buttons 0x0100" },
             .{ .bytes = "q", .log = "info(input): menu opened" },
-            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+            .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
         if (r.exitCode() != 0) {
@@ -550,7 +572,7 @@ test "play: a key bound in the controls screen presses its button, persists in c
             .{ .bytes = "n", .log = "info(controls): controls closed: back to game_mode, game running" },
             .{ .bytes = " ", .log = "temui test core: port 1 buttons 0x0100" },
             .{ .bytes = "q", .log = "info(input): menu opened" },
-            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+            .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
         if (r.exitCode() != 0) {
@@ -566,12 +588,12 @@ test "play: a configured leader opens the menu and names itself; one that shadow
     const gpa = testing.allocator;
     {
         // Game input is disabled (nothing answers detection): TUI mode,
-        // whose hint names the leader. `,` q Enter quits.
+        // whose hint names the leader. `,` q q quits.
         var r = try runPlay(gpa, &.{ "--duration", "15", "--input.leader", "," }, &.{
             .{ .bytes = " " },
             .{ .bytes = ",", .out = ",: menu" },
             .{ .bytes = "q", .log = "info(input): menu opened" },
-            .{ .bytes = "\r", .log = "info(input): box: quit_prompt" },
+            .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
         if (r.exitCode() != 0) {
@@ -581,7 +603,7 @@ test "play: a configured leader opens the menu and names itself; one that shadow
         // Space opened nothing: the only menu is the leader's.
         const first = std.mem.indexOf(u8, r.log_text, "info(input): menu opened").?;
         try testing.expect(std.mem.indexOfPos(u8, r.log_text, first + 1, "info(input): menu opened") == null);
-        try expectContains(r.log_text, "info(input): quit confirmed");
+        try expectContains(r.log_text, "info(input): quit (no resume state)");
         if (std.mem.indexOf(u8, r.log_text, "shadows") != null) return error.TestUnexpectedResult;
     }
     {
@@ -593,5 +615,267 @@ test "play: a configured leader opens the menu and names itself; one that shadow
         }
         try expectContains(r.log_text, "warning(config): input.leader k shadows b (game)");
         try expectContains(r.out.items, "Leader k shadows");
+    }
+}
+
+/// A temp directory for `--saves.dir`, so no test touches the user's own.
+const SavesDir = struct {
+    tmp: testing.TmpDir,
+    path: [:0]u8,
+
+    fn init(gpa: std.mem.Allocator) !SavesDir {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const p = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+        defer gpa.free(p);
+        return .{ .tmp = tmp, .path = try gpa.dupeSentinel(u8, p, 0) };
+    }
+
+    fn deinit(s: *SavesDir, gpa: std.mem.Allocator) void {
+        gpa.free(s.path);
+        s.tmp.cleanup();
+    }
+
+    fn exists(s: *SavesDir, sub: []const u8) bool {
+        _ = s.tmp.dir.statFile(testing.io, sub, .{}) catch return false;
+        return true;
+    }
+};
+
+const sram_file = "saves/other/testcore.srm";
+const resume_file = "states/other/testcore/resume.state";
+
+fn expectKilledBy(r: *const Run, sig: posix.SIG) !void {
+    if (!posix.W.IFSIGNALED(r.status) or posix.W.TERMSIG(r.status) != sig) {
+        std.debug.print("expected death by SIG{t}\n", .{sig});
+        r.dump();
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "play: SIGTERM writes the resume state and SRAM, prints the summary, then ends by the signal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // Sent once the game has run a second, so SRAM has changed.
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .signal = .TERM },
+    });
+    defer r.deinit(gpa);
+    try expectKilledBy(&r, .TERM);
+    try expectContains(r.log_text, "termination signal; quitting");
+    try testing.expect(sd.exists(sram_file));
+    try testing.expect(sd.exists(resume_file));
+    // The terminal restored, then the summary.
+    const out = r.out.items;
+    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    _ = try summaryFrames(out, leave);
+}
+
+test "play: the terminal going away (SIGHUP) still writes the resume state and SRAM" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .close_pty = true },
+    });
+    defer r.deinit(gpa);
+    try expectKilledBy(&r, .HUP);
+    try testing.expect(sd.exists(sram_file));
+    try testing.expect(sd.exists(resume_file));
+}
+
+test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", "temui_test_hang_after=30" }, &.{
+        .{ .bytes = "", .log = "temui test core: hanging after 30 frames", .signal = .TERM },
+    });
+    defer r.deinit(gpa);
+    try expectKilledBy(&r, .TERM);
+    const out = r.out.items;
+    // The terminal restored; no summary, and no resume state (the loop
+    // never got to serialize).
+    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    try testing.expectError(error.NoSummary, summaryFrames(out, leave));
+    try testing.expect(!sd.exists(resume_file));
+}
+
+/// The test core's frame counter, as stored in its SRAM file.
+fn sramFrames(sd: *SavesDir) !u32 {
+    var buf: [16]u8 = undefined;
+    const got = try sd.tmp.dir.readFile(testing.io, sram_file, &buf);
+    if (got.len < 4) return error.ShortSram;
+    return std.mem.readInt(u32, got[0..4], .little);
+}
+
+fn expectExit0(r: *const Run) !void {
+    if (r.exitCode() == 0) return;
+    r.dump();
+    return error.TestUnexpectedResult;
+}
+
+test "play: SRAM persists across runs, and the game's frame counter continues from it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // No resume state, so only SRAM carries the counter over.
+    const args: []const [:0]const u8 = &.{ "--saves.dir", sd.path, "--saves.resume", "false", "--duration", "0.5" };
+    var first = try runPlay(gpa, args, &.{});
+    defer first.deinit(gpa);
+    try expectExit0(&first);
+    const f1 = try summaryFrames(first.out.items, 0);
+    try testing.expectEqual(f1, try sramFrames(&sd));
+    try expectContains(first.log_text, "info(saves): no saves/other/testcore.srm yet");
+
+    var second = try runPlay(gpa, args, &.{});
+    defer second.deinit(gpa);
+    try expectExit0(&second);
+    const f2 = try summaryFrames(second.out.items, 0);
+    try expectContains(second.log_text, "info(saves): loaded saves/other/testcore.srm (8192 bytes)");
+    try testing.expectEqual(f1 + f2, try sramFrames(&sd));
+    // The first write of the session kept what was on disk.
+    try testing.expect(sd.exists("saves/other/testcore.srm.bak"));
+}
+
+test "play: slots, quick keys and named states survive a restart; Ctrl-C twice quits and the game resumes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // Game input is disabled (nothing answers detection), so play starts
+    // in TUI mode, which then doesn't pause, and keys arrive in legacy
+    // form: Ctrl-S is 0x13, Ctrl-L 0x0c.
+    const wrote = "info(saves): wrote states/other/testcore/";
+    var first = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        // Space s 3: slot 3.
+        .{ .bytes = " ", .log = "warning(input): game input disabled" },
+        .{ .bytes = "s", .log = "info(input): menu opened" },
+        .{ .bytes = "3", .log = "info(input): save_menu opened" },
+        // The quick save key.
+        .{ .bytes = "\x13", .log = wrote ++ "slot3.state (" },
+        // Space s e: the explorer, its prompt focused; save as "boss".
+        .{ .bytes = " ", .log = wrote ++ "quick.state (" },
+        .{ .bytes = "s", .log = "info(input): menu opened" },
+        .{ .bytes = "e", .log = "info(input): save_menu opened" },
+        .{ .bytes = "boss\r", .log = "info(play): saves: save explorer opened" },
+        // Ctrl-C twice quits: the game resumes next time.
+        .{ .bytes = "\x03", .log = wrote ++ "named/boss.state (" },
+        .{ .bytes = "\x03", .log = "info(input): Ctrl-C: press it again to quit" },
+    });
+    defer first.deinit(gpa);
+    try expectExit0(&first);
+    try expectContains(first.log_text, "info(input): quit confirmed (second Ctrl-C)");
+    try expectContains(first.log_text, wrote ++ "resume.state (");
+    try expectContains(first.log_text, "info(saves): wrote " ++ sram_file ++ " (");
+    for ([_][]const u8{ "slot3.state", "quick.state", "named/boss.state" }) |f| {
+        var buf: [128]u8 = undefined;
+        try testing.expect(sd.exists(try std.fmt.bufPrint(&buf, "states/other/testcore/{s}", .{f})));
+    }
+
+    const loaded = "info(saves): load ";
+    var second = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
+        // Resumed where it quit; then Space l 3.
+        .{ .bytes = " ", .log = loaded ++ "resume: loaded states/other/testcore/resume.state (" },
+        .{ .bytes = "l", .log = "info(input): menu opened" },
+        .{ .bytes = "3", .log = "info(input): load_menu opened" },
+        // The quick load key.
+        .{ .bytes = "\x0c", .log = loaded ++ "slot 3: loaded " },
+        // Space l e: the explorer's list, "boss" selected; Enter loads it.
+        .{ .bytes = " ", .log = loaded ++ "quick: loaded " },
+        .{ .bytes = "l", .log = "info(input): menu opened" },
+        .{ .bytes = "e", .log = "info(input): load_menu opened" },
+        .{ .bytes = "\r", .log = "info(play): saves: load explorer opened" },
+        // Space q q quits.
+        .{ .bytes = " ", .log = loaded ++ "'boss': loaded " },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
+    });
+    defer second.deinit(gpa);
+    try expectExit0(&second);
+    try expectContains(second.log_text, "info(input): quit (the game resumes next time)");
+    // The resume state stayed until this quit replaced it, keeping the
+    // old one.
+    try testing.expect(sd.exists(resume_file));
+    try testing.expect(sd.exists(resume_file ++ ".bak"));
+    // The game's menu offers the state items.
+    try expectContains(second.out.items, "save state");
+    try expectContains(second.out.items, "load state");
+}
+
+/// Runs `temui run --headless` on the test core for one frame on a pty,
+/// with `extra` arguments.
+fn runRun(gpa: std.mem.Allocator, sd: *const SavesDir, extra: []const [:0]const u8) !Run {
+    const o = @import("test_options");
+    const log_path = try std.fs.path.joinZ(gpa, &.{ sd.path, "run.log" });
+    defer gpa.free(log_path);
+    const rom = try gpa.dupeSentinel(u8, o.testcore_rom, 0);
+    defer gpa.free(rom);
+    const core = try gpa.dupeSentinel(u8, o.test_core_path, 0);
+    defer gpa.free(core);
+    var args: std.ArrayList([:0]const u8) = .empty;
+    defer args.deinit(gpa);
+    try args.appendSlice(gpa, &.{ "run", "--headless", "--rom", rom, "--core", core, "--frames", "1", "--log-file", log_path, "--no-config", "--saves.dir", sd.path });
+    try args.appendSlice(gpa, extra);
+    return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, &.{});
+}
+
+fn expectExit(r: *const Run, code: u8) !void {
+    if (r.exitCode() == code) return;
+    std.debug.print("expected exit {d}\n", .{code});
+    r.dump();
+    return error.TestUnexpectedResult;
+}
+
+test "--state: a bad value exits 2, a missing state 1, before the terminal; a refused one 1, after restoring it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    try sd.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "not a state" });
+    const bad = try std.fs.path.joinZ(gpa, &.{ sd.path, "bad.state" });
+    defer gpa.free(bad);
+
+    for ([_]struct { []const [:0]const u8, u8, []const u8 }{
+        .{ &.{ "--state", "saves/a.state" }, 2, "'saves/a.state' is a relative path; use an absolute path or a state name" },
+        // The child has no HOME, so ~ can't expand.
+        .{ &.{ "--state", "~/a.state" }, 2, "'~/a.state' is a relative path (no home directory for ~)" },
+        .{ &.{ "--state", "3" }, 1, "temui: slot 3 is empty (no " },
+        .{ &.{ "--state", "boss" }, 1, "temui: no state named 'boss' (no " },
+        .{ &.{ "--state", bad }, 1, "bad.state: not a temui save state" },
+    }) |case| {
+        var r = try runRun(gpa, &sd, case[0]);
+        defer r.deinit(gpa);
+        try expectExit(&r, case[1]);
+        try expectContains(r.out.items, case[2]);
+    }
+    {
+        var r = try runRun(gpa, &sd, &.{ "--state", "3" });
+        defer r.deinit(gpa);
+        try expectContains(r.out.items, "/states/other/testcore/slot3.state)");
+    }
+
+    // `play`: a missing state is found before the terminal is touched.
+    {
+        var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", "quick" }, &.{});
+        defer r.deinit(gpa);
+        try expectExit(&r, 1);
+        try expectContains(r.out.items, "temui: no quick save (no ");
+        try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
+    }
+    // A refused one needs the core, loaded after the terminal: restored
+    // first, then the message.
+    {
+        var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", bad }, &.{});
+        defer r.deinit(gpa);
+        try expectExit(&r, 1);
+        const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+        try expectContains(r.out.items[leave..], "bad.state: not a temui save state");
+        try testing.expect(!sd.exists(resume_file));
     }
 }
