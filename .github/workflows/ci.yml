@@ -13,6 +13,18 @@ permissions:
   contents: read
 
 jobs:
+  fmt:
+    name: zig fmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Check formatting
+        run: zig fmt --check .
+
   cross:
     name: cross-compile (Linux, Windows)
     runs-on: ubuntu-24.04
