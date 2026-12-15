@@ -133,8 +133,9 @@ const Runner = struct {
         const term_txt = if (r.procs.len == 0) "-" else std.fmt.bufPrint(&tb, "{d:.0}%", .{term_pct}) catch "?";
         var text_buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&text_buf, " {d}/{d} {t} {t} {t} | {d:.1}/{d:.0} s | {d:.0} fps | termbench {d:.0}% | terminal {s} | {d:.1} MB/s", .{
-            index + 1,                                                       r.cells_total, cell.transport, cell.res, cell.scene,
-            @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s, r.opts.duration_s, fps, self_pct, term_txt, mbs,
+            index + 1,                                               r.cells_total,     cell.transport, cell.res, cell.scene,
+            @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s, r.opts.duration_s, fps,            self_pct, term_txt,
+            mbs,
         }) catch text_buf[0..0];
         const width: usize = r.size.cols;
         const shown = text[0..@min(text.len, width)];
@@ -464,18 +465,16 @@ fn printSummary(w: *Io.Writer, header: Header, results: []const CellResult, abor
         var tp: [16]u8 = undefined;
         var tm: [16]u8 = undefined;
         try w.print("{s:<12} {s:<8} {s:<8} {d:>7.1} {d:>7.0} {d:>7.0} {d:>7.2} {d:>6.0} {d:>7.2} {s:>6} {s:>7} {d:>8.1}  {s}{s}{s}\n", .{
-            @tagName(r.transport), @tagName(r.res), @tagName(r.scene),
-            s.avg_fps,             s.min_fps,       s.max_fps,
-            s.p99_frame_ms,        s.self_cpu_pct,  s.self_ms_per_frame,
-            optFmt(&tp, "{d:.0}", s.term_cpu_pct),  optFmt(&tm, "{d:.2}", s.term_ms_per_frame),
-            s.bytes_per_s / 1e6,
+            @tagName(r.transport),                 @tagName(r.res),                            @tagName(r.scene),
+            s.avg_fps,                             s.min_fps,                                  s.max_fps,
+            s.p99_frame_ms,                        s.self_cpu_pct,                             s.self_ms_per_frame,
+            optFmt(&tp, "{d:.0}", s.term_cpu_pct), optFmt(&tm, "{d:.2}", s.term_ms_per_frame), s.bytes_per_s / 1e6,
             switch (r.status) {
                 .ok => if (r.pass) "PASS" else "FAIL",
                 .failed => "FAILED",
                 .interrupted => "INTERRUPTED",
             },
-            if (r.reason != null) ": " else "",
-            r.reason orelse "",
+            if (r.reason != null) ": " else "",    r.reason orelse "",
         });
     }
     try w.print("\nterminal: {s}   window: {d}x{d} cells, {d}x{d} px   termbench: {s}\n", .{

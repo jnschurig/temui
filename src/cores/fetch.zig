@@ -303,7 +303,7 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
         defer req.deinit();
         // A core zip is already compressed; ask for it as is.
         req.accept_encoding = @splat(false);
-        req.accept_encoding[@intFromEnum(http.ContentEncoding.identity)] = true;
+        req.accept_encoding[@backingInt(http.ContentEncoding.identity)] = true;
         live.connected.store(true, .release);
         live.bump();
 
@@ -317,7 +317,7 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
 
         if (head.status.class() == .redirect) {
             const location = head.location orelse {
-                diag.set("{f}: HTTP {d} without a Location", .{ text.redacted(current), @intFromEnum(head.status) });
+                diag.set("{f}: HTTP {d} without a Location", .{ text.redacted(current), @backingInt(head.status) });
                 return error.RequestFailed;
             };
             if (redirects == max_redirects) {
@@ -333,7 +333,7 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
                 log.warn("{s}", .{diag.message()});
                 return error.RedirectRefused;
             }
-            log.info("redirect {d} to {f}", .{ @intFromEnum(head.status), text.redacted(next) });
+            log.info("redirect {d} to {f}", .{ @backingInt(head.status), text.redacted(next) });
             redirects += 1;
             current = next;
             continue;
@@ -344,7 +344,7 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
             return .{ .status = .not_found };
         }
         if (head.status.class() != .success) {
-            diag.set("{f}: HTTP {d} {f}", .{ text.redacted(current), @intFromEnum(head.status), text.sanitized(head.reason) });
+            diag.set("{f}: HTTP {d} {f}", .{ text.redacted(current), @backingInt(head.status), text.sanitized(head.reason) });
             log.warn("{s}", .{diag.message()});
             return error.HttpStatus;
         }

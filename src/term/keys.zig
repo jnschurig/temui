@@ -42,13 +42,13 @@ pub const Named = enum {
     caps_lock,
 
     pub fn isModifier(n: Named) bool {
-        return @intFromEnum(n) >= @intFromEnum(Named.left_shift);
+        return @backingInt(n) >= @backingInt(Named.left_shift);
     }
 
     /// F1 + `i` (0-based), for decoders that number the function keys.
     pub fn f(i: u8) Named {
         std.debug.assert(i < 12);
-        return @enumFromInt(@intFromEnum(Named.f1) + i);
+        return @fromBackingInt(@intCast(@backingInt(Named.f1) + i));
     }
 };
 

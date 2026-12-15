@@ -425,4 +425,3 @@ test "cycling forward and back" {
     defer back.deinit(testing.allocator);
     try testing.expectEqualStrings("Metroid.gb", try back.step(testing.allocator, .back));
 }
-

@@ -30,8 +30,8 @@ pub const Name = struct {
         const ds = es.getDaySeconds();
         var w: Io.Writer = .fixed(buf);
         w.print("temui-{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z-{d}", .{
-            yd.year,                  md.month.numeric(),      @as(u32, md.day_index) + 1,
-            ds.getHoursIntoDay(),     ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+            yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
+            ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
             n.pid,
         }) catch unreachable;
         if (n.seq != 0) w.print(".{d}", .{n.seq}) catch unreachable;
