@@ -109,9 +109,9 @@ pub const System = enum {
 /// has). A/B/X/Y form a SNES diamond (X top, Y left, B bottom, A right);
 /// the arrows are left unbound.
 const layout = [_]struct { u21, Button }{
-    .{ 'e', .up },    .{ 's', .left }, .{ 'd', .down }, .{ 'f', .right },
-    .{ 'l', .a },     .{ 'k', .b },    .{ 'i', .x },    .{ 'j', .y },
-    .{ 'a', .l },     .{ ';', .r },    .{ 'h', .start }, .{ 'g', .select },
+    .{ 'e', .up }, .{ 's', .left }, .{ 'd', .down },  .{ 'f', .right },
+    .{ 'l', .a },  .{ 'k', .b },    .{ 'i', .x },     .{ 'j', .y },
+    .{ 'a', .l },  .{ ';', .r },    .{ 'h', .start }, .{ 'g', .select },
 };
 
 /// One controller's bindings: at most one key per button. Gamepad inputs
@@ -279,9 +279,9 @@ test "forRom: --core first, then the extension, else retropad" {
 test "defaults: controller 1 is item 06's table; the rest unbound" {
     // 06's hardcoded table, which every system's controller 1 keeps.
     const table = [_]struct { u21, Button }{
-        .{ 'e', .up },   .{ 's', .left }, .{ 'd', .down }, .{ 'f', .right },
-        .{ 'l', .a },    .{ 'k', .b },    .{ 'i', .x },    .{ 'j', .y },
-        .{ 'a', .l },    .{ ';', .r },    .{ 'h', .start }, .{ 'g', .select },
+        .{ 'e', .up }, .{ 's', .left }, .{ 'd', .down },  .{ 'f', .right },
+        .{ 'l', .a },  .{ 'k', .b },    .{ 'i', .x },     .{ 'j', .y },
+        .{ 'a', .l },  .{ ';', .r },    .{ 'h', .start }, .{ 'g', .select },
     };
     for (std.enums.values(System)) |s| {
         const m = s.defaults();

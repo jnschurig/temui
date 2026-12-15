@@ -157,8 +157,8 @@ pub fn formatGame(k: keys.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
             try w.print("U+{X:0>4}", .{c}),
         .named => |n| {
             for (game_words) |g| if (g[1] == n) return w.writeAll(g[0]);
-            const f1 = @intFromEnum(keys.Named.f1);
-            const i = @intFromEnum(n);
+            const f1 = @backingInt(keys.Named.f1);
+            const i = @backingInt(n);
             if (i >= f1 and i < f1 + 12) return w.print("f{d}", .{i - f1 + 1});
             try w.writeAll(@tagName(n));
         },
@@ -380,9 +380,11 @@ test "parseGame and formatGame round-trip" {
 
 test "parseGame refuses" {
     for ([_][]const u8{
-        "",       " ",        "\t",      "\x7f",   "ab",     "ée",
-        "f0",     "f13",      "ctrl-g",  "ctrl-]", "alt-a",  "capslock",
-        "ctrl",   "shift",    "lctrl",   "spaces", "page up", "\xc2\x85",
+        "",         " ",        "\t",     "\x7f",   "ab",
+        "ée",
+        "f0",       "f13",      "ctrl-g", "ctrl-]", "alt-a",
+        "capslock", "ctrl",     "shift",  "lctrl",  "spaces",
+        "page up",  "\xc2\x85",
     }) |bad| {
         if (parseGame(bad)) |k| {
             std.debug.print("parsed '{s}' as {f}\n", .{ bad, gameFmt(k) });

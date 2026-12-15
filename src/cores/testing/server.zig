@@ -127,7 +127,7 @@ fn respond(s: *Server, req: *http.Server.Request) !void {
             .status = .found,
             .extra_headers = &.{.{ .name = "location", .value = loc }},
         }),
-        .status => |st| try req.respond("", .{ .status = @enumFromInt(st.code), .reason = st.reason }),
+        .status => |st| try req.respond("", .{ .status = @fromBackingInt(@intCast(st.code)), .reason = st.reason }),
         .stall => |st| {
             var body = try req.respondStreaming(&.{}, .{ .content_length = st.body.len });
             try body.writer.writeAll(st.body[0..st.after]);

@@ -156,8 +156,8 @@ fn markDuplicateStems(a: Allocator, entries: []Entry) !void {
         fn less(c: @This(), l: usize, r: usize) bool {
             const el = c.e[l];
             const er = c.e[r];
-            const sl: u8 = if (el.system) |s| @as(u8, @intFromEnum(s)) + 1 else 0;
-            const sr: u8 = if (er.system) |s| @as(u8, @intFromEnum(s)) + 1 else 0;
+            const sl: u8 = if (el.system) |s| @as(u8, @backingInt(s)) + 1 else 0;
+            const sr: u8 = if (er.system) |s| @as(u8, @backingInt(s)) + 1 else 0;
             if (sl != sr) return sl < sr;
             return std.mem.lessThan(u8, el.stem(), er.stem());
         }

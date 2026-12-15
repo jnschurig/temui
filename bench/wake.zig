@@ -69,9 +69,9 @@ pub fn printSummary(w: *Io.Writer, r: Result) !void {
         \\  early: {d}  extra calls: {d}  cpu: {d:.1}% of the time waited
         \\
     , .{
-        r.optimize,     r.waits,          r.interval_ms,
-        r.late_min_us,  r.late_median_us, r.late_p99_us,
-        r.late_max_us,  r.early,          r.extra_calls,
+        r.optimize,    r.waits,          r.interval_ms,
+        r.late_min_us, r.late_median_us, r.late_p99_us,
+        r.late_max_us, r.early,          r.extra_calls,
         r.cpu_pct,
     });
 }
