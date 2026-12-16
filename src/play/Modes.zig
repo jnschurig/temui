@@ -51,6 +51,7 @@ const map = @import("../controls/map.zig");
 const Engine = @import("Engine.zig");
 const FixedHold = @import("FixedHold.zig");
 const leader = @import("../ui/leader.zig");
+const common = @import("../ui/common.zig");
 
 const log = std.log.scoped(.input);
 
@@ -97,7 +98,7 @@ pub const Config = struct {
 /// What a `Config` without a game's mapping plays with (tests).
 const default_mapping = map.System.retropad.defaults();
 
-pub const Mode = enum { game, tui };
+const Mode = common.Mode;
 pub const Modal = enum { none, reset_prompt, input_lost };
 pub const Transient = struct {
     kind: enum { ctrl_c, game_disabled },
@@ -105,8 +106,6 @@ pub const Transient = struct {
     until: i96,
 };
 
-/// How long the Ctrl-C prompt waits for the second Ctrl-C.
-pub const ctrl_c_window_ns: i96 = 3 * std.time.ns_per_s;
 /// How long the game-input-disabled notice shows.
 pub const notice_ns: i96 = 3 * std.time.ns_per_s;
 /// How long a status-line notice (`showNotice`) shows.
@@ -139,8 +138,7 @@ pub const Effect = union(enum) {
 
 pub const AudioCmd = enum { toggle_mute, volume_up, volume_down };
 
-/// Which way a state menu or the explorer goes.
-pub const StateDir = enum { save, load };
+const StateDir = common.StateDir;
 
 pub const StateCmd = union(enum) {
     /// 1–9.
@@ -264,20 +262,6 @@ pub const quit_items_browser = quit_items ++ [_]MenuItem{
 /// The longest menu, for the viewer's line buffers.
 pub const max_menu_items = @max(all_items.len, audio_items.len, state_items.len, quit_items_browser.len);
 
-pub const confirm_hint = "Enter to confirm, any other key cancels";
-/// The ROM browser's quit prompt.
-pub const quit_prompt_text = [_][]const u8{"Quit? Enter or q to confirm, any other key cancels"};
-
-/// The browser's quit prompt's yes: Enter, or `q` again (the key that
-/// opened it from the leader menu, so `q` `q` quits), without Ctrl or Alt.
-pub fn confirmsQuit(e: keys.Event) bool {
-    if (e.mods.chord()) return false;
-    return switch (e.key) {
-        .named => |n| n == .enter,
-        .char => if (e.produced()) |c| keys.lower(c) == 'q' else false,
-    };
-}
-pub const ctrl_c_text = [_][]const u8{"Press Ctrl-C again to quit"};
 pub const game_disabled_text = [_][]const u8{
     "Game input needs the kitty keyboard protocol",
     "(Ghostty, kitty, WezTerm, Rex, foot) or Windows.",
@@ -294,8 +278,7 @@ pub const Box = struct {
     modal: bool,
 };
 
-/// The status line's flag after the mode.
-pub const Flag = enum { none, legacy, game_disabled };
+const Flag = common.Flag;
 
 /// What the viewer draws.
 pub const View = struct {
@@ -462,7 +445,7 @@ pub fn view(m: *const Modes) View {
         .input_lost => .{ .lines = &input_lost_text, .modal = true },
         .none => if (m.transient) |t| .{
             .lines = switch (t.kind) {
-                .ctrl_c => &ctrl_c_text,
+                .ctrl_c => &common.ctrl_c_text,
                 .game_disabled => &game_disabled_text,
             },
             .modal = false,
@@ -573,7 +556,7 @@ fn ctrlC(m: *Modes, now: i96, out: *Effects) void {
     // game-input-disabled notice.
     if (m.modal == .input_lost) m.closeModal(out);
     m.menu_open = null;
-    m.transient = .{ .kind = .ctrl_c, .until = now + ctrl_c_window_ns };
+    m.transient = .{ .kind = .ctrl_c, .until = now + common.ctrl_c_window_ns };
     log.info("Ctrl-C: press it again to quit", .{});
     out.push(.layers_changed);
 }
@@ -929,7 +912,7 @@ fn openResetPrompt(m: *Modes, out: *Effects) void {
     while (cut < name.len and cut > 0 and name[cut] & 0xC0 == 0x80) cut -= 1; // not mid-sequence
     var w: std.Io.Writer = .fixed(&m.reset_buf);
     w.print("Reset {s}{s}", .{ name[0..cut], suffix }) catch unreachable; // sized above
-    m.reset_lines = .{ w.buffered(), confirm_hint };
+    m.reset_lines = .{ w.buffered(), common.confirm_hint };
     m.openModal(.reset_prompt, out);
 }
 
@@ -1471,7 +1454,7 @@ test "quit_resumes: the quit menu still asks for q, and Ctrl-C still asks twice;
     // the reset prompt.
     h = .init(.{ .path = .kitty, .quit_resumes = true });
     try testing.expect(!hasQuit(h.key(ctrl('c'), 0)));
-    try testing.expectEqualStrings(ctrl_c_text[0], h.m.view().box.?.lines[0]);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], h.m.view().box.?.lines[0]);
     h = .init(.{ .path = .kitty, .quit_resumes = true });
     _ = h.key(named(.escape), 0);
     try testing.expect(!hasQuit(h.key(ctrl('c'), 1)));
@@ -1503,7 +1486,7 @@ test "Ctrl-C: transient prompt, second press within 3 s quits, then it starts ov
     try testing.expect(!hasQuit(fx));
     const v = h.m.view();
     try testing.expect(!v.box.?.modal);
-    try testing.expectEqualStrings(ctrl_c_text[0], v.box.?.lines[0]);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], v.box.?.lines[0]);
     // Transient: game keys keep working, and the held key stays held.
     try testing.expect(h.down(.up));
     _ = h.key(press('l'), 1100);
@@ -1596,9 +1579,9 @@ test "disabled: the menu has no i; Ctrl-C replaces the notice, and the notice do
     _ = h.key(press('i'), 10);
     try testing.expectEqualStrings(game_disabled_text[0], h.m.view().box.?.lines[0]);
     _ = h.key(ctrl('c'), 20);
-    try testing.expectEqualStrings(ctrl_c_text[0], h.m.view().box.?.lines[0]);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], h.m.view().box.?.lines[0]);
     _ = h.key(press('i'), 30);
-    try testing.expectEqualStrings(ctrl_c_text[0], h.m.view().box.?.lines[0]);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], h.m.view().box.?.lines[0]);
     // The notice didn't take the prompt's place: a second Ctrl-C quits.
     try testing.expect(hasQuit(h.key(ctrl('c'), 40)));
 
@@ -1775,7 +1758,7 @@ test "switchToDisabled while paused, from the menu; Ctrl-C replaces the box" {
     try testing.expect(!has(fx, .{ .engine = .@"resume" }));
     const v = h.m.view();
     try testing.expect(!v.box.?.modal);
-    try testing.expectEqualStrings(ctrl_c_text[0], v.box.?.lines[0]);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], v.box.?.lines[0]);
     try testing.expect(hasQuit(h.key(ctrl('c'), 4)));
 }
 
@@ -1802,7 +1785,7 @@ test "switchToDisabled set off by Ctrl-C: the prompt stays, and the next Ctrl-C 
     try testing.expect(h.paused);
     const v = h.m.view();
     try testing.expectEqual(Flag.game_disabled, v.flag);
-    try testing.expectEqualStrings(ctrl_c_text[0], v.box.?.lines[0]);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], v.box.?.lines[0]);
     try testing.expect(hasQuit(h.key(ctrl('c'), 10)));
 }
 
@@ -1929,7 +1912,7 @@ test "reset: r alone does nothing; Space r asks; Enter resets a running game" {
     const box = h.m.view().box.?;
     try testing.expect(box.modal);
     try testing.expectEqualStrings("Reset Super Metroid? Unsaved progress is lost.", box.lines[0]);
-    try testing.expectEqualStrings(confirm_hint, box.lines[1]);
+    try testing.expectEqualStrings(common.confirm_hint, box.lines[1]);
     try testing.expect(h.m.view().menu == null);
     const fx = h.key(named(.enter), 40);
     try testing.expect(has(fx, .{ .engine = .reset }));
@@ -2183,7 +2166,7 @@ test "game mode menu: the mode key chord does nothing; Ctrl-C closes it for the 
     _ = h.key(ctrl('c'), 30);
     v = h.m.view();
     try testing.expect(v.menu == null and v.box != null and !v.box.?.modal);
-    try testing.expectEqualStrings(ctrl_c_text[0], v.box.?.lines[0]);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], v.box.?.lines[0]);
     try testing.expectEqual(Mode.game, v.mode);
     try testing.expect(hasQuit(h.key(ctrl('c'), 40)));
 }

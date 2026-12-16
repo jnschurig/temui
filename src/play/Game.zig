@@ -23,6 +23,7 @@ const Engine = @import("Engine.zig");
 const Viewer = @import("Viewer.zig");
 const statusline = @import("../ui/statusline.zig");
 const Modes = @import("Modes.zig");
+const common = @import("../ui/common.zig");
 const stats_line = @import("stats_line.zig");
 const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
@@ -757,7 +758,7 @@ pub fn explorerOpen(g: *const Game) bool {
 
 /// Opens the explorer over this game (a notice instead when there are no
 /// save states to name). A running game is paused and every port let go of.
-fn openExplorer(g: *Game, mode: Explorer.Mode, t: i96) void {
+fn openExplorer(g: *Game, mode: common.StateDir, t: i96) void {
     const verb = switch (mode) {
         .save => "save",
         .load => "load",
@@ -1386,12 +1387,12 @@ test "the explorer from game mode: opening pauses the game, a name saves that fr
     try h.init();
     defer h.deinit();
     try h.start(.{ .paused = false });
-    try testing.expectEqual(Modes.Mode.game, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.game, h.modes.view().mode);
     try testing.expect(!h.g.engine.paused());
 
     typeKeys(&h, " se");
     try testing.expect(h.g.explorerOpen() and h.g.engine.paused());
-    try testing.expectEqual(Explorer.Mode.save, h.g.ex.x.mode);
+    try testing.expectEqual(common.StateDir.save, h.g.ex.x.mode);
     // Paused: the frame doesn't move while it is open, and it draws.
     try h.tick();
     const saved = liveCounter();
@@ -1402,7 +1403,7 @@ test "the explorer from game mode: opening pauses the game, a name saves that fr
     typeKeys(&h, "boss");
     pressKey(&h, keys.Event.named(.enter));
     try testing.expect(!h.g.explorerOpen() and !h.g.engine.paused());
-    try testing.expectEqual(Modes.Mode.game, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.game, h.modes.view().mode);
     try settleSaves(&h);
     try testing.expectEqualStrings("Saved 'boss'", h.modes.view().notice.?);
 
@@ -1433,7 +1434,7 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     try settleSaves(&h);
     // The mode key: TUI mode, which pauses.
     pressKey(&h, .{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } });
-    try testing.expectEqual(Modes.Mode.tui, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.tui, h.modes.view().mode);
     try testing.expect(h.g.engine.paused());
 
     typeKeys(&h, " le");
@@ -1451,7 +1452,7 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     // Esc closes: back to TUI mode, still paused.
     pressKey(&h, keys.Event.named(.escape));
     try testing.expect(!h.g.explorerOpen() and h.g.engine.paused());
-    try testing.expectEqual(Modes.Mode.tui, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.tui, h.modes.view().mode);
     try h.tick();
 
     // Ctrl-C closes it and is handed to `Modes`: the quit prompt.

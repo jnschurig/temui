@@ -30,7 +30,7 @@ const Rect = @import("../render/layout.zig").Rect;
 const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
 const statusline = @import("../ui/statusline.zig");
-const Modes = @import("../play/Modes.zig");
+const common = @import("../ui/common.zig");
 const BrowseView = @import("../browse/View.zig");
 const Geom = BrowseView.Geom;
 const Line = BrowseView.Line;
@@ -47,7 +47,7 @@ pub const Config = struct {
     /// Reverse video for boxes and the status line.
     basic_color: bool = false,
     /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
-    flag: Modes.Flag = .none,
+    flag: common.Flag = .none,
     /// `status_line.browser`.
     layout: statusline.Layout = statusline.browser_layout,
     /// `status_line.icons`, resolved.
@@ -316,7 +316,7 @@ fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8
         .confirm => blk: {
             var bw: Writer = .fixed(&buf);
             s.writeConfirm(&bw) catch {};
-            lines_buf = .{ bw.buffered(), Modes.confirm_hint };
+            lines_buf = .{ bw.buffered(), common.confirm_hint };
             break :blk &lines_buf;
         },
     };
@@ -601,7 +601,7 @@ test "confirmation, error and help boxes; a message on the status line" {
     h.char('R');
     try h.render();
     const q = h.rowOf("Reset SNES to the built-in controls, taking it out of controls.lua?").?;
-    try testing.expect(h.lineHas(q + 1, Modes.confirm_hint));
+    try testing.expect(h.lineHas(q + 1, common.confirm_hint));
     h.named(.enter);
     try h.render();
     try testing.expect(h.lineHas(14, "SNES: back to the built-in controls"));

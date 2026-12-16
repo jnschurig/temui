@@ -34,7 +34,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
 const leader = @import("../ui/leader.zig");
-const Modes = @import("../play/Modes.zig");
+const common = @import("../ui/common.zig");
 const Browser = @import("../browse/Browser.zig");
 const names = @import("names.zig");
 const States = @import("States.zig");
@@ -44,7 +44,6 @@ const log = std.log.scoped(.saves);
 const Explorer = @This();
 
 pub const KeySpec = Browser.KeySpec;
-pub const Mode = Modes.StateDir;
 /// One named state: its name (owned by the listing) and save time.
 pub const Entry = States.Named;
 
@@ -274,7 +273,7 @@ pub const Overlay = union(enum) {
 gpa: Allocator,
 config: Config,
 is_open: bool = false,
-mode: Mode = .load,
+mode: common.StateDir = .load,
 /// Set by `open`.
 exists: Exists = undefined,
 context: Context = .list,
@@ -318,7 +317,7 @@ pub fn deinit(x: *Explorer) void {
 
 /// Opens the explorer in `mode` over `listing` (owned from here on).
 /// `exists` answers whether a typed name would replace a file.
-pub fn open(x: *Explorer, mode: Mode, listing: []Entry, exists: Exists, out: *Effects) Allocator.Error!void {
+pub fn open(x: *Explorer, mode: common.StateDir, listing: []Entry, exists: Exists, out: *Effects) Allocator.Error!void {
     x.dropEntries();
     x.entries = listing;
     x.is_open = true;
@@ -420,7 +419,7 @@ fn confirmName(x: *const Explorer, c: Confirm) []const u8 {
     return if (c.entry) |i| x.entries[i].name else x.name.items;
 }
 
-/// The confirmation's question (`Modes.confirm_hint` follows it).
+/// The confirmation's question (`common.confirm_hint` follows it).
 pub fn writeConfirm(x: *const Explorer, w: *Writer) Writer.Error!void {
     const c = x.overlay.?.confirm;
     const n = x.confirmName(c);
@@ -862,7 +861,7 @@ const Harness = struct {
         return list;
     }
 
-    fn open(h: *Harness, mode: Mode, ns: []const []const u8) !void {
+    fn open(h: *Harness, mode: common.StateDir, ns: []const []const u8) !void {
         h.out.clear();
         try h.x.open(mode, try listing(ns), .{ .ctx = h, .func = exists }, &h.out);
     }

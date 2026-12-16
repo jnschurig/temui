@@ -329,7 +329,7 @@ pub fn writePrompt(s: *const Screen, w: *Writer) Writer.Error!void {
     try w.writeAll(" · Esc cancels");
 }
 
-/// The confirmation's question (`Modes.confirm_hint` follows it).
+/// The confirmation's question (`common.confirm_hint` follows it).
 pub fn writeConfirm(s: *const Screen, w: *Writer) Writer.Error!void {
     switch (s.overlay.?.confirm) {
         .remove => try w.print("Remove controller {d} and its bindings?", .{s.mapping().len}),

@@ -34,6 +34,7 @@ const Os = std.Target.Os.Tag;
 const keys = @import("../term/keys.zig");
 const text = @import("../term/text.zig");
 const Modes = @import("../play/Modes.zig");
+const common = @import("../ui/common.zig");
 const leader = @import("../ui/leader.zig");
 const path = @import("../fs/path.zig");
 const pathinput = @import("pathinput.zig");
@@ -855,7 +856,7 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
             out.push(.open_controls);
         },
         .back => try b.back(out),
-        .quit => b.openBox(.quit, &Modes.quit_prompt_text, null, out),
+        .quit => b.openBox(.quit, &common.quit_prompt_text, null, out),
         .ctrl_c => try b.ctrlC(now, out),
         .type => try b.typeChar(e.produced().?, out),
         .backspace => try b.editPrompt(.backspace, out),
@@ -964,7 +965,7 @@ fn ctrlC(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
         },
         else => b.closeBox(out),
     };
-    b.ctrl_c_until = now + Modes.ctrl_c_window_ns;
+    b.ctrl_c_until = now + common.ctrl_c_window_ns;
     out.push(.redraw);
 }
 
@@ -973,7 +974,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
     const enter = named == .enter;
     switch (b.box.?) {
         .help => unreachable, // `helpKey`
-        .quit => if (Modes.confirmsQuit(e)) {
+        .quit => if (common.confirmsQuit(e)) {
             log.info("quit confirmed", .{});
             out.push(.quit);
         } else {
@@ -1148,7 +1149,7 @@ fn emitLaunch(b: *Browser, rom: []u8, out: *Effects) void {
 fn openSwitchConfirm(b: *Browser, rom: []u8, other: []const u8, out: *Effects) Allocator.Error!void {
     errdefer b.gpa.free(rom);
     const buf = try std.fmt.allocPrint(b.gpa, "Stop {s} and launch {s}? Unsaved progress is lost.", .{ b.loaded.?.name, other });
-    b.openBox(.{ .switch_game = rom }, &.{ buf, Modes.confirm_hint }, buf, out);
+    b.openBox(.{ .switch_game = rom }, &.{ buf, common.confirm_hint }, buf, out);
 }
 
 // ---- Prompts -----------------------------------------------------------
@@ -1361,7 +1362,7 @@ pub fn menu(b: *const Browser) []const MenuItem {
 
 /// The box to draw: the Ctrl-C prompt while it shows, else the open box.
 pub fn boxView(b: *const Browser) ?BoxView {
-    if (b.ctrl_c_until != null) return .{ .kind = .ctrl_c, .lines = &Modes.ctrl_c_text, .modal = false };
+    if (b.ctrl_c_until != null) return .{ .kind = .ctrl_c, .lines = &common.ctrl_c_text, .modal = false };
     const box = b.box orelse return null;
     return .{ .kind = box, .lines = b.box_lines[0..b.box_len], .modal = true };
 }
@@ -1850,7 +1851,7 @@ test "Enter on the loaded ROM resumes it; on another it asks first" {
     try testing.expectEqual(@as(?[]const u8, null), launched(ask));
     const lines = h.b.boxView().?.lines;
     try testing.expectEqualStrings("Stop Mario and launch Tetris? Unsaved progress is lost.", lines[0]);
-    try testing.expectEqualStrings(Modes.confirm_hint, lines[1]);
+    try testing.expectEqualStrings(common.confirm_hint, lines[1]);
 
     // Any other key cancels, and is consumed.
     try testing.expect(!has(try h.char('j'), .launch));
@@ -2417,7 +2418,7 @@ test "quit: Space q asks; Enter or q quits, any other key cancels" {
     const v = h.b.boxView().?;
     try testing.expectEqual(BoxKind.quit, v.kind);
     try testing.expect(v.modal);
-    try testing.expectEqualStrings(Modes.quit_prompt_text[0], v.lines[0]);
+    try testing.expectEqualStrings(common.quit_prompt_text[0], v.lines[0]);
     try testing.expect(!has(try h.char('j'), .quit));
     try testing.expect(h.b.boxView() == null);
     try h.expectSelected("d0"); // consumed

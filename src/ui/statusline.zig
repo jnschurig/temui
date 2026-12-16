@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const sgr = @import("../render/sgr.zig");
-const Modes = @import("../play/Modes.zig");
+const common = @import("common.zig");
 const boxes = @import("boxes.zig");
 const stats_line = @import("../play/stats_line.zig");
 const text = @import("../term/text.zig");
@@ -34,7 +34,7 @@ pub const Label = enum {
     /// The named-state explorer (item 25).
     states,
 
-    pub fn fromMode(m: Modes.Mode) Label {
+    pub fn fromMode(m: common.Mode) Label {
         return switch (m) {
             .game => .game,
             .tui => .tui,
@@ -139,7 +139,7 @@ pub const Audio = union(enum) {
 
 pub const State = struct {
     mode: Label,
-    flag: Modes.Flag = .none,
+    flag: common.Flag = .none,
     /// Named in the hint.
     leader: leader.Key = .space,
     /// A box that didn't fit, or a notice; its lines are joined with

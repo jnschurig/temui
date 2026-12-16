@@ -25,7 +25,7 @@ const Rect = @import("../render/layout.zig").Rect;
 const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
 const statusline = @import("../ui/statusline.zig");
-const Modes = @import("../play/Modes.zig");
+const common = @import("../ui/common.zig");
 const BrowseView = @import("../browse/View.zig");
 const Geom = BrowseView.Geom;
 const Line = BrowseView.Line;
@@ -41,7 +41,7 @@ pub const Config = struct {
     /// Reverse video for boxes and the status line.
     basic_color: bool = false,
     /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
-    flag: Modes.Flag = .none,
+    flag: common.Flag = .none,
     /// `status_line.browser`, as the controls screen.
     layout: statusline.Layout = statusline.browser_layout,
     /// `status_line.icons`, resolved.
@@ -81,7 +81,7 @@ pub fn resize(v: *View, cols: u32, rows: u32) void {
     v.cfg.rows = rows;
 }
 
-pub fn title(mode: Explorer.Mode) []const u8 {
+pub fn title(mode: common.StateDir) []const u8 {
     return switch (mode) {
         .save => "Save state",
         .load => "Load state",
@@ -257,7 +257,7 @@ fn drawOverlay(v: *View, w: *Writer, x: *Explorer) Writer.Error![]const []const 
         .confirm => {
             var bw: Writer = .fixed(&v.box_buf);
             x.writeConfirm(&bw) catch {}; // cut short, still shown
-            v.box_lines = .{ bw.buffered(), Modes.confirm_hint };
+            v.box_lines = .{ bw.buffered(), common.confirm_hint };
             const r = boxes.layout(&v.box_lines, .center, area) orelse return &v.box_lines;
             try boxes.draw(w, r, &v.box_lines, v.cfg.basic_color);
             return &.{};
@@ -337,7 +337,7 @@ const Harness = struct {
 
     /// Entries with times 60 s apart, newest first; a null time is
     /// unreadable.
-    fn open(h: *Harness, mode: Explorer.Mode, ns: []const []const u8, unreadable_last: bool) !void {
+    fn open(h: *Harness, mode: common.StateDir, ns: []const []const u8, unreadable_last: bool) !void {
         const list = try testing.allocator.alloc(Explorer.Entry, ns.len);
         for (list, ns, 0..) |*e, n, i| e.* = .{
             .name = try testing.allocator.dupe(u8, n),
@@ -500,7 +500,7 @@ test "confirmation and help boxes; a notice on the status line" {
     try h.char('d');
     try h.render();
     const q = h.rowOf("Delete 'boss'?").?;
-    try testing.expect(h.lineHas(q + 1, Modes.confirm_hint));
+    try testing.expect(h.lineHas(q + 1, common.confirm_hint));
     try h.char('x');
 
     try h.char('?');

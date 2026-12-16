@@ -25,7 +25,7 @@ const Rect = @import("../render/layout.zig").Rect;
 const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
 const statusline = @import("../ui/statusline.zig");
-const Modes = @import("../play/Modes.zig");
+const common = @import("../ui/common.zig");
 const catalog = @import("../cores/catalog.zig");
 const path = @import("../fs/path.zig");
 const Browser = @import("Browser.zig");
@@ -41,7 +41,7 @@ pub const Config = struct {
     /// Reverse video for boxes and the status line, as in `Viewer`.
     basic_color: bool = false,
     /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
-    flag: Modes.Flag = .none,
+    flag: common.Flag = .none,
     /// `status_line.browser`.
     layout: statusline.Layout = statusline.browser_layout,
     /// `status_line.icons`, resolved.
@@ -868,12 +868,12 @@ test "boxes: install, its progress, the switch confirmation and Ctrl-C" {
     try h.key(.named(.enter));
     try h.render();
     try testing.expect(h.lineHas(5, "Stop Zelda and launch Tetris? Unsaved progress is lost."));
-    try testing.expect(h.lineHas(6, Modes.confirm_hint));
+    try testing.expect(h.lineHas(6, common.confirm_hint));
     try h.key(.char('x'));
 
     try h.key(.{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true } });
     try h.render();
-    try testing.expect(h.lineHas(6, Modes.ctrl_c_text[0]));
+    try testing.expect(h.lineHas(6, common.ctrl_c_text[0]));
 }
 
 test "a box with no room goes on the status line; too small" {
