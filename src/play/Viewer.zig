@@ -19,7 +19,7 @@ const Engine = @import("Engine.zig");
 const Modes = @import("Modes.zig");
 const Stats = @import("Stats.zig");
 const boxes = @import("../ui/boxes.zig");
-const overlay = @import("overlay.zig");
+const stats_line = @import("stats_line.zig");
 const statusline = @import("../ui/statusline.zig");
 const States = @import("../saves/States.zig");
 const localtime = @import("../saves/localtime.zig");
@@ -74,7 +74,7 @@ pub const Source = struct {
     /// The engine ran everything due in its last tick (not catching up).
     on_schedule: bool,
     /// For the stats in the status line.
-    status: overlay.State,
+    status: stats_line.State,
     /// The mode and the layers to draw.
     view: Modes.View,
     /// The status line's game information, e.g. `Super Metroid · Snes9x 1.63`.

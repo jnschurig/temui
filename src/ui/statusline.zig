@@ -18,7 +18,7 @@ const std = @import("std");
 const sgr = @import("../render/sgr.zig");
 const Modes = @import("../play/Modes.zig");
 const boxes = @import("boxes.zig");
-const overlay = @import("../play/overlay.zig");
+const stats_line = @import("../play/stats_line.zig");
 const text = @import("../term/text.zig");
 const leader = @import("leader.zig");
 
@@ -148,7 +148,7 @@ pub const State = struct {
     game: []const u8 = "",
     detailed: bool = false,
     /// The game's stats; null in the browser.
-    stats: ?overlay.State = null,
+    stats: ?stats_line.State = null,
     /// A pause that lasts into game mode (`p`): `paused (p)`.
     held_pause: bool = false,
     audio: Audio = .hidden,
@@ -258,9 +258,9 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
             _ = try text.writeEscaped(w, st.game, std.math.maxInt(usize), .{ .plain = true });
         },
         .counts => if (st.counts) |n| try w.print("{d}/{d}", .{ n.shown, n.total }),
-        .detailed_stats => if (st.detailed) if (st.stats) |s| try overlay.writeDetailed(w, s),
+        .detailed_stats => if (st.detailed) if (st.stats) |s| try stats_line.writeDetailed(w, s),
         .basic_stats => if (st.stats) |s| {
-            try overlay.writeBasic(w, s);
+            try stats_line.writeBasic(w, s);
             if (s.paused and st.held_pause) try w.writeAll(" (p)");
         },
     }
@@ -388,7 +388,7 @@ fn pad(w: *std.Io.Writer, at: *usize, to: usize) !void {
 
 const testing = std.testing;
 
-const steady: overlay.State = .{
+const steady: stats_line.State = .{
     .rates = .{
         .emulated_fps = 60,
         .presented_fps = 59.96,

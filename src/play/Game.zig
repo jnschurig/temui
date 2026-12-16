@@ -23,7 +23,7 @@ const Engine = @import("Engine.zig");
 const Viewer = @import("Viewer.zig");
 const statusline = @import("../ui/statusline.zig");
 const Modes = @import("Modes.zig");
-const overlay = @import("overlay.zig");
+const stats_line = @import("stats_line.zig");
 const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
 const state = @import("../state.zig");
@@ -635,8 +635,8 @@ pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void 
     };
 
     if (now >= g.next_log) {
-        var buf: [overlay.max_len]u8 = undefined;
-        log.info("stats: {s}", .{overlay.format(&buf, g.status(now), overlay.max_len)});
+        var buf: [stats_line.max_len]u8 = undefined;
+        log.info("stats: {s}", .{stats_line.format(&buf, g.status(now), stats_line.max_len)});
         g.next_log = Viewer.nextPresent(g.next_log, now, ns_per_s);
     }
 }
@@ -945,7 +945,7 @@ fn writeAudioSummary(w: *std.Io.Writer, a: AudioSummary) std.Io.Writer.Error!voi
     }
 }
 
-pub fn status(g: *Game, now: i96) overlay.State {
+pub fn status(g: *Game, now: i96) stats_line.State {
     return .{
         .rates = g.engine.stats().rates(now),
         .speed = g.engine.speed(),
