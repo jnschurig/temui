@@ -214,18 +214,7 @@ const Reader = struct {
     }
 };
 
-/// Writes all of `bytes` to `fd`, retrying on EINTR and short writes.
-fn writeAll(fd: c.fd_t, bytes: []const u8) !void {
-    var rest = bytes;
-    while (rest.len > 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
-        if (n < 0) {
-            if (c._errno().* == @backingInt(c.E.INTR)) continue;
-            return error.WriteFailed;
-        }
-        rest = rest[@intCast(n)..];
-    }
-}
+const writeAll = temui.term.session.writeFd;
 
 // ---------------------------------------------------------------- run
 

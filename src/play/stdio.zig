@@ -63,6 +63,7 @@ pub const LogSink = struct {
 
 const testing = std.testing;
 const builtin = @import("builtin");
+const session = @import("../term/session.zig");
 
 const Collect = struct {
     lines: std.ArrayList([]u8) = .empty,
@@ -104,8 +105,7 @@ test "drain reads a non-blocking pipe; finish flushes the partial line" {
     var p: [2]c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), c.pipe(&p));
     defer _ = c.close(p[0]);
-    const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
-    _ = c.fcntl(p[0], c.F.SETFL, c.fcntl(p[0], c.F.GETFL) | nonblock);
+    try testing.expect(session.setNonblock(p[0]));
 
     var d: Drain = .{ .fd = p[0] };
     var sink: Collect = .{};

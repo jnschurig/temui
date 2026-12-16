@@ -229,7 +229,12 @@ pub fn inFd() Fd {
 
 /// Writes all of `bytes` to `outFd()`, retrying short writes and EINTR.
 pub fn writeOut(bytes: []const u8) error{WriteFailed}!void {
-    if (!writeAll(out_fd, bytes)) return error.WriteFailed;
+    return writeFd(out_fd, bytes);
+}
+
+/// Writes all of `bytes` to `fd`, retrying short writes and EINTR.
+pub fn writeFd(fd: Fd, bytes: []const u8) error{WriteFailed}!void {
+    if (!writeAll(fd, bytes)) return error.WriteFailed;
 }
 
 /// Asks the terminal for the kitty keyboard protocol again (a recheck
@@ -414,11 +419,32 @@ fn containPosix(mode: Contain) error{ContainFailed}!void {
 }
 
 fn setNonblockCloexec(fd: c.fd_t) bool {
+    if (!setNonblock(fd)) return false;
+    return c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) == 0;
+}
+
+/// Adds `O_NONBLOCK` to `fd`'s status flags. POSIX. False if `fcntl`
+/// failed.
+pub fn setNonblock(fd: c.fd_t) bool {
     const fl = c.fcntl(fd, c.F.GETFL);
     if (fl < 0) return false;
     const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
-    if (c.fcntl(fd, c.F.SETFL, fl | nonblock) != 0) return false;
-    return c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) == 0;
+    return c.fcntl(fd, c.F.SETFL, fl | nonblock) == 0;
+}
+
+/// Reads what `fd` holds now, up to `buf.len`, without blocking: the bytes
+/// a test's fake terminal was sent. POSIX.
+pub fn readAvailable(fd: c.fd_t, buf: []u8) ![]u8 {
+    var n: usize = 0;
+    while (n < buf.len) {
+        var fds = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&fds, 1, 0) <= 0) break;
+        const k = c.read(fd, buf[n..].ptr, buf.len - n);
+        if (k < 0) return error.ReadFailed;
+        if (k == 0) break;
+        n += @intCast(k);
+    }
+    return buf[0..n];
 }
 
 /// Termination requests, and crashes (a fault in a libretro core, `abort`).
@@ -722,14 +748,6 @@ fn fakeSession(opts: Options) ![2]c.fd_t {
     return fds;
 }
 
-fn readAll(fd: c.fd_t, buf: []u8) ![]u8 {
-    var fds = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
-    if (c.poll(&fds, 1, 0) == 0) return buf[0..0];
-    const n = c.read(fd, buf.ptr, buf.len);
-    if (n < 0) return error.ReadFailed;
-    return buf[0..@intCast(n)];
-}
-
 test "cleanup strings" {
     try testing.expectEqualStrings("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2\x1b\\", enter_alt);
     // Images are deleted while still on the alt screen, before leaving it.
@@ -797,7 +815,7 @@ test "restore writes the cleanup once and is idempotent" {
     restore();
     restore();
     var buf: [256]u8 = undefined;
-    const got = try readAll(fds[0], &buf);
+    const got = try readAvailable(fds[0], &buf);
     try testing.expectEqualStrings(string_terminator ++ focus_off ++ kitty_pop ++ leave_alt, got);
     // The pop and focus-off happen on the alt screen, before leaving it.
     try testing.expect(std.mem.indexOf(u8, got, kitty_pop).? < std.mem.indexOf(u8, got, "\x1b[?1049l").?);
@@ -813,11 +831,11 @@ test "requestKittyFlags pushes once, then sets; restore pops what was pushed" {
         defer _ = c.close(fds[0]);
         defer _ = c.close(fds[1]);
         try requestKittyFlags(15);
-        try testing.expectEqualStrings("\x1b[>15u" ++ kitty_query, try readAll(fds[0], &buf));
+        try testing.expectEqualStrings("\x1b[>15u" ++ kitty_query, try readAvailable(fds[0], &buf));
         try requestKittyFlags(15);
-        try testing.expectEqualStrings("\x1b[=15;1u" ++ kitty_query, try readAll(fds[0], &buf));
+        try testing.expectEqualStrings("\x1b[=15;1u" ++ kitty_query, try readAvailable(fds[0], &buf));
         restore();
-        try testing.expectEqualStrings(string_terminator ++ focus_off ++ kitty_pop ++ leave_alt, try readAll(fds[0], &buf));
+        try testing.expectEqualStrings(string_terminator ++ focus_off ++ kitty_pop ++ leave_alt, try readAvailable(fds[0], &buf));
     }
     // Pushed at enter: a request sets, and restore pops once.
     {
@@ -825,9 +843,9 @@ test "requestKittyFlags pushes once, then sets; restore pops what was pushed" {
         defer _ = c.close(fds[0]);
         defer _ = c.close(fds[1]);
         try requestKittyFlags(15);
-        try testing.expectEqualStrings("\x1b[=15;1u" ++ kitty_query, try readAll(fds[0], &buf));
+        try testing.expectEqualStrings("\x1b[=15;1u" ++ kitty_query, try readAvailable(fds[0], &buf));
         restore();
-        try testing.expectEqualStrings(string_terminator ++ kitty_pop ++ leave_alt, try readAll(fds[0], &buf));
+        try testing.expectEqualStrings(string_terminator ++ kitty_pop ++ leave_alt, try readAvailable(fds[0], &buf));
     }
     // Never requested: no pop.
     {
@@ -835,7 +853,7 @@ test "requestKittyFlags pushes once, then sets; restore pops what was pushed" {
         defer _ = c.close(fds[0]);
         defer _ = c.close(fds[1]);
         restore();
-        try testing.expectEqualStrings(string_terminator ++ focus_off ++ leave_alt, try readAll(fds[0], &buf));
+        try testing.expectEqualStrings(string_terminator ++ focus_off ++ leave_alt, try readAvailable(fds[0], &buf));
     }
 }
 
@@ -847,8 +865,7 @@ test "restoreBestEffort gives up on a terminal that stopped reading" {
     // Fill the pipe (non-blocking only while filling; the restore sees a
     // blocking fd, as a real tty would be).
     const fl = c.fcntl(fds[1], c.F.GETFL);
-    const nonblock: c_int = @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
-    _ = c.fcntl(fds[1], c.F.SETFL, fl | nonblock);
+    try testing.expect(setNonblock(fds[1]));
     const chunk: [4096]u8 = @splat('x');
     while (c.write(fds[1], &chunk, chunk.len) > 0) {}
     while (c.write(fds[1], &chunk, 1) > 0) {}
@@ -877,7 +894,7 @@ test "restoreBestEffort writes the cleanup when the terminal reads" {
     defer _ = c.close(fds[1]);
     restoreBestEffort();
     var buf: [256]u8 = undefined;
-    try testing.expectEqualStrings(string_terminator ++ leave_alt, try readAll(fds[0], &buf));
+    try testing.expectEqualStrings(string_terminator ++ leave_alt, try readAvailable(fds[0], &buf));
 }
 
 test "raw-only session writes nothing on restore" {
@@ -887,7 +904,7 @@ test "raw-only session writes nothing on restore" {
     defer _ = c.close(fds[1]);
     restore();
     var buf: [16]u8 = undefined;
-    try testing.expectEqualStrings("", try readAll(fds[0], &buf));
+    try testing.expectEqualStrings("", try readAvailable(fds[0], &buf));
 }
 
 test "a signal restores, then takes its previous action; crashes are caught" {
@@ -918,7 +935,7 @@ test "a signal restores, then takes its previous action; crashes are caught" {
     try testing.expect(posix.W.IFSIGNALED(st));
     try testing.expectEqual(posix.SIG.TERM, posix.W.TERMSIG(st));
     var buf: [256]u8 = undefined;
-    try testing.expectEqualStrings(string_terminator ++ leave_alt, try readAll(fds[0], &buf));
+    try testing.expectEqualStrings(string_terminator ++ leave_alt, try readAvailable(fds[0], &buf));
 }
 
 test "claimTermination: only while enabled, and only the first" {
