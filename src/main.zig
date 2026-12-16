@@ -411,7 +411,7 @@ test {
     _ = saves_import;
     _ = @import("cores/store.zig");
     _ = @import("state.zig");
-    _ = @import("cwd.zig");
+    _ = @import("fs/cwd.zig");
     _ = @import("fs/path.zig");
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");
