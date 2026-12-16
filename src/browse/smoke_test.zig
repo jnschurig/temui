@@ -8,12 +8,12 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const paths = @import("../paths.zig");
 const state = @import("../state.zig");
-const smoke = @import("../play/smoke_test.zig");
+const pty = @import("../testing/pty.zig");
 
-const Step = smoke.Step;
+const Step = pty.Step;
 /// Logged when a directory read ends.
 const read_done = "info(app): read ";
-const expectContains = smoke.expectContains;
+const expectContains = pty.expectContains;
 
 /// A tmp tree:
 ///   roms/alpha/        roms/beta/inner.sfc
@@ -104,23 +104,23 @@ const Tree = struct {
     }
 
     /// Runs bare `temui` in `roms/`.
-    fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
+    fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !pty.Run {
         return t.runWith(gpa, &.{}, script);
     }
 
     /// As `run`, with `extra` arguments (two at most) first.
-    fn runWith(t: *Tree, gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !smoke.Run {
+    fn runWith(t: *Tree, gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !pty.Run {
         // `--no-audio`: deterministic pacing, and silent test runs.
         const base = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
         var args: [base.len + 2][:0]const u8 = undefined;
         @memcpy(args[0..extra.len], extra);
         @memcpy(args[extra.len..][0..base.len], &base);
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
-        return smoke.runTemui(gpa, .{ .args = args[0 .. extra.len + base.len], .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
+        return pty.runTemui(gpa, .{ .args = args[0 .. extra.len + base.len], .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
     /// As `run`, launching every ROM with the test core (`--core <path>`).
-    fn runWithCore(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !smoke.Run {
+    fn runWithCore(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !pty.Run {
         // Absolute: the child runs in `roms/`.
         const rel = @import("test_options").test_core_path;
         const real = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, rel, gpa);
@@ -129,11 +129,11 @@ const Tree = struct {
         defer gpa.free(core);
         const args = [_][:0]const u8{ "--core", core, "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
         const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
-        return smoke.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
+        return pty.runTemui(gpa, .{ .args = &args, .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 };
 
-fn expectExit0(r: *const smoke.Run) !void {
+fn expectExit0(r: *const pty.Run) !void {
     if (r.exitCode() == 0) return;
     r.dump();
     return error.TestUnexpectedResult;
@@ -217,7 +217,7 @@ test "browser: a saved directory that is gone opens the working directory with a
     try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "warning(app): cannot read the saved directory {s}: no such directory; opening the working directory", .{gone}));
     try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     // The notice, on the status line.
-    try smoke.expectBetween(r.out.items, 0, r.out.items.len, "Cannot read ");
+    try pty.expectBetween(r.out.items, 0, r.out.items.len, "Cannot read ");
 }
 
 test "browser: roms.dir is the start directory without a saved one, and ~ goes back to it; a missing one falls back with a notice" {
@@ -258,7 +258,7 @@ test "browser: roms.dir is the start directory without a saved one, and ~ goes b
     try expectExit0(&m);
     try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "warning(app): cannot read roms.dir {s}: no such directory; opening the working directory", .{gone}));
     try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
-    try smoke.expectBetween(m.out.items, 0, m.out.items.len, "Cannot read roms.dir ");
+    try pty.expectBetween(m.out.items, 0, m.out.items.len, "Cannot read roms.dir ");
 }
 
 test "browser: launches, returns with e, resumes with i, switches games, resets; the next run starts where it launched" {
@@ -418,7 +418,7 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms}));
     // The log is appended to: only the first two runs launched.
     try testing.expectEqual(@as(usize, 2), countOf(m.log_text, "info(app): launched "));
-    try smoke.expectBetween(m.out.items, 0, m.out.items.len, "Last ROM gone.sfc is missing");
+    try pty.expectBetween(m.out.items, 0, m.out.items.len, "Last ROM gone.sfc is missing");
 }
 
 test "browser: its own leader menu has no save or load items; quitting from it still writes the resume state" {
@@ -468,5 +468,5 @@ test "browser: a launch that fails shows why and loads nothing" {
     try expectContains(r.log_text, "info(browse): install declined");
     try expectContains(r.log_text, "dropped: ");
     try testing.expect(std.mem.indexOf(u8, r.log_text, "info(app): launched ") == null);
-    try smoke.expectBetween(r.out.items, 0, r.out.items.len, "from the libretro buildbot?");
+    try pty.expectBetween(r.out.items, 0, r.out.items.len, "from the libretro buildbot?");
 }
