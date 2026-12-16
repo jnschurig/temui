@@ -449,6 +449,7 @@ test {
     _ = @import("term/text.zig");
     _ = @import("ui/statusline.zig");
     _ = @import("ui/boxes.zig");
+    _ = @import("ui/panel.zig");
     _ = @import("testing/TestScreen.zig");
     _ = @import("controls/map.zig");
     _ = @import("controls/file.zig");

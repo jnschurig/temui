@@ -22,7 +22,7 @@ const session = @import("../term/session.zig");
 const host = @import("../libretro/host.zig");
 const Engine = @import("../play/Engine.zig");
 const Game = @import("../play/Game.zig");
-const BrowseView = @import("../browse/View.zig");
+const panel = @import("../ui/panel.zig");
 const map = @import("map.zig");
 const Store = @import("Store.zig");
 const Screen = @import("Screen.zig");
@@ -146,12 +146,12 @@ pub fn resize(h: *Host, cols: u32, rows: u32) void {
 /// Draws the screen: a panel over `game`'s dimmed still frame, or the
 /// whole window (no game, or a window too small for a panel).
 pub fn draw(h: *Host, game: ?*Game, ws: ?caps.WinSize) !void {
-    const panel = if (game != null) BrowseView.panelFor(h.view.cfg.cols, h.view.cfg.rows) else null;
-    if (game) |g| if (h.backdrop_stale or !std.meta.eql(panel, h.view.cfg.panel)) {
-        if (panel) |p| try g.backdrop(p, ws) else try g.@"suspend"();
+    const rect = if (game != null) panel.panelFor(h.view.cfg.cols, h.view.cfg.rows) else null;
+    if (game) |g| if (h.backdrop_stale or !std.meta.eql(rect, h.view.cfg.panel)) {
+        if (rect) |p| try g.backdrop(p, ws) else try g.@"suspend"();
     };
     h.backdrop_stale = false;
-    h.view.cfg.panel = panel;
+    h.view.cfg.panel = rect;
     h.out.clearRetainingCapacity();
     try h.view.draw(&h.out.writer, &h.screen);
     try session.writeOut(h.out.written());

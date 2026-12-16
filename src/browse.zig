@@ -51,6 +51,7 @@ const stdio = @import("play/stdio.zig");
 const statusline = @import("ui/statusline.zig");
 const Browser = @import("browse/Browser.zig");
 const View = @import("browse/View.zig");
+const panel = @import("ui/panel.zig");
 const Reader = @import("browse/Reader.zig");
 const Listing = @import("browse/Listing.zig");
 const Installer = @import("browse/Installer.zig");
@@ -1007,16 +1008,16 @@ const App = struct {
     fn draw(a: *App) !void {
         // Over a loaded game the browser is a panel, with the game dimmed
         // around it; in a window too small for one, the whole window.
-        const panel = if (a.loaded != null) View.panelFor(a.view.cfg.cols, a.view.cfg.rows) else null;
-        if (a.loaded != null and (a.backdrop_stale or !std.meta.eql(panel, a.view.cfg.panel))) {
-            const drawn = if (panel) |p| a.game.backdrop(p, a.term.window()) else a.game.@"suspend"();
+        const rect = if (a.loaded != null) panel.panelFor(a.view.cfg.cols, a.view.cfg.rows) else null;
+        if (a.loaded != null and (a.backdrop_stale or !std.meta.eql(rect, a.view.cfg.panel))) {
+            const drawn = if (rect) |p| a.game.backdrop(p, a.term.window()) else a.game.@"suspend"();
             drawn catch |e| {
                 a.diag.set("drawing failed: {t}", .{e});
                 return e;
             };
         }
         a.backdrop_stale = false;
-        a.view.cfg.panel = panel;
+        a.view.cfg.panel = rect;
         a.out.clearRetainingCapacity();
         try a.view.draw(&a.out.writer, &a.browser);
         session.writeOut(a.out.written()) catch |err| {

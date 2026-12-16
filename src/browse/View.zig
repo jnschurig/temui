@@ -30,6 +30,7 @@ const catalog = @import("../cores/catalog.zig");
 const path = @import("../fs/path.zig");
 const Browser = @import("Browser.zig");
 const leader = @import("../ui/leader.zig");
+const panel = @import("../ui/panel.zig");
 const Listing = @import("Listing.zig");
 
 const View = @This();
@@ -47,68 +48,20 @@ pub const Config = struct {
     /// `status_line.icons`, resolved.
     icons: statusline.Icons = .ascii,
     /// Over a loaded game: the panel the browser draws in, border included
-    /// (`panelFor`), leaving the dimmed game around it alone. Null: the
+    /// (`panel.panelFor`), leaving the dimmed game around it alone. Null: the
     /// whole window.
     panel: ?Rect = null,
 };
 
-/// The smallest panel inside: a usable list and prompt.
-const min_panel_cols = 30;
-const min_panel_rows = 6;
-
-/// The panel for a `cols`×`rows` window over a game: the window above the
-/// status line, inset by an eighth of each side (at least 2 columns and 1
-/// row), or null when that leaves too little room (then the browser takes
-/// the whole window).
-pub fn panelFor(cols: u32, rows: u32) ?Rect {
-    if (rows < 2) return null;
-    const area_rows = rows - 1;
-    const mx = @max(2, cols / 8);
-    const my = @max(1, area_rows / 8);
-    if (cols < 2 * mx + min_panel_cols or area_rows < 2 * my + min_panel_rows) return null;
-    return .{ .col = 1 + mx, .row = 1 + my, .cols = cols - 2 * mx, .rows = area_rows - 2 * my };
-}
-
-/// Where the header, the list and the prompt go: the window above the
-/// status line, or the panel with its border.
-pub const Geom = struct {
-    framed: bool,
-    outer: Rect,
-
-    pub fn col(g: Geom) u32 {
-        return if (g.framed) g.outer.col + 1 else g.outer.col;
-    }
-
-    pub fn inner(g: Geom) u32 {
-        return if (g.framed) g.outer.cols -| 2 else g.outer.cols;
-    }
-
-    pub fn firstRow(g: Geom) u32 {
-        return g.outer.row + 1;
-    }
-
-    /// Rows below the header: the list and the prompt.
-    pub fn bodyRows(g: Geom) u32 {
-        return if (g.framed) g.outer.rows -| 2 else g.outer.rows -| 1;
-    }
-};
-
-pub const too_small_text = "terminal too small";
 pub const empty_text = "empty directory";
 pub const empty_hint = "h  parent directory    :  go to path";
-pub const more_above = "↑ more";
-pub const more_below = "↓ more";
-const help_too_small = [_][]const u8{"Help needs a wider window"};
-
-/// Rows the view needs: the header, one list row and the status line.
-pub const min_rows = 3;
 
 const menu_line_len = 48;
 const max_menu = Browser.menu_items_loaded.len;
 
 cfg: Config,
-help_buf: [help_buf_len]u8 = undefined,
-help_lines: [max_help_lines][]const u8 = undefined,
+help_buf: [panel.help_buf_len]u8 = undefined,
+help_lines: [panel.max_help_lines][]const u8 = undefined,
 menu_text: [max_menu][menu_line_len]u8 = undefined,
 menu_lines: [max_menu][]const u8 = undefined,
 
@@ -124,10 +77,10 @@ pub fn resize(v: *View, cols: u32, rows: u32) void {
 
 pub fn tooSmall(v: *const View) bool {
     if (v.cfg.panel != null) return false;
-    return v.cfg.rows < min_rows or v.cfg.cols == 0;
+    return v.cfg.rows < panel.min_rows or v.cfg.cols == 0;
 }
 
-fn geom(v: *const View) Geom {
+fn geom(v: *const View) panel.Geom {
     if (v.cfg.panel) |p| return .{ .framed = true, .outer = p };
     return .{ .framed = false, .outer = .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows -| 1 } };
 }
@@ -146,7 +99,7 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
         try w.writeAll(sgr.reset ++ "\x1b[2J");
         if (v.cfg.rows > 0 and v.cfg.cols > 0) {
             try sgr.cup(w, 1, 1);
-            _ = try text.writeEscaped(w, too_small_text, v.cfg.cols, .{});
+            _ = try text.writeEscaped(w, panel.too_small_text, v.cfg.cols, .{});
         }
         return;
     }
@@ -168,59 +121,12 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
 
 // ---- Rows --------------------------------------------------------------
 
-/// One row being written, counting its cells.
-pub const Line = struct {
-    w: *Writer,
-    cols: usize,
-    at: usize = 0,
-    /// What padding is made of: a space, or the border's `─`.
-    pad: []const u8 = " ",
-    /// Write `│` after the row: it is inside the panel's border.
-    framed: bool = false,
-
-    pub fn begin(w: *Writer, row: u32, cols: u32) Writer.Error!Line {
-        try sgr.cup(w, row, 1);
-        try w.writeAll(sgr.reset);
-        return .{ .w = w, .cols = cols };
-    }
-
-    /// A row of the list or the prompt: inside the border when framed.
-    pub fn body(w: *Writer, g: Geom, row: u32) Writer.Error!Line {
-        try sgr.cup(w, row, g.outer.col);
-        try w.writeAll(sgr.reset);
-        if (g.framed) try w.writeAll("│");
-        return .{ .w = w, .cols = g.inner(), .framed = g.framed };
-    }
-
-    /// Text from the filesystem (or holding it): escaped, at most `max`
-    /// cells, cut from the left with `from_left`.
-    pub fn escaped(l: *Line, s: []const u8, max: usize, from_left: bool) Writer.Error!void {
-        l.at += try text.writeEscaped(l.w, s, @min(max, l.cols - l.at), .{ .from_left = from_left });
-    }
-
-    /// temui's own text.
-    pub fn plain(l: *Line, s: []const u8) Writer.Error!void {
-        l.at += try text.writeClean(l.w, s, l.cols - l.at);
-    }
-
-    pub fn padTo(l: *Line, to: usize) Writer.Error!void {
-        while (l.at < @min(to, l.cols)) : (l.at += 1) try l.w.writeAll(l.pad);
-    }
-
-    /// Pads to the window's (or panel's) edge and resets SGR.
-    pub fn end(l: *Line) Writer.Error!void {
-        try l.padTo(l.cols);
-        try l.w.writeAll(sgr.reset);
-        if (l.framed) try l.w.writeAll("│");
-    }
-};
-
 /// The path, cut from the left so its end shows, and a kept filter on the
 /// right (at most half the row).
 fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
     const g = v.geom();
     if (g.framed) return drawTopBorder(w, g, b);
-    var l: Line = try .begin(w, 1, v.cfg.cols);
+    var l: panel.Line = try .begin(w, 1, v.cfg.cols);
     try l.plain(" ");
     const inner = v.cfg.cols -| 2;
     const filter = b.keptFilter();
@@ -237,11 +143,11 @@ fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
 
 /// The panel's top border, with the path as its title and a kept filter
 /// near its right end: `┌─ ~/roms ──── /mario ─┐`.
-fn drawTopBorder(w: *Writer, g: Geom, b: *const Browser) Writer.Error!void {
+fn drawTopBorder(w: *Writer, g: panel.Geom, b: *const Browser) Writer.Error!void {
     try sgr.cup(w, g.outer.row, g.outer.col);
     try w.writeAll(sgr.reset ++ "┌");
     const inner: usize = g.inner();
-    var l: Line = .{ .w = w, .cols = inner, .pad = "─" };
+    var l: panel.Line = .{ .w = w, .cols = inner, .pad = "─" };
     try l.plain("─ ");
     const filter = b.keptFilter();
     // ` /query ─`: the filter, a space each side and a closing `─`.
@@ -291,13 +197,13 @@ fn drawList(v: *View, w: *Writer, b: *const Browser, rows: u32) Writer.Error!voi
     const g = v.geom();
     const fill = listFill(b);
     for (0..rows) |r| {
-        var l: Line = try .body(w, g, g.firstRow() + @as(u32, @intCast(r)));
+        var l: panel.Line = try .body(w, g, g.firstRow() + @as(u32, @intCast(r)));
         try listRow(&l, b, fill, r, rows);
         try l.end();
     }
 }
 
-fn listRow(l: *Line, b: *const Browser, fill: Fill, r: usize, rows: usize) Writer.Error!void {
+fn listRow(l: *panel.Line, b: *const Browser, fill: Fill, r: usize, rows: usize) Writer.Error!void {
     const inner = l.cols -| 2;
     switch (fill) {
         .blank => {},
@@ -355,7 +261,7 @@ fn listRow(l: *Line, b: *const Browser, fill: Fill, r: usize, rows: usize) Write
 
 /// A name, with a trailing separator for a directory (kept when the name
 /// is cut).
-fn entryName(l: *Line, name: []const u8, is_dir: bool, inner: usize, os: std.Target.Os.Tag) Writer.Error!void {
+fn entryName(l: *panel.Line, name: []const u8, is_dir: bool, inner: usize, os: std.Target.Os.Tag) Writer.Error!void {
     if (!is_dir) return l.escaped(name, inner, false);
     if (inner == 0) return;
     try l.escaped(name, inner - 1, false);
@@ -374,7 +280,7 @@ fn systemLabel(s: catalog.System) []const u8 {
 /// `/query█` or `:path█`, the text cut from the left to keep the cursor's
 /// end in view, then the path prompt's message (at most half the row).
 fn drawPrompt(v: *View, w: *Writer, b: *const Browser, row: u32) Writer.Error!void {
-    var l: Line = try .body(w, v.geom(), row);
+    var l: panel.Line = try .body(w, v.geom(), row);
     try l.plain(if (b.context() == .search) "/" else ":");
     const room = l.cols -| 2; // the prefix and the cursor
     const msg = b.promptMessage();
@@ -426,66 +332,8 @@ fn menuLines(v: *View, items: []const Browser.MenuItem) []const []const u8 {
 }
 
 fn drawHelp(v: *View, w: *Writer, b: *Browser, area: Rect) Writer.Error![]const []const u8 {
-    const all = helpText(&Browser.help_sections, b.config.leader, &v.help_buf, &v.help_lines);
-    return drawScrolled(w, all, area, b, v.cfg.basic_color);
-}
-
-/// The help box: as many lines of `all` as fit in `area`, from `owner`'s
-/// `help_scroll` (clamped through its `clampHelpScroll`), with `↑ more` /
-/// `↓ more` in place of the first or last line when there are more that
-/// way. Returns the text for the status line when no box fits.
-pub fn drawScrolled(w: *Writer, all: []const []const u8, area: Rect, owner: anytype, basic_color: bool) Writer.Error![]const []const u8 {
-    // Sized for every line, so the box doesn't change width as it scrolls.
-    const rect = boxes.layout(all, .center, area) orelse return &help_too_small;
-    const shown = rect.rows - 2;
-    const max_scroll = all.len - shown;
-    owner.clampHelpScroll(max_scroll);
-    const s = owner.help_scroll;
-    var lines: [max_help_lines][]const u8 = undefined;
-    @memcpy(lines[0..shown], all[s..][0..shown]);
-    if (shown >= 3) {
-        if (s > 0) lines[0] = more_above;
-        if (s < max_scroll) lines[shown - 1] = more_below;
-    }
-    try boxes.draw(w, rect, lines[0..shown], basic_color);
-    return &.{};
-}
-
-pub const max_help_lines = 96;
-pub const help_buf_len = 8192;
-
-/// The help text from `sections` (each a `title` and `bindings` with
-/// `writeKeys` and `label`), in `buf` and `lines`: a title per section,
-/// then `  keys   label` per binding, the labels in one column.
-pub fn helpText(sections: anytype, lead: leader.Key, buf: *[help_buf_len]u8, lines: *[max_help_lines][]const u8) []const []const u8 {
-    var keys_w: usize = 0;
-    for (sections) |sec| for (sec.bindings) |bd| {
-        var tmp: [64]u8 = undefined;
-        var tw: Writer = .fixed(&tmp);
-        bd.writeKeys(lead, &tw) catch unreachable; // a few keys
-        keys_w = @max(keys_w, text.width(tw.buffered()));
-    };
-    var w: Writer = .fixed(buf);
-    var n: usize = 0;
-    for (sections, 0..) |sec, si| {
-        if (si > 0) {
-            lines[n] = "";
-            n += 1;
-        }
-        lines[n] = sec.title;
-        n += 1;
-        for (sec.bindings) |bd| {
-            const start = w.end;
-            w.writeAll("  ") catch unreachable; // help_buf_len fits the tables
-            bd.writeKeys(lead, &w) catch unreachable;
-            const cells = text.width(w.buffered()[start..]);
-            w.splatByteAll(' ', 2 + keys_w + 2 - cells) catch unreachable;
-            w.writeAll(bd.label) catch unreachable;
-            lines[n] = w.buffered()[start..];
-            n += 1;
-        }
-    }
-    return lines[0..n];
+    const all = panel.helpText(&Browser.help_sections, b.config.leader, &v.help_buf, &v.help_lines);
+    return panel.drawScrolled(w, all, area, b, v.cfg.basic_color);
 }
 
 fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const u8) Writer.Error!void {
@@ -824,16 +672,16 @@ test "boxes: menu, quit, an error with an escaped name, and help that scrolls" {
     try testing.expect(h.lineHas(2, "Browse"));
     try testing.expect(h.lineHas(3, "j ↓"));
     try testing.expect(h.lineHas(3, "down"));
-    try testing.expect(h.lineHas(10, more_below));
+    try testing.expect(h.lineHas(10, panel.more_below));
     try h.key(shifted('g', 'G'));
     try h.render();
-    try testing.expect(h.lineHas(2, more_above));
+    try testing.expect(h.lineHas(2, panel.more_above));
     try testing.expect(h.lineHas(10, "close help"));
-    try testing.expect(!h.lineHas(10, more_below));
+    try testing.expect(!h.lineHas(10, panel.more_below));
     // Clamped: one step up shows the line before.
     try h.key(.char('k'));
     try h.render();
-    try testing.expect(h.lineHas(10, more_below));
+    try testing.expect(h.lineHas(10, panel.more_below));
     try h.key(.named(.escape));
     try h.render();
     try testing.expect(!h.lineHas(2, "Browse"));
@@ -889,7 +737,7 @@ test "a box with no room goes on the status line; too small" {
     defer s.deinit();
     try s.start("/r", &tree);
     try s.render();
-    try testing.expectEqualStrings(too_small_text, s.trimmed(1));
+    try testing.expectEqualStrings(panel.too_small_text, s.trimmed(1));
     try testing.expectEqualStrings("", s.trimmed(2));
 }
 
@@ -907,19 +755,11 @@ test "status line: the loaded game, a notice, and the flag" {
     try testing.expect(std.mem.startsWith(u8, h.line(6), " BROWSE  LEGACY  saved dir /gone is missing"));
 }
 
-test "panelFor insets the window above the status line, or gives up when small" {
-    try testing.expectEqual(Rect{ .col = 11, .row = 3, .cols = 60, .rows = 19 }, panelFor(80, 24).?);
-    try testing.expectEqual(Rect{ .col = 5, .row = 2, .cols = 30, .rows = 6 }, panelFor(38, 9).?);
-    try testing.expectEqual(@as(?Rect, null), panelFor(33, 24));
-    try testing.expectEqual(@as(?Rect, null), panelFor(80, 8));
-    try testing.expectEqual(@as(?Rect, null), panelFor(80, 1));
-}
-
 test "over a game: a bordered panel, the path in its top border, nothing drawn outside it" {
     const hashes: [80]u8 = @splat('#');
     var h: Harness = .init(80, 24);
     defer h.deinit();
-    h.view.cfg.panel = panelFor(80, 24).?;
+    h.view.cfg.panel = panel.panelFor(80, 24).?;
     try h.start("/home/u/roms", &tree);
     try h.b.setLoaded("/home/u/roms/Tetris.gb", "Tetris");
     // Something on screen already, standing for the dimmed game.

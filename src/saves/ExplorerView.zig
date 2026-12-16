@@ -26,9 +26,9 @@ const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
 const statusline = @import("../ui/statusline.zig");
 const common = @import("../ui/common.zig");
-const BrowseView = @import("../browse/View.zig");
-const Geom = BrowseView.Geom;
-const Line = BrowseView.Line;
+const panel = @import("../ui/panel.zig");
+const Geom = panel.Geom;
+const Line = panel.Line;
 const localtime = @import("localtime.zig");
 const Explorer = @import("Explorer.zig");
 
@@ -65,8 +65,8 @@ pub const filter_hint = "Enter: keep  Esc: clear";
 const time_cols = @typeInfo(localtime.Buf).array.len;
 
 cfg: Config,
-help_buf: [BrowseView.help_buf_len]u8 = undefined,
-help_lines: [BrowseView.max_help_lines][]const u8 = undefined,
+help_buf: [panel.help_buf_len]u8 = undefined,
+help_lines: [panel.max_help_lines][]const u8 = undefined,
 /// The confirmation's question, kept for the status line if no box fits.
 box_buf: [512]u8 = undefined,
 box_lines: [2][]const u8 = undefined,
@@ -90,7 +90,7 @@ pub fn title(mode: common.StateDir) []const u8 {
 
 pub fn tooSmall(v: *const View) bool {
     if (v.cfg.panel != null) return false;
-    return v.cfg.rows < BrowseView.min_rows or v.cfg.cols == 0;
+    return v.cfg.rows < panel.min_rows or v.cfg.cols == 0;
 }
 
 fn geom(v: *const View) Geom {
@@ -111,7 +111,7 @@ pub fn draw(v: *View, w: *Writer, x: *Explorer) Writer.Error!void {
         try w.writeAll(sgr.reset ++ "\x1b[2J");
         if (v.cfg.rows > 0 and v.cfg.cols > 0) {
             try sgr.cup(w, 1, 1);
-            _ = try text.writeEscaped(w, BrowseView.too_small_text, v.cfg.cols, .{});
+            _ = try text.writeEscaped(w, panel.too_small_text, v.cfg.cols, .{});
         }
         return;
     }
@@ -251,8 +251,8 @@ fn drawOverlay(v: *View, w: *Writer, x: *Explorer) Writer.Error![]const []const 
     const area = v.boxArea();
     switch (o) {
         .help => {
-            const all = BrowseView.helpText(x.helpSections(), x.config.leader, &v.help_buf, &v.help_lines);
-            return BrowseView.drawScrolled(w, all, area, x, v.cfg.basic_color);
+            const all = panel.helpText(x.helpSections(), x.config.leader, &v.help_buf, &v.help_lines);
+            return panel.drawScrolled(w, all, area, x, v.cfg.basic_color);
         },
         .confirm => {
             var bw: Writer = .fixed(&v.box_buf);
@@ -506,7 +506,7 @@ test "confirmation and help boxes; a notice on the status line" {
     try h.char('?');
     try h.render();
     try testing.expect(h.rowOf("Named states") != null);
-    try testing.expect(h.rowOf(BrowseView.more_below) != null);
+    try testing.expect(h.rowOf(panel.more_below) != null);
     try h.named(.escape);
 
     h.view.cfg.notice = "Quick saved";
@@ -519,7 +519,7 @@ test "too small, a box with no room on the status line, and a panel over a game"
     defer s.destroy();
     try s.open(.load, &.{"boss"}, false);
     try s.render();
-    try testing.expectEqualStrings(BrowseView.too_small_text, s.trimmed(1));
+    try testing.expectEqualStrings(panel.too_small_text, s.trimmed(1));
 
     var n = try Harness.create(18, 5);
     defer n.destroy();
@@ -531,7 +531,7 @@ test "too small, a box with no room on the status line, and a panel over a game"
     const hashes: [80]u8 = @splat('#');
     var h = try Harness.create(80, 24);
     defer h.destroy();
-    const p = BrowseView.panelFor(80, 24).?;
+    const p = panel.panelFor(80, 24).?;
     h.view.cfg.panel = p;
     h.view.cfg.game = "Zel\x1bda";
     for (1..24) |r| {

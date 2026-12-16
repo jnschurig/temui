@@ -34,7 +34,7 @@ const Writer = @import("../saves/Writer.zig");
 const States = @import("../saves/States.zig");
 const Explorer = @import("../saves/Explorer.zig");
 const ExplorerView = @import("../saves/ExplorerView.zig");
-const BrowseView = @import("../browse/View.zig");
+const panel = @import("../ui/panel.zig");
 
 const Game = @This();
 
@@ -674,13 +674,13 @@ pub fn @"suspend"(g: *Game) !void {
     try g.viewer.resize(null, g.engine.stats());
 }
 
-/// Clears the screen and draws the paused game, dimmed, around the
-/// browser's `panel` (see `Viewer.backdrop`), in `ws`.
-pub fn backdrop(g: *Game, panel: Renderer.Rect, ws: ?caps.WinSize) !void {
+/// Clears the screen and draws the paused game, dimmed, around `area`,
+/// the browser's panel (see `Viewer.backdrop`), in `ws`.
+pub fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
     try g.viewer.backdrop(
         Renderer.frameFrom(g.engine.frame()),
         if (g.engine.aspect()) |a| @floatCast(a) else null,
-        panel,
+        area,
         ws,
         g.engine.stats(),
     );
@@ -878,12 +878,12 @@ fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void
 
 fn drawExplorer(g: *Game) !void {
     const e = &g.ex;
-    const panel = BrowseView.panelFor(g.window.cols, g.window.rows);
-    if (e.backdrop_stale or !std.meta.eql(panel, e.view.cfg.panel)) {
-        if (panel) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
+    const rect = panel.panelFor(g.window.cols, g.window.rows);
+    if (e.backdrop_stale or !std.meta.eql(rect, e.view.cfg.panel)) {
+        if (rect) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
     }
     e.backdrop_stale = false;
-    e.view.cfg.panel = panel;
+    e.view.cfg.panel = rect;
     e.out.clearRetainingCapacity();
     try e.view.draw(&e.out.writer, &e.x);
     try g.output.writeFn(g.output.ctx, e.out.written());
