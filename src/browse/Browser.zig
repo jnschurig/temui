@@ -665,7 +665,7 @@ pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator
         .key => |e| e,
     };
     if (e.kind == .release) return;
-    if (e.key == .named and e.key.named.isModifier()) return;
+    if (e.isModifierKey()) return;
 
     if (actionFor(&common_keys, e)) |a| {
         if (e.kind == .press) try b.run(a, e, now, out);

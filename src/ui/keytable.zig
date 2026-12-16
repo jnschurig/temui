@@ -40,19 +40,22 @@ pub const KeySpec = union(enum) {
         switch (k) {
             .leader => try leader.format(lead, w),
             .char => |c| if (c == ' ') try w.writeAll("Space") else try w.print("{u}", .{c}),
-            .named => |n| try w.writeAll(namedLabel(n)),
-            .shift_named => |n| try w.print("Shift-{s}", .{namedLabel(n)}),
+            .named => |n| try w.writeAll(label(n)),
+            .shift_named => |n| try w.print("Shift-{s}", .{label(n)}),
             .ctrl => |c| try w.print("Ctrl-{c}", .{std.ascii.toUpper(@intCast(c))}),
             .printable => try w.writeAll("text"),
         }
     }
 };
 
-fn printable(c: u21) bool {
+/// A character that prints: not a C0 or C1 control or DEL. Space counts.
+pub fn printable(c: u21) bool {
     return c >= 0x20 and c != 0x7f and !(c >= 0x80 and c < 0xa0);
 }
 
-fn namedLabel(n: keys.Named) []const u8 {
+/// How the UI names a named key: `Enter`, `Esc`, `↑`, `PgUp`, `F5`,
+/// `Left Shift`.
+pub fn label(n: keys.Named) []const u8 {
     return switch (n) {
         .enter => "Enter",
         .tab => "Tab",
@@ -66,6 +69,8 @@ fn namedLabel(n: keys.Named) []const u8 {
         .end => "End",
         .page_up => "PgUp",
         .page_down => "PgDn",
+        .insert => "Insert",
+        .delete => "Delete",
         .f1 => "F1",
         .f2 => "F2",
         .f3 => "F3",
@@ -78,6 +83,14 @@ fn namedLabel(n: keys.Named) []const u8 {
         .f10 => "F10",
         .f11 => "F11",
         .f12 => "F12",
-        else => @tagName(n),
+        .left_shift => "Left Shift",
+        .right_shift => "Right Shift",
+        .left_ctrl => "Left Ctrl",
+        .right_ctrl => "Right Ctrl",
+        .left_alt => "Left Alt",
+        .right_alt => "Right Alt",
+        .left_super => "Left Super",
+        .right_super => "Right Super",
+        .caps_lock => "Caps Lock",
     };
 }

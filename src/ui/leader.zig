@@ -6,6 +6,7 @@
 const std = @import("std");
 const keys = @import("../term/keys.zig");
 const keyname = @import("../config/keyname.zig");
+const keytable = @import("keytable.zig");
 
 pub const Key = keyname.Key;
 
@@ -42,12 +43,7 @@ pub fn format(k: Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
         .char => |c| if (c == ' ') try w.writeAll("Space") else try w.writeByte(c),
         .function => |n| try w.print("F{d}", .{n}),
         .ctrl => |c| try w.print("Ctrl-{c}", .{std.ascii.toUpper(c)}),
-        .ctrl_named => |n| try w.writeAll(switch (n) {
-            .tab => "Ctrl-Tab",
-            .enter => "Ctrl-Enter",
-            .backspace => "Ctrl-Backspace",
-            .esc => "Ctrl-Esc",
-        }),
+        .ctrl_named => |n| try w.print("Ctrl-{s}", .{keytable.label(named(n))}),
     }
 }
 

@@ -445,7 +445,7 @@ pub fn handle(x: *Explorer, input: keys.Input, out: *Effects) Allocator.Error!vo
         .key => |e| e,
     };
     if (e.kind == .release) return;
-    if (e.key == .named and e.key.named.isModifier()) return;
+    if (e.isModifierKey()) return;
 
     if (actionFor(&common_keys, e)) |_| {
         if (e.kind == .press) {

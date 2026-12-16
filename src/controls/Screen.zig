@@ -378,39 +378,11 @@ pub fn writeKey(k: keys.Key, w: *Writer) Writer.Error!void {
     switch (k) {
         .char => |c| if (c == ' ')
             try w.writeAll("Space")
-        else if (c > ' ' and c != 0x7f and !(c >= 0x80 and c < 0xa0))
+        else if (keytable.printable(c))
             try w.print("{u}", .{c})
         else
             try w.print("U+{X:0>4}", .{c}),
-        .named => |n| try w.writeAll(switch (n) {
-            .enter => "Enter",
-            .tab => "Tab",
-            .backspace => "Backspace",
-            .escape => "Esc",
-            .up => "↑",
-            .down => "↓",
-            .left => "←",
-            .right => "→",
-            .home => "Home",
-            .end => "End",
-            .page_up => "PgUp",
-            .page_down => "PgDn",
-            .insert => "Insert",
-            .delete => "Delete",
-            .left_shift => "Left Shift",
-            .right_shift => "Right Shift",
-            .left_ctrl => "Left Ctrl",
-            .right_ctrl => "Right Ctrl",
-            .left_alt => "Left Alt",
-            .right_alt => "Right Alt",
-            .left_super => "Left Super",
-            .right_super => "Right Super",
-            .caps_lock => "Caps Lock",
-            else => {
-                const i = @backingInt(n) - @backingInt(keys.Named.f1);
-                return w.print("F{d}", .{i + 1});
-            },
-        }),
+        .named => |n| try w.writeAll(keytable.label(n)),
     }
 }
 
@@ -439,7 +411,7 @@ pub fn handle(s: *Screen, input: keys.Input, out: *Effects) void {
         return;
     }
     if (s.overlay) |o| if (o == .prompt) return s.promptKey(e, out);
-    if (e.key == .named and e.key.named.isModifier()) return;
+    if (e.isModifierKey()) return;
 
     const had_msg = s.msg_len > 0;
     if (e.kind == .press) s.msg_len = 0;
@@ -692,7 +664,7 @@ fn capture(s: *Screen, e: keys.Event, out: *Effects) void {
         .char => |c| .{ .char = keys.lower(c) },
         .named => e.key,
     };
-    const modifier = k == .named and k.named.isModifier();
+    const modifier = e.isModifierKey();
     if (e.mods.chord() and !modifier) return s.setMsg(chord_text, .{});
     if (keyname.bindable(k)) |why| return s.setMsg("{f}: {s}", .{ quoted(k), why });
     if (keyname.reservedWhy(k, s.config.reserved())) |why|

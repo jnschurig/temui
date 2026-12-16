@@ -104,6 +104,11 @@ pub const Event = struct {
         return .{ .key = .{ .named = n } };
     }
 
+    /// A modifier key on its own (Shift, Ctrl, Alt, Super, Caps Lock).
+    pub fn isModifierKey(e: Event) bool {
+        return e.key == .named and e.key.named.isModifier();
+    }
+
     /// The character this event types: the shifted character when Shift
     /// is held and known, else the key's own. Null for named keys.
     pub fn produced(e: Event) ?u21 {
@@ -172,6 +177,13 @@ test "produced: shifted only with shift" {
     try testing.expectEqual(@as(?u21, '+'), (Event{ .key = .{ .char = '=' }, .shifted = '+', .mods = .{ .shift = true } }).produced());
     try testing.expectEqual(@as(?u21, '+'), Event.char('+').produced());
     try testing.expectEqual(@as(?u21, null), Event.named(.enter).produced());
+}
+
+test "isModifierKey: a modifier on its own, not a key held with one" {
+    try testing.expect(Event.named(.left_shift).isModifierKey());
+    try testing.expect(Event.named(.caps_lock).isModifierKey());
+    try testing.expect(!Event.named(.f12).isModifierKey());
+    try testing.expect(!(Event{ .key = .{ .char = 'a' }, .mods = .{ .shift = true } }).isModifierKey());
 }
 
 test "isChord and isCtrlC" {

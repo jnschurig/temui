@@ -503,7 +503,7 @@ fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) vo
     // Modifier keys on their own (kitty flag 8 reports them) never act,
     // unless one is a game binding (Left/Right Shift) in game mode with
     // nothing open over it.
-    if (e.key == .named and e.key.named.isModifier() and !m.gameModifier(e)) return;
+    if (e.isModifierKey() and !m.gameModifier(e)) return;
 
     if (e.isCtrlC()) {
         if (e.kind == .press) m.ctrlC(now, out);
