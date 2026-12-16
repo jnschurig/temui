@@ -13,6 +13,46 @@ pub fn earliest(a: ?i96, b: ?i96) ?i96 {
     return @min(x, y);
 }
 
+/// Monotonic nanoseconds: `Io.Clock.awake` in production (`awake`), or a
+/// function the caller supplies, so tests drive time themselves.
+pub const Clock = union(enum) {
+    awake: Io,
+    custom: struct {
+        ctx: ?*anyopaque = null,
+        nowFn: *const fn (?*anyopaque) i96,
+    },
+
+    pub fn now(c: Clock) i96 {
+        return switch (c) {
+            .awake => |io| Io.Clock.awake.now(io).nanoseconds,
+            .custom => |f| f.nowFn(f.ctx),
+        };
+    }
+};
+
+/// The production clock.
+pub fn awake(io: Io) Clock {
+    return .{ .awake = io };
+}
+
+/// A test clock. Every read advances it by `per_read`, then returns it: the
+/// cost of a frame, as the engine reads the clock once after each frame it
+/// runs.
+pub const FakeClock = struct {
+    t: i96 = 0,
+    per_read: i96 = 0,
+
+    fn read(ctx: ?*anyopaque) i96 {
+        const f: *FakeClock = @ptrCast(@alignCast(ctx.?));
+        f.t += f.per_read;
+        return f.t;
+    }
+
+    pub fn clock(f: *FakeClock) Clock {
+        return .{ .custom = .{ .ctx = f, .nowFn = read } };
+    }
+};
+
 /// A UTC date and time of day.
 pub const UtcParts = struct {
     year: u16,
@@ -51,6 +91,13 @@ test "earliest ignores a missing deadline" {
     try testing.expectEqual(@as(?i96, 5), earliest(null, 5));
     try testing.expectEqual(@as(?i96, 3), earliest(5, 3));
     try testing.expectEqual(@as(?i96, -2), earliest(-2, 7));
+}
+
+test "FakeClock advances per read" {
+    var f: FakeClock = .{ .t = 10, .per_read = 2 };
+    const c = f.clock();
+    try testing.expectEqual(@as(i96, 12), c.now());
+    try testing.expectEqual(@as(i96, 14), c.now());
 }
 
 test "utcParts" {

@@ -8,8 +8,8 @@
 //! recheck and answers: `applyEffects` reports a recheck rather than
 //! writing to the terminal itself.
 //!
-//! A `Game` must not move once started: the engine's and viewer's clock
-//! points at its `io`.
+//! A `Game` must not move once started: its notices and the saves explorer
+//! point into it.
 
 const std = @import("std");
 const time = @import("../time.zig");
@@ -597,8 +597,8 @@ fn closeAudio(g: *Game) void {
     g.audio = null;
 }
 
-pub fn clock(g: *Game) Engine.Clock {
-    return .{ .ctx = &g.io, .nowFn = awakeNow };
+pub fn clock(g: *const Game) time.Clock {
+    return time.awake(g.io);
 }
 
 /// One iteration's work: takes in finished save writes and checks SRAM
@@ -982,11 +982,6 @@ const max_budget_ns: i96 = 20 * std.time.ns_per_ms;
 pub fn engineBudget(now: i96, next_present_ns: i96, present_cost_ns: i96) u64 {
     const until_present = std.math.clamp(next_present_ns - now, min_budget_ns, max_budget_ns);
     return @intCast(@max(until_present, @min(present_cost_ns, max_budget_ns)));
-}
-
-fn awakeNow(ctx: ?*anyopaque) i96 {
-    const io: *const std.Io = @ptrCast(@alignCast(ctx.?));
-    return std.Io.Clock.awake.now(io.*).nanoseconds;
 }
 
 fn writeTerminal(_: ?*anyopaque, bytes: []const u8) error{WriteFailed}!void {

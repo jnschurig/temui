@@ -152,7 +152,7 @@ const menu_header_len = 160;
 
 gpa: std.mem.Allocator,
 renderer: Renderer,
-clock: Engine.Clock,
+clock: time.Clock,
 output: Output,
 /// Box and status colours: reverse video where the terminal may lack 256
 /// colours.
@@ -192,7 +192,7 @@ dimmed: ?bool = null,
 dim_buf: std.ArrayList(u8) = .empty,
 buf: std.Io.Writer.Allocating,
 
-pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: Engine.Clock, output: Output, cfg: Config) !Viewer {
+pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: time.Clock, output: Output, cfg: Config) !Viewer {
     std.debug.assert(cfg.present_fps > 0);
     var v: Viewer = .{
         .gpa = gpa,
@@ -662,7 +662,7 @@ const Harness = struct {
             .backend = .ascii,
             .ascii_color = .truecolor,
             .cell_px = .{ .w = 10, .h = 20 },
-        }, .{ .ctx = h, .nowFn = read }, .{ .ctx = h, .writeFn = write }, .{
+        }, .{ .custom = .{ .ctx = h, .nowFn = read } }, .{ .ctx = h, .writeFn = write }, .{
             .present_fps = 60,
             .detailed_stats = detailed,
             .window = .{ .cols = cols, .rows = rows, .px_w = 0, .px_h = 0 },
