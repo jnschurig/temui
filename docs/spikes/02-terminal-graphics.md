@@ -38,7 +38,7 @@ Roadmap item [02](../roadmap/02-spike-terminal-graphics.md). Decision affected: 
 - The paced runs scheduled frames on a fixed clock (`start + n × period`). After a hiccup, termbench sent the late frames back to back to catch up, so a short stall can still give 60 acks in its 1-s window. Paced min fps of 60 is therefore optimistic, and the p99 interval is the better stutter signal. termbench now drops missed slots instead (fixed after these runs).
 - Each matrix cell ran once. Within each cell, the slowest 1-s window was within about 10% of the average, so cells were not repeated.
 
-**Reproduce** (macOS only):
+**Reproduce** (macOS only). The `termbench` build step was removed after the spike; its code stays in `spikes/termbench`, so build it from a checkout of `d540ceb` or earlier:
 
 ```sh
 zig build termbench                      # → zig-out/bin/termbench (not built by `zig build`)
