@@ -12,6 +12,7 @@
 //! points at its `io`.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const builtin = @import("builtin");
 const host = @import("../libretro/host.zig");
 const env = @import("../libretro/env.zig");
@@ -650,10 +651,10 @@ pub fn deadline(g: *const Game, now: i96) ?i96 {
     if (g.explorerOpen()) return g.explorerDeadline(now);
     if (g.ex.repaint) return now;
     var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline(now);
-    d = earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
-    if (g.saves) |s| d = earliest(d, s.next_check);
+    d = time.earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
+    if (g.saves) |s| d = time.earliest(d, s.next_check);
     if (g.notice_pending) d = now;
-    return earliest(d, g.next_log);
+    return time.earliest(d, g.next_log);
 }
 
 /// The window changed size. On failure `diag` says why.
@@ -897,7 +898,7 @@ fn explorerDeadline(g: *const Game, now: i96) ?i96 {
     if (g.ex.dirty or g.notice_pending) return now;
     const s = if (g.saves) |*x| x else return null;
     // The writer's mutex is the only thing changed.
-    if (@constCast(&s.writer).pending()) return earliest(s.next_check, now + writer_poll_ns);
+    if (@constCast(&s.writer).pending()) return time.earliest(s.next_check, now + writer_poll_ns);
     return s.next_check;
 }
 
@@ -981,12 +982,6 @@ const max_budget_ns: i96 = 20 * std.time.ns_per_ms;
 pub fn engineBudget(now: i96, next_present_ns: i96, present_cost_ns: i96) u64 {
     const until_present = std.math.clamp(next_present_ns - now, min_budget_ns, max_budget_ns);
     return @intCast(@max(until_present, @min(present_cost_ns, max_budget_ns)));
-}
-
-pub fn earliest(a: ?i96, b: ?i96) ?i96 {
-    const x = a orelse return b;
-    const y = b orelse return x;
-    return @min(x, y);
 }
 
 fn awakeNow(ctx: ?*anyopaque) i96 {

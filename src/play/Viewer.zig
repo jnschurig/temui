@@ -12,6 +12,7 @@
 //! time), so a slow terminal shows up in the stats.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const caps = @import("../term/caps.zig");
 const Renderer = @import("../render/Renderer.zig");
 const sgr = @import("../render/sgr.zig");
@@ -343,10 +344,10 @@ pub fn nextPresent(next_ns: i96, now: i96, period_ns: i96) i96 {
 /// new frame) or input can make it need one.
 pub fn nextDeadline(v: *const Viewer, src_seq: u64, now: i96) ?i96 {
     if (v.force) return now;
-    var d: ?i96 = null;
-    if (src_seq != v.presented_seq) d = v.next_present_ns;
-    if (v.status_row != null) d = if (d) |x| @min(x, v.next_status_ns) else v.next_status_ns;
-    return d;
+    return time.earliest(
+        if (src_seq != v.presented_seq) v.next_present_ns else null,
+        if (v.status_row != null) v.next_status_ns else null,
+    );
 }
 
 /// Repaints everything on the next update (e.g. after a step).

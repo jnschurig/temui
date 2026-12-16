@@ -30,6 +30,7 @@
 //! be inside.
 
 const std = @import("std");
+const time = @import("time.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -395,15 +396,15 @@ const App = struct {
                 try a.game.tick(now_ns, &a.modes, a.diag);
                 const after = a.now();
                 deadline = a.game.deadline(after);
-                deadline = earliest(deadline, a.modes.nextDeadline());
+                deadline = time.earliest(deadline, a.modes.nextDeadline());
             } else {
                 if (a.dirty) try a.draw();
                 deadline = a.browser.nextDeadline();
             }
-            if (a.reader.current != null or a.installing()) deadline = earliest(deadline, now_ns + poll_ns);
-            if (a.startup.active()) deadline = earliest(deadline, a.startup.deadline);
-            deadline = earliest(deadline, a.store.deadline());
-            if (!is_windows) deadline = earliest(deadline, decoder.deadline());
+            if (a.reader.current != null or a.installing()) deadline = time.earliest(deadline, now_ns + poll_ns);
+            if (a.startup.active()) deadline = time.earliest(deadline, a.startup.deadline);
+            deadline = time.earliest(deadline, a.store.deadline());
+            if (!is_windows) deadline = time.earliest(deadline, decoder.deadline());
 
             try a.term.armWatchdog(a.diag);
             const wake = a.term.events.wait(deadline) catch |err| {
@@ -1118,12 +1119,6 @@ pub const Startup = struct {
 /// `~` in the path prompt.
 fn home(env: *const std.process.Environ.Map) ?[]const u8 {
     return env.get(if (is_windows) "USERPROFILE" else "HOME");
-}
-
-fn earliest(a: ?i96, b: ?i96) ?i96 {
-    const x = a orelse return b;
-    const y = b orelse return x;
-    return @min(x, y);
 }
 
 // ---- Tests -------------------------------------------------------------

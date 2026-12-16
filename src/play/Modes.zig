@@ -45,6 +45,7 @@
 //! right after the leader and the mode key, and never reach the game.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const keys = @import("../term/keys.zig");
 const host = @import("../libretro/host.zig");
 const map = @import("../controls/map.zig");
@@ -416,11 +417,10 @@ pub fn tick(m: *Modes, now: i96, out: *Effects) void {
 
 /// When `tick` next has work, if ever.
 pub fn nextDeadline(m: *const Modes) ?i96 {
-    var d = if (m.path == .legacy and m.mode == .game) m.hold.nextDeadline() else null;
-    for ([_]?i96{ if (m.transient) |t| t.until else null, if (m.notice) |n| n.until else null }) |t| {
-        if (t) |x| d = if (d) |y| @min(x, y) else x;
-    }
-    return d;
+    const hold = if (m.path == .legacy and m.mode == .game) m.hold.nextDeadline() else null;
+    const transient = if (m.transient) |t| t.until else null;
+    const notice = if (m.notice) |n| n.until else null;
+    return time.earliest(time.earliest(hold, transient), notice);
 }
 
 pub fn view(m: *const Modes) View {

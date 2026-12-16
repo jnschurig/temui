@@ -28,6 +28,7 @@
 //! overlay is generated from, so the help can't drift from the bindings.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
@@ -682,13 +683,9 @@ pub fn tick(b: *Browser, now: i96, out: *Effects) void {
 
 /// When `tick` next has work, if ever.
 pub fn nextDeadline(b: *const Browser) ?i96 {
-    var d: ?i96 = if (b.notice) |n| n.until else null;
-    if (b.ctrl_c_until) |u| d = if (d) |x| @min(x, u) else u;
-    if (b.pending) |p| if (!p.shown) {
-        const due = p.since + reading_notice_ns;
-        d = if (d) |x| @min(x, due) else due;
-    };
-    return d;
+    const notice = if (b.notice) |n| n.until else null;
+    const reading_due = if (b.pending) |p| if (!p.shown) p.since + reading_notice_ns else null else null;
+    return time.earliest(time.earliest(notice, b.ctrl_c_until), reading_due);
 }
 
 fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator.Error!void {
