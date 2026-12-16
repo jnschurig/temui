@@ -36,6 +36,7 @@ const text = @import("../term/text.zig");
 const common = @import("../ui/common.zig");
 const leader = @import("../ui/leader.zig");
 const keytable = @import("../ui/keytable.zig");
+const ListCursor = @import("../ui/ListCursor.zig");
 const effects = @import("../ui/effects.zig");
 const KeySpec = keytable.KeySpec;
 const path = @import("../fs/path.zig");
@@ -370,11 +371,8 @@ dir: ?[]u8 = null,
 content: Content = .none,
 /// Indexes into the listing's entries that the filter leaves.
 visible: std.ArrayList(usize) = .empty,
-/// Index into `visible`.
-sel: usize = 0,
-/// The first visible row shown.
-scroll: usize = 0,
-list_rows: usize = 1,
+/// The selection and scroll, over `visible`.
+cursor: ListCursor = .{},
 /// The search filter, owned (empty: none).
 filter: std.ArrayList(u8) = .empty,
 pending: ?Pending = null,
@@ -438,16 +436,16 @@ pub fn listingReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Erro
     b.pending = null;
     defer b.freeSelect(p.select);
     const same_dir = b.isCurrentDir(p.path);
-    const prev_sel = b.sel;
+    const prev_sel = b.cursor.sel;
     b.setDir(p.path, same_dir);
     b.dropContent();
     b.content = .{ .listing = listing };
     try b.refilter();
-    b.sel = switch (p.select) {
+    b.cursor.sel = switch (p.select) {
         .first => 0,
         .name => |n| b.visibleIndexOf(n) orelse if (same_dir) prev_sel else 0,
     };
-    b.clampSel();
+    b.cursor.clamp(b.visible.items.len);
     if (listing.truncated) {
         log.warn("{f}: too many entries, read the first {d}", .{ text.escaped(b.dir.?), listing.entries.len });
         b.setNotice(truncated_text, p.since);
@@ -475,8 +473,7 @@ pub fn readFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!voi
     b.dropContent();
     b.content = .{ .failed = err };
     b.visible.clearRetainingCapacity();
-    b.sel = 0;
-    b.scroll = 0;
+    b.cursor.reset();
     out.push(.redraw);
 }
 
@@ -598,8 +595,7 @@ pub fn showError(b: *Browser, lines: []const []const u8, out: *Effects) Allocato
 
 /// The list area's height in rows.
 pub fn setListRows(b: *Browser, rows: usize) void {
-    b.list_rows = @max(rows, 1);
-    b.clampSel();
+    b.cursor.setRows(rows, b.visible.items.len);
 }
 
 /// A game is loaded from `rom` (logical path), named `name`.
@@ -701,8 +697,8 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
         .up => b.moveBy(-1, out),
         .first => b.moveTo(0, out),
         .last => b.moveTo(b.visible.items.len -| 1, out),
-        .page_down => b.moveBy(@intCast(b.list_rows), out),
-        .page_up => b.moveBy(-@as(isize, @intCast(b.list_rows)), out),
+        .page_down => b.moveBy(@intCast(b.cursor.rows), out),
+        .page_up => b.moveBy(-@as(isize, @intCast(b.cursor.rows)), out),
         .enter_dir, .open, .parent, .reread, .roms_dir => {
             // One read at a time; a launch waits for the read too.
             if (b.pending != null) return;
@@ -767,8 +763,7 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
             b.dropSearch();
             b.filter.clearRetainingCapacity();
             try b.refilter();
-            b.sel = if (prev) |p| b.visibleIndexOf(p) orelse 0 else 0;
-            b.clampSel();
+            b.cursor.keep(b.visible.items, if (prev) |p| b.entryIndexOf(p) else null);
             log.debug("search cancelled", .{});
             out.push(.redraw);
         },
@@ -788,8 +783,7 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
                 const keep = b.selectedIndex();
                 b.filter.clearRetainingCapacity();
                 try b.refilter();
-                b.sel = if (keep) |k| std.mem.indexOfScalar(usize, b.visible.items, k) orelse 0 else 0;
-                b.clampSel();
+                b.cursor.keep(b.visible.items, keep);
                 log.debug("filter cleared", .{});
                 out.push(.redraw);
                 return;
@@ -904,7 +898,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
 fn helpKey(b: *Browser, e: keys.Event, out: *Effects) void {
     const a = actionFor(&help_keys, e) orelse return;
     if (e.kind == .repeat and !repeats(a)) return;
-    const page = b.list_rows;
+    const page = b.cursor.rows;
     const old = b.help_scroll;
     switch (a) {
         .down => b.help_scroll +|= 1,
@@ -947,17 +941,11 @@ fn closeMenu(b: *Browser, out: *Effects) void {
 }
 
 fn moveBy(b: *Browser, delta: isize, out: *Effects) void {
-    const n = b.visible.items.len;
-    if (n == 0) return;
-    const target: isize = @as(isize, @intCast(b.sel)) + delta;
-    b.moveTo(@intCast(std.math.clamp(target, 0, @as(isize, @intCast(n - 1)))), out);
+    if (b.cursor.moveBy(b.visible.items.len, delta)) out.push(.redraw);
 }
 
 fn moveTo(b: *Browser, i: usize, out: *Effects) void {
-    if (b.visible.items.len == 0 or i == b.sel) return;
-    b.sel = i;
-    b.clampSel();
-    out.push(.redraw);
+    if (b.cursor.moveTo(b.visible.items.len, i)) out.push(.redraw);
 }
 
 /// `l` (dirs only) or Enter (`launch_roms`) on the selected entry.
@@ -1197,9 +1185,7 @@ fn setPromptMsg(b: *Browser, comptime fmt: []const u8, args: anytype) Allocator.
 fn applyFilter(b: *Browser, out: *Effects) Allocator.Error!void {
     const keep = b.selectedIndex();
     try b.refilter();
-    b.sel = if (keep) |k| std.mem.indexOfScalar(usize, b.visible.items, k) orelse 0 else 0;
-    b.scroll = @min(b.scroll, b.sel);
-    b.clampSel();
+    b.cursor.keep(b.visible.items, keep);
     out.push(.redraw);
 }
 
@@ -1219,7 +1205,7 @@ pub fn selected(b: *const Browser) ?Listing.Entry {
         else => return null,
     };
     if (b.visible.items.len == 0) return null;
-    return l.entries[b.visible.items[b.sel]];
+    return l.entries[b.visible.items[b.cursor.sel]];
 }
 
 /// The directory's entry count (the status line's total).
@@ -1276,8 +1262,8 @@ pub fn visibleEntry(b: *const Browser, i: usize) Listing.Entry {
 }
 
 /// The selection's index into the visible entries, and the first one shown.
-pub fn selection(b: *const Browser) struct { sel: usize, scroll: usize } {
-    return .{ .sel = b.sel, .scroll = b.scroll };
+pub fn selection(b: *const Browser) ListCursor {
+    return b.cursor;
 }
 
 pub fn loadedName(b: *const Browser) ?[]const u8 {
@@ -1313,7 +1299,7 @@ pub fn candidates(b: *const Browser) ?struct { items: []const pathinput.Candidat
 /// The listing index of the selected entry.
 fn selectedIndex(b: *const Browser) ?usize {
     if (b.content != .listing or b.visible.items.len == 0) return null;
-    return b.visible.items[b.sel];
+    return b.visible.items[b.cursor.sel];
 }
 
 fn isCurrentDir(b: *const Browser, p: []const u8) bool {
@@ -1326,7 +1312,7 @@ fn setDir(b: *Browser, p: []u8, same: bool) void {
     b.dir = p;
     if (!same) {
         b.filter.clearRetainingCapacity();
-        b.scroll = 0;
+        b.cursor.scroll = 0;
         // Nothing from before the search is left to restore.
         if (b.search) |*s| if (s.prev) |prev| {
             b.gpa.free(prev);
@@ -1346,6 +1332,14 @@ fn refilter(b: *Browser) Allocator.Error!void {
     }
 }
 
+/// The listing index of the entry named `name`.
+fn entryIndexOf(b: *const Browser, name: []const u8) ?usize {
+    return switch (b.content) {
+        .listing => |*l| l.find(name),
+        else => null,
+    };
+}
+
 fn visibleIndexOf(b: *const Browser, name: []const u8) ?usize {
     const l = switch (b.content) {
         .listing => |*l| l,
@@ -1353,21 +1347,6 @@ fn visibleIndexOf(b: *const Browser, name: []const u8) ?usize {
     };
     for (b.visible.items, 0..) |i, v| if (std.mem.eql(u8, l.entries[i].name, name)) return v;
     return null;
-}
-
-/// Keeps the selection in range and on screen.
-fn clampSel(b: *Browser) void {
-    const n = b.visible.items.len;
-    if (n == 0) {
-        b.sel = 0;
-        b.scroll = 0;
-        return;
-    }
-    b.sel = @min(b.sel, n - 1);
-    if (b.sel < b.scroll) b.scroll = b.sel;
-    if (b.sel >= b.scroll + b.list_rows) b.scroll = b.sel + 1 - b.list_rows;
-    // No empty rows below the last entry while entries are scrolled off.
-    b.scroll = @min(b.scroll, n -| b.list_rows);
 }
 
 /// Opens `box` with `lines` (copied into `box_lines`; they slice `buf`,
@@ -1590,11 +1569,11 @@ test "moving: bounds, first and last, paging, and scroll" {
     // G and g are told apart by the produced character.
     _ = try h.key(.typed('G'), 0);
     try h.expectSelected("h.gb");
-    try testing.expectEqual(@as(usize, 5), h.b.scroll); // the last 5 rows show
+    try testing.expectEqual(@as(usize, 5), h.b.cursor.scroll); // the last 5 rows show
     try testing.expect(!has(try h.char('j'), .redraw));
     _ = try h.char('g');
     try h.expectSelected("d0");
-    try testing.expectEqual(@as(usize, 0), h.b.scroll);
+    try testing.expectEqual(@as(usize, 0), h.b.cursor.scroll);
     _ = try h.named(.end);
     try h.expectSelected("h.gb");
     _ = try h.named(.home);
@@ -1603,12 +1582,12 @@ test "moving: bounds, first and last, paging, and scroll" {
     // A page is the list's height (5), clamped at the ends.
     _ = try h.named(.page_down);
     try h.expectSelected("d.gb");
-    try testing.expectEqual(@as(usize, 1), h.b.scroll);
+    try testing.expectEqual(@as(usize, 1), h.b.cursor.scroll);
     _ = try h.key(ctrl('d'), 0);
     try h.expectSelected("h.gb");
     _ = try h.key(ctrl('u'), 0);
     try h.expectSelected("c.gb");
-    try testing.expectEqual(@as(usize, 4), h.b.scroll);
+    try testing.expectEqual(@as(usize, 4), h.b.cursor.scroll);
     _ = try h.named(.page_up);
     try h.expectSelected("d0");
 
@@ -1621,9 +1600,9 @@ test "moving: bounds, first and last, paging, and scroll" {
     // A smaller list keeps the selection on screen.
     _ = try h.named(.end);
     h.b.setListRows(2);
-    try testing.expectEqual(@as(usize, 8), h.b.scroll);
+    try testing.expectEqual(@as(usize, 8), h.b.cursor.scroll);
     h.b.setListRows(20);
-    try testing.expectEqual(@as(usize, 0), h.b.scroll);
+    try testing.expectEqual(@as(usize, 0), h.b.cursor.scroll);
 }
 
 test "moving in an empty directory does nothing" {

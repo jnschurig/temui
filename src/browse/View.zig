@@ -490,7 +490,7 @@ test "layout at 80x24: header, entries, status line" {
     try testing.expect(std.mem.endsWith(u8, h.line(24), "  6/6 "));
     // Every row is written in full: the list is the window minus the
     // header and the status line.
-    try testing.expectEqual(@as(usize, 22), h.b.list_rows);
+    try testing.expectEqual(@as(usize, 22), h.b.cursor.rows);
 }
 
 test "narrow: names cut with …, the system column goes last" {
@@ -604,7 +604,7 @@ test "prompts: search and path rows, the cursor, completion candidates and messa
     try h.typeStr("mar");
     try h.render();
     // The prompt row takes a list row.
-    try testing.expectEqual(@as(usize, 5), h.b.list_rows);
+    try testing.expectEqual(@as(usize, 5), h.b.cursor.rows);
     try testing.expectEqualStrings("/mar", h.trimmed(7));
     try testing.expect(h.screen.at(7, 5).bg); // the cursor
     try testing.expect(std.mem.startsWith(u8, h.line(8), " SEARCH "));
@@ -770,7 +770,7 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     }
     try h.render();
     const p = h.view.cfg.panel.?;
-    try testing.expectEqual(@as(u32, p.rows - 2), h.b.list_rows);
+    try testing.expectEqual(@as(u32, p.rows - 2), h.b.cursor.rows);
     try testing.expectEqualStrings(&hashes, h.line(1));
     try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));
     // Top border: `┌─ /home/u/roms ───…┐`, framed by the game.

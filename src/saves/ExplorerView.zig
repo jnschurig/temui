@@ -187,9 +187,9 @@ fn listRow(l: *Line, x: *const Explorer, r: usize) Writer.Error!void {
         }
         return;
     }
-    const i = x.scroll + r;
+    const i = x.cursor.scroll + r;
     if (i >= x.visibleCount()) return;
-    try entryRow(l, x.visibleEntry(i), i == x.sel);
+    try entryRow(l, x.visibleEntry(i), i == x.cursor.sel);
 }
 
 /// ` boss      12-10 14:02`, the time right-aligned when there is room,

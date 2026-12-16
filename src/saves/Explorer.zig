@@ -37,6 +37,7 @@ const text = @import("../term/text.zig");
 const leader = @import("../ui/leader.zig");
 const common = @import("../ui/common.zig");
 const keytable = @import("../ui/keytable.zig");
+const ListCursor = @import("../ui/ListCursor.zig");
 const effects = @import("../ui/effects.zig");
 const names = @import("names.zig");
 const States = @import("States.zig");
@@ -248,11 +249,8 @@ overlay: ?Overlay = null,
 entries: []Entry = &.{},
 /// Indexes into `entries` that the filter leaves.
 visible: std.ArrayList(usize) = .empty,
-/// Index into `visible`.
-sel: usize = 0,
-/// The first visible row shown.
-scroll: usize = 0,
-list_rows: usize = 1,
+/// The selection and scroll, over `visible`.
+cursor: ListCursor = .{},
 /// The filter, owned (empty: none).
 filter: std.ArrayList(u8) = .empty,
 /// The entry selected when the filter prompt opened, restored by its Esc.
@@ -299,8 +297,7 @@ pub fn open(x: *Explorer, mode: common.StateDir, listing: []Entry, exists: Exist
     x.name.clearRetainingCapacity();
     x.endCycle();
     x.msg_len = 0;
-    x.sel = 0;
-    x.scroll = 0;
+    x.cursor.reset();
     try x.refilter();
     log.info("explorer opened to {t} ({d} named states)", .{ mode, listing.len });
     out.push(.redraw);
@@ -323,9 +320,9 @@ pub fn setListing(x: *Explorer, listing: []Entry, out: *Effects) Allocator.Error
     };
     try x.refilter();
     if (keep) |k| if (x.visibleIndexOf(k)) |v| {
-        x.sel = v;
+        x.cursor.sel = v;
     };
-    x.clampSel();
+    x.cursor.clamp(x.visible.items.len);
     out.push(.redraw);
 }
 
@@ -337,8 +334,7 @@ pub fn setMessage(x: *Explorer, msg: []const u8, out: *Effects) void {
 
 /// Rows the list shows (page keys move by this).
 pub fn setListRows(x: *Explorer, rows: usize) void {
-    x.list_rows = @max(rows, 1);
-    x.clampSel();
+    x.cursor.setRows(rows, x.visible.items.len);
 }
 
 /// The help box shows `max + 1` positions: keeps the scroll in them.
@@ -358,7 +354,7 @@ pub fn visibleEntry(x: *const Explorer, i: usize) Entry {
 
 pub fn selected(x: *const Explorer) ?Entry {
     if (x.visible.items.len == 0) return null;
-    return x.visibleEntry(x.sel);
+    return x.visibleEntry(x.cursor.sel);
 }
 
 /// The prompt line's text: the save name, or the filter while it is typed.
@@ -472,8 +468,8 @@ fn run(x: *Explorer, a: Action, e: keys.Event, out: *Effects) Allocator.Error!vo
         .up => x.moveBy(-1, out),
         .first => x.moveTo(0, out),
         .last => x.moveTo(x.visible.items.len -| 1, out),
-        .page_down => x.moveBy(@intCast(x.list_rows), out),
-        .page_up => x.moveBy(-@as(isize, @intCast(x.list_rows)), out),
+        .page_down => x.moveBy(@intCast(x.cursor.rows), out),
+        .page_up => x.moveBy(-@as(isize, @intCast(x.cursor.rows)), out),
         .load => if (x.selected()) |s| {
             log.info("explorer: load '{s}'", .{s.name});
             out.push(.{ .load = s.name });
@@ -525,8 +521,7 @@ fn back(x: *Explorer, out: *Effects) Allocator.Error!void {
             x.filter_prev = null;
             x.filter.clearRetainingCapacity();
             try x.refilter();
-            x.sel = if (prev) |p| std.mem.indexOfScalar(usize, x.visible.items, p) orelse 0 else 0;
-            x.clampSel();
+            x.cursor.keep(x.visible.items, prev);
             x.context = .list;
             out.push(.redraw);
         },
@@ -540,8 +535,7 @@ fn back(x: *Explorer, out: *Effects) Allocator.Error!void {
                 const keep = x.selectedIndex();
                 x.filter.clearRetainingCapacity();
                 try x.refilter();
-                x.sel = if (keep) |k| std.mem.indexOfScalar(usize, x.visible.items, k) orelse 0 else 0;
-                x.clampSel();
+                x.cursor.keep(x.visible.items, keep);
                 out.push(.redraw);
                 return;
             }
@@ -593,8 +587,8 @@ fn helpKey(x: *Explorer, e: keys.Event, out: *Effects) void {
     switch (a) {
         .down => x.help_scroll +|= 1,
         .up => x.help_scroll -|= 1,
-        .page_down => x.help_scroll +|= x.list_rows,
-        .page_up => x.help_scroll -|= x.list_rows,
+        .page_down => x.help_scroll +|= x.cursor.rows,
+        .page_up => x.help_scroll -|= x.cursor.rows,
         .first => x.help_scroll = 0,
         // The view clamps it to the last page.
         .last => x.help_scroll = std.math.maxInt(usize),
@@ -609,17 +603,11 @@ fn helpKey(x: *Explorer, e: keys.Event, out: *Effects) void {
 }
 
 fn moveBy(x: *Explorer, delta: isize, out: *Effects) void {
-    const n = x.visible.items.len;
-    if (n == 0) return;
-    const target: isize = @as(isize, @intCast(x.sel)) + delta;
-    x.moveTo(@intCast(std.math.clamp(target, 0, @as(isize, @intCast(n - 1)))), out);
+    if (x.cursor.moveBy(x.visible.items.len, delta)) out.push(.redraw);
 }
 
 fn moveTo(x: *Explorer, i: usize, out: *Effects) void {
-    if (x.visible.items.len == 0 or i == x.sel) return;
-    x.sel = i;
-    x.clampSel();
-    out.push(.redraw);
+    if (x.cursor.moveTo(x.visible.items.len, i)) out.push(.redraw);
 }
 
 // ---- Prompts -----------------------------------------------------------
@@ -693,8 +681,8 @@ fn complete(x: *Explorer, dir: enum { forward, back }, out: *Effects) Allocator.
         // At most `n` away, so one `n` added keeps it from going negative.
         const step = (if (starting) k else k + 1) % n;
         const i = switch (dir) {
-            .forward => (x.sel + step) % n,
-            .back => (x.sel + n - step) % n,
+            .forward => (x.cursor.sel + step) % n,
+            .back => (x.cursor.sel + n - step) % n,
         };
         if (names.startsWithIgnoreCase(x.visibleEntry(i).name, prefix)) {
             found = i;
@@ -706,8 +694,8 @@ fn complete(x: *Explorer, dir: enum { forward, back }, out: *Effects) Allocator.
         x.endCycle();
         return x.setMsg(no_matches_text, .{});
     };
-    x.sel = i;
-    x.clampSel();
+    x.cursor.sel = i;
+    x.cursor.clamp(x.visible.items.len);
     x.name.clearRetainingCapacity();
     try x.name.appendSlice(x.gpa, x.visibleEntry(i).name);
 }
@@ -722,8 +710,7 @@ fn endCycle(x: *Explorer) void {
 fn applyFilter(x: *Explorer, out: *Effects) Allocator.Error!void {
     const keep = x.selectedIndex();
     try x.refilter();
-    x.sel = if (keep) |k| std.mem.indexOfScalar(usize, x.visible.items, k) orelse 0 else 0;
-    x.clampSel();
+    x.cursor.keep(x.visible.items, keep);
     out.push(.redraw);
 }
 
@@ -736,7 +723,7 @@ fn dropEntries(x: *Explorer) void {
 
 fn selectedIndex(x: *const Explorer) ?usize {
     if (x.visible.items.len == 0) return null;
-    return x.visible.items[x.sel];
+    return x.visible.items[x.cursor.sel];
 }
 
 fn visibleIndexOf(x: *const Explorer, name: []const u8) ?usize {
@@ -749,21 +736,7 @@ fn refilter(x: *Explorer) Allocator.Error!void {
     for (x.entries, 0..) |e, i| {
         if (text.matches(x.filter.items, e.name)) try x.visible.append(x.gpa, i);
     }
-    x.clampSel();
-}
-
-/// Keeps the selection in range and on screen.
-fn clampSel(x: *Explorer) void {
-    const n = x.visible.items.len;
-    if (n == 0) {
-        x.sel = 0;
-        x.scroll = 0;
-        return;
-    }
-    x.sel = @min(x.sel, n - 1);
-    if (x.sel < x.scroll) x.scroll = x.sel;
-    if (x.sel >= x.scroll + x.list_rows) x.scroll = x.sel + 1 - x.list_rows;
-    x.scroll = @min(x.scroll, n -| x.list_rows);
+    x.cursor.clamp(x.visible.items.len);
 }
 
 fn setMsg(x: *Explorer, comptime fmt: []const u8, args: anytype) void {
@@ -894,7 +867,7 @@ test "load mode: opens in the list; the list keys move; Enter loads and closes" 
     try testing.expectEqualStrings("alpha", h.selName());
     _ = try h.named(.down);
     try testing.expectEqualStrings("Boss 1", h.selName());
-    try testing.expectEqual(@as(usize, 1), h.x.scroll); // kept on screen
+    try testing.expectEqual(@as(usize, 1), h.x.cursor.scroll); // kept on screen
     _ = try h.char('k');
     _ = try h.named(.up);
     try testing.expectEqualStrings("boss 2", h.selName());
