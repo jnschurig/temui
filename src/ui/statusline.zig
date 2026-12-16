@@ -62,7 +62,8 @@ pub const Component = enum {
     game,
     /// The browser's entries: `shown/total`.
     counts,
-    /// Item 05's overlay minus emulated fps and speed; only while on.
+    /// The stats line (`stats_line.writeDetailed`): all but emulated fps
+    /// and speed; only while on.
     detailed_stats,
     /// `60.0 fps · 1×`, `paused`, or `paused (p)` for a pause that lasts
     /// into game mode.

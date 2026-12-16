@@ -46,7 +46,7 @@ pub fn layout(lines: []const []const u8, anchor: Anchor, within: Rect) ?Rect {
 }
 
 /// The box's colours: reverse video on basic-colour terminals, else
-/// light grey on dark grey (as item 05's overlay).
+/// light grey on dark grey.
 pub fn style(basic_color: bool) []const u8 {
     return if (basic_color) "\x1b[0;7m" else "\x1b[0;38;5;252;48;5;236m";
 }
