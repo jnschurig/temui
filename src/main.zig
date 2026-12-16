@@ -421,7 +421,7 @@ test {
     _ = @import("browse/Installer.zig");
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
-    _ = @import("cores/fetch.zig");
+    _ = @import("cores/Fetcher.zig");
     _ = @import("cores/Context.zig");
     _ = @import("cores/commands.zig");
     _ = @import("cores/commands_test.zig");

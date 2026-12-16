@@ -17,7 +17,7 @@ const Writer = Io.Writer;
 const Context = @import("../cores/Context.zig");
 const commands = @import("../cores/commands.zig");
 const catalog = @import("../cores/catalog.zig");
-const fetch = @import("../cores/fetch.zig");
+const Fetcher = @import("../cores/Fetcher.zig");
 const sig = @import("../cores/sig.zig");
 
 const log = std.log.scoped(.cores);
@@ -36,7 +36,7 @@ pub const Config = struct {
     base_url: []const u8,
     keys: []const sig.Key,
     /// Proxies and timeouts. `cancel` is the Installer's own.
-    fetch: fetch.Options,
+    fetch: Fetcher.Options,
     limits: Context.Limits = .{},
 };
 
@@ -52,7 +52,7 @@ const Job = struct {
     system: ?catalog.System,
     thread: std.Thread = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
-    counters: fetch.Counters = .{},
+    counters: Fetcher.Counters = .{},
     finished: std.atomic.Value(bool) = .init(false),
     /// Set before `finished`; read after it.
     result: Result = .failed,

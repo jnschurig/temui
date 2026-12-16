@@ -62,7 +62,7 @@ const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
 const commands = @import("cores/commands.zig");
 const sig = @import("cores/sig.zig");
-const fetch = @import("cores/fetch.zig");
+const Fetcher = @import("cores/Fetcher.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;
@@ -829,8 +829,8 @@ const App = struct {
         if (a.installer) |*i| return .{ .ok = i };
         const cores_path = a.cores_path orelse return .{ .refused = "no cores directory (home directory not set)" };
         const base_url = CoreContext.chooseBaseUrl(a.env.get(CoreContext.base_url_env), a.opts.buildbot_url) catch {
-            log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, fetch.url_rule });
-            return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ fetch.url_rule };
+            log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, Fetcher.url_rule });
+            return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ Fetcher.url_rule };
         };
         a.installer = .init(.{
             .io = a.io,

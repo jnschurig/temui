@@ -6,7 +6,7 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const catalog = @import("catalog.zig");
 const sig = @import("sig.zig");
-const fetch_mod = @import("fetch.zig");
+const Fetcher = @import("Fetcher.zig");
 const Store = @import("store.zig").Store;
 
 const Context = @This();
@@ -21,7 +21,7 @@ platform: catalog.Platform,
 /// The buildbot's nightly root, without a trailing `/`.
 base_url: []const u8,
 keys: []const sig.Key,
-fetch: fetch_mod.Options,
+fetch: Fetcher.Options,
 /// Size caps, counted as bytes stream; tests lower them.
 limits: Limits = .{},
 /// A fixed clock for tests; null is the real clock.
@@ -34,7 +34,7 @@ err: *Writer,
 stderr_tty: bool,
 /// Download progress for another thread to read (install on launch). When
 /// set, no progress line is drawn on `err`.
-counters: ?*fetch_mod.Counters = null,
+counters: ?*Fetcher.Counters = null,
 
 pub const Limits = struct {
     zip_bytes: u64 = 256 * 1024 * 1024,
@@ -109,7 +109,7 @@ pub fn baseUrl(env_value: ?[]const u8) error{InvalidBaseUrl}![]const u8 {
     const v = env_value orelse return default_base_url;
     if (v.len == 0) return default_base_url;
     const trimmed = std.mem.trimEnd(u8, v, "/");
-    fetch_mod.checkUrl(trimmed) catch return error.InvalidBaseUrl;
+    Fetcher.checkUrl(trimmed) catch return error.InvalidBaseUrl;
     return trimmed;
 }
 
@@ -123,7 +123,7 @@ pub fn chooseBaseUrl(env_value: ?[]const u8, configured: ?[]const u8) error{Inva
 
 /// The message for `InvalidBaseUrl`, without the `temui: ` prefix.
 pub fn badBaseUrl(w: *Writer, env_value: []const u8) Writer.Error!void {
-    try w.print("{s}={f} is not allowed: {s}\n", .{ base_url_env, @import("text.zig").redacted(env_value), fetch_mod.url_rule });
+    try w.print("{s}={f} is not allowed: {s}\n", .{ base_url_env, @import("text.zig").redacted(env_value), Fetcher.url_rule });
 }
 
 const testing = std.testing;
