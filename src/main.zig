@@ -446,6 +446,7 @@ test {
     _ = @import("play/Stats.zig");
     _ = @import("play/stats_line.zig");
     _ = @import("ui/leader.zig");
+    _ = @import("config/conflicts.zig");
     _ = @import("term/text.zig");
     _ = @import("ui/statusline.zig");
     _ = @import("ui/boxes.zig");
