@@ -19,16 +19,7 @@ pub fn matches(k: Key, e: keys.Event) bool {
         .char => |c| !e.mods.chord() and e.produced() == c,
         .function => |n| !e.mods.chord() and e.key == .named and e.key.named == keys.Named.f(n - 1),
         .ctrl => |c| e.isChord(c),
-        .ctrl_named => |n| e.mods.ctrl and !e.mods.super and e.key == .named and e.key.named == named(n),
-    };
-}
-
-fn named(n: keyname.Named) keys.Named {
-    return switch (n) {
-        .tab => .tab,
-        .enter => .enter,
-        .backspace => .backspace,
-        .esc => .escape,
+        .ctrl_named => |n| e.mods.ctrl and !e.mods.super and e.key == .named and e.key.named == n.key(),
     };
 }
 
@@ -43,7 +34,7 @@ pub fn format(k: Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
         .char => |c| if (c == ' ') try w.writeAll("Space") else try w.writeByte(c),
         .function => |n| try w.print("F{d}", .{n}),
         .ctrl => |c| try w.print("Ctrl-{c}", .{std.ascii.toUpper(c)}),
-        .ctrl_named => |n| try w.print("Ctrl-{s}", .{keytable.label(named(n))}),
+        .ctrl_named => |n| try w.print("Ctrl-{s}", .{keytable.label(n.key())}),
     }
 }
 
@@ -57,7 +48,7 @@ pub fn event(k: Key) keys.Event {
         .char => |c| keys.Event.typed(c),
         .function => |n| keys.Event.named(keys.Named.f(n - 1)),
         .ctrl => |c| .{ .key = .{ .char = c }, .mods = .{ .ctrl = true } },
-        .ctrl_named => |n| .{ .key = .{ .named = named(n) }, .mods = .{ .ctrl = true } },
+        .ctrl_named => |n| .{ .key = .{ .named = n.key() }, .mods = .{ .ctrl = true } },
     };
 }
 
