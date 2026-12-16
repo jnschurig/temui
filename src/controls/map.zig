@@ -225,7 +225,7 @@ pub fn defaultMappings() Mappings {
 
 /// Keys are compared with ASCII letters lowercased (Caps Lock, or a config
 /// that wrote `E`).
-fn normalize(k: keys.Key) keys.Key {
+pub fn normalize(k: keys.Key) keys.Key {
     return switch (k) {
         .char => |c| .{ .char = keys.lower(c) },
         .named => k,

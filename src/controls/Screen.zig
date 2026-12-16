@@ -660,10 +660,7 @@ fn capture(s: *Screen, e: keys.Event, out: *Effects) void {
     out.push(.redraw);
     p.move = null;
     s.msg_len = 0;
-    const k: keys.Key = switch (e.key) {
-        .char => |c| .{ .char = keys.lower(c) },
-        .named => e.key,
-    };
+    const k = map.normalize(e.key);
     const modifier = e.isModifierKey();
     if (e.mods.chord() and !modifier) return s.setMsg(chord_text, .{});
     if (keyname.bindable(k)) |why| return s.setMsg("{f}: {s}", .{ quoted(k), why });
