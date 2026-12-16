@@ -10,7 +10,22 @@ const std = @import("std");
 const keys = @import("../term/keys.zig");
 
 /// The named keys a Ctrl chord can take.
-pub const Named = enum { tab, enter, backspace, esc };
+pub const Named = enum {
+    tab,
+    enter,
+    backspace,
+    esc,
+
+    /// The key it names.
+    pub fn key(n: Named) keys.Named {
+        return switch (n) {
+            .tab => .tab,
+            .enter => .enter,
+            .backspace => .backspace,
+            .esc => .escape,
+        };
+    }
+};
 
 pub const Key = union(enum) {
     /// Space (' ') or a printable ASCII character.
@@ -231,15 +246,7 @@ fn takes(r: Key, k: keys.Key) ?enum { itself, legacy } {
             };
             return if (k == .named and k.named == plain) .legacy else null;
         },
-        .ctrl_named => |n| {
-            const plain: keys.Named = switch (n) {
-                .tab => .tab,
-                .enter => .enter,
-                .backspace => .backspace,
-                .esc => .escape,
-            };
-            return if (k == .named and k.named == plain) .legacy else null;
-        },
+        .ctrl_named => |n| return if (k == .named and k.named == n.key()) .legacy else null,
     }
 }
 

@@ -408,7 +408,7 @@ pub fn keepRunKeys(cfg: *Config) void {
 /// there are none. The leader, the mode key and the quick save and load
 /// keys must all differ, and no game binding the config wrote may be a
 /// reserved key (one of those, a speed key, Esc); the built-in bindings a leader shadows are only
-/// a notice (`leader.conflicts`), and controls.lua's are warnings
+/// a notice (`conflicts.find`), and controls.lua's are warnings
 /// (`shadowedInControlsLua`).
 pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;

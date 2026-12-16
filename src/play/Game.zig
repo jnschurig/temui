@@ -23,6 +23,7 @@ const Engine = @import("Engine.zig");
 const Viewer = @import("Viewer.zig");
 const statusline = @import("../ui/statusline.zig");
 const Modes = @import("Modes.zig");
+const common = @import("../ui/common.zig");
 const stats_line = @import("stats_line.zig");
 const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
@@ -33,7 +34,7 @@ const Writer = @import("../saves/Writer.zig");
 const States = @import("../saves/States.zig");
 const Explorer = @import("../saves/Explorer.zig");
 const ExplorerView = @import("../saves/ExplorerView.zig");
-const BrowseView = @import("../browse/View.zig");
+const panel = @import("../ui/panel.zig");
 
 const Game = @This();
 
@@ -274,14 +275,16 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     try g.startSaving(clk.now());
     g.ex = .{
         .x = .init(gpa, cfg.explorer_keys),
-        .view = .init(.{
-            .cols = cfg.window.cols,
-            .rows = cfg.window.rows,
-            .basic_color = cfg.choice.backend == .ascii and cfg.choice.ascii_color == .none,
-            .layout = cfg.panel_layout,
-            .icons = cfg.icons,
+        .view = .{
+            .frame = .{
+                .cols = cfg.window.cols,
+                .rows = cfg.window.rows,
+                .basic_color = cfg.choice.backend == .ascii and cfg.choice.ascii_color == .none,
+                .layout = cfg.panel_layout,
+                .icons = cfg.icons,
+            },
             .game = g.label[0..std.fs.path.stem(cfg.rom_path).len],
-        }),
+        },
         .out = .init(gpa),
     };
     errdefer {
@@ -657,7 +660,7 @@ pub fn deadline(g: *const Game, now: i96) ?i96 {
 pub fn resize(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
     if (ws) |s| g.window = s;
     if (g.explorerOpen()) {
-        g.ex.view.resize(g.window.cols, g.window.rows);
+        g.ex.view.frame.resize(g.window.cols, g.window.rows);
         g.ex.backdrop_stale = true;
         g.ex.dirty = true;
         return;
@@ -673,13 +676,13 @@ pub fn @"suspend"(g: *Game) !void {
     try g.viewer.resize(null, g.engine.stats());
 }
 
-/// Clears the screen and draws the paused game, dimmed, around the
-/// browser's `panel` (see `Viewer.backdrop`), in `ws`.
-pub fn backdrop(g: *Game, panel: Renderer.Rect, ws: ?caps.WinSize) !void {
+/// Clears the screen and draws the paused game, dimmed, around `area`,
+/// the browser's panel (see `Viewer.backdrop`), in `ws`.
+pub fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
     try g.viewer.backdrop(
         Renderer.frameFrom(g.engine.frame()),
         if (g.engine.aspect()) |a| @floatCast(a) else null,
-        panel,
+        area,
         ws,
         g.engine.stats(),
     );
@@ -757,7 +760,7 @@ pub fn explorerOpen(g: *const Game) bool {
 
 /// Opens the explorer over this game (a notice instead when there are no
 /// save states to name). A running game is paused and every port let go of.
-fn openExplorer(g: *Game, mode: Explorer.Mode, t: i96) void {
+fn openExplorer(g: *Game, mode: common.StateDir, t: i96) void {
     const verb = switch (mode) {
         .save => "save",
         .load => "load",
@@ -769,7 +772,7 @@ fn openExplorer(g: *Game, mode: Explorer.Mode, t: i96) void {
     e.was_running = !g.engine.paused();
     if (e.was_running) g.engine.apply(.pause, t);
     for (0..host.max_ports) |port| g.engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
-    e.view.resize(g.window.cols, g.window.rows);
+    e.view.frame.resize(g.window.cols, g.window.rows);
     e.backdrop_stale = true;
     e.dirty = true;
     e.repaint = false;
@@ -864,9 +867,9 @@ fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void
         e.dirty = true;
     }
     const v = modes.view();
-    if (v.flag != e.view.cfg.flag or !std.meta.eql(v.notice, e.view.cfg.notice)) e.dirty = true;
-    e.view.cfg.flag = v.flag;
-    e.view.cfg.notice = v.notice;
+    if (v.flag != e.view.frame.flag or !std.meta.eql(v.notice, e.view.notice)) e.dirty = true;
+    e.view.frame.flag = v.flag;
+    e.view.notice = v.notice;
     if (!e.dirty) return;
     e.dirty = false;
     g.drawExplorer() catch |err| {
@@ -877,12 +880,12 @@ fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void
 
 fn drawExplorer(g: *Game) !void {
     const e = &g.ex;
-    const panel = BrowseView.panelFor(g.window.cols, g.window.rows);
-    if (e.backdrop_stale or !std.meta.eql(panel, e.view.cfg.panel)) {
-        if (panel) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
+    const rect = panel.panelFor(g.window.cols, g.window.rows);
+    if (e.backdrop_stale or !std.meta.eql(rect, e.view.frame.panel)) {
+        if (rect) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
     }
     e.backdrop_stale = false;
-    e.view.cfg.panel = panel;
+    e.view.frame.panel = rect;
     e.out.clearRetainingCapacity();
     try e.view.draw(&e.out.writer, &e.x);
     try g.output.writeFn(g.output.ctx, e.out.written());
@@ -1386,12 +1389,12 @@ test "the explorer from game mode: opening pauses the game, a name saves that fr
     try h.init();
     defer h.deinit();
     try h.start(.{ .paused = false });
-    try testing.expectEqual(Modes.Mode.game, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.game, h.modes.view().mode);
     try testing.expect(!h.g.engine.paused());
 
     typeKeys(&h, " se");
     try testing.expect(h.g.explorerOpen() and h.g.engine.paused());
-    try testing.expectEqual(Explorer.Mode.save, h.g.ex.x.mode);
+    try testing.expectEqual(common.StateDir.save, h.g.ex.x.mode);
     // Paused: the frame doesn't move while it is open, and it draws.
     try h.tick();
     const saved = liveCounter();
@@ -1402,7 +1405,7 @@ test "the explorer from game mode: opening pauses the game, a name saves that fr
     typeKeys(&h, "boss");
     pressKey(&h, keys.Event.named(.enter));
     try testing.expect(!h.g.explorerOpen() and !h.g.engine.paused());
-    try testing.expectEqual(Modes.Mode.game, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.game, h.modes.view().mode);
     try settleSaves(&h);
     try testing.expectEqualStrings("Saved 'boss'", h.modes.view().notice.?);
 
@@ -1433,7 +1436,7 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     try settleSaves(&h);
     // The mode key: TUI mode, which pauses.
     pressKey(&h, .{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } });
-    try testing.expectEqual(Modes.Mode.tui, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.tui, h.modes.view().mode);
     try testing.expect(h.g.engine.paused());
 
     typeKeys(&h, " le");
@@ -1451,7 +1454,7 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     // Esc closes: back to TUI mode, still paused.
     pressKey(&h, keys.Event.named(.escape));
     try testing.expect(!h.g.explorerOpen() and h.g.engine.paused());
-    try testing.expectEqual(Modes.Mode.tui, h.modes.view().mode);
+    try testing.expectEqual(common.Mode.tui, h.modes.view().mode);
     try h.tick();
 
     // Ctrl-C closes it and is handed to `Modes`: the quit prompt.
@@ -1473,7 +1476,7 @@ test "the quick keys in the explorer's list act on the game; it stays open" {
     try testing.expect(h.g.explorerOpen());
     try settleSaves(&h);
     try testing.expectEqualStrings("Quick saved", h.modes.view().notice.?);
-    try testing.expectEqualStrings("Quick saved", h.g.ex.view.cfg.notice.?);
+    try testing.expectEqualStrings("Quick saved", h.g.ex.view.notice.?);
 }
 
 test "a core without save states opens no explorer" {

@@ -22,7 +22,8 @@ const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
 const keyname = @import("../config/keyname.zig");
 const leader = @import("../ui/leader.zig");
-const Browser = @import("../browse/Browser.zig");
+const keytable = @import("../ui/keytable.zig");
+const effects = @import("../ui/effects.zig");
 const map = @import("map.zig");
 const Store = @import("Store.zig");
 
@@ -30,7 +31,7 @@ const log = std.log.scoped(.controls);
 
 const Screen = @This();
 
-pub const KeySpec = Browser.KeySpec;
+const KeySpec = keytable.KeySpec;
 
 pub const Config = struct {
     /// `input.leader`: closes the screen; never bindable.
@@ -63,24 +64,7 @@ pub const Effect = union(enum) {
     handoff: keys.Event,
 };
 
-pub const Effects = struct {
-    buf: [8]Effect = undefined,
-    len: usize = 0,
-
-    pub fn push(e: *Effects, x: Effect) void {
-        std.debug.assert(e.len < e.buf.len);
-        e.buf[e.len] = x;
-        e.len += 1;
-    }
-
-    pub fn slice(e: *const Effects) []const Effect {
-        return e.buf[0..e.len];
-    }
-
-    pub fn clear(e: *Effects) void {
-        e.len = 0;
-    }
-};
+pub const Effects = effects.Effects(Effect, 8);
 
 // ---- Key tables --------------------------------------------------------
 
@@ -114,19 +98,10 @@ pub const Action = enum {
     ctrl_c,
 };
 
-pub const Binding = struct {
-    keys: []const KeySpec,
-    label: []const u8,
-    action: Action,
-
-    /// The keys, as help lists them: `j ↓`.
-    pub fn writeKeys(b: Binding, lead: leader.Key, w: *Writer) Writer.Error!void {
-        for (b.keys, 0..) |k, i| {
-            if (i > 0) try w.writeByte(' ');
-            try k.write(lead, w);
-        }
-    }
-};
+const Keys = keytable.KeyTable(Action);
+pub const Binding = Keys.Binding;
+pub const HelpSection = Keys.HelpSection;
+pub const actionFor = Keys.actionFor;
 
 /// Keys every layer takes, ahead of its own table.
 pub const common_keys = [_]Binding{
@@ -175,16 +150,6 @@ pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'g' }, .{ .named = .home } }, .label = "top", .action = .first },
     .{ .keys = &.{ .{ .char = 'G' }, .{ .named = .end } }, .label = "bottom", .action = .last },
     .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
-};
-
-pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
-    for (table) |b| for (b.keys) |k| if (k.matches(e)) return b.action;
-    return null;
-}
-
-pub const HelpSection = struct {
-    title: []const u8,
-    bindings: []const Binding,
 };
 
 /// The help box's contents, in order.
@@ -329,7 +294,7 @@ pub fn writePrompt(s: *const Screen, w: *Writer) Writer.Error!void {
     try w.writeAll(" · Esc cancels");
 }
 
-/// The confirmation's question (`Modes.confirm_hint` follows it).
+/// The confirmation's question (`common.confirm_hint` follows it).
 pub fn writeConfirm(s: *const Screen, w: *Writer) Writer.Error!void {
     switch (s.overlay.?.confirm) {
         .remove => try w.print("Remove controller {d} and its bindings?", .{s.mapping().len}),
@@ -378,39 +343,11 @@ pub fn writeKey(k: keys.Key, w: *Writer) Writer.Error!void {
     switch (k) {
         .char => |c| if (c == ' ')
             try w.writeAll("Space")
-        else if (c > ' ' and c != 0x7f and !(c >= 0x80 and c < 0xa0))
+        else if (keytable.printable(c))
             try w.print("{u}", .{c})
         else
             try w.print("U+{X:0>4}", .{c}),
-        .named => |n| try w.writeAll(switch (n) {
-            .enter => "Enter",
-            .tab => "Tab",
-            .backspace => "Backspace",
-            .escape => "Esc",
-            .up => "↑",
-            .down => "↓",
-            .left => "←",
-            .right => "→",
-            .home => "Home",
-            .end => "End",
-            .page_up => "PgUp",
-            .page_down => "PgDn",
-            .insert => "Insert",
-            .delete => "Delete",
-            .left_shift => "Left Shift",
-            .right_shift => "Right Shift",
-            .left_ctrl => "Left Ctrl",
-            .right_ctrl => "Right Ctrl",
-            .left_alt => "Left Alt",
-            .right_alt => "Right Alt",
-            .left_super => "Left Super",
-            .right_super => "Right Super",
-            .caps_lock => "Caps Lock",
-            else => {
-                const i = @backingInt(n) - @backingInt(keys.Named.f1);
-                return w.print("F{d}", .{i + 1});
-            },
-        }),
+        .named => |n| try w.writeAll(keytable.label(n)),
     }
 }
 
@@ -439,7 +376,7 @@ pub fn handle(s: *Screen, input: keys.Input, out: *Effects) void {
         return;
     }
     if (s.overlay) |o| if (o == .prompt) return s.promptKey(e, out);
-    if (e.key == .named and e.key.named.isModifier()) return;
+    if (e.isModifierKey()) return;
 
     const had_msg = s.msg_len > 0;
     if (e.kind == .press) s.msg_len = 0;
@@ -688,11 +625,8 @@ fn capture(s: *Screen, e: keys.Event, out: *Effects) void {
     out.push(.redraw);
     p.move = null;
     s.msg_len = 0;
-    const k: keys.Key = switch (e.key) {
-        .char => |c| .{ .char = keys.lower(c) },
-        .named => e.key,
-    };
-    const modifier = k == .named and k.named.isModifier();
+    const k = map.normalize(e.key);
+    const modifier = e.isModifierKey();
     if (e.mods.chord() and !modifier) return s.setMsg(chord_text, .{});
     if (keyname.bindable(k)) |why| return s.setMsg("{f}: {s}", .{ quoted(k), why });
     if (keyname.reservedWhy(k, s.config.reserved())) |why|
@@ -768,11 +702,7 @@ const Harness = struct {
     }
 
     fn char(h: *Harness, c: u21) []const Effect {
-        const e: keys.Event = if (c >= 'A' and c <= 'Z')
-            .{ .key = .{ .char = keys.lower(c) }, .shifted = c, .mods = .{ .shift = true } }
-        else
-            keys.Event.char(c);
-        return h.press(e);
+        return h.press(.typed(c));
     }
 
     fn named(h: *Harness, n: keys.Named) []const Effect {
@@ -807,10 +737,7 @@ const Harness = struct {
     }
 };
 
-fn has(effects: []const Effect, want: Effect) bool {
-    for (effects) |e| if (std.meta.eql(e, want)) return true;
-    return false;
-}
+const has = Effects.has;
 
 test "opens at the system list or at a system; Esc backs out one layer, then closes" {
     var h = try Harness.create(.{});

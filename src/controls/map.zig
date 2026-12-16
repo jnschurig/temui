@@ -225,7 +225,7 @@ pub fn defaultMappings() Mappings {
 
 /// Keys are compared with ASCII letters lowercased (Caps Lock, or a config
 /// that wrote `E`).
-fn normalize(k: keys.Key) keys.Key {
+pub fn normalize(k: keys.Key) keys.Key {
     return switch (k) {
         .char => |c| .{ .char = keys.lower(c) },
         .named => k,
@@ -306,7 +306,7 @@ test "lookup: across controllers; shift and caps match, chords don't" {
         }
     }.at;
     try testing.expectEqual(s(0, .up), m.lookup(keys.Event.char('e')));
-    try testing.expectEqual(s(0, .up), m.lookup(.{ .key = .{ .char = 'e' }, .shifted = 'E', .mods = .{ .shift = true } }));
+    try testing.expectEqual(s(0, .up), m.lookup(.typed('E')));
     try testing.expectEqual(s(0, .up), m.lookup(keys.Event.char('E')));
     try testing.expectEqual(s(0, .r), m.lookup(keys.Event.char(';')));
     try testing.expectEqual(s(0, .start), m.lookup(.{ .key = .{ .char = 'h' }, .kind = .release }));

@@ -185,16 +185,6 @@ pub fn find(l: *const Listing, name: []const u8) ?usize {
     return null;
 }
 
-/// Whether every whitespace-separated term of `query` is a case-insensitive
-/// substring of the entry's name. An empty query matches everything.
-pub fn matches(query: []const u8, e: Entry) bool {
-    var terms = std.mem.tokenizeAny(u8, query, " \t");
-    while (terms.next()) |t| {
-        if (std.ascii.findIgnoreCase(e.name, t) == null) return false;
-    }
-    return true;
-}
-
 /// The text for "cannot read <dir>: <reason>".
 pub fn reason(err: anyerror) []const u8 {
     return switch (err) {
@@ -401,16 +391,7 @@ test "an unreadable directory fails with a reason" {
     try testing.expectEqualStrings("permission denied", reason(Listing.read(testing.io, testing.allocator, locked, .{}, &progress, &cancel).failed));
 }
 
-test "search terms and find" {
-    const e: Entry = .{ .name = "Super Mario World (USA).sfc", .system = .snes };
-    try testing.expect(matches("", e));
-    try testing.expect(matches("  ", e));
-    try testing.expect(matches("mario", e));
-    try testing.expect(matches("WORLD mar", e));
-    try testing.expect(matches("usa .sfc", e));
-    try testing.expect(!matches("mario zelda", e));
-    try testing.expect(!matches("mariow", e));
-
+test "find" {
     var t = try Tree.init();
     defer t.deinit();
     try t.file("a.gb");

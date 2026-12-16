@@ -26,39 +26,17 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
-const Rect = @import("../render/layout.zig").Rect;
 const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
-const statusline = @import("../ui/statusline.zig");
-const Modes = @import("../play/Modes.zig");
-const BrowseView = @import("../browse/View.zig");
-const Geom = BrowseView.Geom;
-const Line = BrowseView.Line;
+const common = @import("../ui/common.zig");
+const panel = @import("../ui/panel.zig");
+const Geom = panel.Geom;
+const Line = panel.Line;
 const ConfigFile = @import("../config/Config.zig");
 const map = @import("map.zig");
 const Screen = @import("Screen.zig");
 
 const View = @This();
-
-pub const Config = struct {
-    /// The window, in cells.
-    cols: u32,
-    rows: u32,
-    /// Reverse video for boxes and the status line.
-    basic_color: bool = false,
-    /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
-    flag: Modes.Flag = .none,
-    /// `status_line.browser`.
-    layout: statusline.Layout = statusline.browser_layout,
-    /// `status_line.icons`, resolved.
-    icons: statusline.Icons = .ascii,
-    /// Over a loaded game: the panel, border included (`browse/View.panelFor`).
-    /// Null: the whole window.
-    panel: ?Rect = null,
-    /// The loaded game's name, for the status line (`Zelda · paused`);
-    /// empty when none is loaded. Not owned.
-    game: []const u8 = "",
-};
 
 pub const title = "Controls";
 /// The systems pane's header, beside the tabs.
@@ -70,53 +48,27 @@ pub const unbound_text = "unbound";
 const systems_cols = 10;
 const button_cols = 8;
 
-cfg: Config,
-help_buf: [BrowseView.help_buf_len]u8 = undefined,
-help_lines: [BrowseView.max_help_lines][]const u8 = undefined,
+frame: panel.Frame,
+/// The loaded game's name, for the status line (`Zelda · paused`); empty
+/// when none is loaded. Not owned.
+game: []const u8 = "",
+help_buf: [panel.help_buf_len]u8 = undefined,
+help_lines: [panel.max_help_lines][]const u8 = undefined,
 /// A box's lines that didn't fit, copied for the status line.
 overflow_buf: [1024]u8 = undefined,
 overflow_lines: [4][]const u8 = undefined,
 overflow_len: usize = 0,
 
-pub fn init(cfg: Config) View {
-    return .{ .cfg = cfg };
-}
-
-/// The window changed size; the next `draw` uses the new one.
-pub fn resize(v: *View, cols: u32, rows: u32) void {
-    v.cfg.cols = cols;
-    v.cfg.rows = rows;
-}
-
-pub fn tooSmall(v: *const View) bool {
-    if (v.cfg.panel != null) return false;
-    return v.cfg.rows < BrowseView.min_rows or v.cfg.cols == 0;
-}
-
-fn geom(v: *const View) Geom {
-    if (v.cfg.panel) |p| return .{ .framed = true, .outer = p };
-    return .{ .framed = false, .outer = .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows -| 1 } };
+pub fn init(frame: panel.Frame) View {
+    return .{ .frame = frame };
 }
 
 /// Writes the whole window (or panel and status line) for `s`.
 pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
-    if (v.tooSmall()) {
-        try w.writeAll(sgr.reset ++ "\x1b[2J");
-        if (v.cfg.rows > 0 and v.cfg.cols > 0) {
-            try sgr.cup(w, 1, 1);
-            _ = try text.writeEscaped(w, BrowseView.too_small_text, v.cfg.cols, .{});
-        }
-        return;
-    }
-    const g = v.geom();
-    try drawHeader(w, g);
-    try drawBody(w, g, s);
-    if (g.framed) {
-        try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
-        try w.writeAll(sgr.reset ++ "└");
-        for (0..g.inner()) |_| try w.writeAll("─");
-        try w.writeAll("┘");
-    }
+    if (try v.frame.drawTooSmall(w)) return;
+    try drawHeader(w, v.frame);
+    try drawBody(w, v.frame.geom(), s);
+    try v.frame.drawBottom(w);
     const overflow = try v.drawOverlay(w, s);
     try v.drawStatus(w, s, overflow);
 }
@@ -126,16 +78,10 @@ pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
 /// `─ Controls ───…`: a rule with the title, setting it apart from the
 /// `System` header below; the panel's top border, corners and all, over a
 /// game.
-fn drawHeader(w: *Writer, g: Geom) Writer.Error!void {
-    var l: Line = if (g.framed) blk: {
-        try sgr.cup(w, g.outer.row, g.outer.col);
-        try w.writeAll(sgr.reset ++ "┌");
-        break :blk .{ .w = w, .cols = g.inner() };
-    } else try .begin(w, g.outer.row, g.outer.cols);
-    l.pad = "─";
+fn drawHeader(w: *Writer, frame: panel.Frame) Writer.Error!void {
+    var l = try frame.beginHeader(w);
     try l.plain("─ " ++ title ++ " ");
-    try l.end();
-    if (g.framed) try w.writeAll("┐");
+    try frame.endHeader(&l);
 }
 
 /// The rows below the header: the warning and the override note, then the
@@ -210,11 +156,11 @@ fn scrollFor(sel: usize, rows: u32) usize {
 /// ` SNES     `, in reverse video across the pane when selected.
 fn systemCell(l: *Line, s: *const Screen, sys: map.System) Writer.Error!void {
     const sel = sys == s.system;
-    if (sel) try l.w.writeAll("\x1b[7m");
+    if (sel) try l.w.writeAll(sgr.reverse);
     try l.plain(" ");
     try l.plain(Screen.systemLabel(sys));
     try l.padTo(systems_cols);
-    if (sel) try l.w.writeAll("\x1b[27m");
+    if (sel) try l.w.writeAll(sgr.no_reverse);
 }
 
 /// How wide each tab's label is: ` Controller 1 ` when every tab fits so
@@ -240,9 +186,9 @@ fn tabsRow(l: *Line, s: *const Screen) Writer.Error!void {
     try l.plain("│");
     for (0..s.mapping().len) |i| {
         var buf: [16]u8 = undefined;
-        if (i == s.tab) try l.w.writeAll("\x1b[7m");
+        if (i == s.tab) try l.w.writeAll(sgr.reverse);
         try l.plain(tabLabel(&buf, cells, i));
-        if (i == s.tab) try l.w.writeAll("\x1b[27m");
+        if (i == s.tab) try l.w.writeAll(sgr.no_reverse);
         try l.plain("│");
     }
 }
@@ -263,7 +209,7 @@ fn ruleRow(l: *Line, s: *const Screen) Writer.Error!void {
 /// the pane's edge.
 fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.Error!void {
     const base = l.at;
-    if (selected) try l.w.writeAll("\x1b[7m");
+    if (selected) try l.w.writeAll(sgr.reverse);
     try l.plain(" ");
     try l.plain(Screen.buttonLabel(b));
     try l.padTo(base + 1 + button_cols);
@@ -273,34 +219,26 @@ fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.E
         Screen.writeKey(k, &kw) catch unreachable; // labels are short
         try l.escaped(kw.buffered(), l.cols, false);
     } else {
-        try l.w.writeAll("\x1b[2m");
+        try l.w.writeAll(sgr.dim);
         try l.plain(unbound_text);
-        try l.w.writeAll("\x1b[22m");
+        try l.w.writeAll(sgr.no_dim);
     }
 }
 
 // ---- Boxes and the status line -----------------------------------------
 
-/// The area boxes go in: everything above the status line, or the panel's
-/// inside.
-fn boxArea(v: *const View) Rect {
-    const g = v.geom();
-    if (g.framed) return .{ .col = g.col(), .row = g.firstRow(), .cols = g.inner(), .rows = g.bodyRows() };
-    return .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows - 1 };
-}
-
 /// Draws the open overlay. Returns the text of a box with no room, for the
 /// status line.
 fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8 {
-    const area = v.boxArea();
+    const area = v.frame.boxArea();
     const o = s.overlay orelse return &.{};
     var buf: [512]u8 = undefined;
     var lines_buf: [2][]const u8 = undefined;
     const lines: []const []const u8 = switch (o) {
         .help => {
             s.setPageRows(area.rows -| 3);
-            const all = BrowseView.helpText(&Screen.help_sections, s.config.leader, &v.help_buf, &v.help_lines);
-            return BrowseView.drawScrolled(w, all, area, s, v.cfg.basic_color);
+            const all = panel.helpText(&Screen.help_sections, s.config.leader, &v.help_buf, &v.help_lines);
+            return panel.drawScrolled(w, all, area, s, v.frame.basic_color);
         },
         .err => s.errLines(),
         .prompt => blk: {
@@ -316,7 +254,7 @@ fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8
         .confirm => blk: {
             var bw: Writer = .fixed(&buf);
             s.writeConfirm(&bw) catch {};
-            lines_buf = .{ bw.buffered(), Modes.confirm_hint };
+            lines_buf = .{ bw.buffered(), common.confirm_hint };
             break :blk &lines_buf;
         },
     };
@@ -333,32 +271,22 @@ fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8
         }
         return v.overflow_lines[0..v.overflow_len];
     };
-    try boxes.draw(w, r, lines, v.cfg.basic_color);
+    try boxes.draw(w, r, lines, v.frame.basic_color);
     return &.{};
 }
 
 fn drawStatus(v: *View, w: *Writer, s: *const Screen, overflow: []const []const u8) Writer.Error!void {
-    var game_buf: [512]u8 = undefined;
-    const game: []const u8 = if (v.cfg.game.len > 0)
-        std.fmt.bufPrint(&game_buf, "{s} · paused", .{v.cfg.game}) catch v.cfg.game
-    else
-        "";
     var notice: [1][]const u8 = undefined;
     const in_prompt = if (s.overlay) |o| o == .prompt else false;
     const message: []const []const u8 = if (overflow.len > 0) overflow else if (!in_prompt and s.message() != null) blk: {
         notice[0] = s.message().?;
         break :blk &notice;
     } else &.{};
-    var buf: [statusline.max_len]u8 = undefined;
-    const row = statusline.format(&buf, .{
+    try v.frame.drawStatus(w, .{
         .mode = .controls,
-        .flag = v.cfg.flag,
         .leader = s.config.leader,
         .message = message,
-        .game = game,
-        .icons = v.cfg.icons,
-    }, v.cfg.layout, v.cfg.cols);
-    try statusline.draw(w, v.cfg.rows, row, v.cfg.basic_color);
+    }, v.game);
 }
 
 // ---------------------------------------------------------------- tests
@@ -402,11 +330,7 @@ const Harness = struct {
     }
 
     fn char(h: *Harness, c: u21) void {
-        const e: keys.Event = if (c >= 'A' and c <= 'Z')
-            .{ .key = .{ .char = keys.lower(c) }, .shifted = c, .mods = .{ .shift = true } }
-        else
-            keys.Event.char(c);
-        h.press(e);
+        h.press(.typed(c));
     }
 
     fn named(h: *Harness, n: keys.Named) void {
@@ -601,7 +525,7 @@ test "confirmation, error and help boxes; a message on the status line" {
     h.char('R');
     try h.render();
     const q = h.rowOf("Reset SNES to the built-in controls, taking it out of controls.lua?").?;
-    try testing.expect(h.lineHas(q + 1, Modes.confirm_hint));
+    try testing.expect(h.lineHas(q + 1, common.confirm_hint));
     h.named(.enter);
     try h.render();
     try testing.expect(h.lineHas(14, "SNES: back to the built-in controls"));
@@ -617,10 +541,10 @@ test "confirmation, error and help boxes; a message on the status line" {
     h.char('?');
     try h.render();
     try testing.expect(h.lineHas(2, "Systems"));
-    try testing.expect(h.lineHas(12, BrowseView.more_below));
+    try testing.expect(h.lineHas(12, panel.more_below));
     h.char('G');
     try h.render();
-    try testing.expect(h.lineHas(2, BrowseView.more_above));
+    try testing.expect(h.lineHas(2, panel.more_above));
     try testing.expect(h.lineHas(12, "close help"));
     h.named(.escape);
     try h.render();
@@ -656,7 +580,7 @@ test "too small, a box with no room on the status line, and a panel over a game"
     defer s.destroy();
     s.openAt(null);
     try s.render();
-    try testing.expectEqualStrings(BrowseView.too_small_text, s.trimmed(1));
+    try testing.expectEqualStrings(panel.too_small_text, s.trimmed(1));
 
     var n = try Harness.create(18, 8);
     defer n.destroy();
@@ -668,9 +592,9 @@ test "too small, a box with no room on the status line, and a panel over a game"
     const hashes: [80]u8 = @splat('#');
     var h = try Harness.create(80, 24);
     defer h.destroy();
-    const p = BrowseView.panelFor(80, 24).?;
-    h.view.cfg.panel = p;
-    h.view.cfg.game = "Zel\x1bda";
+    const p = panel.panelFor(80, 24).?;
+    h.view.frame.panel = p;
+    h.view.game = "Zel\x1bda";
     for (1..24) |r| {
         var buf: [16]u8 = undefined;
         try h.term.feed(try std.fmt.bufPrint(&buf, "\x1b[{d};1H", .{r}));

@@ -298,6 +298,25 @@ pub fn escaped(s: []const u8) Escaped {
     return .{ .s = s, .wtf8 = builtin.os.tag == .windows };
 }
 
+/// Whether every whitespace-separated term of `query` is a case-insensitive
+/// substring of `name`: the browser's search and the explorer's filter. An
+/// empty query matches everything.
+pub fn matches(query: []const u8, name: []const u8) bool {
+    var terms = std.mem.tokenizeAny(u8, query, " \t");
+    while (terms.next()) |t| {
+        if (std.ascii.findIgnoreCase(name, t) == null) return false;
+    }
+    return true;
+}
+
+/// Where the last code point of `s` starts (a prompt's Backspace).
+pub fn lastCodePointStart(s: []const u8) usize {
+    if (s.len == 0) return 0;
+    var i = s.len - 1;
+    while (i > 0 and s[i] & 0xC0 == 0x80) i -= 1;
+    return i;
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -447,4 +466,22 @@ test "the fit variant stops when the fixed writer is full" {
     var w: std.Io.Writer = .fixed(&buf);
     try testing.expectEqual(3, writeCleanFit(&w, "aドラ", 99));
     try testing.expectEqualStrings("aド", w.buffered());
+}
+
+test "search terms" {
+    const name = "Super Mario World (USA).sfc";
+    try testing.expect(matches("", name));
+    try testing.expect(matches("  ", name));
+    try testing.expect(matches("mario", name));
+    try testing.expect(matches("WORLD mar", name));
+    try testing.expect(matches("usa .sfc", name));
+    try testing.expect(!matches("mario zelda", name));
+    try testing.expect(!matches("mariow", name));
+}
+
+test "lastCodePointStart steps back over a whole UTF-8 sequence" {
+    try testing.expectEqual(0, lastCodePointStart(""));
+    try testing.expectEqual(1, lastCodePointStart("ab"));
+    try testing.expectEqual(1, lastCodePointStart("aé"));
+    try testing.expectEqual(1, lastCodePointStart("a→"));
 }

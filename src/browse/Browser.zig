@@ -33,8 +33,12 @@ const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
 const keys = @import("../term/keys.zig");
 const text = @import("../term/text.zig");
-const Modes = @import("../play/Modes.zig");
+const common = @import("../ui/common.zig");
 const leader = @import("../ui/leader.zig");
+const keytable = @import("../ui/keytable.zig");
+const ListCursor = @import("../ui/ListCursor.zig");
+const effects = @import("../ui/effects.zig");
+const KeySpec = keytable.KeySpec;
 const path = @import("../fs/path.zig");
 const pathinput = @import("pathinput.zig");
 const Listing = @import("Listing.zig");
@@ -109,24 +113,7 @@ pub const Effect = union(enum) {
     quit,
 };
 
-pub const Effects = struct {
-    buf: [16]Effect = undefined,
-    len: usize = 0,
-
-    pub fn push(e: *Effects, x: Effect) void {
-        std.debug.assert(e.len < e.buf.len);
-        e.buf[e.len] = x;
-        e.len += 1;
-    }
-
-    pub fn slice(e: *const Effects) []const Effect {
-        return e.buf[0..e.len];
-    }
-
-    pub fn clear(e: *Effects) void {
-        e.len = 0;
-    }
-};
+pub const Effects = effects.Effects(Effect, 16);
 
 // ---- Key tables --------------------------------------------------------
 
@@ -169,95 +156,11 @@ pub const Action = enum {
     complete_back,
 };
 
-/// One key as the tables name it.
-pub const KeySpec = union(enum) {
-    /// A character, as typed (`produced`), so `G` and `g` differ. No Ctrl,
-    /// Alt or Super.
-    char: u21,
-    /// A named key, Shift ignored, no chord modifier.
-    named: keys.Named,
-    /// A named key with Shift (Shift-Tab), no chord modifier. Listed before
-    /// the same key's `named` entry.
-    shift_named: keys.Named,
-    /// Ctrl plus this character.
-    ctrl: u21,
-    /// Any key that types a printable character, Space included.
-    printable,
-    /// The configured leader: dispatched ahead of the tables (`handle`),
-    /// so it never matches here; listed for help.
-    leader,
-
-    pub fn matches(k: KeySpec, e: keys.Event) bool {
-        return switch (k) {
-            .leader => false,
-            .char => |c| !e.mods.chord() and e.produced() == c,
-            .named => |n| !e.mods.chord() and e.key == .named and e.key.named == n,
-            .shift_named => |n| !e.mods.chord() and e.mods.shift and e.key == .named and e.key.named == n,
-            .ctrl => |c| e.isChord(c),
-            .printable => !e.mods.chord() and if (e.produced()) |c| printable(c) else false,
-        };
-    }
-
-    /// How help names the key, with `lead` as the leader.
-    pub fn write(k: KeySpec, lead: leader.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        switch (k) {
-            .leader => try leader.format(lead, w),
-            .char => |c| if (c == ' ') try w.writeAll("Space") else try w.print("{u}", .{c}),
-            .named => |n| try w.writeAll(namedLabel(n)),
-            .shift_named => |n| try w.print("Shift-{s}", .{namedLabel(n)}),
-            .ctrl => |c| try w.print("Ctrl-{c}", .{std.ascii.toUpper(@intCast(c))}),
-            .printable => try w.writeAll("text"),
-        }
-    }
-};
-
-fn printable(c: u21) bool {
-    return c >= 0x20 and c != 0x7f and !(c >= 0x80 and c < 0xa0);
-}
-
-fn namedLabel(n: keys.Named) []const u8 {
-    return switch (n) {
-        .enter => "Enter",
-        .tab => "Tab",
-        .backspace => "Backspace",
-        .escape => "Esc",
-        .up => "↑",
-        .down => "↓",
-        .left => "←",
-        .right => "→",
-        .home => "Home",
-        .end => "End",
-        .page_up => "PgUp",
-        .page_down => "PgDn",
-        .f1 => "F1",
-        .f2 => "F2",
-        .f3 => "F3",
-        .f4 => "F4",
-        .f5 => "F5",
-        .f6 => "F6",
-        .f7 => "F7",
-        .f8 => "F8",
-        .f9 => "F9",
-        .f10 => "F10",
-        .f11 => "F11",
-        .f12 => "F12",
-        else => @tagName(n),
-    };
-}
-
-pub const Binding = struct {
-    keys: []const KeySpec,
-    label: []const u8,
-    action: Action,
-
-    /// The keys, as help lists them: `j ↓`.
-    pub fn writeKeys(b: Binding, lead: leader.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (b.keys, 0..) |k, i| {
-            if (i > 0) try w.writeByte(' ');
-            try k.write(lead, w);
-        }
-    }
-};
+const Keys = keytable.KeyTable(Action);
+pub const Binding = Keys.Binding;
+pub const HelpSection = Keys.HelpSection;
+pub const actionFor = Keys.actionFor;
+pub const bindingFor = Keys.bindingFor;
 
 /// Keys every context takes, ahead of its own table.
 pub const common_keys = [_]Binding{
@@ -323,20 +226,6 @@ pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'g' }, .{ .named = .home } }, .label = "top", .action = .first },
     .{ .keys = &.{ .{ .char = 'G' }, .{ .named = .end } }, .label = "bottom", .action = .last },
     .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
-};
-
-pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
-    return if (bindingFor(table, e)) |b| b.action else null;
-}
-
-pub fn bindingFor(table: []const Binding, e: keys.Event) ?Binding {
-    for (table) |b| for (b.keys) |k| if (k.matches(e)) return b;
-    return null;
-}
-
-pub const HelpSection = struct {
-    title: []const u8,
-    bindings: []const Binding,
 };
 
 /// The help overlay's contents, in order.
@@ -482,11 +371,8 @@ dir: ?[]u8 = null,
 content: Content = .none,
 /// Indexes into the listing's entries that the filter leaves.
 visible: std.ArrayList(usize) = .empty,
-/// Index into `visible`.
-sel: usize = 0,
-/// The first visible row shown.
-scroll: usize = 0,
-list_rows: usize = 1,
+/// The selection and scroll, over `visible`.
+cursor: ListCursor = .{},
 /// The search filter, owned (empty: none).
 filter: std.ArrayList(u8) = .empty,
 pending: ?Pending = null,
@@ -550,16 +436,16 @@ pub fn listingReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Erro
     b.pending = null;
     defer b.freeSelect(p.select);
     const same_dir = b.isCurrentDir(p.path);
-    const prev_sel = b.sel;
+    const prev_sel = b.cursor.sel;
     b.setDir(p.path, same_dir);
     b.dropContent();
     b.content = .{ .listing = listing };
     try b.refilter();
-    b.sel = switch (p.select) {
+    b.cursor.sel = switch (p.select) {
         .first => 0,
         .name => |n| b.visibleIndexOf(n) orelse if (same_dir) prev_sel else 0,
     };
-    b.clampSel();
+    b.cursor.clamp(b.visible.items.len);
     if (listing.truncated) {
         log.warn("{f}: too many entries, read the first {d}", .{ text.escaped(b.dir.?), listing.entries.len });
         b.setNotice(truncated_text, p.since);
@@ -587,8 +473,7 @@ pub fn readFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!voi
     b.dropContent();
     b.content = .{ .failed = err };
     b.visible.clearRetainingCapacity();
-    b.sel = 0;
-    b.scroll = 0;
+    b.cursor.reset();
     out.push(.redraw);
 }
 
@@ -710,8 +595,7 @@ pub fn showError(b: *Browser, lines: []const []const u8, out: *Effects) Allocato
 
 /// The list area's height in rows.
 pub fn setListRows(b: *Browser, rows: usize) void {
-    b.list_rows = @max(rows, 1);
-    b.clampSel();
+    b.cursor.setRows(rows, b.visible.items.len);
 }
 
 /// A game is loaded from `rom` (logical path), named `name`.
@@ -739,7 +623,7 @@ pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator
         .key => |e| e,
     };
     if (e.kind == .release) return;
-    if (e.key == .named and e.key.named.isModifier()) return;
+    if (e.isModifierKey()) return;
 
     if (actionFor(&common_keys, e)) |a| {
         if (e.kind == .press) try b.run(a, e, now, out);
@@ -813,8 +697,8 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
         .up => b.moveBy(-1, out),
         .first => b.moveTo(0, out),
         .last => b.moveTo(b.visible.items.len -| 1, out),
-        .page_down => b.moveBy(@intCast(b.list_rows), out),
-        .page_up => b.moveBy(-@as(isize, @intCast(b.list_rows)), out),
+        .page_down => b.moveBy(@intCast(b.cursor.rows), out),
+        .page_up => b.moveBy(-@as(isize, @intCast(b.cursor.rows)), out),
         .enter_dir, .open, .parent, .reread, .roms_dir => {
             // One read at a time; a launch waits for the read too.
             if (b.pending != null) return;
@@ -855,7 +739,7 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
             out.push(.open_controls);
         },
         .back => try b.back(out),
-        .quit => b.openBox(.quit, &Modes.quit_prompt_text, null, out),
+        .quit => b.openBox(.quit, &common.quit_prompt_text, null, out),
         .ctrl_c => try b.ctrlC(now, out),
         .type => try b.typeChar(e.produced().?, out),
         .backspace => try b.editPrompt(.backspace, out),
@@ -879,8 +763,7 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
             b.dropSearch();
             b.filter.clearRetainingCapacity();
             try b.refilter();
-            b.sel = if (prev) |p| b.visibleIndexOf(p) orelse 0 else 0;
-            b.clampSel();
+            b.cursor.keep(b.visible.items, if (prev) |p| b.entryIndexOf(p) else null);
             log.debug("search cancelled", .{});
             out.push(.redraw);
         },
@@ -900,8 +783,7 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
                 const keep = b.selectedIndex();
                 b.filter.clearRetainingCapacity();
                 try b.refilter();
-                b.sel = if (keep) |k| std.mem.indexOfScalar(usize, b.visible.items, k) orelse 0 else 0;
-                b.clampSel();
+                b.cursor.keep(b.visible.items, keep);
                 log.debug("filter cleared", .{});
                 out.push(.redraw);
                 return;
@@ -964,7 +846,7 @@ fn ctrlC(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
         },
         else => b.closeBox(out),
     };
-    b.ctrl_c_until = now + Modes.ctrl_c_window_ns;
+    b.ctrl_c_until = now + common.ctrl_c_window_ns;
     out.push(.redraw);
 }
 
@@ -973,7 +855,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
     const enter = named == .enter;
     switch (b.box.?) {
         .help => unreachable, // `helpKey`
-        .quit => if (Modes.confirmsQuit(e)) {
+        .quit => if (common.confirmsQuit(e)) {
             log.info("quit confirmed", .{});
             out.push(.quit);
         } else {
@@ -1016,7 +898,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
 fn helpKey(b: *Browser, e: keys.Event, out: *Effects) void {
     const a = actionFor(&help_keys, e) orelse return;
     if (e.kind == .repeat and !repeats(a)) return;
-    const page = b.list_rows;
+    const page = b.cursor.rows;
     const old = b.help_scroll;
     switch (a) {
         .down => b.help_scroll +|= 1,
@@ -1059,17 +941,11 @@ fn closeMenu(b: *Browser, out: *Effects) void {
 }
 
 fn moveBy(b: *Browser, delta: isize, out: *Effects) void {
-    const n = b.visible.items.len;
-    if (n == 0) return;
-    const target: isize = @as(isize, @intCast(b.sel)) + delta;
-    b.moveTo(@intCast(std.math.clamp(target, 0, @as(isize, @intCast(n - 1)))), out);
+    if (b.cursor.moveBy(b.visible.items.len, delta)) out.push(.redraw);
 }
 
 fn moveTo(b: *Browser, i: usize, out: *Effects) void {
-    if (b.visible.items.len == 0 or i == b.sel) return;
-    b.sel = i;
-    b.clampSel();
-    out.push(.redraw);
+    if (b.cursor.moveTo(b.visible.items.len, i)) out.push(.redraw);
 }
 
 /// `l` (dirs only) or Enter (`launch_roms`) on the selected entry.
@@ -1148,7 +1024,7 @@ fn emitLaunch(b: *Browser, rom: []u8, out: *Effects) void {
 fn openSwitchConfirm(b: *Browser, rom: []u8, other: []const u8, out: *Effects) Allocator.Error!void {
     errdefer b.gpa.free(rom);
     const buf = try std.fmt.allocPrint(b.gpa, "Stop {s} and launch {s}? Unsaved progress is lost.", .{ b.loaded.?.name, other });
-    b.openBox(.{ .switch_game = rom }, &.{ buf, Modes.confirm_hint }, buf, out);
+    b.openBox(.{ .switch_game = rom }, &.{ buf, common.confirm_hint }, buf, out);
 }
 
 // ---- Prompts -----------------------------------------------------------
@@ -1187,7 +1063,7 @@ fn editPrompt(b: *Browser, edit: Edit, out: *Effects) Allocator.Error!void {
         .browse => unreachable,
     };
     const keep = switch (edit) {
-        .backspace => lastCodePointStart(buf.items),
+        .backspace => text.lastCodePointStart(buf.items),
         .clear => 0,
         .delete_word => pathinput.deleteWord(buf.items, b.config.os),
     };
@@ -1309,9 +1185,7 @@ fn setPromptMsg(b: *Browser, comptime fmt: []const u8, args: anytype) Allocator.
 fn applyFilter(b: *Browser, out: *Effects) Allocator.Error!void {
     const keep = b.selectedIndex();
     try b.refilter();
-    b.sel = if (keep) |k| std.mem.indexOfScalar(usize, b.visible.items, k) orelse 0 else 0;
-    b.scroll = @min(b.scroll, b.sel);
-    b.clampSel();
+    b.cursor.keep(b.visible.items, keep);
     out.push(.redraw);
 }
 
@@ -1331,7 +1205,7 @@ pub fn selected(b: *const Browser) ?Listing.Entry {
         else => return null,
     };
     if (b.visible.items.len == 0) return null;
-    return l.entries[b.visible.items[b.sel]];
+    return l.entries[b.visible.items[b.cursor.sel]];
 }
 
 /// The directory's entry count (the status line's total).
@@ -1361,7 +1235,7 @@ pub fn menu(b: *const Browser) []const MenuItem {
 
 /// The box to draw: the Ctrl-C prompt while it shows, else the open box.
 pub fn boxView(b: *const Browser) ?BoxView {
-    if (b.ctrl_c_until != null) return .{ .kind = .ctrl_c, .lines = &Modes.ctrl_c_text, .modal = false };
+    if (b.ctrl_c_until != null) return .{ .kind = .ctrl_c, .lines = &common.ctrl_c_text, .modal = false };
     const box = b.box orelse return null;
     return .{ .kind = box, .lines = b.box_lines[0..b.box_len], .modal = true };
 }
@@ -1388,8 +1262,8 @@ pub fn visibleEntry(b: *const Browser, i: usize) Listing.Entry {
 }
 
 /// The selection's index into the visible entries, and the first one shown.
-pub fn selection(b: *const Browser) struct { sel: usize, scroll: usize } {
-    return .{ .sel = b.sel, .scroll = b.scroll };
+pub fn selection(b: *const Browser) ListCursor {
+    return b.cursor;
 }
 
 pub fn loadedName(b: *const Browser) ?[]const u8 {
@@ -1425,7 +1299,7 @@ pub fn candidates(b: *const Browser) ?struct { items: []const pathinput.Candidat
 /// The listing index of the selected entry.
 fn selectedIndex(b: *const Browser) ?usize {
     if (b.content != .listing or b.visible.items.len == 0) return null;
-    return b.visible.items[b.sel];
+    return b.visible.items[b.cursor.sel];
 }
 
 fn isCurrentDir(b: *const Browser, p: []const u8) bool {
@@ -1438,7 +1312,7 @@ fn setDir(b: *Browser, p: []u8, same: bool) void {
     b.dir = p;
     if (!same) {
         b.filter.clearRetainingCapacity();
-        b.scroll = 0;
+        b.cursor.scroll = 0;
         // Nothing from before the search is left to restore.
         if (b.search) |*s| if (s.prev) |prev| {
             b.gpa.free(prev);
@@ -1454,8 +1328,16 @@ fn refilter(b: *Browser) Allocator.Error!void {
         else => return,
     };
     for (l.entries, 0..) |e, i| {
-        if (Listing.matches(b.filter.items, e)) try b.visible.append(b.gpa, i);
+        if (text.matches(b.filter.items, e.name)) try b.visible.append(b.gpa, i);
     }
+}
+
+/// The listing index of the entry named `name`.
+fn entryIndexOf(b: *const Browser, name: []const u8) ?usize {
+    return switch (b.content) {
+        .listing => |*l| l.find(name),
+        else => null,
+    };
 }
 
 fn visibleIndexOf(b: *const Browser, name: []const u8) ?usize {
@@ -1465,21 +1347,6 @@ fn visibleIndexOf(b: *const Browser, name: []const u8) ?usize {
     };
     for (b.visible.items, 0..) |i, v| if (std.mem.eql(u8, l.entries[i].name, name)) return v;
     return null;
-}
-
-/// Keeps the selection in range and on screen.
-fn clampSel(b: *Browser) void {
-    const n = b.visible.items.len;
-    if (n == 0) {
-        b.sel = 0;
-        b.scroll = 0;
-        return;
-    }
-    b.sel = @min(b.sel, n - 1);
-    if (b.sel < b.scroll) b.scroll = b.sel;
-    if (b.sel >= b.scroll + b.list_rows) b.scroll = b.sel + 1 - b.list_rows;
-    // No empty rows below the last entry while entries are scrolled off.
-    b.scroll = @min(b.scroll, n -| b.list_rows);
 }
 
 /// Opens `box` with `lines` (copied into `box_lines`; they slice `buf`,
@@ -1563,14 +1430,6 @@ fn freeSelect(b: *Browser, s: Select) void {
         .first => {},
         .name => |n| b.gpa.free(n),
     }
-}
-
-/// Where the last code point of `s` starts.
-fn lastCodePointStart(s: []const u8) usize {
-    if (s.len == 0) return 0;
-    var i = s.len - 1;
-    while (i > 0 and s[i] & 0xC0 == 0x80) i -= 1;
-    return i;
 }
 
 /// The longest prefix of `s` that fits `max` bytes, not splitting a UTF-8
@@ -1676,13 +1535,10 @@ const Harness = struct {
     }
 };
 
-fn has(effects: []const Effect, tag: std.meta.Tag(Effect)) bool {
-    for (effects) |e| if (e == tag) return true;
-    return false;
-}
+const has = Effects.hasTag;
 
-fn launched(effects: []const Effect) ?[]const u8 {
-    for (effects) |e| switch (e) {
+fn launched(fx: []const Effect) ?[]const u8 {
+    for (fx) |e| switch (e) {
         .launch => |p| return p,
         else => {},
     };
@@ -1711,13 +1567,13 @@ test "moving: bounds, first and last, paging, and scroll" {
     try h.expectSelected("d1");
 
     // G and g are told apart by the produced character.
-    _ = try h.key(.{ .key = .{ .char = 'g' }, .shifted = 'G', .mods = .{ .shift = true } }, 0);
+    _ = try h.key(.typed('G'), 0);
     try h.expectSelected("h.gb");
-    try testing.expectEqual(@as(usize, 5), h.b.scroll); // the last 5 rows show
+    try testing.expectEqual(@as(usize, 5), h.b.cursor.scroll); // the last 5 rows show
     try testing.expect(!has(try h.char('j'), .redraw));
     _ = try h.char('g');
     try h.expectSelected("d0");
-    try testing.expectEqual(@as(usize, 0), h.b.scroll);
+    try testing.expectEqual(@as(usize, 0), h.b.cursor.scroll);
     _ = try h.named(.end);
     try h.expectSelected("h.gb");
     _ = try h.named(.home);
@@ -1726,12 +1582,12 @@ test "moving: bounds, first and last, paging, and scroll" {
     // A page is the list's height (5), clamped at the ends.
     _ = try h.named(.page_down);
     try h.expectSelected("d.gb");
-    try testing.expectEqual(@as(usize, 1), h.b.scroll);
+    try testing.expectEqual(@as(usize, 1), h.b.cursor.scroll);
     _ = try h.key(ctrl('d'), 0);
     try h.expectSelected("h.gb");
     _ = try h.key(ctrl('u'), 0);
     try h.expectSelected("c.gb");
-    try testing.expectEqual(@as(usize, 4), h.b.scroll);
+    try testing.expectEqual(@as(usize, 4), h.b.cursor.scroll);
     _ = try h.named(.page_up);
     try h.expectSelected("d0");
 
@@ -1744,9 +1600,9 @@ test "moving: bounds, first and last, paging, and scroll" {
     // A smaller list keeps the selection on screen.
     _ = try h.named(.end);
     h.b.setListRows(2);
-    try testing.expectEqual(@as(usize, 8), h.b.scroll);
+    try testing.expectEqual(@as(usize, 8), h.b.cursor.scroll);
     h.b.setListRows(20);
-    try testing.expectEqual(@as(usize, 0), h.b.scroll);
+    try testing.expectEqual(@as(usize, 0), h.b.cursor.scroll);
 }
 
 test "moving in an empty directory does nothing" {
@@ -1850,7 +1706,7 @@ test "Enter on the loaded ROM resumes it; on another it asks first" {
     try testing.expectEqual(@as(?[]const u8, null), launched(ask));
     const lines = h.b.boxView().?.lines;
     try testing.expectEqualStrings("Stop Mario and launch Tetris? Unsaved progress is lost.", lines[0]);
-    try testing.expectEqualStrings(Modes.confirm_hint, lines[1]);
+    try testing.expectEqualStrings(common.confirm_hint, lines[1]);
 
     // Any other key cancels, and is consumed.
     try testing.expect(!has(try h.char('j'), .launch));
@@ -1867,7 +1723,7 @@ test "R re-reads, keeping the selection by name" {
     defer h.deinit();
     try h.start("/roms", &.{ "a.gb", "b.gb", "c.gb" });
     _ = try h.char('j');
-    _ = try h.key(.{ .key = .{ .char = 'r' }, .shifted = 'R', .mods = .{ .shift = true } }, 0);
+    _ = try h.key(.typed('R'), 0);
     try h.expectAsked("/roms");
     try h.ready(&.{ "0.gb", "a.gb", "b.gb", "c.gb" });
     try h.expectSelected("b.gb");
@@ -2032,13 +1888,14 @@ fn typeStr(h: *Harness, s: []const u8) !void {
     while (it.nextCodepoint()) |c| _ = try h.char(c);
 }
 
-/// A key typed with Shift: `?` and `:` on a US layout.
+/// A key typed with Shift: `?` and `:` on a US layout (a letter is
+/// `Event.typed`).
 fn shifted(base: u21, c: u21) keys.Event {
     return .{ .key = .{ .char = base }, .shifted = c, .mods = .{ .shift = true } };
 }
 
-fn completeAsked(effects: []const Effect) ?[]const u8 {
-    for (effects) |e| switch (e) {
+fn completeAsked(fx: []const Effect) ?[]const u8 {
+    for (fx) |e| switch (e) {
         .complete => |p| return p,
         else => {},
     };
@@ -2417,7 +2274,7 @@ test "quit: Space q asks; Enter or q quits, any other key cancels" {
     const v = h.b.boxView().?;
     try testing.expectEqual(BoxKind.quit, v.kind);
     try testing.expect(v.modal);
-    try testing.expectEqualStrings(Modes.quit_prompt_text[0], v.lines[0]);
+    try testing.expectEqualStrings(common.quit_prompt_text[0], v.lines[0]);
     try testing.expect(!has(try h.char('j'), .quit));
     try testing.expect(h.b.boxView() == null);
     try h.expectSelected("d0"); // consumed
@@ -2603,7 +2460,7 @@ test "help scrolls: j/k by a line, pages, g/G; reopening starts at the top" {
     try testing.expectEqual(@as(usize, 6), h.b.help_scroll);
     _ = try h.key(ctrl('u'), 0);
     try testing.expectEqual(@as(usize, 1), h.b.help_scroll);
-    _ = try h.key(shifted('g', 'G'), 0);
+    _ = try h.key(.typed('G'), 0);
     h.b.clampHelpScroll(30);
     try testing.expectEqual(@as(usize, 30), h.b.help_scroll);
     _ = try h.char('k');
@@ -2664,7 +2521,7 @@ test "the menu: browser actions, back to game when loaded, and q" {
 /// An event that `spec` matches.
 fn eventFor(spec: KeySpec) keys.Event {
     return switch (spec) {
-        .char => |c| if (c >= 'A' and c <= 'Z') shifted(keys.lower(c), c) else .char(c),
+        .char => |c| .typed(c),
         .named => |n| .named(n),
         .shift_named => |n| .{ .key = .{ .named = n }, .mods = .{ .shift = true } },
         .ctrl => |c| ctrl(c),
@@ -2715,7 +2572,7 @@ test "key tables: a key no table has does nothing in any context" {
     while (c < 0x7f) : (c += 1) {
         try universe.append(testing.allocator, .char(c));
         if (c >= 'a' and c <= 'z') {
-            try universe.append(testing.allocator, shifted(c, c - 32));
+            try universe.append(testing.allocator, .typed(c - 32));
             try universe.append(testing.allocator, ctrl(c));
             try universe.append(testing.allocator, .{ .key = .{ .char = c }, .mods = .{ .alt = true } });
         }

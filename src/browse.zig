@@ -51,6 +51,7 @@ const stdio = @import("play/stdio.zig");
 const statusline = @import("ui/statusline.zig");
 const Browser = @import("browse/Browser.zig");
 const View = @import("browse/View.zig");
+const panel = @import("ui/panel.zig");
 const Reader = @import("browse/Reader.zig");
 const Listing = @import("browse/Listing.zig");
 const Installer = @import("browse/Installer.zig");
@@ -134,7 +135,7 @@ pub fn run(
     defer a.browser.deinit();
     defer a.out.deinit();
     const ws = term.window();
-    const view_cfg: View.Config = .{
+    const frame: panel.Frame = .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
@@ -142,16 +143,9 @@ pub fn run(
         .layout = opts.status_line.browser,
         .icons = term.icons,
     };
-    a.view = .init(view_cfg);
+    a.view = .init(frame);
     // In place: the host must not move, and `a` doesn't.
-    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key, .quick_save = b.quick_save, .quick_load = b.quick_load }, .{
-        .cols = ws.cols,
-        .rows = ws.rows,
-        .basic_color = view_cfg.basic_color,
-        .flag = view_cfg.flag,
-        .layout = view_cfg.layout,
-        .icons = view_cfg.icons,
-    });
+    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key, .quick_save = b.quick_save, .quick_load = b.quick_load }, frame);
     defer a.controls.deinit();
     // Before the terminal is left: cores print in `retro_deinit` too.
     defer a.shutdown();
@@ -422,7 +416,7 @@ const App = struct {
                 return;
             }
             if (wake.resized) if (a.term.events.winSize()) |s| {
-                a.view.resize(s.cols, s.rows);
+                a.view.frame.resize(s.cols, s.rows);
                 a.controls.resize(s.cols, s.rows);
                 if (a.controls.isOpen()) a.controls_dirty = true;
                 if (!a.gameShown()) {
@@ -444,7 +438,7 @@ const App = struct {
                 const paused = if (a.loaded != null) a.game.engine.paused() else false;
                 if (a.term.afterKeys(&a.modes, paused, t, &a.mfx)) {
                     if (a.controls.isOpen()) {
-                        a.controls.view.cfg.flag = a.modes.view().flag;
+                        a.controls.view.frame.flag = a.modes.view().flag;
                         a.controls_dirty = true;
                     }
                     if (a.gameShown()) {
@@ -452,7 +446,7 @@ const App = struct {
                     } else {
                         // The game, if any, is paused already.
                         a.mfx.clear();
-                        a.view.cfg.flag = a.modes.view().flag;
+                        a.view.frame.flag = a.modes.view().flag;
                         a.dirty = true;
                     }
                 }
@@ -497,7 +491,7 @@ const App = struct {
 
     /// Leader `c`: the controls screen, over the loaded game if any.
     fn openControls(a: *App, origin: ControlsHost.Origin, t: i96) void {
-        a.controls.view.cfg.flag = a.modes.view().flag;
+        a.controls.view.frame.flag = a.modes.view().flag;
         const over: ?ControlsHost.Over = if (a.loaded) |l| .{ .engine = &a.game.engine, .name = l.stem, .system = l.system } else null;
         const o = a.controls.open(origin, over, t);
         std.debug.assert(o.closed == null);
@@ -656,7 +650,7 @@ const App = struct {
             .layout = a.game_layout,
             .icons = a.term.icons,
             .explorer_keys = .{ .leader = a.modes.config.leader, .quick_save = a.modes.config.quick_save, .quick_load = a.modes.config.quick_load },
-            .panel_layout = a.view.cfg.layout,
+            .panel_layout = a.view.frame.layout,
             .drain = a.term.drainPtr(),
             .saves = .{
                 .dir = a.save_dir,
@@ -721,7 +715,7 @@ const App = struct {
         log.info("to the browser: game paused{s}", .{if (l.was_running) "" else " (it already was)"});
         l.shown = false;
         a.backdrop_stale = true;
-        a.view.cfg.flag = a.modes.view().flag;
+        a.view.frame.flag = a.modes.view().flag;
         a.dirty = true;
 
         if (a.browser.pending != null) {
@@ -750,7 +744,7 @@ const App = struct {
 
         a.game.writeResume();
         a.stopGame();
-        a.view.cfg.flag = a.modes.view().flag;
+        a.view.frame.flag = a.modes.view().flag;
         if (a.browser.pending != null) {
             a.reader.abandon();
             a.browser.dropRead(&a.fx);
@@ -1007,16 +1001,16 @@ const App = struct {
     fn draw(a: *App) !void {
         // Over a loaded game the browser is a panel, with the game dimmed
         // around it; in a window too small for one, the whole window.
-        const panel = if (a.loaded != null) View.panelFor(a.view.cfg.cols, a.view.cfg.rows) else null;
-        if (a.loaded != null and (a.backdrop_stale or !std.meta.eql(panel, a.view.cfg.panel))) {
-            const drawn = if (panel) |p| a.game.backdrop(p, a.term.window()) else a.game.@"suspend"();
+        const rect = if (a.loaded != null) panel.panelFor(a.view.frame.cols, a.view.frame.rows) else null;
+        if (a.loaded != null and (a.backdrop_stale or !std.meta.eql(rect, a.view.frame.panel))) {
+            const drawn = if (rect) |p| a.game.backdrop(p, a.term.window()) else a.game.@"suspend"();
             drawn catch |e| {
                 a.diag.set("drawing failed: {t}", .{e});
                 return e;
             };
         }
         a.backdrop_stale = false;
-        a.view.cfg.panel = panel;
+        a.view.frame.panel = rect;
         a.out.clearRetainingCapacity();
         try a.view.draw(&a.out.writer, &a.browser);
         session.writeOut(a.out.written()) catch |err| {

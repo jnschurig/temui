@@ -17,6 +17,7 @@ const Renderer = @import("../render/Renderer.zig");
 const sgr = @import("../render/sgr.zig");
 const Engine = @import("Engine.zig");
 const Modes = @import("Modes.zig");
+const common = @import("../ui/common.zig");
 const Stats = @import("Stats.zig");
 const boxes = @import("../ui/boxes.zig");
 const stats_line = @import("stats_line.zig");
@@ -552,7 +553,7 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
     try statusline.draw(w, row, row_text, v.basic_color);
 }
 
-pub const alert_style = statusline.alert_style;
+pub const alert_style = sgr.alert_style;
 
 fn rectEql(a: Rect, b: Rect) bool {
     return a.col == b.col and a.row == b.row and a.cols == b.cols and a.rows == b.rows;
@@ -696,7 +697,7 @@ const test_rgb2: [8 * 6 * 3]u8 = @splat(30);
 const game_view: Modes.View = .{ .mode = .game, .menu = null, .box = null };
 const menu_view: Modes.View = .{ .mode = .tui, .menu = &Modes.menu_items, .box = null };
 const tui_view: Modes.View = .{ .mode = .tui, .menu = null, .box = null };
-const quit_box: Modes.Box = .{ .lines = &Modes.quit_prompt_text, .modal = true };
+const quit_box: Modes.Box = .{ .lines = &common.quit_prompt_text, .modal = true };
 
 fn testSource(seq: u64) Source {
     return viewSource(seq, game_view);
@@ -1032,14 +1033,14 @@ test "resize re-centers and redraws an open box" {
     var v = try h.viewer(false);
     defer v.deinit(&h.stats);
     var view = game_view;
-    view.box = .{ .lines = &Modes.ctrl_c_text, .modal = false };
+    view.box = .{ .lines = &common.ctrl_c_text, .modal = false };
     try v.update(viewSource(1, view), &h.stats, 0);
 
     try v.resize(.{ .cols = 70, .rows = 21, .px_w = 700, .px_h = 420 }, &h.stats);
     h.cols = 70;
     try v.update(viewSource(1, view), &h.stats, 1);
     const image = v.renderer.fitted(testSource(1).frame, v.rect, null);
-    const want = boxes.layout(&Modes.ctrl_c_text, .center, image).?;
+    const want = boxes.layout(&common.ctrl_c_text, .center, image).?;
     try testing.expectEqual(want, v.drawn.?.box.?.rect);
     try testing.expectEqual('┌', h.screen.at(want.row, want.col).cp);
     var buf: [512]u8 = undefined;

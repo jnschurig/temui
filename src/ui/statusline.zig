@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const sgr = @import("../render/sgr.zig");
-const Modes = @import("../play/Modes.zig");
+const common = @import("common.zig");
 const boxes = @import("boxes.zig");
 const stats_line = @import("../play/stats_line.zig");
 const text = @import("../term/text.zig");
@@ -34,7 +34,7 @@ pub const Label = enum {
     /// The named-state explorer (item 25).
     states,
 
-    pub fn fromMode(m: Modes.Mode) Label {
+    pub fn fromMode(m: common.Mode) Label {
         return switch (m) {
             .game => .game,
             .tui => .tui,
@@ -139,7 +139,7 @@ pub const Audio = union(enum) {
 
 pub const State = struct {
     mode: Label,
-    flag: Modes.Flag = .none,
+    flag: common.Flag = .none,
     /// Named in the hint.
     leader: leader.Key = .space,
     /// A box that didn't fit, or a notice; its lines are joined with
@@ -296,11 +296,11 @@ pub fn draw(w: *std.Io.Writer, at: u32, row: Row, basic_color: bool) std.Io.Writ
     var spans: [2]Span = undefined;
     var n: usize = 0;
     if (row.alert) |r| {
-        spans[n] = .{ .r = r, .on = sgr.reset ++ alert_style, .off = sgr.reset, .restyle = true };
+        spans[n] = .{ .r = r, .on = sgr.reset ++ sgr.alert_style, .off = sgr.reset, .restyle = true };
         n += 1;
     }
     if (row.strike) |r| {
-        spans[n] = .{ .r = r, .on = strike_on, .off = strike_off, .restyle = false };
+        spans[n] = .{ .r = r, .on = sgr.strike, .off = sgr.no_strike, .restyle = false };
         n += 1;
     }
     if (n == 2 and spans[1].r.start < spans[0].r.start) std.mem.swap(Span, &spans[0], &spans[1]);
@@ -317,13 +317,6 @@ pub fn draw(w: *std.Io.Writer, at: u32, row: Row, basic_color: bool) std.Io.Writ
     try w.writeAll(line[pos..]);
     try w.writeAll(sgr.reset);
 }
-
-/// White on red, from the basic 16 colours, so every terminal shows it.
-pub const alert_style = "\x1b[97;41m";
-/// Strikethrough on and off (SGR 9, 29), which keep the line's colours. A
-/// terminal without them shows plain text.
-pub const strike_on = "\x1b[9m";
-pub const strike_off = "\x1b[29m";
 
 /// ` L  ..  C  ..  R `: one space at each edge and at least two between
 /// segments. `cols` cells exactly.
@@ -528,7 +521,7 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     var w: std.Io.Writer = .fixed(&out);
     try draw(&w, 12, row, false);
     var bytes = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, bytes, "mute " ++ strike_on ++ "60%" ++ strike_off ++ "  60.0 fps") != null);
+    try testing.expect(std.mem.indexOf(u8, bytes, "mute " ++ sgr.strike ++ "60%" ++ sgr.no_strike ++ "  60.0 fps") != null);
     try testing.expect(std.mem.endsWith(u8, bytes, " " ++ sgr.reset));
 
     row = format(&buf, .{ .mode = .tui, .flag = .game_disabled, .audio = audioOn(60, true), .stats = steady }, default_layout, 80);
@@ -536,9 +529,9 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     try draw(&w, 12, row, false);
     bytes = w.buffered();
     var want_buf: [128]u8 = undefined;
-    const want_alert = try std.fmt.bufPrint(&want_buf, sgr.reset ++ alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ "{s}  Space: menu", .{style});
+    const want_alert = try std.fmt.bufPrint(&want_buf, sgr.reset ++ sgr.alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ "{s}  Space: menu", .{style});
     const alert_at = std.mem.indexOf(u8, bytes, want_alert).?;
-    const strike_at = std.mem.indexOf(u8, bytes, "mute " ++ strike_on ++ "60%" ++ strike_off).?;
+    const strike_at = std.mem.indexOf(u8, bytes, "mute " ++ sgr.strike ++ "60%" ++ sgr.no_strike).?;
     try testing.expect(alert_at < strike_at);
     try testing.expect(std.mem.endsWith(u8, bytes, " " ++ sgr.reset));
 
@@ -546,7 +539,7 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     row = format(&buf, .{ .mode = .game, .audio = audioOn(60, false), .stats = steady }, default_layout, 40);
     w = .fixed(&out);
     try draw(&w, 12, row, false);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), strike_on) == null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), sgr.strike) == null);
 }
 
 test "detailed stats replace the game" {

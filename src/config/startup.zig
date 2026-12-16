@@ -23,6 +23,7 @@ const schema = @import("schema.zig");
 const load = @import("load.zig");
 const caps = @import("../term/caps.zig");
 const leader = @import("../ui/leader.zig");
+const conflicts = @import("conflicts.zig");
 const map = @import("../controls/map.zig");
 const Speed = cli.Speed;
 
@@ -246,16 +247,16 @@ fn noticeText(warnings: []const []const u8, lead: leader.Key, mappings: *const m
     }
     // Only built-in bindings can be left: one the config wrote on the
     // leader is an error.
-    const found = leader.conflicts(lead, mappings);
+    const found = conflicts.find(lead, mappings);
     if (found.len == 0) return;
     for (found.slice()) |c| {
         var buf: [256]u8 = undefined;
         var cw: Writer = .fixed(&buf);
-        leader.formatConflict(c, &cw) catch {};
+        conflicts.formatConflict(c, &cw) catch {};
         log.warn("input.leader {f} shadows {s}", .{ leader.fmt(lead), cw.buffered() });
     }
     if (warnings.len > 0) try w.writeAll("; ");
-    try leader.formatConflicts(lead, found.slice(), w);
+    try conflicts.formatConflicts(lead, found.slice(), w);
 }
 
 /// Logs where the config came from, what it printed, its warnings and every
