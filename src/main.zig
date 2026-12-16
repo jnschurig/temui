@@ -10,7 +10,7 @@ const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
-const app = @import("app.zig");
+const browse = @import("browse.zig");
 const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
@@ -126,7 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
             var diag: host.Diagnostic = .{};
             // Returns with the terminal restored, on success and on error.
-            app.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
+            browse.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
                 if (err == error.Interrupted) return 130;
                 const msg = if (diag.len > 0) diag.message() else @errorName(err);
                 std.log.err("browser failed: {s}", .{msg});
@@ -469,7 +469,7 @@ test {
     _ = @import("play/smoke_test.zig");
     _ = @import("browse/smoke_test.zig");
     _ = play;
-    _ = app;
+    _ = browse;
 }
 
 test "vendored libretro.h translates" {
