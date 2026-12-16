@@ -123,19 +123,10 @@ pub const Action = enum {
     ctrl_c,
 };
 
-pub const Binding = struct {
-    keys: []const KeySpec,
-    label: []const u8,
-    action: Action,
-
-    /// The keys, as help lists them: `j ↓`.
-    pub fn writeKeys(b: Binding, lead: leader.Key, w: *Writer) Writer.Error!void {
-        for (b.keys, 0..) |k, i| {
-            if (i > 0) try w.writeByte(' ');
-            try k.write(lead, w);
-        }
-    }
-};
+const Keys = keytable.KeyTable(Action);
+pub const Binding = Keys.Binding;
+pub const HelpSection = Keys.HelpSection;
+pub const actionFor = Keys.actionFor;
 
 /// Keys every layer takes, ahead of its own table.
 pub const common_keys = [_]Binding{
@@ -205,16 +196,6 @@ pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'g' }, .{ .named = .home } }, .label = "top", .action = .first },
     .{ .keys = &.{ .{ .char = 'G' }, .{ .named = .end } }, .label = "bottom", .action = .last },
     .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
-};
-
-pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
-    for (table) |b| for (b.keys) |k| if (k.matches(e)) return b.action;
-    return null;
-}
-
-pub const HelpSection = struct {
-    title: []const u8,
-    bindings: []const Binding,
 };
 
 /// The help box's contents, per mode.

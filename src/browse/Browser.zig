@@ -155,19 +155,11 @@ pub const Action = enum {
     complete_back,
 };
 
-pub const Binding = struct {
-    keys: []const KeySpec,
-    label: []const u8,
-    action: Action,
-
-    /// The keys, as help lists them: `j ↓`.
-    pub fn writeKeys(b: Binding, lead: leader.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (b.keys, 0..) |k, i| {
-            if (i > 0) try w.writeByte(' ');
-            try k.write(lead, w);
-        }
-    }
-};
+const Keys = keytable.KeyTable(Action);
+pub const Binding = Keys.Binding;
+pub const HelpSection = Keys.HelpSection;
+pub const actionFor = Keys.actionFor;
+pub const bindingFor = Keys.bindingFor;
 
 /// Keys every context takes, ahead of its own table.
 pub const common_keys = [_]Binding{
@@ -233,20 +225,6 @@ pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'g' }, .{ .named = .home } }, .label = "top", .action = .first },
     .{ .keys = &.{ .{ .char = 'G' }, .{ .named = .end } }, .label = "bottom", .action = .last },
     .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
-};
-
-pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
-    return if (bindingFor(table, e)) |b| b.action else null;
-}
-
-pub fn bindingFor(table: []const Binding, e: keys.Event) ?Binding {
-    for (table) |b| for (b.keys) |k| if (k.matches(e)) return b;
-    return null;
-}
-
-pub const HelpSection = struct {
-    title: []const u8,
-    bindings: []const Binding,
 };
 
 /// The help overlay's contents, in order.

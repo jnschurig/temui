@@ -94,3 +94,40 @@ pub fn label(n: keys.Named) []const u8 {
         .caps_lock => "Caps Lock",
     };
 }
+
+/// A screen's key tables over its `Action` enum: bindings, help sections,
+/// and the lookups that dispatch an event through a table.
+pub fn KeyTable(comptime Action: type) type {
+    return struct {
+        pub const Binding = struct {
+            keys: []const KeySpec,
+            label: []const u8,
+            action: Action,
+
+            /// The keys, as help lists them: `j ↓`.
+            pub fn writeKeys(b: Binding, lead: leader.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                for (b.keys, 0..) |k, i| {
+                    if (i > 0) try w.writeByte(' ');
+                    try k.write(lead, w);
+                }
+            }
+        };
+
+        pub const HelpSection = struct {
+            title: []const u8,
+            bindings: []const Binding,
+        };
+
+        /// The action of the first binding in `table` with a key that
+        /// matches `e`.
+        pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
+            return if (bindingFor(table, e)) |b| b.action else null;
+        }
+
+        /// The first binding in `table` with a key that matches `e`.
+        pub fn bindingFor(table: []const Binding, e: keys.Event) ?Binding {
+            for (table) |b| for (b.keys) |k| if (k.matches(e)) return b;
+            return null;
+        }
+    };
+}
