@@ -11,8 +11,8 @@ const pin_mod = @import("pin.zig");
 const sig = @import("sig.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const builtin = @import("builtin");
-const TestServer = @import("testing/server.zig");
-const zip_writer = @import("testing/zip_writer.zig");
+const TestServer = @import("../testing/HttpServer.zig");
+const zip_writer = @import("../testing/zip_writer.zig");
 const store_mod = @import("store.zig");
 const text = @import("text.zig");
 

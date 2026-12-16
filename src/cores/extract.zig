@@ -94,7 +94,7 @@ const Tee = struct {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
-const zip_writer = @import("testing/zip_writer.zig");
+const zip_writer = @import("../testing/zip_writer.zig");
 
 fn writeZip(dir: Io.Dir, name: []const u8, entries: []const zip_writer.Entry) !void {
     const gpa = testing.allocator;

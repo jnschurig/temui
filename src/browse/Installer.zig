@@ -220,8 +220,8 @@ pub fn join(i: *Installer) void {
 
 const testing = std.testing;
 const builtin = @import("builtin");
-const TestServer = @import("../cores/testing/server.zig");
-const zip_writer = @import("../cores/testing/zip_writer.zig");
+const TestServer = @import("../testing/HttpServer.zig");
+const zip_writer = @import("../testing/zip_writer.zig");
 const Store = @import("../cores/store.zig").Store;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const test_wait = @import("../testing/wait.zig");

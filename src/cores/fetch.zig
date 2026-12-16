@@ -448,7 +448,7 @@ pub fn parseHttpDate(s: []const u8) ?u64 {
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
-const TestServer = @import("testing/server.zig");
+const TestServer = @import("../testing/HttpServer.zig");
 
 fn testFetcher(f: *Fetcher, stall_ms: i64) !void {
     try f.init(testing.allocator, testing.io, .{
