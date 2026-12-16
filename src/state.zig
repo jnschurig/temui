@@ -22,7 +22,7 @@ const Allocator = std.mem.Allocator;
 const atomic_file = @import("atomic_file.zig");
 const paths = @import("paths.zig");
 const text = @import("term/text.zig");
-const path = @import("browse/path.zig");
+const path = @import("fs/path.zig");
 
 const log = std.log.scoped(.state);
 const os = builtin.os.tag;

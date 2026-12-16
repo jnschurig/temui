@@ -18,7 +18,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
 const paths = @import("../paths.zig");
-const path = @import("../browse/path.zig");
+const path = @import("../fs/path.zig");
 const lua = @import("lua.zig");
 
 pub const file_name = "config.lua";

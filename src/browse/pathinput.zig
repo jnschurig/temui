@@ -11,7 +11,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
-const path = @import("path.zig");
+const path = @import("../fs/path.zig");
 const Listing = @import("Listing.zig");
 
 /// The logical path `text` names: `~` expanded, resolved against

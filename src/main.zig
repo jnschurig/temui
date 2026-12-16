@@ -21,7 +21,7 @@ const config_command = @import("config/command.zig");
 const layout = @import("saves/layout.zig");
 const States = @import("saves/States.zig");
 const saves_import = @import("saves/import.zig");
-const browse_path = @import("browse/path.zig");
+const fs_path = @import("fs/path.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -289,7 +289,7 @@ fn resolveState(init: std.process.Init, env: paths.Env, arg: cli.StateArg, rom: 
     const os = builtin.os.tag;
     const file = switch (arg) {
         .path => |p| blk: {
-            const x = try browse_path.expandHome(arena, p, paths.homeDir(os, env), os);
+            const x = try fs_path.expandHome(arena, p, paths.homeDir(os, env), os);
             if (!std.fs.path.isAbsolute(x)) {
                 try stderr.print("temui: option '--state': '{s}' is a relative path (no home directory for ~); use an absolute path or a state name\n", .{p});
                 try stderr.flush();
@@ -412,7 +412,7 @@ test {
     _ = @import("cores/store.zig");
     _ = @import("state.zig");
     _ = @import("cwd.zig");
-    _ = @import("browse/path.zig");
+    _ = @import("fs/path.zig");
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");
     _ = @import("browse/pathinput.zig");

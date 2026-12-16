@@ -39,7 +39,7 @@ const overlay = @import("play/overlay.zig");
 const stdio = @import("play/stdio.zig");
 const state = @import("state.zig");
 const working = @import("cwd.zig");
-const path = @import("browse/path.zig");
+const path = @import("fs/path.zig");
 const layout = @import("saves/layout.zig");
 const session = @import("term/session.zig");
 
