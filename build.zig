@@ -57,7 +57,12 @@ pub fn build(b: *std.Build) !void {
     const run_tests = b.addRunArtifact(tests);
     try addRenderGoldenInputs(b, run_tests);
     if (update_goldens) run_tests.has_side_effects = true;
-    b.step("test", "Run unit tests").dependOn(&run_tests.step);
+    // A file with tests that its test root doesn't import would silently
+    // never run them: `test` and `bench-test` fail naming it.
+    const check_tests = addCheckTests(b);
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(check_tests);
+    test_step.dependOn(&run_tests.step);
     // The same binary, installed as zig-out/bin/temui-tests, for
     // scripts/stress-tests.sh (which runs it repeatedly; `test` is cached).
     b.step("test-bin", "Build the unit-test binary (for scripts/stress-tests.sh)").dependOn(
@@ -99,13 +104,31 @@ pub fn build(b: *std.Build) !void {
         os_step.dependOn(&install_core.step);
     }
 
-    addTermbench(b, target);
-    addBench(b, target);
+    addBench(b, target, check_tests);
+}
+
+/// `check-tests` (scripts/check_tests.zig): fails naming every file under
+/// `src/` or `bench/` that has a top-level `test` but isn't imported by
+/// `src/main.zig` or `bench/main.zig`.
+fn addCheckTests(b: *std.Build) *std.Build.Step {
+    const exe = b.addExecutable(.{ .name = "check_tests", .root_module = b.createModule(.{
+        .root_source_file = b.path("scripts/check_tests.zig"),
+        .target = b.graph.host,
+    }) });
+    const run = b.addRunArtifact(exe);
+    run.setCwd(b.path("."));
+    run.addArgs(&.{ "src/main.zig", "bench/main.zig" });
+    // It reads the source tree, which the cache doesn't track: run it every time.
+    run.has_side_effects = true;
+    const step = b.step("check-tests", "Check that every file with tests is imported by its test root");
+    step.dependOn(&run.step);
+    return step;
 }
 
 /// `temui-bench` (bench/): renderer encode and live-terminal benchmarks.
-/// Never built by the default, `test` or `cross` steps, nor by CI.
-fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
+/// Never built by the default, `test` or `cross` steps. CI runs `bench-test`
+/// on Linux and macOS, so a change to temui that breaks the bench fails there.
+fn addBench(b: *std.Build, target: std.Build.ResolvedTarget, check_tests: *std.Build.Step) void {
     // Measurements need optimized code, so the bench has its own optimize
     // option; `-Doptimize` (temui's) does not apply to it.
     const optimize = b.option(std.builtin.OptimizeMode, "bench-optimize", "Optimize mode for temui-bench (default fast)") orelse .fast;
@@ -125,7 +148,9 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
 
     // Its own tests (scenes, stats) keep safety checks on.
     const tests = b.addTest(.{ .root_module = benchModule(b, target, .debug, options) });
-    b.step("bench-test", "Run temui-bench unit tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("bench-test", "Run temui-bench unit tests");
+    test_step.dependOn(check_tests);
+    test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
 fn benchModule(
@@ -142,50 +167,6 @@ fn benchModule(
         .imports = &.{
             .{ .name = "bench_options", .module = options.createModule() },
             .{ .name = "temui", .module = makeModule(b, target, optimize, "src/lib.zig") },
-        },
-    });
-}
-
-/// Spike 02's throwaway benchmark (spikes/termbench). macOS only; never built
-/// by the default, `test` or `cross` steps, nor by CI.
-fn addTermbench(b: *std.Build, target: std.Build.ResolvedTarget) void {
-    const bench_step = b.step("termbench", "Build the terminal-graphics benchmark (spike 02, macOS only)");
-    const test_step = b.step("termbench-test", "Run termbench unit tests (macOS only)");
-    if (target.result.os.tag != .macos) {
-        const fail = b.addFail("termbench is macOS-only");
-        bench_step.dependOn(&fail.step);
-        test_step.dependOn(&fail.step);
-        return;
-    }
-    // Measurements need optimized encoders, so termbench has its own
-    // optimize option; `-Doptimize` (temui's) does not apply to it.
-    const optimize = b.option(std.builtin.OptimizeMode, "termbench-optimize", "Optimize mode for termbench (default fast)") orelse .fast;
-    const options = b.addOptions();
-    options.addOption([]const u8, "optimize", @tagName(optimize));
-
-    const exe = b.addExecutable(.{ .name = "termbench", .root_module = termbenchModule(b, target, optimize, options) });
-    bench_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
-
-    // Tests keep safety checks on.
-    const tests = b.addTest(.{ .root_module = termbenchModule(b, target, .debug, options) });
-    test_step.dependOn(&b.addRunArtifact(tests).step);
-}
-
-fn termbenchModule(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    options: *std.Build.Step.Options,
-) *std.Build.Module {
-    return b.createModule(.{
-        .root_source_file = b.path("spikes/termbench/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = options.createModule() },
-            .{ .name = "log", .module = b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = optimize }) },
-            .{ .name = "paths", .module = b.createModule(.{ .root_source_file = b.path("src/paths.zig"), .target = target, .optimize = optimize }) },
         },
     });
 }

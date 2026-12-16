@@ -190,6 +190,12 @@ jobs:
         # --test-timeout names a hanging test (the slowest takes ~15 s).
         run: zig build test --summary all --test-timeout 2m
 
+      # temui-bench imports temui's internals, so a change to temui can break
+      # it unseen; its tests build it. Run on Linux and macOS.
+      - name: Bench tests
+        if: runner.os != 'Windows'
+        run: zig build bench-test --summary all --test-timeout 2m
+
       - name: Build
         run: zig build
 

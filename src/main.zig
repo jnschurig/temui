@@ -451,6 +451,7 @@ test {
     _ = @import("play/boxes.zig");
     _ = @import("play/TestScreen.zig");
     _ = @import("controls/map.zig");
+    _ = @import("controls/file.zig");
     _ = @import("controls/Store.zig");
     _ = @import("controls/Screen.zig");
     _ = @import("controls/View.zig");

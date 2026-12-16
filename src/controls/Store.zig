@@ -307,7 +307,3 @@ test "a failed save keeps the session's change and the old file" {
     try testing.expect(s.mapping(.snes).eql(&m));
     try testing.expectEqualStrings("return {}", try f.read("controls.lua"));
 }
-
-test {
-    _ = file;
-}
