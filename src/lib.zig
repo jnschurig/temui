@@ -12,6 +12,7 @@ pub const term = struct {
     pub const caps = @import("term/caps.zig");
     pub const detect = @import("term/detect.zig");
     pub const session = @import("term/session.zig");
+    pub const kitty_objects = @import("term/kitty_objects.zig");
     pub const replies = @import("term/replies.zig");
 };
 

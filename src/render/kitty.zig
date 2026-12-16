@@ -20,6 +20,7 @@ const builtin = @import("builtin");
 const layout = @import("layout.zig");
 const sgr = @import("sgr.zig");
 const caps = @import("../term/caps.zig");
+const kitty_objects = @import("../term/kitty_objects.zig");
 
 const Io = std.Io;
 const c = std.c;
@@ -102,7 +103,7 @@ pub const Kitty = struct {
         }
         std.debug.assert(std.mem.indexOfScalar(Transport, order.slice(), .zlib) != null);
 
-        const tmp_dir = try gpa.dupe(u8, std.mem.trimEnd(u8, opts.tmp_dir orelse defaultTmpDir(), "/"));
+        const tmp_dir = try gpa.dupe(u8, std.mem.trimEnd(u8, opts.tmp_dir orelse kitty_objects.defaultTmpDir(), "/"));
         errdefer gpa.free(tmp_dir);
         const prefix = try gpa.dupe(u8, opts.prefix);
         errdefer gpa.free(prefix);
@@ -234,8 +235,8 @@ pub const Kitty = struct {
         try k.objects.ensureUnusedCapacity(k.gpa, 1);
         const name = try k.objectName(name_buf, obj);
         switch (t) {
-            .file => try writeFile(name, k.rgba),
-            .shm => try writeShm(name, k.rgba),
+            .file => try kitty_objects.writeFile(name, k.rgba),
+            .shm => try kitty_objects.writeShm(name, k.rgba),
             .zlib => unreachable,
         }
         k.serial += 1;
@@ -299,14 +300,6 @@ pub const Kitty = struct {
     }
 };
 
-pub fn defaultTmpDir() []const u8 {
-    if (posix) if (c.getenv("TMPDIR")) |p| {
-        const s = std.mem.span(p);
-        if (s.len > 0) return s;
-    };
-    return "/tmp";
-}
-
 /// Writes `,m=1` (if more chunks follow) then `;payload` in base64, split
 /// into chunks of at most `chunk_len` bytes; later chunks carry only `m`.
 fn writeChunked(w: *Io.Writer, raw: []const u8) !void {
@@ -325,37 +318,6 @@ fn writeChunked(w: *Io.Writer, raw: []const u8) !void {
         first = false;
         if (last) break;
     }
-}
-
-pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
-    // EXCL: never follow or reuse something already at this name.
-    const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c.mode_t, 0o600));
-    if (fd < 0) return error.TempFileOpen;
-    defer _ = c.close(fd);
-    errdefer _ = c.unlink(path);
-    var rest = bytes;
-    while (rest.len > 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
-        if (n < 0) {
-            if (c._errno().* == @backingInt(c.E.INTR)) continue;
-            return error.TempFileWrite;
-        }
-        rest = rest[@intCast(n)..];
-    }
-}
-
-pub fn writeShm(name: [:0]const u8, bytes: []const u8) !void {
-    const flags: c_int = @bitCast(c.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true });
-    const fd = c.shm_open(name, flags, @as(c.mode_t, 0o600));
-    if (fd < 0) return error.ShmOpen;
-    defer _ = c.close(fd);
-    errdefer _ = c.shm_unlink(name);
-    if (c.ftruncate(fd, @intCast(bytes.len)) != 0) return error.ShmTruncate;
-    const p = c.mmap(null, bytes.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
-    if (p == c.MAP_FAILED) return error.ShmMap;
-    const mem: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(p));
-    @memcpy(mem[0..bytes.len], bytes);
-    _ = c.munmap(mem, bytes.len);
 }
 
 // ---------------------------------------------------------------- tests

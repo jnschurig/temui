@@ -206,7 +206,7 @@ pub fn main(init: std.process.Init) !u8 {
         .testcore => scene.Loop.initTestCore(gpa, io, .{
             .core_path = bench_options.test_core_path,
             .rom_path = bench_options.testcore_rom,
-            .scratch_dir = temui.render.kitty.defaultTmpDir(),
+            .scratch_dir = temui.term.kitty_objects.defaultTmpDir(),
         }) catch |err| {
             try stderr.print("temui-bench: could not run the test core: {t} (see the log)\n", .{err});
             try stderr.flush();
