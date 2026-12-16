@@ -22,4 +22,6 @@ pub const play = struct {
 
 pub const host = @import("libretro/host.zig");
 pub const log = @import("log.zig");
-pub const paths = @import("paths.zig");
+pub const fs = struct {
+    pub const dirs = @import("fs/dirs.zig");
+};

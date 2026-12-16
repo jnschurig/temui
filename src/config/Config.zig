@@ -149,7 +149,7 @@ pub const Cores = struct {
 
 pub const Saves = struct {
     /// The root of `saves/` and `states/`, `~` expanded and absolute; null:
-    /// the data directory (`paths.dataDir`).
+    /// the data directory (`dirs.dataDir`).
     dir: ?[]const u8 = null,
     /// Seconds between SRAM checks; 0: write only on unload and exit.
     autosave_interval: u32 = 10,

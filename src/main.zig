@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const cli = @import("cli.zig");
-const paths = @import("paths.zig");
+const dirs = @import("fs/dirs.zig");
 const log = @import("log.zig");
 const run = @import("run.zig");
 const host = @import("libretro/host.zig");
@@ -49,12 +49,12 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr_fw: std.Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
     const stderr = &stderr_fw.interface;
 
-    const env = paths.envFromProcess(init.environ_map);
-    const log_dir: ?[]const u8 = paths.logDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
+    const env = dirs.envFromProcess(init.environ_map);
+    const log_dir: ?[]const u8 = dirs.logDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
-    const cores_dir: ?[]const u8 = paths.coresDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
+    const cores_dir: ?[]const u8 = dirs.coresDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
@@ -284,12 +284,12 @@ const StateFile = union(enum) {
 /// needs the core, so `play` and `run` report that themselves.
 /// `core_arg` is `--core` as given, which places the ROM's system as
 /// for its saves.
-fn resolveState(init: std.process.Init, env: paths.Env, arg: cli.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
+fn resolveState(init: std.process.Init, env: dirs.Env, arg: cli.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
     const arena = init.arena.allocator();
     const os = builtin.os.tag;
     const file = switch (arg) {
         .path => |p| blk: {
-            const x = try fs_path.expandHome(arena, p, paths.homeDir(os, env), os);
+            const x = try fs_path.expandHome(arena, p, dirs.homeDir(os, env), os);
             if (!std.fs.path.isAbsolute(x)) {
                 try stderr.print("temui: option '--state': '{s}' is a relative path (no home directory for ~); use an absolute path or a state name\n", .{p});
                 try stderr.flush();
@@ -371,7 +371,7 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
 test {
     std.testing.refAllDecls(@This());
     _ = cli;
-    _ = paths;
+    _ = dirs;
     _ = log;
     _ = @import("log_files.zig");
     _ = @import("testing/wait.zig");

@@ -34,7 +34,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cli = @import("cli.zig");
-const paths = @import("paths.zig");
+const dirs = @import("fs/dirs.zig");
 const layout = @import("saves/layout.zig");
 const log_mod = @import("log.zig");
 const host = @import("libretro/host.zig");
@@ -103,7 +103,7 @@ pub fn run(
     const last: ?OpenLast = if (b.open_last) try openLast(arena, io, store.state.last_rom, b.core.len > 0) else null;
     const saved: ?[]u8 = if (store.state.dir) |d| try arena.dupe(u8, d) else null;
     const first: ?StartDir = if (last) |l| .{ .path = l.dir, .what = .last_rom } else if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
-    const cores_path: ?[]const u8 = paths.coresDir(arena, os, paths.envFromProcess(env)) catch |err| switch (err) {
+    const cores_path: ?[]const u8 = dirs.coresDir(arena, os, dirs.envFromProcess(env)) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };

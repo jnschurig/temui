@@ -1,5 +1,5 @@
 //! What temui remembers between runs, in `state.json` in the per-user state
-//! directory (`paths.stateDir`, D11): the directory a ROM was last launched
+//! directory (`dirs.stateDir`, D11): the directory a ROM was last launched
 //! from in the browser, the last ROM played (by the browser or `play`) with
 //! its core, and the audio level and mute. Config (`config.lua`) is the
 //! user's; this file is temui's.
@@ -20,7 +20,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const atomic_file = @import("atomic_file.zig");
-const paths = @import("paths.zig");
+const dirs = @import("fs/dirs.zig");
 const text = @import("term/text.zig");
 const path = @import("fs/path.zig");
 
@@ -187,7 +187,7 @@ pub fn freeState(gpa: Allocator, st: State) void {
 /// The per-user state directory, created if needed and opened for
 /// iteration, or null (logged) when there is none.
 fn openDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) ?Io.Dir {
-    const p = paths.stateDir(gpa, os, paths.envFromProcess(env)) catch |err| {
+    const p = dirs.stateDir(gpa, os, dirs.envFromProcess(env)) catch |err| {
         log.warn("no state directory: {t}; nothing will be remembered", .{err});
         return null;
     };

@@ -6,7 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
-const paths = @import("../paths.zig");
+const dirs = @import("../fs/dirs.zig");
 const state = @import("../state.zig");
 const pty = @import("../testing/pty.zig");
 
@@ -68,7 +68,7 @@ const Tree = struct {
         defer gpa.free(home);
         const xdg = try std.fmt.allocPrint(gpa, "{s}/state", .{t.root});
         defer gpa.free(xdg);
-        const sd = try paths.stateDir(gpa, builtin.os.tag, .{ .home = home, .xdg_state_home = xdg });
+        const sd = try dirs.stateDir(gpa, builtin.os.tag, .{ .home = home, .xdg_state_home = xdg });
         defer gpa.free(sd);
         try std.Io.Dir.cwd().createDirPath(testing.io, sd);
         return std.Io.Dir.cwd().openDir(testing.io, sd, .{});
@@ -78,7 +78,7 @@ const Tree = struct {
     fn savesHas(t: *Tree, gpa: std.mem.Allocator, sub: []const u8) !bool {
         const home = try std.fmt.allocPrint(gpa, "{s}/home", .{t.root});
         defer gpa.free(home);
-        const dd = try paths.dataDir(gpa, builtin.os.tag, .{ .home = home });
+        const dd = try dirs.dataDir(gpa, builtin.os.tag, .{ .home = home });
         defer gpa.free(dd);
         const p = try std.fs.path.join(gpa, &.{ dd, sub });
         defer gpa.free(p);

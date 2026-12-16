@@ -14,7 +14,7 @@ const std = @import("std");
 const Io = std.Io;
 const catalog = @import("../cores/catalog.zig");
 const atomic_file = @import("../atomic_file.zig");
-const paths = @import("../paths.zig");
+const dirs = @import("../fs/dirs.zig");
 const names = @import("names.zig");
 
 const log = std.log.scoped(.saves);
@@ -217,7 +217,7 @@ pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, 
 /// exists (no home directory), logged.
 pub fn saveDir(gpa: std.mem.Allocator, configured: ?[]const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?[]const u8 {
     if (configured) |c| return try gpa.dupe(u8, c);
-    return paths.dataDir(gpa, @import("builtin").os.tag, paths.envFromProcess(env)) catch |err| switch (err) {
+    return dirs.dataDir(gpa, @import("builtin").os.tag, dirs.envFromProcess(env)) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => {
             log.warn("no data directory: {t}", .{err});

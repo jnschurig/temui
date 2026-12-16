@@ -179,7 +179,7 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
 
-    const log_dir: ?[]const u8 = temui.paths.logDir(arena, builtin.os.tag, temui.paths.envFromProcess(init.environ_map)) catch null;
+    const log_dir: ?[]const u8 = temui.fs.dirs.logDir(arena, builtin.os.tag, temui.fs.dirs.envFromProcess(init.environ_map)) catch null;
     temui.log.init(gpa, io, .{ .level = .debug, .log_file = opts.log_file, .log_dir = log_dir }) catch |err| {
         try stderr.print("temui-bench: warning: logging disabled: {t}\n", .{err});
         try stderr.flush();

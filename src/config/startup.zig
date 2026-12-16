@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const Writer = Io.Writer;
 const Os = std.Target.Os.Tag;
 const cli = @import("../cli.zig");
-const paths = @import("../paths.zig");
+const dirs = @import("../fs/dirs.zig");
 const Config = @import("Config.zig");
 const statusline = @import("../play/statusline.zig");
 const schema = @import("schema.zig");
@@ -97,7 +97,7 @@ pub const Result = union(enum) {
 
 pub const Options = struct {
     os: Os = builtin.os.tag,
-    env: paths.Env,
+    env: dirs.Env,
     budget: Io.Duration = .fromSeconds(1),
 };
 
@@ -106,7 +106,7 @@ pub const Options = struct {
 pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Options, o: Options) Allocator.Error!Result {
     var cfg: Config = try .init(gpa);
     errdefer cfg.deinit();
-    const schema_opts: schema.Options = .{ .home = paths.homeDir(o.os, o.env), .os = o.os };
+    const schema_opts: schema.Options = .{ .home = dirs.homeDir(o.os, o.env), .os = o.os };
     var s: Startup = .{ .cfg = undefined, .file = .not_read };
     // Help and version win over everything, bad flags included; the good
     // ones still apply (`--verbose --version` logs at debug).
@@ -316,7 +316,7 @@ const testing = std.testing;
 const Fixture = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
-    env: paths.Env,
+    env: dirs.Env,
 
     fn init() !Fixture {
         var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .env = undefined };
