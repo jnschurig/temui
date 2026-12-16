@@ -86,14 +86,12 @@ pub fn createTempWith(io: Io, dir: Io.Dir, final_name: []const u8, token: [8]u8)
     return t;
 }
 
-/// Writes `bytes` to `name` in `dir` atomically.
+/// Writes `bytes` to `name` in `dir` atomically. A failed write returns its
+/// cause (`NoSpaceLeft`, `AccessDenied`, …).
 pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
     var t = try createTemp(io, dir, name);
     errdefer t.discard();
-    var buf: [4096]u8 = undefined;
-    var fw = t.file.writer(io, &buf);
-    try fw.interface.writeAll(bytes);
-    try fw.interface.flush();
+    try t.file.writeStreamingAll(io, bytes);
     try t.close();
     try t.commit();
 }
