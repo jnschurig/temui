@@ -1115,7 +1115,7 @@ test "kitty: press, hold and release drive the bound button" {
     fx = h.key(named(.up), 601);
     try testing.expectEqual(0, fx.len);
     // Shift doesn't matter; Ctrl does.
-    _ = h.key(.{ .key = .{ .char = 'e' }, .shifted = 'E', .mods = .{ .shift = true } }, 700);
+    _ = h.key(.typed('E'), 700);
     try testing.expect(h.down(.up));
     _ = h.key(.{ .key = .{ .char = 'e' }, .mods = .{ .shift = true }, .kind = .release }, 710);
     try testing.expect(!h.anyDown());
@@ -1167,7 +1167,7 @@ test "kitty: a bound Left/Right Shift acts in game mode; unbound or elsewhere it
     _ = h.key(.{ .key = .{ .named = .left_shift }, .mods = shift }, 0);
     try testing.expect(h.downAt(1, .b));
     // Other keys still play while it's held: Shift is ignored.
-    _ = h.key(.{ .key = .{ .char = 'e' }, .shifted = 'E', .mods = shift }, 1);
+    _ = h.key(.typed('E'), 1);
     try testing.expect(h.down(.up));
     _ = h.key(.{ .key = .{ .named = .left_shift }, .kind = .release }, 2);
     try testing.expect(!h.downAt(1, .b) and h.down(.up));
@@ -1237,7 +1237,7 @@ test "mode key chord on every path; Enter and i return; Esc in TUI toggles only 
         _ = h.key(named(.enter), 5);
         try testing.expectEqual(Mode.game, h.m.view().mode);
         _ = h.key(ctrl(']'), 6);
-        _ = h.key(.{ .key = .{ .char = 'i' }, .shifted = 'I', .mods = .{ .shift = true } }, 7);
+        _ = h.key(.typed('I'), 7);
         try testing.expectEqual(Mode.game, h.m.view().mode);
     }
 }
@@ -1544,7 +1544,7 @@ test "disabled: starts in TUI mode; no game key reaches the bindings" {
 test "disabled: i, Enter, the chord and the direct key show the notice for 3 s" {
     const lv = quietLogs();
     defer testing.log_level = lv;
-    const ways = [_]keys.Event{ press('i'), named(.enter), ctrl(']'), .{ .key = .{ .char = 'i' }, .shifted = 'I', .mods = .{ .shift = true } } };
+    const ways = [_]keys.Event{ press('i'), named(.enter), ctrl(']'), .typed('I') };
     for (ways) |way| {
         var h: Harness = .init(.{ .path = .disabled });
         const fx = h.key(way, 1000);

@@ -54,10 +54,7 @@ pub fn fmt(k: Key) std.fmt.Alt(Key, format) {
 /// A press of `k`, as an input path would deliver it.
 pub fn event(k: Key) keys.Event {
     return switch (k) {
-        .char => |c| if (std.ascii.isUpper(c))
-            .{ .key = .{ .char = keys.lower(c) }, .shifted = c, .mods = .{ .shift = true } }
-        else
-            keys.Event.char(c),
+        .char => |c| keys.Event.typed(c),
         .function => |n| keys.Event.named(keys.Named.f(n - 1)),
         .ctrl => |c| .{ .key = .{ .char = c }, .mods = .{ .ctrl = true } },
         .ctrl_named => |n| .{ .key = .{ .named = named(n) }, .mods = .{ .ctrl = true } },

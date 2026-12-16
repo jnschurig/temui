@@ -673,7 +673,7 @@ test "boxes: menu, quit, an error with an escaped name, and help that scrolls" {
     try testing.expect(h.lineHas(3, "j ↓"));
     try testing.expect(h.lineHas(3, "down"));
     try testing.expect(h.lineHas(10, panel.more_below));
-    try h.key(shifted('g', 'G'));
+    try h.key(.typed('G'));
     try h.render();
     try testing.expect(h.lineHas(2, panel.more_above));
     try testing.expect(h.lineHas(10, "close help"));

@@ -402,11 +402,7 @@ const Harness = struct {
     }
 
     fn char(h: *Harness, c: u21) void {
-        const e: keys.Event = if (c >= 'A' and c <= 'Z')
-            .{ .key = .{ .char = keys.lower(c) }, .shifted = c, .mods = .{ .shift = true } }
-        else
-            keys.Event.char(c);
-        h.press(e);
+        h.press(.typed(c));
     }
 
     fn named(h: *Harness, n: keys.Named) void {

@@ -104,6 +104,14 @@ pub const Event = struct {
         return .{ .key = .{ .named = n } };
     }
 
+    /// A character as a keyboard types it: an uppercase ASCII letter is
+    /// its lowercase key with Shift (as the kitty protocol reports it),
+    /// anything else the key itself.
+    pub fn typed(c: u21) Event {
+        if (c >= 'A' and c <= 'Z') return .{ .key = .{ .char = lower(c) }, .shifted = c, .mods = .{ .shift = true } };
+        return char(c);
+    }
+
     /// A modifier key on its own (Shift, Ctrl, Alt, Super, Caps Lock).
     pub fn isModifierKey(e: Event) bool {
         return e.key == .named and e.key.named.isModifier();
@@ -177,6 +185,13 @@ test "produced: shifted only with shift" {
     try testing.expectEqual(@as(?u21, '+'), (Event{ .key = .{ .char = '=' }, .shifted = '+', .mods = .{ .shift = true } }).produced());
     try testing.expectEqual(@as(?u21, '+'), Event.char('+').produced());
     try testing.expectEqual(@as(?u21, null), Event.named(.enter).produced());
+}
+
+test "typed: an uppercase letter arrives as its key with Shift" {
+    try testing.expectEqual(Event{ .key = .{ .char = 'g' }, .shifted = 'G', .mods = .{ .shift = true } }, Event.typed('G'));
+    try testing.expectEqual(@as(?u21, 'G'), Event.typed('G').produced());
+    try testing.expectEqual(Event.char('g'), Event.typed('g'));
+    try testing.expectEqual(Event.char('?'), Event.typed('?'));
 }
 
 test "isModifierKey: a modifier on its own, not a key held with one" {

@@ -1637,7 +1637,7 @@ test "moving: bounds, first and last, paging, and scroll" {
     try h.expectSelected("d1");
 
     // G and g are told apart by the produced character.
-    _ = try h.key(.{ .key = .{ .char = 'g' }, .shifted = 'G', .mods = .{ .shift = true } }, 0);
+    _ = try h.key(.typed('G'), 0);
     try h.expectSelected("h.gb");
     try testing.expectEqual(@as(usize, 5), h.b.scroll); // the last 5 rows show
     try testing.expect(!has(try h.char('j'), .redraw));
@@ -1793,7 +1793,7 @@ test "R re-reads, keeping the selection by name" {
     defer h.deinit();
     try h.start("/roms", &.{ "a.gb", "b.gb", "c.gb" });
     _ = try h.char('j');
-    _ = try h.key(.{ .key = .{ .char = 'r' }, .shifted = 'R', .mods = .{ .shift = true } }, 0);
+    _ = try h.key(.typed('R'), 0);
     try h.expectAsked("/roms");
     try h.ready(&.{ "0.gb", "a.gb", "b.gb", "c.gb" });
     try h.expectSelected("b.gb");
@@ -1958,7 +1958,8 @@ fn typeStr(h: *Harness, s: []const u8) !void {
     while (it.nextCodepoint()) |c| _ = try h.char(c);
 }
 
-/// A key typed with Shift: `?` and `:` on a US layout.
+/// A key typed with Shift: `?` and `:` on a US layout (a letter is
+/// `Event.typed`).
 fn shifted(base: u21, c: u21) keys.Event {
     return .{ .key = .{ .char = base }, .shifted = c, .mods = .{ .shift = true } };
 }
@@ -2529,7 +2530,7 @@ test "help scrolls: j/k by a line, pages, g/G; reopening starts at the top" {
     try testing.expectEqual(@as(usize, 6), h.b.help_scroll);
     _ = try h.key(ctrl('u'), 0);
     try testing.expectEqual(@as(usize, 1), h.b.help_scroll);
-    _ = try h.key(shifted('g', 'G'), 0);
+    _ = try h.key(.typed('G'), 0);
     h.b.clampHelpScroll(30);
     try testing.expectEqual(@as(usize, 30), h.b.help_scroll);
     _ = try h.char('k');
@@ -2590,7 +2591,7 @@ test "the menu: browser actions, back to game when loaded, and q" {
 /// An event that `spec` matches.
 fn eventFor(spec: KeySpec) keys.Event {
     return switch (spec) {
-        .char => |c| if (c >= 'A' and c <= 'Z') shifted(keys.lower(c), c) else .char(c),
+        .char => |c| .typed(c),
         .named => |n| .named(n),
         .shift_named => |n| .{ .key = .{ .named = n }, .mods = .{ .shift = true } },
         .ctrl => |c| ctrl(c),
@@ -2641,7 +2642,7 @@ test "key tables: a key no table has does nothing in any context" {
     while (c < 0x7f) : (c += 1) {
         try universe.append(testing.allocator, .char(c));
         if (c >= 'a' and c <= 'z') {
-            try universe.append(testing.allocator, shifted(c, c - 32));
+            try universe.append(testing.allocator, .typed(c - 32));
             try universe.append(testing.allocator, ctrl(c));
             try universe.append(testing.allocator, .{ .key = .{ .char = c }, .mods = .{ .alt = true } });
         }
