@@ -1075,7 +1075,7 @@ fn editPrompt(b: *Browser, edit: Edit, out: *Effects) Allocator.Error!void {
         .browse => unreachable,
     };
     const keep = switch (edit) {
-        .backspace => lastCodePointStart(buf.items),
+        .backspace => text.lastCodePointStart(buf.items),
         .clear => 0,
         .delete_word => pathinput.deleteWord(buf.items, b.config.os),
     };
@@ -1342,7 +1342,7 @@ fn refilter(b: *Browser) Allocator.Error!void {
         else => return,
     };
     for (l.entries, 0..) |e, i| {
-        if (Listing.matches(b.filter.items, e)) try b.visible.append(b.gpa, i);
+        if (text.matches(b.filter.items, e.name)) try b.visible.append(b.gpa, i);
     }
 }
 
@@ -1451,14 +1451,6 @@ fn freeSelect(b: *Browser, s: Select) void {
         .first => {},
         .name => |n| b.gpa.free(n),
     }
-}
-
-/// Where the last code point of `s` starts.
-fn lastCodePointStart(s: []const u8) usize {
-    if (s.len == 0) return 0;
-    var i = s.len - 1;
-    while (i > 0 and s[i] & 0xC0 == 0x80) i -= 1;
-    return i;
 }
 
 /// The longest prefix of `s` that fits `max` bytes, not splitting a UTF-8

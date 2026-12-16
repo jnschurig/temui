@@ -33,6 +33,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
+const text = @import("../term/text.zig");
 const leader = @import("../ui/leader.zig");
 const common = @import("../ui/common.zig");
 const keytable = @import("../ui/keytable.zig");
@@ -650,7 +651,7 @@ fn edit(x: *Explorer, how: enum { backspace, clear }, out: *Effects) Allocator.E
         .list => unreachable,
     };
     const keep = switch (how) {
-        .backspace => lastCodePointStart(buf.items),
+        .backspace => text.lastCodePointStart(buf.items),
         .clear => 0,
     };
     if (keep == buf.items.len) return;
@@ -746,19 +747,9 @@ fn visibleIndexOf(x: *const Explorer, name: []const u8) ?usize {
 fn refilter(x: *Explorer) Allocator.Error!void {
     x.visible.clearRetainingCapacity();
     for (x.entries, 0..) |e, i| {
-        if (matches(x.filter.items, e.name)) try x.visible.append(x.gpa, i);
+        if (text.matches(x.filter.items, e.name)) try x.visible.append(x.gpa, i);
     }
     x.clampSel();
-}
-
-/// Every space-separated term of `query` is in `name`, case-insensitively
-/// (as the browser's search).
-fn matches(query: []const u8, name: []const u8) bool {
-    var terms = std.mem.tokenizeAny(u8, query, " \t");
-    while (terms.next()) |t| {
-        if (std.ascii.findIgnoreCase(name, t) == null) return false;
-    }
-    return true;
 }
 
 /// Keeps the selection in range and on screen.
@@ -780,13 +771,6 @@ fn setMsg(x: *Explorer, comptime fmt: []const u8, args: anytype) void {
     // The messages are short; one cut short is still shown.
     w.print(fmt, args) catch {};
     x.msg_len = w.end;
-}
-
-fn lastCodePointStart(s: []const u8) usize {
-    if (s.len == 0) return 0;
-    var i = s.len - 1;
-    while (i > 0 and s[i] & 0xC0 == 0x80) i -= 1;
-    return i;
 }
 
 // ---------------------------------------------------------------- tests
