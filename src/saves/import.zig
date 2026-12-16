@@ -10,7 +10,7 @@ const Allocator = std.mem.Allocator;
 const Writer = Io.Writer;
 const cli = @import("../cli.zig");
 const layout = @import("layout.zig");
-const SaveWriter = @import("Writer.zig");
+const atomic = @import("../fs/atomic.zig");
 
 const log = std.log.scoped(.saves);
 
@@ -73,7 +73,7 @@ pub fn run(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const 
         if (!ask(io, q)) return fail(err, "nothing copied", .{});
     }
 
-    SaveWriter.writeFile(io, root.dir, sram_dir, srm_name, bytes, exists) catch |e| {
+    atomic.writeAtomicIn(io, root.dir, sram_dir, srm_name, bytes, .{ .keep_bak = exists }) catch |e| {
         log.err("import {s} -> {s}: {t}", .{ src, target, e });
         return fail(err, "cannot write {s}: {s}", .{ target, why(e) });
     };

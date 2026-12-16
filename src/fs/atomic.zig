@@ -1,7 +1,8 @@
 //! Atomic file writes in one directory. Every write goes to a dot-prefixed
 //! temporary file created exclusively next to its final name, and is renamed
 //! into place, so an interrupted write never leaves a partial file under the
-//! final name. Used by the cores directory (07) and the browser state file.
+//! final name. Used by the cores directory (07), the browser state file,
+//! `controls.lua` and every save file (with `keep_bak`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -86,14 +87,46 @@ pub fn createTempWith(io: Io, dir: Io.Dir, final_name: []const u8, token: [8]u8)
     return t;
 }
 
+pub const WriteOptions = struct {
+    /// Keep the file being replaced as `<name>.bak`.
+    keep_bak: bool = false,
+};
+
 /// Writes `bytes` to `name` in `dir` atomically. A failed write returns its
 /// cause (`NoSpaceLeft`, `AccessDenied`, …).
-pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
+pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, opts: WriteOptions) !void {
     var t = try createTemp(io, dir, name);
     errdefer t.discard();
     try t.file.writeStreamingAll(io, bytes);
+    if (!opts.keep_bak) return t.commit();
+
+    // Synced and closed before the old file is touched.
     try t.close();
-    try t.commit();
+    var bak_buf: [max_name + ".bak".len]u8 = undefined;
+    const bak = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{name}) catch unreachable;
+    // Old → .bak, then temp → final: a crash in between leaves the old
+    // file under .bak, never nothing.
+    var moved = false;
+    if (dir.rename(name, dir, bak, io)) |_| {
+        moved = true;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return inUse(Io.Dir.RenameError, err),
+    }
+    t.commit() catch |err| {
+        // The new bytes are lost (the temp is discarded); put the old file
+        // back under its name rather than leave only the .bak.
+        if (moved) dir.rename(bak, dir, name, io) catch |e|
+            log.err("could not restore {s} from {s}: {t}", .{ name, bak, e });
+        return err;
+    };
+}
+
+/// `writeAtomic` into `dir_path` under `root`, creating the directory first.
+pub fn writeAtomicIn(io: Io, root: Io.Dir, dir_path: []const u8, name: []const u8, bytes: []const u8, opts: WriteOptions) !void {
+    var dir = try root.createDirPathOpen(io, dir_path, .{});
+    defer dir.close(io);
+    return writeAtomic(io, dir, name, bytes, opts);
 }
 
 /// Deletes temporary files (`.{name}.{token}.tmp{ext}`) in `dir` older than
@@ -174,12 +207,26 @@ test "atomic write leaves only the final file" {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try writeAtomic(testing.io, tmp.dir, "a.json", "one");
-    try writeAtomic(testing.io, tmp.dir, "a.json", "two");
+    try writeAtomic(testing.io, tmp.dir, "a.json", "one", .{});
+    try writeAtomic(testing.io, tmp.dir, "a.json", "two", .{});
     const got = try tmp.dir.readFileAlloc(testing.io, "a.json", gpa, .limited(16));
     defer gpa.free(got);
     try testing.expectEqualStrings("two", got);
     try testing.expectEqual(@as(usize, 1), try countEntries(tmp.dir));
+}
+
+test "keep_bak keeps the replaced file, and only when there is one" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeAtomicIn(testing.io, tmp.dir, "d/e", "a.srm", "one", .{ .keep_bak = true });
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "d/e/a.srm.bak", .{}));
+    try writeAtomicIn(testing.io, tmp.dir, "d/e", "a.srm", "two", .{ .keep_bak = true });
+    for ([_][2][]const u8{ .{ "d/e/a.srm", "two" }, .{ "d/e/a.srm.bak", "one" } }) |f| {
+        const got = try tmp.dir.readFileAlloc(testing.io, f[0], gpa, .limited(16));
+        defer gpa.free(got);
+        try testing.expectEqualStrings(f[1], got);
+    }
 }
 
 test "temp files are created exclusively" {
