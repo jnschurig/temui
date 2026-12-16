@@ -144,6 +144,21 @@ pub fn systemsFor(core: []const u8) std.EnumSet(System) {
     return set;
 }
 
+/// The system `rom` is played as. `--core` (`core_arg`, empty when not
+/// given) wins when it names a system or a catalog core, as it picks the
+/// core; then the ROM's extension. A core shared by several systems
+/// (`gambatte`: GB and GBC) leaves the choice to the extension. Null when
+/// neither places it (a core path with an unknown extension, the test
+/// core). `saves/layout` and `controls/map` both place a ROM by this rule.
+pub fn placeRom(rom: []const u8, core_arg: []const u8) ?System {
+    if (System.fromName(core_arg)) |s| return s;
+    const by_ext = systemForRom(rom);
+    const runs = systemsFor(core_arg);
+    if (by_ext) |e| if (runs.contains(e)) return e;
+    var it = runs.iterator();
+    return it.next() orelse by_ext;
+}
+
 /// Room for the longest library file name.
 pub const LibNameBuf = [max_core_name + "_libretro.dylib".len]u8;
 
@@ -190,6 +205,21 @@ test "systemForRom" {
     try testing.expectEqual(null, systemForRom("x.zip"));
     try testing.expectEqual(null, systemForRom("sfc"));
     try testing.expectEqual(null, systemForRom("x.gb.bak"));
+}
+
+test "placeRom: --core first, then the extension" {
+    try testing.expectEqual(System.snes, placeRom("/r/Game.sfc", "").?);
+    try testing.expectEqual(System.gbc, placeRom("/r/Game.GBC", "").?);
+    try testing.expectEqual(System.nes, placeRom("/r/Game.bin", "nes").?);
+    try testing.expectEqual(System.nes, placeRom("/r/Game.bin", "fceumm").?);
+    try testing.expectEqual(System.snes, placeRom("/r/Game.gb", "snes").?);
+    // A core shared by GB and GBC keeps the extension's choice.
+    try testing.expectEqual(System.gbc, placeRom("/r/Game.gbc", "gambatte").?);
+    try testing.expectEqual(System.gb, placeRom("/r/Game.gb", "gambatte").?);
+    try testing.expectEqual(System.gb, placeRom("/r/Game.bin", "gambatte").?);
+    try testing.expectEqual(System.snes, placeRom("/r/Game.sfc", "./x_libretro.so").?);
+    try testing.expectEqual(null, placeRom("/r/testcore.rom", "/x/temui_test_libretro.so"));
+    try testing.expectEqual(null, placeRom("/r/testcore.rom", ""));
 }
 
 const a64: [64]u8 = @splat('a');
