@@ -33,7 +33,6 @@ const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
 const keys = @import("../term/keys.zig");
 const text = @import("../term/text.zig");
-const Modes = @import("../play/Modes.zig");
 const common = @import("../ui/common.zig");
 const leader = @import("../ui/leader.zig");
 const keytable = @import("../ui/keytable.zig");
