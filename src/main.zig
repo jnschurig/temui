@@ -397,7 +397,7 @@ test {
     _ = @import("cores/text.zig");
     _ = @import("cores/sig.zig");
     _ = @import("cores/pin.zig");
-    _ = @import("atomic_file.zig");
+    _ = @import("fs/atomic.zig");
     _ = @import("saves/layout.zig");
     _ = @import("saves/state_file.zig");
     _ = @import("saves/names.zig");

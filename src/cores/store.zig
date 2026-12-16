@@ -1,25 +1,25 @@
 //! The cores directory: one `{core}_libretro.{ext}` library and one
 //! `{core}.json` pin record per installed core. Every write goes through
-//! `atomic_file` (an exclusive temporary file renamed into place), so an
+//! `fs/atomic.zig` (an exclusive temporary file renamed into place), so an
 //! interrupted install never leaves something that looks installed but
 //! isn't whole.
 
 const std = @import("std");
 const Io = std.Io;
-const atomic_file = @import("../atomic_file.zig");
+const atomic = @import("../fs/atomic.zig");
 const catalog = @import("catalog.zig");
 const pin_mod = @import("pin.zig");
 const Pin = pin_mod.Pin;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// A temporary file in the cores directory (see `atomic_file.Temp`).
-pub const Temp = atomic_file.Temp;
-pub const default_temp_max_age = atomic_file.default_temp_max_age;
-const inUse = atomic_file.inUse;
+/// A temporary file in the cores directory (see `atomic.Temp`).
+pub const Temp = atomic.Temp;
+pub const default_temp_max_age = atomic.default_temp_max_age;
+const inUse = atomic.inUse;
 
 comptime {
     // The longest name the store writes: a library's downloaded zip.
-    std.debug.assert(catalog.max_core_name + "_libretro.dylib.zip".len <= atomic_file.max_name);
+    std.debug.assert(catalog.max_core_name + "_libretro.dylib.zip".len <= atomic.max_name);
 }
 
 /// Pin records are small; anything bigger is not ours.
@@ -91,12 +91,12 @@ pub const Store = struct {
     /// Creates a temporary file for `final_name`, which `Temp.commit` renames
     /// into place.
     pub fn createTemp(s: Store, final_name: []const u8) !Temp {
-        return atomic_file.createTemp(s.io, s.dir, final_name);
+        return atomic.createTemp(s.io, s.dir, final_name);
     }
 
     /// Writes `bytes` to `name` atomically.
     pub fn writeAtomic(s: Store, name: []const u8, bytes: []const u8) !void {
-        return atomic_file.writeAtomic(s.io, s.dir, name, bytes);
+        return atomic.writeAtomic(s.io, s.dir, name, bytes);
     }
 
     pub fn writePin(s: Store, gpa: std.mem.Allocator, p: Pin) !void {
@@ -216,7 +216,7 @@ pub const Store = struct {
     /// install's files safe. Best effort: a file that can't be deleted is
     /// logged and left. Returns how many were deleted.
     pub fn sweepTemps(s: Store, now: Io.Timestamp, max_age: Io.Duration) !u32 {
-        return atomic_file.sweepTemps(s.io, s.dir, now, max_age);
+        return atomic.sweepTemps(s.io, s.dir, now, max_age);
     }
 };
 
