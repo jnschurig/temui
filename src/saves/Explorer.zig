@@ -35,7 +35,7 @@ const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
 const leader = @import("../ui/leader.zig");
 const common = @import("../ui/common.zig");
-const Browser = @import("../browse/Browser.zig");
+const keytable = @import("../ui/keytable.zig");
 const names = @import("names.zig");
 const States = @import("States.zig");
 
@@ -43,7 +43,7 @@ const log = std.log.scoped(.saves);
 
 const Explorer = @This();
 
-pub const KeySpec = Browser.KeySpec;
+const KeySpec = keytable.KeySpec;
 /// One named state: its name (owned by the listing) and save time.
 pub const Entry = States.Named;
 

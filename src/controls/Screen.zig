@@ -22,7 +22,7 @@ const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
 const keyname = @import("../config/keyname.zig");
 const leader = @import("../ui/leader.zig");
-const Browser = @import("../browse/Browser.zig");
+const keytable = @import("../ui/keytable.zig");
 const map = @import("map.zig");
 const Store = @import("Store.zig");
 
@@ -30,7 +30,7 @@ const log = std.log.scoped(.controls);
 
 const Screen = @This();
 
-pub const KeySpec = Browser.KeySpec;
+const KeySpec = keytable.KeySpec;
 
 pub const Config = struct {
     /// `input.leader`: closes the screen; never bindable.
