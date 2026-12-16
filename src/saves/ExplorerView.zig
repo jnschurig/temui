@@ -124,7 +124,12 @@ pub fn draw(v: *View, w: *Writer, x: *Explorer) Writer.Error!void {
         try listRow(&l, x, r);
         try l.end();
     }
-    if (x.promptText() != null and g.bodyRows() > 0) try drawPrompt(w, g, x, g.firstRow() + g.bodyRows() - 1);
+    if (x.promptText()) |input| if (g.bodyRows() > 0) {
+        // `Name: boss█  <refusal>` or `/query█`.
+        const prefix = if (x.context == .name) name_prefix else "/";
+        const msg = if (x.context == .name) x.message() else null;
+        try panel.drawPrompt(w, g, g.firstRow() + g.bodyRows() - 1, prefix, input, msg);
+    };
     if (g.framed) {
         try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
         try w.writeAll(sgr.reset ++ "└");
@@ -211,27 +216,6 @@ fn entryRow(l: *Line, e: Explorer.Entry, selected: bool) Writer.Error!void {
         try l.plain(unreadable_text);
         try l.w.writeAll(sgr.no_dim);
     }
-}
-
-/// `Name: boss█  <refusal>` or `/query█`, the text cut from the left to
-/// keep the cursor's end in view, the message taking at most half the row.
-fn drawPrompt(w: *Writer, g: Geom, x: *const Explorer, row: u32) Writer.Error!void {
-    var l: Line = try .body(w, g, row);
-    const prefix = if (x.context == .name) name_prefix else "/";
-    try l.plain(prefix);
-    const room = l.cols -| (l.at + 1); // the cursor
-    const msg = if (x.context == .name) x.message() else null;
-    const msg_cells: usize = if (msg) |m| @min(text.escapedWidth(m, .{}) + 2, room / 2) else 0;
-    try l.escaped(x.promptText().?, room - msg_cells, true);
-    if (l.at < l.cols) {
-        try w.writeAll(sgr.reverse ++ " " ++ sgr.no_reverse);
-        l.at += 1;
-    }
-    if (msg) |m| {
-        try l.plain("  ");
-        try l.escaped(m, l.cols, false);
-    }
-    try l.end();
 }
 
 // ---- Boxes and the status line -----------------------------------------

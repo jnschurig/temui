@@ -107,6 +107,26 @@ pub const Line = struct {
     }
 };
 
+/// A prompt on `row`: `prefix`, the typed `input` (cut from the left to
+/// leave room for the cursor and for `msg`, which gets at most half), the
+/// reverse-video cursor, then `msg`.
+pub fn drawPrompt(w: *Writer, g: Geom, row: u32, prefix: []const u8, input: []const u8, msg: ?[]const u8) Writer.Error!void {
+    var l: Line = try .body(w, g, row);
+    try l.plain(prefix);
+    const room = l.cols -| (l.at + 1); // the cursor
+    const msg_cells: usize = if (msg) |m| @min(text.escapedWidth(m, .{}) + 2, room / 2) else 0;
+    try l.escaped(input, room - msg_cells, true);
+    if (l.at < l.cols) {
+        try w.writeAll(sgr.reverse ++ " " ++ sgr.no_reverse);
+        l.at += 1;
+    }
+    if (msg) |m| {
+        try l.plain("  ");
+        try l.escaped(m, l.cols, false);
+    }
+    try l.end();
+}
+
 /// The help box: as many lines of `all` as fit in `area`, from `owner`'s
 /// `help_scroll` (clamped through its `clampHelpScroll`), with `↑ more` /
 /// `↓ more` in place of the first or last line when there are more that

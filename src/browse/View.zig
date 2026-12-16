@@ -108,7 +108,11 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
     b.setListRows(list_rows);
     try v.drawHeader(w, b);
     try v.drawList(w, b, list_rows);
-    if (b.context() != .browse) try v.drawPrompt(w, b, g.firstRow() + g.bodyRows() - 1);
+    if (b.context() != .browse) {
+        // `/query█` or `:path█`, then the path prompt's message.
+        const prefix = if (b.context() == .search) "/" else ":";
+        try panel.drawPrompt(w, g, g.firstRow() + g.bodyRows() - 1, prefix, b.promptText().?, b.promptMessage());
+    }
     if (g.framed) {
         try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
         try w.writeAll(sgr.reset ++ "└");
@@ -275,26 +279,6 @@ fn systemLabel(s: catalog.System) []const u8 {
         .gb => "GB",
         .gbc => "GBC",
     };
-}
-
-/// `/query█` or `:path█`, the text cut from the left to keep the cursor's
-/// end in view, then the path prompt's message (at most half the row).
-fn drawPrompt(v: *View, w: *Writer, b: *const Browser, row: u32) Writer.Error!void {
-    var l: panel.Line = try .body(w, v.geom(), row);
-    try l.plain(if (b.context() == .search) "/" else ":");
-    const room = l.cols -| 2; // the prefix and the cursor
-    const msg = b.promptMessage();
-    const msg_cells: usize = if (msg) |m| @min(text.escapedWidth(m, .{}) + 2, room / 2) else 0;
-    try l.escaped(b.promptText().?, room - msg_cells, true);
-    if (l.at < l.cols) {
-        try w.writeAll(sgr.reverse ++ " " ++ sgr.no_reverse);
-        l.at += 1;
-    }
-    if (msg) |m| {
-        try l.plain("  ");
-        try l.escaped(m, l.cols, false);
-    }
-    try l.end();
 }
 
 // ---- Boxes and the status line -----------------------------------------
