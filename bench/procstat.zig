@@ -192,7 +192,8 @@ fn spin(ms: u64) void {
     }
 }
 
-fn nowNs() u64 {
+/// Monotonic nanoseconds, from `clock_gettime` (no `Io` needed).
+pub fn nowNs() u64 {
     var ts: c.timespec = undefined;
     _ = c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
