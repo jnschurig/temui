@@ -447,7 +447,7 @@ test {
     _ = @import("play/overlay.zig");
     _ = @import("play/leader.zig");
     _ = @import("term/text.zig");
-    _ = @import("play/statusline.zig");
+    _ = @import("ui/statusline.zig");
     _ = @import("ui/boxes.zig");
     _ = @import("testing/TestScreen.zig");
     _ = @import("controls/map.zig");

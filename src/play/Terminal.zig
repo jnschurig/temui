@@ -26,7 +26,7 @@ const Events = @import("events.zig");
 const Modes = @import("Modes.zig");
 const Watchdog = @import("Watchdog.zig");
 const stdio = @import("stdio.zig");
-const statusline = @import("statusline.zig");
+const statusline = @import("../ui/statusline.zig");
 
 const Terminal = @This();
 

@@ -20,7 +20,7 @@ const Modes = @import("Modes.zig");
 const Stats = @import("Stats.zig");
 const boxes = @import("../ui/boxes.zig");
 const overlay = @import("overlay.zig");
-const statusline = @import("statusline.zig");
+const statusline = @import("../ui/statusline.zig");
 const States = @import("../saves/States.zig");
 const localtime = @import("../saves/localtime.zig");
 

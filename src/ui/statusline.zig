@@ -16,11 +16,11 @@
 
 const std = @import("std");
 const sgr = @import("../render/sgr.zig");
-const Modes = @import("Modes.zig");
-const boxes = @import("../ui/boxes.zig");
-const overlay = @import("overlay.zig");
+const Modes = @import("../play/Modes.zig");
+const boxes = @import("boxes.zig");
+const overlay = @import("../play/overlay.zig");
 const text = @import("../term/text.zig");
-const leader = @import("leader.zig");
+const leader = @import("../play/leader.zig");
 
 /// The mode's name, first on the line.
 pub const Label = enum {
