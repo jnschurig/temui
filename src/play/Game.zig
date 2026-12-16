@@ -275,14 +275,16 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     try g.startSaving(clk.now());
     g.ex = .{
         .x = .init(gpa, cfg.explorer_keys),
-        .view = .init(.{
-            .cols = cfg.window.cols,
-            .rows = cfg.window.rows,
-            .basic_color = cfg.choice.backend == .ascii and cfg.choice.ascii_color == .none,
-            .layout = cfg.panel_layout,
-            .icons = cfg.icons,
+        .view = .{
+            .frame = .{
+                .cols = cfg.window.cols,
+                .rows = cfg.window.rows,
+                .basic_color = cfg.choice.backend == .ascii and cfg.choice.ascii_color == .none,
+                .layout = cfg.panel_layout,
+                .icons = cfg.icons,
+            },
             .game = g.label[0..std.fs.path.stem(cfg.rom_path).len],
-        }),
+        },
         .out = .init(gpa),
     };
     errdefer {
@@ -658,7 +660,7 @@ pub fn deadline(g: *const Game, now: i96) ?i96 {
 pub fn resize(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
     if (ws) |s| g.window = s;
     if (g.explorerOpen()) {
-        g.ex.view.resize(g.window.cols, g.window.rows);
+        g.ex.view.frame.resize(g.window.cols, g.window.rows);
         g.ex.backdrop_stale = true;
         g.ex.dirty = true;
         return;
@@ -770,7 +772,7 @@ fn openExplorer(g: *Game, mode: common.StateDir, t: i96) void {
     e.was_running = !g.engine.paused();
     if (e.was_running) g.engine.apply(.pause, t);
     for (0..host.max_ports) |port| g.engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
-    e.view.resize(g.window.cols, g.window.rows);
+    e.view.frame.resize(g.window.cols, g.window.rows);
     e.backdrop_stale = true;
     e.dirty = true;
     e.repaint = false;
@@ -865,9 +867,9 @@ fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void
         e.dirty = true;
     }
     const v = modes.view();
-    if (v.flag != e.view.cfg.flag or !std.meta.eql(v.notice, e.view.cfg.notice)) e.dirty = true;
-    e.view.cfg.flag = v.flag;
-    e.view.cfg.notice = v.notice;
+    if (v.flag != e.view.frame.flag or !std.meta.eql(v.notice, e.view.notice)) e.dirty = true;
+    e.view.frame.flag = v.flag;
+    e.view.notice = v.notice;
     if (!e.dirty) return;
     e.dirty = false;
     g.drawExplorer() catch |err| {
@@ -879,11 +881,11 @@ fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void
 fn drawExplorer(g: *Game) !void {
     const e = &g.ex;
     const rect = panel.panelFor(g.window.cols, g.window.rows);
-    if (e.backdrop_stale or !std.meta.eql(rect, e.view.cfg.panel)) {
+    if (e.backdrop_stale or !std.meta.eql(rect, e.view.frame.panel)) {
         if (rect) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
     }
     e.backdrop_stale = false;
-    e.view.cfg.panel = rect;
+    e.view.frame.panel = rect;
     e.out.clearRetainingCapacity();
     try e.view.draw(&e.out.writer, &e.x);
     try g.output.writeFn(g.output.ctx, e.out.written());
@@ -1474,7 +1476,7 @@ test "the quick keys in the explorer's list act on the game; it stays open" {
     try testing.expect(h.g.explorerOpen());
     try settleSaves(&h);
     try testing.expectEqualStrings("Quick saved", h.modes.view().notice.?);
-    try testing.expectEqualStrings("Quick saved", h.g.ex.view.cfg.notice.?);
+    try testing.expectEqualStrings("Quick saved", h.g.ex.view.notice.?);
 }
 
 test "a core without save states opens no explorer" {

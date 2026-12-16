@@ -26,10 +26,8 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
-const Rect = @import("../render/layout.zig").Rect;
 const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
-const statusline = @import("../ui/statusline.zig");
 const common = @import("../ui/common.zig");
 const panel = @import("../ui/panel.zig");
 const Geom = panel.Geom;
@@ -39,26 +37,6 @@ const map = @import("map.zig");
 const Screen = @import("Screen.zig");
 
 const View = @This();
-
-pub const Config = struct {
-    /// The window, in cells.
-    cols: u32,
-    rows: u32,
-    /// Reverse video for boxes and the status line.
-    basic_color: bool = false,
-    /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
-    flag: common.Flag = .none,
-    /// `status_line.browser`.
-    layout: statusline.Layout = statusline.browser_layout,
-    /// `status_line.icons`, resolved.
-    icons: statusline.Icons = .ascii,
-    /// Over a loaded game: the panel, border included (`browse/View.panelFor`).
-    /// Null: the whole window.
-    panel: ?Rect = null,
-    /// The loaded game's name, for the status line (`Zelda · paused`);
-    /// empty when none is loaded. Not owned.
-    game: []const u8 = "",
-};
 
 pub const title = "Controls";
 /// The systems pane's header, beside the tabs.
@@ -70,7 +48,10 @@ pub const unbound_text = "unbound";
 const systems_cols = 10;
 const button_cols = 8;
 
-cfg: Config,
+frame: panel.Frame,
+/// The loaded game's name, for the status line (`Zelda · paused`); empty
+/// when none is loaded. Not owned.
+game: []const u8 = "",
 help_buf: [panel.help_buf_len]u8 = undefined,
 help_lines: [panel.max_help_lines][]const u8 = undefined,
 /// A box's lines that didn't fit, copied for the status line.
@@ -78,45 +59,16 @@ overflow_buf: [1024]u8 = undefined,
 overflow_lines: [4][]const u8 = undefined,
 overflow_len: usize = 0,
 
-pub fn init(cfg: Config) View {
-    return .{ .cfg = cfg };
-}
-
-/// The window changed size; the next `draw` uses the new one.
-pub fn resize(v: *View, cols: u32, rows: u32) void {
-    v.cfg.cols = cols;
-    v.cfg.rows = rows;
-}
-
-pub fn tooSmall(v: *const View) bool {
-    if (v.cfg.panel != null) return false;
-    return v.cfg.rows < panel.min_rows or v.cfg.cols == 0;
-}
-
-fn geom(v: *const View) Geom {
-    if (v.cfg.panel) |p| return .{ .framed = true, .outer = p };
-    return .{ .framed = false, .outer = .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows -| 1 } };
+pub fn init(frame: panel.Frame) View {
+    return .{ .frame = frame };
 }
 
 /// Writes the whole window (or panel and status line) for `s`.
 pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
-    if (v.tooSmall()) {
-        try w.writeAll(sgr.reset ++ "\x1b[2J");
-        if (v.cfg.rows > 0 and v.cfg.cols > 0) {
-            try sgr.cup(w, 1, 1);
-            _ = try text.writeEscaped(w, panel.too_small_text, v.cfg.cols, .{});
-        }
-        return;
-    }
-    const g = v.geom();
-    try drawHeader(w, g);
-    try drawBody(w, g, s);
-    if (g.framed) {
-        try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
-        try w.writeAll(sgr.reset ++ "└");
-        for (0..g.inner()) |_| try w.writeAll("─");
-        try w.writeAll("┘");
-    }
+    if (try v.frame.drawTooSmall(w)) return;
+    try drawHeader(w, v.frame);
+    try drawBody(w, v.frame.geom(), s);
+    try v.frame.drawBottom(w);
     const overflow = try v.drawOverlay(w, s);
     try v.drawStatus(w, s, overflow);
 }
@@ -126,16 +78,10 @@ pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
 /// `─ Controls ───…`: a rule with the title, setting it apart from the
 /// `System` header below; the panel's top border, corners and all, over a
 /// game.
-fn drawHeader(w: *Writer, g: Geom) Writer.Error!void {
-    var l: Line = if (g.framed) blk: {
-        try sgr.cup(w, g.outer.row, g.outer.col);
-        try w.writeAll(sgr.reset ++ "┌");
-        break :blk .{ .w = w, .cols = g.inner() };
-    } else try .begin(w, g.outer.row, g.outer.cols);
-    l.pad = "─";
+fn drawHeader(w: *Writer, frame: panel.Frame) Writer.Error!void {
+    var l = try frame.beginHeader(w);
     try l.plain("─ " ++ title ++ " ");
-    try l.end();
-    if (g.framed) try w.writeAll("┐");
+    try frame.endHeader(&l);
 }
 
 /// The rows below the header: the warning and the override note, then the
@@ -281,18 +227,10 @@ fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.E
 
 // ---- Boxes and the status line -----------------------------------------
 
-/// The area boxes go in: everything above the status line, or the panel's
-/// inside.
-fn boxArea(v: *const View) Rect {
-    const g = v.geom();
-    if (g.framed) return .{ .col = g.col(), .row = g.firstRow(), .cols = g.inner(), .rows = g.bodyRows() };
-    return .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows - 1 };
-}
-
 /// Draws the open overlay. Returns the text of a box with no room, for the
 /// status line.
 fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8 {
-    const area = v.boxArea();
+    const area = v.frame.boxArea();
     const o = s.overlay orelse return &.{};
     var buf: [512]u8 = undefined;
     var lines_buf: [2][]const u8 = undefined;
@@ -300,7 +238,7 @@ fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8
         .help => {
             s.setPageRows(area.rows -| 3);
             const all = panel.helpText(&Screen.help_sections, s.config.leader, &v.help_buf, &v.help_lines);
-            return panel.drawScrolled(w, all, area, s, v.cfg.basic_color);
+            return panel.drawScrolled(w, all, area, s, v.frame.basic_color);
         },
         .err => s.errLines(),
         .prompt => blk: {
@@ -333,32 +271,22 @@ fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8
         }
         return v.overflow_lines[0..v.overflow_len];
     };
-    try boxes.draw(w, r, lines, v.cfg.basic_color);
+    try boxes.draw(w, r, lines, v.frame.basic_color);
     return &.{};
 }
 
 fn drawStatus(v: *View, w: *Writer, s: *const Screen, overflow: []const []const u8) Writer.Error!void {
-    var game_buf: [512]u8 = undefined;
-    const game: []const u8 = if (v.cfg.game.len > 0)
-        std.fmt.bufPrint(&game_buf, "{s} · paused", .{v.cfg.game}) catch v.cfg.game
-    else
-        "";
     var notice: [1][]const u8 = undefined;
     const in_prompt = if (s.overlay) |o| o == .prompt else false;
     const message: []const []const u8 = if (overflow.len > 0) overflow else if (!in_prompt and s.message() != null) blk: {
         notice[0] = s.message().?;
         break :blk &notice;
     } else &.{};
-    var buf: [statusline.max_len]u8 = undefined;
-    const row = statusline.format(&buf, .{
+    try v.frame.drawStatus(w, .{
         .mode = .controls,
-        .flag = v.cfg.flag,
         .leader = s.config.leader,
         .message = message,
-        .game = game,
-        .icons = v.cfg.icons,
-    }, v.cfg.layout, v.cfg.cols);
-    try statusline.draw(w, v.cfg.rows, row, v.cfg.basic_color);
+    }, v.game);
 }
 
 // ---------------------------------------------------------------- tests
@@ -665,8 +593,8 @@ test "too small, a box with no room on the status line, and a panel over a game"
     var h = try Harness.create(80, 24);
     defer h.destroy();
     const p = panel.panelFor(80, 24).?;
-    h.view.cfg.panel = p;
-    h.view.cfg.game = "Zel\x1bda";
+    h.view.frame.panel = p;
+    h.view.game = "Zel\x1bda";
     for (1..24) |r| {
         var buf: [16]u8 = undefined;
         try h.term.feed(try std.fmt.bufPrint(&buf, "\x1b[{d};1H", .{r}));

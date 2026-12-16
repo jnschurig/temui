@@ -242,7 +242,7 @@ const Session = struct {
                 while (it.next()) |in| if (try s.key(in, t)) return;
                 if (s.term.decoder.expire(t)) |in| if (try s.key(in, t)) return;
                 if (s.term.afterKeys(s.modes, s.game.engine.paused(), t, s.fx) and s.controls.isOpen()) {
-                    s.controls.view.cfg.flag = s.modes.view().flag;
+                    s.controls.view.frame.flag = s.modes.view().flag;
                     s.dirty = true;
                 }
             }
@@ -269,7 +269,7 @@ const Session = struct {
         if (o.open_controls) {
             // `Modes` stays in its mode: closing returns to it.
             const v = s.modes.view();
-            s.controls.view.cfg.flag = v.flag;
+            s.controls.view.frame.flag = v.flag;
             const origin: ControlsHost.Origin = if (v.mode == .game) .game_mode else .tui_mode;
             const over: ControlsHost.Over = .{ .engine = &s.game.engine, .name = s.name, .system = s.system };
             const opened = s.controls.open(origin, over, t);

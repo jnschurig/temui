@@ -1,7 +1,9 @@
 //! The panel kit the browser, the controls screen and the state explorer
-//! draw with: where a panel goes over a game (`panelFor`) and its geometry
-//! (`Geom`), one row at a time (`Line`), the help box with its scrolling
-//! (`helpText`, `drawScrolled`), and the texts they share.
+//! draw with: where a panel goes over a game (`panelFor`), the window or
+//! panel a view draws in with its border, too-small screen and status line
+//! (`Frame`) and its geometry (`Geom`), one row at a time (`Line`), the
+//! prompt row (`drawPrompt`), the help box with its scrolling (`helpText`,
+//! `drawScrolled`), and the texts they share.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -10,6 +12,8 @@ const Rect = @import("../render/layout.zig").Rect;
 const text = @import("../term/text.zig");
 const boxes = @import("boxes.zig");
 const leader = @import("leader.zig");
+const common = @import("common.zig");
+const statusline = @import("statusline.zig");
 
 /// The smallest panel inside: a usable list and prompt.
 const min_panel_cols = 30;
@@ -49,6 +53,104 @@ pub const Geom = struct {
     /// Rows below the header: the list and the prompt.
     pub fn bodyRows(g: Geom) u32 {
         return if (g.framed) g.outer.rows -| 2 else g.outer.rows -| 1;
+    }
+};
+
+/// Where a view draws and how: the window, or a bordered panel over a
+/// game, with the status line below. Each view draws its own rows inside;
+/// the frame draws the rest.
+pub const Frame = struct {
+    /// The window, in cells.
+    cols: u32,
+    rows: u32,
+    /// Reverse video for boxes and the status line, as in `Viewer`.
+    basic_color: bool = false,
+    /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
+    flag: common.Flag = .none,
+    /// `status_line.browser`.
+    layout: statusline.Layout = statusline.browser_layout,
+    /// `status_line.icons`, resolved.
+    icons: statusline.Icons = .ascii,
+    /// Over a loaded game: the panel, border included (`panelFor`), leaving
+    /// the dimmed game around it alone. Null: the whole window.
+    panel: ?Rect = null,
+
+    /// The window changed size; the next draw uses the new one.
+    pub fn resize(f: *Frame, cols: u32, rows: u32) void {
+        f.cols = cols;
+        f.rows = rows;
+    }
+
+    pub fn tooSmall(f: Frame) bool {
+        if (f.panel != null) return false;
+        return f.rows < min_rows or f.cols == 0;
+    }
+
+    pub fn geom(f: Frame) Geom {
+        if (f.panel) |p| return .{ .framed = true, .outer = p };
+        return .{ .framed = false, .outer = .{ .col = 1, .row = 1, .cols = f.cols, .rows = f.rows -| 1 } };
+    }
+
+    /// The area boxes go in: everything above the status line, or the
+    /// panel's inside, so nothing is drawn over the game around it.
+    pub fn boxArea(f: Frame) Rect {
+        const g = f.geom();
+        if (g.framed) return .{ .col = g.col(), .row = g.firstRow(), .cols = g.inner(), .rows = g.bodyRows() };
+        return .{ .col = 1, .row = 1, .cols = f.cols, .rows = f.rows - 1 };
+    }
+
+    /// When the window is too small for the view, clears it and says so,
+    /// and returns true: the view draws nothing else.
+    pub fn drawTooSmall(f: Frame, w: *Writer) Writer.Error!bool {
+        if (!f.tooSmall()) return false;
+        try w.writeAll(sgr.reset ++ "\x1b[2J");
+        if (f.rows > 0 and f.cols > 0) {
+            try sgr.cup(w, 1, 1);
+            _ = try text.writeEscaped(w, too_small_text, f.cols, .{});
+        }
+        return true;
+    }
+
+    /// The header row, padded with `─`: in a panel, inside its top border
+    /// (`┌` written); else the window's top row. End it with `endHeader`.
+    pub fn beginHeader(f: Frame, w: *Writer) Writer.Error!Line {
+        const g = f.geom();
+        var l: Line = if (g.framed) blk: {
+            try sgr.cup(w, g.outer.row, g.outer.col);
+            try w.writeAll(sgr.reset ++ "┌");
+            break :blk .{ .w = w, .cols = g.inner() };
+        } else try .begin(w, g.outer.row, g.outer.cols);
+        l.pad = "─";
+        return l;
+    }
+
+    /// Pads the header to the edge, and closes the panel's top border.
+    pub fn endHeader(f: Frame, l: *Line) Writer.Error!void {
+        try l.end();
+        if (f.panel != null) try l.w.writeAll("┐");
+    }
+
+    /// The panel's bottom border (`└──┘`); nothing for the whole window.
+    pub fn drawBottom(f: Frame, w: *Writer) Writer.Error!void {
+        const g = f.geom();
+        if (!g.framed) return;
+        try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
+        try w.writeAll(sgr.reset ++ "└");
+        for (0..g.inner()) |_| try w.writeAll("─");
+        try w.writeAll("┘");
+    }
+
+    /// The status line for `st`, with the frame's flag and icons, and
+    /// `game` (a loaded game's name; empty for none) as `Zelda · paused`.
+    pub fn drawStatus(f: Frame, w: *Writer, st: statusline.State, game: []const u8) Writer.Error!void {
+        var game_buf: [512]u8 = undefined;
+        var s = st;
+        s.flag = f.flag;
+        s.icons = f.icons;
+        s.game = if (game.len > 0) std.fmt.bufPrint(&game_buf, "{s} · paused", .{game}) catch game else "";
+        var buf: [statusline.max_len]u8 = undefined;
+        const row = statusline.format(&buf, s, f.layout, f.cols);
+        try statusline.draw(w, f.rows, row, f.basic_color);
     }
 };
 

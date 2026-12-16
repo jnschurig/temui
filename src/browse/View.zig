@@ -35,75 +35,34 @@ const Listing = @import("Listing.zig");
 
 const View = @This();
 
-pub const Config = struct {
-    /// The window, in cells.
-    cols: u32,
-    rows: u32,
-    /// Reverse video for boxes and the status line, as in `Viewer`.
-    basic_color: bool = false,
-    /// The status line's flag (`LEGACY`, `GAME MODE DISABLED`), from `Modes`.
-    flag: common.Flag = .none,
-    /// `status_line.browser`.
-    layout: statusline.Layout = statusline.browser_layout,
-    /// `status_line.icons`, resolved.
-    icons: statusline.Icons = .ascii,
-    /// Over a loaded game: the panel the browser draws in, border included
-    /// (`panel.panelFor`), leaving the dimmed game around it alone. Null: the
-    /// whole window.
-    panel: ?Rect = null,
-};
-
 pub const empty_text = "empty directory";
 pub const empty_hint = "h  parent directory    :  go to path";
 
 const menu_line_len = 48;
 const max_menu = Browser.menu_items_loaded.len;
 
-cfg: Config,
+frame: panel.Frame,
 help_buf: [panel.help_buf_len]u8 = undefined,
 help_lines: [panel.max_help_lines][]const u8 = undefined,
 menu_text: [max_menu][menu_line_len]u8 = undefined,
 menu_lines: [max_menu][]const u8 = undefined,
 
-pub fn init(cfg: Config) View {
-    return .{ .cfg = cfg };
-}
-
-/// The window changed size; the next `draw` uses the new one.
-pub fn resize(v: *View, cols: u32, rows: u32) void {
-    v.cfg.cols = cols;
-    v.cfg.rows = rows;
-}
-
-pub fn tooSmall(v: *const View) bool {
-    if (v.cfg.panel != null) return false;
-    return v.cfg.rows < panel.min_rows or v.cfg.cols == 0;
-}
-
-fn geom(v: *const View) panel.Geom {
-    if (v.cfg.panel) |p| return .{ .framed = true, .outer = p };
-    return .{ .framed = false, .outer = .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows -| 1 } };
+pub fn init(frame: panel.Frame) View {
+    return .{ .frame = frame };
 }
 
 /// The list area's height for `b`: the window (or panel) minus the header,
 /// the status line (or bottom border) and an open prompt's row.
 pub fn listRows(v: *const View, b: *const Browser) u32 {
     const prompt: u32 = if (b.context() != .browse) 1 else 0;
-    return v.geom().bodyRows() -| prompt;
+    return v.frame.geom().bodyRows() -| prompt;
 }
 
 /// Writes the whole window for `b`. Sets `b`'s page size to the list
 /// area first, so the selection stays on screen.
 pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
-    if (v.tooSmall()) {
-        try w.writeAll(sgr.reset ++ "\x1b[2J");
-        if (v.cfg.rows > 0 and v.cfg.cols > 0) {
-            try sgr.cup(w, 1, 1);
-            _ = try text.writeEscaped(w, panel.too_small_text, v.cfg.cols, .{});
-        }
-        return;
-    }
-    const g = v.geom();
+    if (try v.frame.drawTooSmall(w)) return;
+    const g = v.frame.geom();
     const list_rows = v.listRows(b);
     b.setListRows(list_rows);
     try v.drawHeader(w, b);
@@ -113,12 +72,7 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
         const prefix = if (b.context() == .search) "/" else ":";
         try panel.drawPrompt(w, g, g.firstRow() + g.bodyRows() - 1, prefix, b.promptText().?, b.promptMessage());
     }
-    if (g.framed) {
-        try sgr.cup(w, g.outer.row + g.outer.rows - 1, g.outer.col);
-        try w.writeAll(sgr.reset ++ "└");
-        for (0..g.inner()) |_| try w.writeAll("─");
-        try w.writeAll("┘");
-    }
+    try v.frame.drawBottom(w);
     const overflow = try v.drawLayers(w, b);
     try v.drawStatus(w, b, overflow);
 }
@@ -128,11 +82,11 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
 /// The path, cut from the left so its end shows, and a kept filter on the
 /// right (at most half the row).
 fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
-    const g = v.geom();
-    if (g.framed) return drawTopBorder(w, g, b);
-    var l: panel.Line = try .begin(w, 1, v.cfg.cols);
+    const g = v.frame.geom();
+    if (g.framed) return drawTopBorder(w, v.frame, b);
+    var l: panel.Line = try .begin(w, 1, v.frame.cols);
     try l.plain(" ");
-    const inner = v.cfg.cols -| 2;
+    const inner = v.frame.cols -| 2;
     const filter = b.keptFilter();
     const q_cells: usize = if (filter) |f| @min(1 + text.escapedWidth(f, .{}), inner / 2) else 0;
     const gap: usize = if (q_cells > 0) 2 else 0;
@@ -147,11 +101,9 @@ fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
 
 /// The panel's top border, with the path as its title and a kept filter
 /// near its right end: `┌─ ~/roms ──── /mario ─┐`.
-fn drawTopBorder(w: *Writer, g: panel.Geom, b: *const Browser) Writer.Error!void {
-    try sgr.cup(w, g.outer.row, g.outer.col);
-    try w.writeAll(sgr.reset ++ "┌");
-    const inner: usize = g.inner();
-    var l: panel.Line = .{ .w = w, .cols = inner, .pad = "─" };
+fn drawTopBorder(w: *Writer, frame: panel.Frame, b: *const Browser) Writer.Error!void {
+    var l = try frame.beginHeader(w);
+    const inner = l.cols;
     try l.plain("─ ");
     const filter = b.keptFilter();
     // ` /query ─`: the filter, a space each side and a closing `─`.
@@ -167,8 +119,7 @@ fn drawTopBorder(w: *Writer, g: panel.Geom, b: *const Browser) Writer.Error!void
         try l.escaped(filter.?, q_cells - 1, false);
         try l.plain(" ");
     }
-    try l.end();
-    try w.writeAll("┐");
+    try frame.endHeader(&l);
 }
 
 /// What the list area shows.
@@ -198,7 +149,7 @@ fn listFill(b: *const Browser) Fill {
 }
 
 fn drawList(v: *View, w: *Writer, b: *const Browser, rows: u32) Writer.Error!void {
-    const g = v.geom();
+    const g = v.frame.geom();
     const fill = listFill(b);
     for (0..rows) |r| {
         var l: panel.Line = try .body(w, g, g.firstRow() + @as(u32, @intCast(r)));
@@ -283,26 +234,18 @@ fn systemLabel(s: catalog.System) []const u8 {
 
 // ---- Boxes and the status line -----------------------------------------
 
-/// The area boxes go in: everything above the status line, or the
-/// panel's inside, so nothing is drawn over the game around it.
-fn boxArea(v: *const View) Rect {
-    const g = v.geom();
-    if (g.framed) return .{ .col = g.col(), .row = g.firstRow(), .cols = g.inner(), .rows = g.bodyRows() };
-    return .{ .col = 1, .row = 1, .cols = v.cfg.cols, .rows = v.cfg.rows - 1 };
-}
-
 /// Draws the menu and the box. Returns the text of a box with no room,
 /// for the status line.
 fn drawLayers(v: *View, w: *Writer, b: *Browser) Writer.Error![]const []const u8 {
-    const area = v.boxArea();
+    const area = v.frame.boxArea();
     if (b.menu_open) {
         const lines = v.menuLines(b.menu());
-        if (boxes.layout(lines, .bottom, area)) |r| try boxes.draw(w, r, lines, v.cfg.basic_color);
+        if (boxes.layout(lines, .bottom, area)) |r| try boxes.draw(w, r, lines, v.frame.basic_color);
     }
     const box = b.boxView() orelse return &.{};
     if (box.kind == .help) return v.drawHelp(w, b, area);
     const r = boxes.layout(box.lines, .center, area) orelse return box.lines;
-    try boxes.draw(w, r, box.lines, v.cfg.basic_color);
+    try boxes.draw(w, r, box.lines, v.frame.basic_color);
     return &.{};
 }
 
@@ -317,15 +260,10 @@ fn menuLines(v: *View, items: []const Browser.MenuItem) []const []const u8 {
 
 fn drawHelp(v: *View, w: *Writer, b: *Browser, area: Rect) Writer.Error![]const []const u8 {
     const all = panel.helpText(&Browser.help_sections, b.config.leader, &v.help_buf, &v.help_lines);
-    return panel.drawScrolled(w, all, area, b, v.cfg.basic_color);
+    return panel.drawScrolled(w, all, area, b, v.frame.basic_color);
 }
 
 fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const u8) Writer.Error!void {
-    var game_buf: [512]u8 = undefined;
-    const game: []const u8 = if (b.loadedName()) |n|
-        std.fmt.bufPrint(&game_buf, "{s} · paused", .{n}) catch n
-    else
-        "";
     var notice: [1][]const u8 = undefined;
     const message: []const []const u8 = if (overflow.len > 0) overflow else if (b.noticeText()) |t| blk: {
         notice[0] = t;
@@ -335,21 +273,16 @@ fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const
         .{ .shown = b.visibleCount(), .total = b.entryCount() }
     else
         null;
-    var buf: [statusline.max_len]u8 = undefined;
-    const row = statusline.format(&buf, .{
+    try v.frame.drawStatus(w, .{
         .mode = switch (b.context()) {
             .browse => .browse,
             .search => .search,
             .path => .path,
         },
-        .flag = v.cfg.flag,
         .leader = b.config.leader,
         .message = message,
-        .game = game,
         .counts = counts,
-        .icons = v.cfg.icons,
-    }, v.cfg.layout, v.cfg.cols);
-    try statusline.draw(w, v.cfg.rows, row, v.cfg.basic_color);
+    }, b.loadedName() orelse "");
 }
 
 // ---------------------------------------------------------------- tests
@@ -728,7 +661,7 @@ test "a box with no room goes on the status line; too small" {
 test "status line: the loaded game, a notice, and the flag" {
     var h: Harness = .init(80, 6);
     defer h.deinit();
-    h.view.cfg.flag = .legacy;
+    h.view.frame.flag = .legacy;
     try h.start("/r", &tree);
     try h.b.setLoaded("/r/Zelda.gbc", "Zel\x1bda");
     try h.render();
@@ -743,7 +676,7 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     const hashes: [80]u8 = @splat('#');
     var h: Harness = .init(80, 24);
     defer h.deinit();
-    h.view.cfg.panel = panel.panelFor(80, 24).?;
+    h.view.frame.panel = panel.panelFor(80, 24).?;
     try h.start("/home/u/roms", &tree);
     try h.b.setLoaded("/home/u/roms/Tetris.gb", "Tetris");
     // Something on screen already, standing for the dimmed game.
@@ -753,7 +686,7 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
         try h.screen.feed(&hashes);
     }
     try h.render();
-    const p = h.view.cfg.panel.?;
+    const p = h.view.frame.panel.?;
     try testing.expectEqual(@as(u32, p.rows - 2), h.b.cursor.rows);
     try testing.expectEqualStrings(&hashes, h.line(1));
     try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));

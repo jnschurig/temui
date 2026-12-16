@@ -76,13 +76,13 @@ out: Io.Writer.Allocating,
 err_buf: [160]u8 = undefined,
 
 /// In place: the screen points at `h.store`. Call `deinit`.
-pub fn init(h: *Host, gpa: Allocator, io: Io, store: Store, screen_cfg: Screen.Config, view_cfg: View.Config) void {
+pub fn init(h: *Host, gpa: Allocator, io: Io, store: Store, screen_cfg: Screen.Config, frame: panel.Frame) void {
     h.* = .{
         .gpa = gpa,
         .io = io,
         .store = store,
         .screen = undefined,
-        .view = .init(view_cfg),
+        .view = .init(frame),
         .out = .init(gpa),
     };
     h.screen = .init(screen_cfg, &h.store);
@@ -114,7 +114,7 @@ pub fn open(h: *Host, origin: Origin, over: ?Over, t: i96) Outcome {
     h.origin = origin;
     h.engine = if (over) |o| o.engine else null;
     h.was_running = false;
-    h.view.cfg.game = if (over) |o| o.name else "";
+    h.view.game = if (over) |o| o.name else "";
     if (over) |o| {
         h.was_running = !o.engine.paused();
         if (h.was_running) o.engine.apply(.pause, t);
@@ -139,19 +139,19 @@ pub fn handle(h: *Host, in: keys.Input, t: i96) Outcome {
 /// The window changed size: the next `draw` lays out again, backdrop
 /// included.
 pub fn resize(h: *Host, cols: u32, rows: u32) void {
-    h.view.resize(cols, rows);
+    h.view.frame.resize(cols, rows);
     h.backdrop_stale = true;
 }
 
 /// Draws the screen: a panel over `game`'s dimmed still frame, or the
 /// whole window (no game, or a window too small for a panel).
 pub fn draw(h: *Host, game: ?*Game, ws: ?caps.WinSize) !void {
-    const rect = if (game != null) panel.panelFor(h.view.cfg.cols, h.view.cfg.rows) else null;
-    if (game) |g| if (h.backdrop_stale or !std.meta.eql(rect, h.view.cfg.panel)) {
+    const rect = if (game != null) panel.panelFor(h.view.frame.cols, h.view.frame.rows) else null;
+    if (game) |g| if (h.backdrop_stale or !std.meta.eql(rect, h.view.frame.panel)) {
         if (rect) |p| try g.backdrop(p, ws) else try g.@"suspend"();
     };
     h.backdrop_stale = false;
-    h.view.cfg.panel = rect;
+    h.view.frame.panel = rect;
     h.out.clearRetainingCapacity();
     try h.view.draw(&h.out.writer, &h.screen);
     try session.writeOut(h.out.written());
