@@ -195,7 +195,7 @@ fn listRow(l: *Line, x: *const Explorer, r: usize) Writer.Error!void {
 /// ` boss      12-10 14:02`, the time right-aligned when there is room,
 /// in reverse video to the edge when selected.
 fn entryRow(l: *Line, e: Explorer.Entry, selected: bool) Writer.Error!void {
-    if (selected) try l.w.writeAll("\x1b[7m");
+    if (selected) try l.w.writeAll(sgr.reverse);
     try l.plain(" ");
     const inner = l.cols -| 2;
     const with_time = inner >= time_cols + 2 + 4;
@@ -207,9 +207,9 @@ fn entryRow(l: *Line, e: Explorer.Entry, selected: bool) Writer.Error!void {
         try l.plain(localtime.format(&tb, t));
     } else {
         try l.padTo(1 + inner - unreadable_text.len);
-        try l.w.writeAll("\x1b[2m");
+        try l.w.writeAll(sgr.dim);
         try l.plain(unreadable_text);
-        try l.w.writeAll("\x1b[22m");
+        try l.w.writeAll(sgr.no_dim);
     }
 }
 
@@ -224,7 +224,7 @@ fn drawPrompt(w: *Writer, g: Geom, x: *const Explorer, row: u32) Writer.Error!vo
     const msg_cells: usize = if (msg) |m| @min(text.escapedWidth(m, .{}) + 2, room / 2) else 0;
     try l.escaped(x.promptText().?, room - msg_cells, true);
     if (l.at < l.cols) {
-        try w.writeAll("\x1b[7m \x1b[27m");
+        try w.writeAll(sgr.reverse ++ " " ++ sgr.no_reverse);
         l.at += 1;
     }
     if (msg) |m| {

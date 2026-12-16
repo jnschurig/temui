@@ -233,7 +233,7 @@ fn listRow(l: *panel.Line, b: *const Browser, fill: Fill, r: usize, rows: usize)
             const i = start + r;
             if (i >= c.items.len) return;
             const cand = c.items[i];
-            if (if (c.current) |cur| cur == i else false) try l.w.writeAll("\x1b[7m");
+            if (if (c.current) |cur| cur == i else false) try l.w.writeAll(sgr.reverse);
             try l.plain(" ");
             try entryName(l, cand.name, cand.is_dir, inner, b.config.os);
         },
@@ -242,7 +242,7 @@ fn listRow(l: *panel.Line, b: *const Browser, fill: Fill, r: usize, rows: usize)
             const i = s.scroll + r;
             if (i >= b.visibleCount()) return;
             const e = b.visibleEntry(i);
-            if (i == s.sel) try l.w.writeAll("\x1b[7m");
+            if (i == s.sel) try l.w.writeAll(sgr.reverse);
             try l.plain(" ");
             if (e.isDir()) return entryName(l, e.name, true, inner, b.config.os);
             // A ROM: its stem (or name), and its system right-aligned when
@@ -287,7 +287,7 @@ fn drawPrompt(v: *View, w: *Writer, b: *const Browser, row: u32) Writer.Error!vo
     const msg_cells: usize = if (msg) |m| @min(text.escapedWidth(m, .{}) + 2, room / 2) else 0;
     try l.escaped(b.promptText().?, room - msg_cells, true);
     if (l.at < l.cols) {
-        try w.writeAll("\x1b[7m \x1b[27m");
+        try w.writeAll(sgr.reverse ++ " " ++ sgr.no_reverse);
         l.at += 1;
     }
     if (msg) |m| {

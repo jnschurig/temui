@@ -7,6 +7,18 @@ const Rect = @import("layout.zig").Rect;
 pub const Rgb = [3]u8;
 
 pub const reset = "\x1b[0m";
+pub const reverse = "\x1b[7m";
+pub const no_reverse = "\x1b[27m";
+/// Faint.
+pub const dim = "\x1b[2m";
+/// Normal intensity (ends `dim`, and bold).
+pub const no_dim = "\x1b[22m";
+/// Strikethrough on and off (SGR 9, 29), which keep the line's colours. A
+/// terminal without them shows plain text.
+pub const strike = "\x1b[9m";
+pub const no_strike = "\x1b[29m";
+/// White on red, from the basic 16 colours, so every terminal shows it.
+pub const alert_style = "\x1b[97;41m";
 
 /// CUP: move to 1-based `row`, `col`.
 pub fn cup(w: *std.Io.Writer, row: u32, col: u32) !void {

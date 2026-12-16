@@ -553,7 +553,7 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
     try statusline.draw(w, row, row_text, v.basic_color);
 }
 
-pub const alert_style = statusline.alert_style;
+pub const alert_style = sgr.alert_style;
 
 fn rectEql(a: Rect, b: Rect) bool {
     return a.col == b.col and a.row == b.row and a.cols == b.cols and a.rows == b.rows;

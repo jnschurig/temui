@@ -210,11 +210,11 @@ fn scrollFor(sel: usize, rows: u32) usize {
 /// ` SNES     `, in reverse video across the pane when selected.
 fn systemCell(l: *Line, s: *const Screen, sys: map.System) Writer.Error!void {
     const sel = sys == s.system;
-    if (sel) try l.w.writeAll("\x1b[7m");
+    if (sel) try l.w.writeAll(sgr.reverse);
     try l.plain(" ");
     try l.plain(Screen.systemLabel(sys));
     try l.padTo(systems_cols);
-    if (sel) try l.w.writeAll("\x1b[27m");
+    if (sel) try l.w.writeAll(sgr.no_reverse);
 }
 
 /// How wide each tab's label is: ` Controller 1 ` when every tab fits so
@@ -240,9 +240,9 @@ fn tabsRow(l: *Line, s: *const Screen) Writer.Error!void {
     try l.plain("│");
     for (0..s.mapping().len) |i| {
         var buf: [16]u8 = undefined;
-        if (i == s.tab) try l.w.writeAll("\x1b[7m");
+        if (i == s.tab) try l.w.writeAll(sgr.reverse);
         try l.plain(tabLabel(&buf, cells, i));
-        if (i == s.tab) try l.w.writeAll("\x1b[27m");
+        if (i == s.tab) try l.w.writeAll(sgr.no_reverse);
         try l.plain("│");
     }
 }
@@ -263,7 +263,7 @@ fn ruleRow(l: *Line, s: *const Screen) Writer.Error!void {
 /// the pane's edge.
 fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.Error!void {
     const base = l.at;
-    if (selected) try l.w.writeAll("\x1b[7m");
+    if (selected) try l.w.writeAll(sgr.reverse);
     try l.plain(" ");
     try l.plain(Screen.buttonLabel(b));
     try l.padTo(base + 1 + button_cols);
@@ -273,9 +273,9 @@ fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.E
         Screen.writeKey(k, &kw) catch unreachable; // labels are short
         try l.escaped(kw.buffered(), l.cols, false);
     } else {
-        try l.w.writeAll("\x1b[2m");
+        try l.w.writeAll(sgr.dim);
         try l.plain(unbound_text);
-        try l.w.writeAll("\x1b[22m");
+        try l.w.writeAll(sgr.no_dim);
     }
 }
 

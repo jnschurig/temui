@@ -74,10 +74,10 @@ pub fn drawDimmed(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basi
         try w.writeAll("│ ");
         const l = if (r - 1 < lines.len) lines[r - 1] else "";
         const faint = !basic_color and r - 1 < 64 and dim & (@as(u64, 1) << @intCast(r - 1)) != 0;
-        if (faint) try w.writeAll("\x1b[2m");
+        if (faint) try w.writeAll(sgr.dim);
         var n = try text.writeEscaped(w, l, inner, .{});
         while (n < inner) : (n += 1) try w.writeByte(' ');
-        if (faint) try w.writeAll("\x1b[22m");
+        if (faint) try w.writeAll(sgr.no_dim);
         try w.writeAll(" │");
     }
     try w.writeAll(sgr.reset);
