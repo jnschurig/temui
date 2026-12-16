@@ -11,8 +11,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
-const epoch = std.time.epoch;
 const log_files = @import("log_files.zig");
+const time = @import("time.zig");
 
 pub const default_roll_bytes: u64 = 5 * 1000 * 1000;
 
@@ -193,15 +193,10 @@ pub fn formatLine(
 /// ISO 8601 UTC with milliseconds. Times before the epoch clamp to it.
 fn writeTimestamp(w: *Io.Writer, now: Io.Timestamp) Io.Writer.Error!void {
     const ns: u96 = if (now.nanoseconds < 0) 0 else @intCast(now.nanoseconds);
-    const es: epoch.EpochSeconds = .{ .secs = @intCast(ns / std.time.ns_per_s) };
+    const t = time.utcParts(@intCast(ns / std.time.ns_per_s));
     const ms: u32 = @intCast(ns / std.time.ns_per_ms % 1000);
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
     try w.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-        yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
-        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-        ms,
+        t.year, t.month, t.day, t.hour, t.minute, t.second, ms,
     });
 }
 

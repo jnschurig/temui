@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const clean = @import("../term/text.zig");
+const time = @import("../time.zig");
 
 /// Prints `s` with control characters (C0, DEL, C1 including ESC) and
 /// invalid UTF-8 replaced by `?`, so text from the network or a core can't
@@ -52,15 +53,9 @@ pub fn hexPrefix(hash: [32]u8) [hex_prefix_len]u8 {
 
 /// `YYYY-MM-DD` (UTC) for seconds since the Unix epoch.
 pub fn dateOf(epoch_s: u64) [10]u8 {
-    const es: std.time.epoch.EpochSeconds = .{ .secs = epoch_s };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
+    const t = time.utcParts(epoch_s);
     var buf: [10]u8 = undefined;
-    _ = std.fmt.bufPrint(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
-        yd.year,
-        md.month.numeric(),
-        @as(u8, md.day_index) + 1,
-    }) catch unreachable;
+    _ = std.fmt.bufPrint(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ t.year, t.month, t.day }) catch unreachable;
     return buf;
 }
 
