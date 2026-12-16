@@ -451,6 +451,7 @@ test {
     _ = @import("ui/statusline.zig");
     _ = @import("ui/boxes.zig");
     _ = @import("ui/panel.zig");
+    _ = @import("ui/effects.zig");
     _ = @import("testing/TestScreen.zig");
     _ = @import("controls/map.zig");
     _ = @import("controls/file.zig");

@@ -52,6 +52,7 @@ const Engine = @import("Engine.zig");
 const FixedHold = @import("FixedHold.zig");
 const leader = @import("../ui/leader.zig");
 const common = @import("../ui/common.zig");
+const effects = @import("../ui/effects.zig");
 
 const log = std.log.scoped(.input);
 
@@ -151,25 +152,8 @@ pub const StateCmd = union(enum) {
     open_explorer: StateDir,
 };
 
-pub const Effects = struct {
-    /// Room for a `set_input` per port and the rest.
-    buf: [map.max_controllers + 16]Effect = undefined,
-    len: usize = 0,
-
-    pub fn push(e: *Effects, x: Effect) void {
-        std.debug.assert(e.len < e.buf.len);
-        e.buf[e.len] = x;
-        e.len += 1;
-    }
-
-    pub fn slice(e: *const Effects) []const Effect {
-        return e.buf[0..e.len];
-    }
-
-    pub fn clear(e: *Effects) void {
-        e.len = 0;
-    }
-};
+/// Room for a `set_input` per port and the rest.
+pub const Effects = effects.Effects(Effect, map.max_controllers + 16);
 
 pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit_menu, quit, close_game, mute, volume_up, volume_down, slot, named_states };
 
@@ -1082,13 +1066,10 @@ fn ctrl(c: u21) keys.Event {
     return .{ .key = .{ .char = c }, .mods = .{ .ctrl = true } };
 }
 
-fn has(effects: []const Effect, want: Effect) bool {
-    for (effects) |e| if (std.meta.eql(e, want)) return true;
-    return false;
-}
+const has = Effects.has;
 
-fn hasQuit(effects: []const Effect) bool {
-    return has(effects, .quit);
+fn hasQuit(fx: []const Effect) bool {
+    return has(fx, .quit);
 }
 
 test "kitty: press, hold and release drive the bound button" {
@@ -2488,8 +2469,8 @@ test "losing release events holds the pause; a recheck returns to game mode stil
 
 // ---- Save states: the slot menus and the quick keys (item 25)
 
-fn stateFx(effects: []const Effect) ?StateCmd {
-    for (effects) |e| if (e == .state) return e.state;
+fn stateFx(fx: []const Effect) ?StateCmd {
+    for (fx) |e| if (e == .state) return e.state;
     return null;
 }
 

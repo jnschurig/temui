@@ -36,6 +36,7 @@ const keys = @import("../term/keys.zig");
 const leader = @import("../ui/leader.zig");
 const common = @import("../ui/common.zig");
 const keytable = @import("../ui/keytable.zig");
+const effects = @import("../ui/effects.zig");
 const names = @import("names.zig");
 const States = @import("States.zig");
 
@@ -87,24 +88,7 @@ pub const Effect = union(enum) {
 
 /// The names in effects slice the explorer's memory: valid until the next
 /// call into it.
-pub const Effects = struct {
-    buf: [8]Effect = undefined,
-    len: usize = 0,
-
-    pub fn push(e: *Effects, x: Effect) void {
-        std.debug.assert(e.len < e.buf.len);
-        e.buf[e.len] = x;
-        e.len += 1;
-    }
-
-    pub fn slice(e: *const Effects) []const Effect {
-        return e.buf[0..e.len];
-    }
-
-    pub fn clear(e: *Effects) void {
-        e.len = 0;
-    }
-};
+pub const Effects = effects.Effects(Effect, 8);
 
 // ---- Key tables --------------------------------------------------------
 
@@ -927,10 +911,7 @@ fn expectEffects(want: []const Effect, got: []const Effect) !void {
     }
 }
 
-fn hasEffect(effects: []const Effect, tag: std.meta.Tag(Effect)) bool {
-    for (effects) |e| if (e == tag) return true;
-    return false;
-}
+const hasEffect = Effects.hasTag;
 
 const four = [_][]const u8{ "boss 2", "alpha", "Boss 1", "bonus" };
 

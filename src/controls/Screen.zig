@@ -23,6 +23,7 @@ const keys = @import("../term/keys.zig");
 const keyname = @import("../config/keyname.zig");
 const leader = @import("../ui/leader.zig");
 const keytable = @import("../ui/keytable.zig");
+const effects = @import("../ui/effects.zig");
 const map = @import("map.zig");
 const Store = @import("Store.zig");
 
@@ -63,24 +64,7 @@ pub const Effect = union(enum) {
     handoff: keys.Event,
 };
 
-pub const Effects = struct {
-    buf: [8]Effect = undefined,
-    len: usize = 0,
-
-    pub fn push(e: *Effects, x: Effect) void {
-        std.debug.assert(e.len < e.buf.len);
-        e.buf[e.len] = x;
-        e.len += 1;
-    }
-
-    pub fn slice(e: *const Effects) []const Effect {
-        return e.buf[0..e.len];
-    }
-
-    pub fn clear(e: *Effects) void {
-        e.len = 0;
-    }
-};
+pub const Effects = effects.Effects(Effect, 8);
 
 // ---- Key tables --------------------------------------------------------
 
@@ -772,10 +756,7 @@ const Harness = struct {
     }
 };
 
-fn has(effects: []const Effect, want: Effect) bool {
-    for (effects) |e| if (std.meta.eql(e, want)) return true;
-    return false;
-}
+const has = Effects.has;
 
 test "opens at the system list or at a system; Esc backs out one layer, then closes" {
     var h = try Harness.create(.{});

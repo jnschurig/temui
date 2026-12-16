@@ -36,6 +36,7 @@ const text = @import("../term/text.zig");
 const common = @import("../ui/common.zig");
 const leader = @import("../ui/leader.zig");
 const keytable = @import("../ui/keytable.zig");
+const effects = @import("../ui/effects.zig");
 const KeySpec = keytable.KeySpec;
 const path = @import("../fs/path.zig");
 const pathinput = @import("pathinput.zig");
@@ -111,24 +112,7 @@ pub const Effect = union(enum) {
     quit,
 };
 
-pub const Effects = struct {
-    buf: [16]Effect = undefined,
-    len: usize = 0,
-
-    pub fn push(e: *Effects, x: Effect) void {
-        std.debug.assert(e.len < e.buf.len);
-        e.buf[e.len] = x;
-        e.len += 1;
-    }
-
-    pub fn slice(e: *const Effects) []const Effect {
-        return e.buf[0..e.len];
-    }
-
-    pub fn clear(e: *Effects) void {
-        e.len = 0;
-    }
-};
+pub const Effects = effects.Effects(Effect, 16);
 
 // ---- Key tables --------------------------------------------------------
 
@@ -1602,13 +1586,10 @@ const Harness = struct {
     }
 };
 
-fn has(effects: []const Effect, tag: std.meta.Tag(Effect)) bool {
-    for (effects) |e| if (e == tag) return true;
-    return false;
-}
+const has = Effects.hasTag;
 
-fn launched(effects: []const Effect) ?[]const u8 {
-    for (effects) |e| switch (e) {
+fn launched(fx: []const Effect) ?[]const u8 {
+    for (fx) |e| switch (e) {
         .launch => |p| return p,
         else => {},
     };
@@ -1964,8 +1945,8 @@ fn shifted(base: u21, c: u21) keys.Event {
     return .{ .key = .{ .char = base }, .shifted = c, .mods = .{ .shift = true } };
 }
 
-fn completeAsked(effects: []const Effect) ?[]const u8 {
-    for (effects) |e| switch (e) {
+fn completeAsked(fx: []const Effect) ?[]const u8 {
+    for (fx) |e| switch (e) {
         .complete => |p| return p,
         else => {},
     };
