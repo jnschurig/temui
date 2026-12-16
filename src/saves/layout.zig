@@ -13,8 +13,8 @@
 const std = @import("std");
 const Io = std.Io;
 const catalog = @import("../cores/catalog.zig");
-const atomic_file = @import("../atomic_file.zig");
-const paths = @import("../paths.zig");
+const atomic = @import("../fs/atomic.zig");
+const dirs = @import("../fs/dirs.zig");
 const names = @import("names.zig");
 
 const log = std.log.scoped(.saves);
@@ -63,7 +63,7 @@ pub const System = enum {
 };
 
 /// The longest ROM stem saves are kept for: `<rom>.srm.bak` and the
-/// temporary name of `<rom>.srm` stay within `atomic_file.max_name` and the
+/// temporary name of `<rom>.srm` stay within `atomic.max_name` and the
 /// usual 255-byte file name limit.
 pub const max_stem = 180;
 
@@ -217,7 +217,7 @@ pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, 
 /// exists (no home directory), logged.
 pub fn saveDir(gpa: std.mem.Allocator, configured: ?[]const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?[]const u8 {
     if (configured) |c| return try gpa.dupe(u8, c);
-    return paths.dataDir(gpa, @import("builtin").os.tag, paths.envFromProcess(env)) catch |err| switch (err) {
+    return dirs.dataDir(gpa, @import("builtin").os.tag, dirs.envFromProcess(env)) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => {
             log.warn("no data directory: {t}", .{err});
@@ -264,7 +264,7 @@ pub const Root = struct {
 
     fn sweep(r: *const Root, d: Io.Dir, sub: []const u8) void {
         const now = Io.Timestamp.now(r.io, .real);
-        _ = atomic_file.sweepTemps(r.io, d, now, atomic_file.default_temp_max_age) catch |err| {
+        _ = atomic.sweepTemps(r.io, d, now, atomic.default_temp_max_age) catch |err| {
             log.warn("could not sweep temporary files in {s}: {t}", .{ sub, err });
         };
     }
@@ -328,10 +328,10 @@ test "a ROM name that is empty or too long is refused" {
     _ = try Rom.init("/r/" ++ comptime rep("x", max_stem) ++ ".sfc", .snes);
 }
 
-test "the longest names fit atomic_file" {
+test "the longest names fit fs/atomic" {
     var b: PathBuf = undefined;
     const r = try Rom.init("/r/" ++ comptime rep("x", max_stem) ++ ".sfc", .snes);
-    try testing.expect(r.sramBakName(&b).len <= atomic_file.max_name);
+    try testing.expect(r.sramBakName(&b).len <= atomic.max_name);
 }
 
 test "--state's value: a path, a slot, quick, or a name; a relative path is refused" {
@@ -393,7 +393,7 @@ test "Root creates directories and sweeps stale temporaries" {
     var root: Root = .{ .io = testing.io, .dir = tmp.dir };
     var d = try root.openDir("states/snes/Game");
     defer d.close(testing.io);
-    var t = try atomic_file.createTemp(testing.io, d, "slot1.state");
+    var t = try atomic.createTemp(testing.io, d, "slot1.state");
     try t.close();
     // Age it past the sweep limit, then open again.
     const old = Io.Timestamp.now(testing.io, .real).subDuration(.fromSeconds(2 * 60 * 60));
@@ -418,9 +418,9 @@ test "sweepExisting sweeps stale temporaries and creates nothing" {
     try tmp.dir.createDirPath(testing.io, "states/snes/Game");
     var d = (try root.openExisting("states/snes/Game")).?;
     defer d.close(testing.io);
-    var stale = try atomic_file.createTemp(testing.io, d, "resume.state");
+    var stale = try atomic.createTemp(testing.io, d, "resume.state");
     try stale.close();
-    var fresh = try atomic_file.createTemp(testing.io, d, "slot1.state");
+    var fresh = try atomic.createTemp(testing.io, d, "slot1.state");
     try fresh.close();
     const old = Io.Timestamp.now(testing.io, .real).subDuration(.fromSeconds(2 * 60 * 60));
     {

@@ -1,5 +1,5 @@
 //! What temui remembers between runs, in `state.json` in the per-user state
-//! directory (`paths.stateDir`, D11): the directory a ROM was last launched
+//! directory (`dirs.stateDir`, D11): the directory a ROM was last launched
 //! from in the browser, the last ROM played (by the browser or `play`) with
 //! its core, and the audio level and mute. Config (`config.lua`) is the
 //! user's; this file is temui's.
@@ -19,10 +19,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const atomic_file = @import("atomic_file.zig");
-const paths = @import("paths.zig");
-const text = @import("play/text.zig");
-const path = @import("browse/path.zig");
+const atomic = @import("fs/atomic.zig");
+const dirs = @import("fs/dirs.zig");
+const text = @import("term/text.zig");
+const path = @import("fs/path.zig");
 
 const log = std.log.scoped(.state);
 const os = builtin.os.tag;
@@ -77,7 +77,7 @@ pub const Store = struct {
     pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) Store {
         const dir = openDir(gpa, io, env);
         if (dir) |d| {
-            if (atomic_file.sweepTemps(io, d, Io.Clock.real.now(io), atomic_file.default_temp_max_age)) |n| {
+            if (atomic.sweepTemps(io, d, Io.Clock.real.now(io), atomic.default_temp_max_age)) |n| {
                 if (n > 0) log.info("removed {d} stale temporary file(s) from the state directory", .{n});
             } else |err| log.warn("sweeping the state directory: {t}", .{err});
         }
@@ -187,7 +187,7 @@ pub fn freeState(gpa: Allocator, st: State) void {
 /// The per-user state directory, created if needed and opened for
 /// iteration, or null (logged) when there is none.
 fn openDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) ?Io.Dir {
-    const p = paths.stateDir(gpa, os, paths.envFromProcess(env)) catch |err| {
+    const p = dirs.stateDir(gpa, os, dirs.envFromProcess(env)) catch |err| {
         log.warn("no state directory: {t}; nothing will be remembered", .{err});
         return null;
     };
@@ -320,7 +320,7 @@ pub fn write(io: Io, gpa: Allocator, dir: Io.Dir, st: State) !void {
         .emit_null_optional_fields = false,
     });
     defer gpa.free(json);
-    try atomic_file.writeAtomic(io, dir, file_name, json);
+    try atomic.writeAtomic(io, dir, file_name, json);
     log.debug("saved {s}", .{file_name});
 }
 
@@ -518,7 +518,7 @@ test "startAudio: a number unmuted; last is the saved level, else full volume" {
 test "sweep removes stale temp files of state.json" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var old = try atomic_file.createTemp(testing.io, tmp.dir, file_name);
+    var old = try atomic.createTemp(testing.io, tmp.dir, file_name);
     try old.close();
     const now = Io.Timestamp.now(testing.io, .real);
     {
@@ -526,5 +526,5 @@ test "sweep removes stale temp files of state.json" {
         defer f.close(testing.io);
         try f.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = now.subDuration(.fromSeconds(2 * 60 * 60)) } });
     }
-    try testing.expectEqual(@as(u32, 1), try atomic_file.sweepTemps(testing.io, tmp.dir, now, atomic_file.default_temp_max_age));
+    try testing.expectEqual(@as(u32, 1), try atomic.sweepTemps(testing.io, tmp.dir, now, atomic.default_temp_max_age));
 }

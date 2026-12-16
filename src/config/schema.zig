@@ -16,10 +16,10 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Os = std.Target.Os.Tag;
 const Backend = @import("../term/caps.zig").Backend;
-const statusline = @import("../play/statusline.zig");
-const path_mod = @import("../browse/path.zig");
+const statusline = @import("../ui/statusline.zig");
+const path_mod = @import("../fs/path.zig");
 const cores_context = @import("../cores/Context.zig");
-const fetch = @import("../cores/fetch.zig");
+const Fetcher = @import("../cores/Fetcher.zig");
 const cli = @import("../cli.zig");
 const Config = @import("Config.zig");
 const keyname = @import("keyname.zig");
@@ -194,7 +194,7 @@ pub const keys = [_]Key{
     .{
         .path = "cores.buildbot_url",
         .doc = "Where cores are downloaded from; nil: the libretro nightly buildbot. TEMUI_BUILDBOT_URL wins",
-        .expected = "a URL (" ++ fetch.url_rule ++ ")",
+        .expected = "a URL (" ++ Fetcher.url_rule ++ ")",
         .all_commands = true,
         .apply = applyBuildbotUrl,
     },
@@ -1246,7 +1246,7 @@ test "every key: an invalid value in the config" {
         .{ "status_line.game", "{ left = { x = 'mode' } }", "status_line.game.left: expected a list of component names, got a table" },
         .{ "status_line.game", "{ right = { 'audio', 'volume' } }", "status_line.game.right[2]: expected " ++ component_expected ++ ", got \"volume\"" },
         .{ "log.level", "'verbose'", "log.level: expected \"err\", \"warn\", \"info\" or \"debug\", got \"verbose\"" },
-        .{ "cores.buildbot_url", "'http://mirror.example'", "cores.buildbot_url: expected a URL (" ++ fetch.url_rule ++ "), got \"http://mirror.example\"" },
+        .{ "cores.buildbot_url", "'http://mirror.example'", "cores.buildbot_url: expected a URL (" ++ Fetcher.url_rule ++ "), got \"http://mirror.example\"" },
     };
     for (cases) |cs| {
         var buf: [256]u8 = undefined;

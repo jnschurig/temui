@@ -27,9 +27,9 @@ const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
 const Rect = @import("../render/layout.zig").Rect;
-const text = @import("../play/text.zig");
-const boxes = @import("../play/boxes.zig");
-const statusline = @import("../play/statusline.zig");
+const text = @import("../term/text.zig");
+const boxes = @import("../ui/boxes.zig");
+const statusline = @import("../ui/statusline.zig");
 const Modes = @import("../play/Modes.zig");
 const BrowseView = @import("../browse/View.zig");
 const Geom = BrowseView.Geom;
@@ -366,7 +366,7 @@ fn drawStatus(v: *View, w: *Writer, s: *const Screen, overflow: []const []const 
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
 const Store = @import("Store.zig");
-const TestScreen = @import("../play/TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 const Harness = struct {
     cfg: ConfigFile = .{},

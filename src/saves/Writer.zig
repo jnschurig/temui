@@ -1,7 +1,7 @@
 //! The background writer (D11): every save file (SRAM, states, `.bak`
 //! copies) is written here, on one low-priority thread, so play never
 //! stutters on a disk write. The loop only copies bytes and hands them over
-//! (`submit`); the thread writes each atomically (`atomic_file.zig`), fsync
+//! (`submit`); the thread writes each atomically (`fs/atomic.zig`), fsync
 //! included, logs it with its size and duration, and reports back (`poll`)
 //! for the loop's notices. Jobs run in the order submitted.
 //!
@@ -12,7 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
-const atomic_file = @import("../atomic_file.zig");
+const atomic = @import("../fs/atomic.zig");
 const layout = @import("layout.zig");
 
 const log = std.log.scoped(.saves);
@@ -207,14 +207,14 @@ fn writeJob(io: Io, root: Io.Dir, job: Job) !void {
 pub fn writeFile(io: Io, root: Io.Dir, dir_path: []const u8, name: []const u8, bytes: []const u8, keep_bak: bool) !void {
     var dir = try root.createDirPathOpen(io, dir_path, .{});
     defer dir.close(io);
-    var t = try atomic_file.createTemp(io, dir, name);
+    var t = try atomic.createTemp(io, dir, name);
     errdefer t.discard();
     var buf: [64 * 1024]u8 = undefined;
     var fw = t.file.writer(io, &buf);
     fw.interface.writeAll(bytes) catch return fw.err.?;
     fw.interface.flush() catch return fw.err.?;
     try t.close();
-    var bak_buf: [atomic_file.max_name + 4]u8 = undefined;
+    var bak_buf: [atomic.max_name + 4]u8 = undefined;
     const bak = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{name}) catch unreachable;
     var moved = false;
     if (keep_bak) {
@@ -224,7 +224,7 @@ pub fn writeFile(io: Io, root: Io.Dir, dir_path: []const u8, name: []const u8, b
             moved = true;
         } else |err| switch (err) {
             error.FileNotFound => {},
-            else => return atomic_file.inUse(Io.Dir.RenameError, err),
+            else => return atomic.inUse(Io.Dir.RenameError, err),
         }
     }
     t.commit() catch |err| {

@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const cli = @import("cli.zig");
-const paths = @import("paths.zig");
+const dirs = @import("fs/dirs.zig");
 const log = @import("log.zig");
 const run = @import("run.zig");
 const host = @import("libretro/host.zig");
@@ -10,7 +10,7 @@ const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
-const app = @import("app.zig");
+const browse = @import("browse.zig");
 const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
@@ -21,7 +21,7 @@ const config_command = @import("config/command.zig");
 const layout = @import("saves/layout.zig");
 const States = @import("saves/States.zig");
 const saves_import = @import("saves/import.zig");
-const browse_path = @import("browse/path.zig");
+const fs_path = @import("fs/path.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -49,12 +49,12 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr_fw: std.Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
     const stderr = &stderr_fw.interface;
 
-    const env = paths.envFromProcess(init.environ_map);
-    const log_dir: ?[]const u8 = paths.logDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
+    const env = dirs.envFromProcess(init.environ_map);
+    const log_dir: ?[]const u8 = dirs.logDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
-    const cores_dir: ?[]const u8 = paths.coresDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
+    const cores_dir: ?[]const u8 = dirs.coresDir(init.arena.allocator(), builtin.os.tag, env) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
@@ -126,7 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
             var diag: host.Diagnostic = .{};
             // Returns with the terminal restored, on success and on error.
-            app.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
+            browse.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
                 if (err == error.Interrupted) return 130;
                 const msg = if (diag.len > 0) diag.message() else @errorName(err);
                 std.log.err("browser failed: {s}", .{msg});
@@ -284,12 +284,12 @@ const StateFile = union(enum) {
 /// needs the core, so `play` and `run` report that themselves.
 /// `core_arg` is `--core` as given, which places the ROM's system as
 /// for its saves.
-fn resolveState(init: std.process.Init, env: paths.Env, arg: cli.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
+fn resolveState(init: std.process.Init, env: dirs.Env, arg: cli.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
     const arena = init.arena.allocator();
     const os = builtin.os.tag;
     const file = switch (arg) {
         .path => |p| blk: {
-            const x = try browse_path.expandHome(arena, p, paths.homeDir(os, env), os);
+            const x = try fs_path.expandHome(arena, p, dirs.homeDir(os, env), os);
             if (!std.fs.path.isAbsolute(x)) {
                 try stderr.print("temui: option '--state': '{s}' is a relative path (no home directory for ~); use an absolute path or a state name\n", .{p});
                 try stderr.flush();
@@ -371,7 +371,7 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
 test {
     std.testing.refAllDecls(@This());
     _ = cli;
-    _ = paths;
+    _ = dirs;
     _ = log;
     _ = @import("log_files.zig");
     _ = @import("testing/wait.zig");
@@ -397,7 +397,7 @@ test {
     _ = @import("cores/text.zig");
     _ = @import("cores/sig.zig");
     _ = @import("cores/pin.zig");
-    _ = @import("atomic_file.zig");
+    _ = @import("fs/atomic.zig");
     _ = @import("saves/layout.zig");
     _ = @import("saves/state_file.zig");
     _ = @import("saves/names.zig");
@@ -411,8 +411,8 @@ test {
     _ = saves_import;
     _ = @import("cores/store.zig");
     _ = @import("state.zig");
-    _ = @import("cwd.zig");
-    _ = @import("browse/path.zig");
+    _ = @import("fs/cwd.zig");
+    _ = @import("fs/path.zig");
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");
     _ = @import("browse/pathinput.zig");
@@ -421,7 +421,7 @@ test {
     _ = @import("browse/Installer.zig");
     _ = @import("cores/Capped.zig");
     _ = @import("cores/extract.zig");
-    _ = @import("cores/fetch.zig");
+    _ = @import("cores/Fetcher.zig");
     _ = @import("cores/Context.zig");
     _ = @import("cores/commands.zig");
     _ = @import("cores/commands_test.zig");
@@ -444,12 +444,12 @@ test {
     _ = @import("lib.zig");
     _ = @import("play/Pacer.zig");
     _ = @import("play/Stats.zig");
-    _ = @import("play/overlay.zig");
-    _ = @import("play/leader.zig");
-    _ = @import("play/text.zig");
-    _ = @import("play/statusline.zig");
-    _ = @import("play/boxes.zig");
-    _ = @import("play/TestScreen.zig");
+    _ = @import("play/stats_line.zig");
+    _ = @import("ui/leader.zig");
+    _ = @import("term/text.zig");
+    _ = @import("ui/statusline.zig");
+    _ = @import("ui/boxes.zig");
+    _ = @import("testing/TestScreen.zig");
     _ = @import("controls/map.zig");
     _ = @import("controls/file.zig");
     _ = @import("controls/Store.zig");
@@ -469,7 +469,7 @@ test {
     _ = @import("play/smoke_test.zig");
     _ = @import("browse/smoke_test.zig");
     _ = play;
-    _ = app;
+    _ = browse;
 }
 
 test "vendored libretro.h translates" {

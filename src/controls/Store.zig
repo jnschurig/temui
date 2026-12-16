@@ -13,8 +13,8 @@ const Allocator = std.mem.Allocator;
 const map = @import("map.zig");
 const file = @import("file.zig");
 const Config = @import("../config/Config.zig");
-const atomic_file = @import("../atomic_file.zig");
-const text = @import("../play/text.zig");
+const atomic = @import("../fs/atomic.zig");
+const text = @import("../term/text.zig");
 
 const log = std.log.scoped(.controls);
 
@@ -119,7 +119,7 @@ fn write(s: *const Store, io: Io, gpa: Allocator, p: []const u8) !void {
     try cwd.createDirPath(io, dir_path);
     var dir = try cwd.openDir(io, dir_path, .{});
     defer dir.close(io);
-    try atomic_file.writeAtomic(io, dir, std.fs.path.basename(p), aw.written());
+    try atomic.writeAtomic(io, dir, std.fs.path.basename(p), aw.written());
 }
 
 // ---------------------------------------------------------------- tests

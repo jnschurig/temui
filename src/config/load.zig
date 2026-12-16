@@ -17,8 +17,8 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
-const paths = @import("../paths.zig");
-const path = @import("../browse/path.zig");
+const dirs = @import("../fs/dirs.zig");
+const path = @import("../fs/path.zig");
 const lua = @import("lua.zig");
 
 pub const file_name = "config.lua";
@@ -39,7 +39,7 @@ pub const Options = struct {
     /// `--no-config`.
     skip: bool = false,
     os: Os = builtin.os.tag,
-    env: paths.Env,
+    env: dirs.Env,
     /// The wall-clock time the config may run for.
     budget: Io.Duration = .fromSeconds(1),
     /// Also run `controls.lua` alone, and the built-in config when the
@@ -95,8 +95,8 @@ pub const Ran = struct {
 /// Allocated in `arena`.
 pub fn resolvePath(arena: Allocator, opts: Options) Allocator.Error!?[]const u8 {
     if (opts.skip) return null;
-    if (opts.explicit) |p| return try path.expandHome(arena, p, paths.homeDir(opts.os, opts.env), opts.os);
-    const dir = paths.configDir(arena, opts.os, opts.env) catch |err| switch (err) {
+    if (opts.explicit) |p| return try path.expandHome(arena, p, dirs.homeDir(opts.os, opts.env), opts.os);
+    const dir = dirs.configDir(arena, opts.os, opts.env) catch |err| switch (err) {
         error.NoHomeDirectory => return null,
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -203,7 +203,7 @@ const Tmp = struct {
     }
 
     /// An environment whose default config dir is `<tmp>/<rel>/temui`.
-    fn env(t: *Tmp, rel: []const u8) !paths.Env {
+    fn env(t: *Tmp, rel: []const u8) !dirs.Env {
         const base = try t.sub(rel);
         return if (builtin.os.tag == .windows) .{ .app_data = base } else .{ .xdg_config_home = base, .home = "/nonexistent-home" };
     }

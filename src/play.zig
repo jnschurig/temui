@@ -35,11 +35,11 @@ const map = @import("controls/map.zig");
 const ControlsHost = @import("controls/Host.zig");
 const keys = @import("term/keys.zig");
 const Terminal = @import("play/Terminal.zig");
-const overlay = @import("play/overlay.zig");
+const stats_line = @import("play/stats_line.zig");
 const stdio = @import("play/stdio.zig");
 const state = @import("state.zig");
-const working = @import("cwd.zig");
-const path = @import("browse/path.zig");
+const working = @import("fs/cwd.zig");
+const path = @import("fs/path.zig");
 const layout = @import("saves/layout.zig");
 const session = @import("term/session.zig");
 
@@ -147,8 +147,8 @@ pub fn run(
     game.writeResume();
 
     const now = clock.now();
-    var buf: [overlay.max_len]u8 = undefined;
-    log.info("final stats: {s}", .{overlay.format(&buf, game.status(now), overlay.max_len)});
+    var buf: [stats_line.max_len]u8 = undefined;
+    log.info("final stats: {s}", .{stats_line.format(&buf, game.status(now), stats_line.max_len)});
     try game.engine.stats().summary(summary, now);
     try game.audioSummary(summary);
     var lines = std.mem.tokenizeScalar(u8, summary.buffered(), '\n');

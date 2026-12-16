@@ -8,7 +8,7 @@ const std = @import("std");
 const keys = @import("../term/keys.zig");
 const keyname = @import("../config/keyname.zig");
 const map = @import("../controls/map.zig");
-const Modes = @import("Modes.zig");
+const Modes = @import("../play/Modes.zig");
 const Browser = @import("../browse/Browser.zig");
 
 pub const Key = keyname.Key;

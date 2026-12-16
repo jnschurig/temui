@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const Writer = Io.Writer;
 const Os = std.Target.Os.Tag;
 const cli = @import("../cli.zig");
-const paths = @import("../paths.zig");
+const dirs = @import("../fs/dirs.zig");
 const Config = @import("Config.zig");
 const schema = @import("schema.zig");
 const load = @import("load.zig");
@@ -16,7 +16,7 @@ const controls_file = @import("../controls/file.zig");
 
 pub const Options = struct {
     os: Os = builtin.os.tag,
-    env: paths.Env,
+    env: dirs.Env,
     budget: Io.Duration = .fromSeconds(1),
     /// `init`'s question when files exist: true replaces them. Null: no
     /// terminal to ask on (stdin and stderr), so init refuses unless
@@ -84,7 +84,7 @@ fn check(io: Io, gpa: Allocator, arena: Allocator, lopts: load.Options, out: *Wr
     try writeOutput(out, l.output);
     var cfg: Config = try .init(gpa);
     defer cfg.deinit();
-    const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), .{ .home = paths.homeDir(lopts.os, lopts.env), .os = lopts.os });
+    const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), .{ .home = dirs.homeDir(lopts.os, lopts.env), .os = lopts.os });
     for (report.warnings) |w| try out.print("warning: {s}\n", .{w});
     for (report.errors) |e| try out.print("error: {s}\n", .{e});
     // The files checked: the config and controls.lua, when each exists.
@@ -349,7 +349,7 @@ test "the template is valid as written and with every key uncommented, and chang
 const Tmp = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
-    env: paths.Env,
+    env: dirs.Env,
     out: Writer.Allocating,
     err: Writer.Allocating,
 

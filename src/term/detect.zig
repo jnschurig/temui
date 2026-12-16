@@ -25,7 +25,7 @@ const builtin = @import("builtin");
 const caps = @import("caps.zig");
 const replies = @import("replies.zig");
 const session = @import("session.zig");
-const kitty = @import("../render/kitty.zig");
+const kitty_objects = @import("kitty_objects.zig");
 
 const Io = std.Io;
 const c = std.c;
@@ -303,7 +303,7 @@ const Probes = struct {
 
     fn init(arena: std.mem.Allocator, opts: Options) !Probes {
         const pid = c.getpid();
-        const dir = std.mem.trimEnd(u8, opts.tmp_dir orelse kitty.defaultTmpDir(), "/");
+        const dir = std.mem.trimEnd(u8, opts.tmp_dir orelse kitty_objects.defaultTmpDir(), "/");
         return .{
             .file = try std.fmt.allocPrintSentinel(arena, "{s}/tty-graphics-protocol-{s}-{d}.rgba", .{ dir, opts.prefix, pid }, 0),
             .shm = try std.fmt.allocPrintSentinel(arena, "/{s}-{d}", .{ opts.prefix, pid }, 0),
@@ -317,12 +317,12 @@ const Probes = struct {
         switch (t) {
             .shm => {
                 if (p.shm.len > 31) return error.ShmNameTooLong; // macOS limit
-                try kitty.writeShm(p.shm, &pixel);
+                try kitty_objects.writeShm(p.shm, &pixel);
                 p.made.insert(.shm);
                 try w.print("\x1b_Gi={d},s=1,v=1,a=q,f=32,t=s,S=4;{s}\x1b\\", .{ id, b64.encode(&enc, p.shm) });
             },
             .file => {
-                try kitty.writeFile(p.file, &pixel);
+                try kitty_objects.writeFile(p.file, &pixel);
                 p.made.insert(.file);
                 try w.print("\x1b_Gi={d},s=1,v=1,a=q,f=32,t=t;{s}\x1b\\", .{ id, b64.encode(&enc, p.file) });
             },

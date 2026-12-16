@@ -10,7 +10,7 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Backend = @import("../term/caps.zig").Backend;
 const Speed = @import("../play/Pacer.zig").Speed;
-const statusline = @import("../play/statusline.zig");
+const statusline = @import("../ui/statusline.zig");
 const keyname = @import("keyname.zig");
 const map = @import("../controls/map.zig");
 const schema = @import("schema.zig");
@@ -149,7 +149,7 @@ pub const Cores = struct {
 
 pub const Saves = struct {
     /// The root of `saves/` and `states/`, `~` expanded and absolute; null:
-    /// the data directory (`paths.dataDir`).
+    /// the data directory (`dirs.dataDir`).
     dir: ?[]const u8 = null,
     /// Seconds between SRAM checks; 0: write only on unload and exit.
     autosave_interval: u32 = 10,

@@ -234,7 +234,7 @@ test "test core loop: 256 frames of 256x224, consecutive frames differ" {
     var l = try Loop.initTestCore(gpa, testing.io, .{
         .core_path = opts.test_core_path,
         .rom_path = opts.testcore_rom,
-        .scratch_dir = temui.render.kitty.defaultTmpDir(),
+        .scratch_dir = temui.term.kitty_objects.defaultTmpDir(),
     });
     defer l.deinit(gpa);
     try testing.expectEqual(@as(u32, 256), l.width);

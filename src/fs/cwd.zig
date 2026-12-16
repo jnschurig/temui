@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const path = @import("browse/path.zig");
+const path = @import("path.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;

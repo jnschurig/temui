@@ -13,7 +13,7 @@
 const std = @import("std");
 const Rect = @import("../render/layout.zig").Rect;
 const sgr = @import("../render/sgr.zig");
-const text = @import("text.zig");
+const text = @import("../term/text.zig");
 
 pub const Anchor = enum { center, bottom };
 
@@ -46,7 +46,7 @@ pub fn layout(lines: []const []const u8, anchor: Anchor, within: Rect) ?Rect {
 }
 
 /// The box's colours: reverse video on basic-colour terminals, else
-/// light grey on dark grey (as item 05's overlay).
+/// light grey on dark grey.
 pub fn style(basic_color: bool) []const u8 {
     return if (basic_color) "\x1b[0;7m" else "\x1b[0;38;5;252;48;5;236m";
 }
@@ -86,7 +86,7 @@ pub fn drawDimmed(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basi
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const TestScreen = @import("TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 const ctrl_c = [_][]const u8{"Press Ctrl-C again to quit"};
 const image: Rect = .{ .col = 5, .row = 2, .cols = 60, .rows = 20 };

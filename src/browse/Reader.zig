@@ -17,7 +17,7 @@
 //! their own thread-safe allocator (`std.heap.smp_allocator` in the app),
 //! never from `main`'s `gpa`, which `main` tears down on exit while a stuck
 //! thread may still hold memory. The app exits the process instead of
-//! returning while `pending()` (see `app.zig`).
+//! returning while `pending()` (see `browse.zig`).
 
 const std = @import("std");
 const Io = std.Io;

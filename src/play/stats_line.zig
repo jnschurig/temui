@@ -1,10 +1,9 @@
-//! The stats overlay's text (D13): one line, e.g.
+//! The stats line (D13), logged during play and at exit: one line, e.g.
 //! `emu 60.0 · pres 60.0 · 1× · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s ·
 //! audio 64 ms · 0 underruns · 0 overruns · lag 2`.
 //! `enc` is the time spent encoding frames and `wr` the time spent writing
 //! them, both per second of wall time; `audio` is the buffered audio, shown
-//! when the game has an output.
-//! Drawing it is the viewer's job; this only builds the string.
+//! when the game has an output. This only builds the string.
 //!
 //! The status line uses the two halves: `writeDetailed` (everything but
 //! emulated fps and speed) and `writeBasic` (`60.0 fps · 1×`, `paused`).
@@ -82,7 +81,7 @@ fn writeRest(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
 /// `0.4 ms/s`, `9.9 ms/s`, `12 ms/s`: one decimal below 10.
 fn writeMs(w: *std.Io.Writer, ns_per_s: f64) !void {
     const v = ns_per_s / std.time.ns_per_ms;
-    if (v < 9.95) try w.print("{d:.1}", .{v}) else try w.print("{d:.0}", .{@min(v, 9_999_999)});
+    if (v < 9.95) try w.print("{d:.1}", .{v}) else try w.print("{d:.0}", .{clampRate(v)});
     try w.writeAll(" ms/s");
 }
 
@@ -114,7 +113,7 @@ fn writeBytes(w: *std.Io.Writer, v: f64) !void {
     // Move up a unit when rounding would print 1000 (or 1000.0).
     while (x >= @as(f64, if (u == 0) 999.5 else 999.95) and u < units.len - 1) : (u += 1) x /= 1000;
     if (u == 0) return w.print("{d:.0} {s}", .{ x, units[u] });
-    try w.print("{d:.1} {s}", .{ @min(x, 9_999_999), units[u] });
+    try w.print("{d:.1} {s}", .{ clampRate(x), units[u] });
 }
 
 /// The longest prefix of `s` that is at most `cols` code points (cells).

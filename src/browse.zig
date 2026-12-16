@@ -34,35 +34,35 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cli = @import("cli.zig");
-const paths = @import("paths.zig");
+const dirs = @import("fs/dirs.zig");
 const layout = @import("saves/layout.zig");
 const log_mod = @import("log.zig");
 const host = @import("libretro/host.zig");
 const caps = @import("term/caps.zig");
 const session = @import("term/session.zig");
 const keys = @import("term/keys.zig");
-const text = @import("play/text.zig");
+const text = @import("term/text.zig");
 const Game = @import("play/Game.zig");
 const Modes = @import("play/Modes.zig");
 const map = @import("controls/map.zig");
 const ControlsHost = @import("controls/Host.zig");
 const Terminal = @import("play/Terminal.zig");
 const stdio = @import("play/stdio.zig");
-const statusline = @import("play/statusline.zig");
+const statusline = @import("ui/statusline.zig");
 const Browser = @import("browse/Browser.zig");
 const View = @import("browse/View.zig");
 const Reader = @import("browse/Reader.zig");
 const Listing = @import("browse/Listing.zig");
 const Installer = @import("browse/Installer.zig");
-const path = @import("browse/path.zig");
+const path = @import("fs/path.zig");
 const state = @import("state.zig");
-const working = @import("cwd.zig");
+const working = @import("fs/cwd.zig");
 const resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
 const commands = @import("cores/commands.zig");
 const sig = @import("cores/sig.zig");
-const fetch = @import("cores/fetch.zig");
+const Fetcher = @import("cores/Fetcher.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;
@@ -103,7 +103,7 @@ pub fn run(
     const last: ?OpenLast = if (b.open_last) try openLast(arena, io, store.state.last_rom, b.core.len > 0) else null;
     const saved: ?[]u8 = if (store.state.dir) |d| try arena.dupe(u8, d) else null;
     const first: ?StartDir = if (last) |l| .{ .path = l.dir, .what = .last_rom } else if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
-    const cores_path: ?[]const u8 = paths.coresDir(arena, os, paths.envFromProcess(env)) catch |err| switch (err) {
+    const cores_path: ?[]const u8 = dirs.coresDir(arena, os, dirs.envFromProcess(env)) catch |err| switch (err) {
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
@@ -829,8 +829,8 @@ const App = struct {
         if (a.installer) |*i| return .{ .ok = i };
         const cores_path = a.cores_path orelse return .{ .refused = "no cores directory (home directory not set)" };
         const base_url = CoreContext.chooseBaseUrl(a.env.get(CoreContext.base_url_env), a.opts.buildbot_url) catch {
-            log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, fetch.url_rule });
-            return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ fetch.url_rule };
+            log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, Fetcher.url_rule });
+            return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ Fetcher.url_rule };
         };
         a.installer = .init(.{
             .io = a.io,

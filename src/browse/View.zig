@@ -22,14 +22,14 @@ const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
 const Rect = @import("../render/layout.zig").Rect;
-const text = @import("../play/text.zig");
-const boxes = @import("../play/boxes.zig");
-const statusline = @import("../play/statusline.zig");
+const text = @import("../term/text.zig");
+const boxes = @import("../ui/boxes.zig");
+const statusline = @import("../ui/statusline.zig");
 const Modes = @import("../play/Modes.zig");
 const catalog = @import("../cores/catalog.zig");
-const path = @import("path.zig");
+const path = @import("../fs/path.zig");
 const Browser = @import("Browser.zig");
-const leader = @import("../play/leader.zig");
+const leader = @import("../ui/leader.zig");
 const Listing = @import("Listing.zig");
 
 const View = @This();
@@ -524,7 +524,7 @@ fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const
 
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
-const TestScreen = @import("../play/TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 /// A listing of `names` in the order given: a trailing `/` makes a
 /// directory, a trailing `!` a ROM that shows its extension.
