@@ -50,7 +50,7 @@ const host = @import("../libretro/host.zig");
 const map = @import("../controls/map.zig");
 const Engine = @import("Engine.zig");
 const FixedHold = @import("FixedHold.zig");
-const leader = @import("leader.zig");
+const leader = @import("../ui/leader.zig");
 
 const log = std.log.scoped(.input);
 

@@ -29,7 +29,7 @@ const Modes = @import("../play/Modes.zig");
 const catalog = @import("../cores/catalog.zig");
 const path = @import("../fs/path.zig");
 const Browser = @import("Browser.zig");
-const leader = @import("../play/leader.zig");
+const leader = @import("../ui/leader.zig");
 const Listing = @import("Listing.zig");
 
 const View = @This();

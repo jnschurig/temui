@@ -22,7 +22,7 @@ const statusline = @import("../ui/statusline.zig");
 const schema = @import("schema.zig");
 const load = @import("load.zig");
 const caps = @import("../term/caps.zig");
-const leader = @import("../play/leader.zig");
+const leader = @import("../ui/leader.zig");
 const map = @import("../controls/map.zig");
 const Speed = cli.Speed;
 

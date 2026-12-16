@@ -20,7 +20,7 @@ const Modes = @import("../play/Modes.zig");
 const boxes = @import("boxes.zig");
 const overlay = @import("../play/overlay.zig");
 const text = @import("../term/text.zig");
-const leader = @import("../play/leader.zig");
+const leader = @import("leader.zig");
 
 /// The mode's name, first on the line.
 pub const Label = enum {
