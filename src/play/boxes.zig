@@ -13,7 +13,7 @@
 const std = @import("std");
 const Rect = @import("../render/layout.zig").Rect;
 const sgr = @import("../render/sgr.zig");
-const text = @import("text.zig");
+const text = @import("../term/text.zig");
 
 pub const Anchor = enum { center, bottom };
 

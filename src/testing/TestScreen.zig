@@ -5,7 +5,7 @@
 //! Other sequences (private modes, kitty graphics) are skipped.
 
 const std = @import("std");
-const text = @import("../play/text.zig");
+const text = @import("../term/text.zig");
 const TestScreen = @This();
 
 /// The second cell of a wide character; `line` leaves it out.

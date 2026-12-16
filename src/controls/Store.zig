@@ -14,7 +14,7 @@ const map = @import("map.zig");
 const file = @import("file.zig");
 const Config = @import("../config/Config.zig");
 const atomic_file = @import("../atomic_file.zig");
-const text = @import("../play/text.zig");
+const text = @import("../term/text.zig");
 
 const log = std.log.scoped(.controls);
 

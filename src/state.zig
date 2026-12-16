@@ -21,7 +21,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const atomic_file = @import("atomic_file.zig");
 const paths = @import("paths.zig");
-const text = @import("play/text.zig");
+const text = @import("term/text.zig");
 const path = @import("browse/path.zig");
 
 const log = std.log.scoped(.state);

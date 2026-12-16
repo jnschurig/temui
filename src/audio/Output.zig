@@ -9,7 +9,7 @@
 const std = @import("std");
 const Value = std.atomic.Value;
 
-const text = @import("../play/text.zig");
+const text = @import("../term/text.zig");
 const Gain = @import("Gain.zig");
 const ma = @import("ma.zig");
 const Ring = @import("Ring.zig");

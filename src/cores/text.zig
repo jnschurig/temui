@@ -2,7 +2,7 @@
 //! or log, URLs without credentials, hash prefixes and dates.
 
 const std = @import("std");
-const clean = @import("../play/text.zig");
+const clean = @import("../term/text.zig");
 
 /// Prints `s` with control characters (C0, DEL, C1 including ESC) and
 /// invalid UTF-8 replaced by `?`, so text from the network or a core can't

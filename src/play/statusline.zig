@@ -19,7 +19,7 @@ const sgr = @import("../render/sgr.zig");
 const Modes = @import("Modes.zig");
 const boxes = @import("boxes.zig");
 const overlay = @import("overlay.zig");
-const text = @import("text.zig");
+const text = @import("../term/text.zig");
 const leader = @import("leader.zig");
 
 /// The mode's name, first on the line.

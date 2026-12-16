@@ -446,7 +446,7 @@ test {
     _ = @import("play/Stats.zig");
     _ = @import("play/overlay.zig");
     _ = @import("play/leader.zig");
-    _ = @import("play/text.zig");
+    _ = @import("term/text.zig");
     _ = @import("play/statusline.zig");
     _ = @import("play/boxes.zig");
     _ = @import("testing/TestScreen.zig");
