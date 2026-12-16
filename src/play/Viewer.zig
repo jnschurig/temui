@@ -623,7 +623,7 @@ test "present deadlines don't drift or burst" {
     try testing.expectEqual(1000 * ms + p, nextPresent(16 * ms, 1000 * ms, p));
 }
 
-const TestScreen = @import("TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 /// A viewer over the ASCII backend writing to a buffer and a screen model,
 /// with a fake clock.

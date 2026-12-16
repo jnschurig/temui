@@ -303,7 +303,7 @@ fn drawStatus(v: *View, w: *Writer, x: *const Explorer, overflow: []const []cons
 
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
-const TestScreen = @import("../play/TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 const Harness = struct {
     x: Explorer,

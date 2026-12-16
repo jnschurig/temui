@@ -449,7 +449,7 @@ test {
     _ = @import("play/text.zig");
     _ = @import("play/statusline.zig");
     _ = @import("play/boxes.zig");
-    _ = @import("play/TestScreen.zig");
+    _ = @import("testing/TestScreen.zig");
     _ = @import("controls/map.zig");
     _ = @import("controls/file.zig");
     _ = @import("controls/Store.zig");

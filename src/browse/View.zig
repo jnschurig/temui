@@ -524,7 +524,7 @@ fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const
 
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
-const TestScreen = @import("../play/TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 /// A listing of `names` in the order given: a trailing `/` makes a
 /// directory, a trailing `!` a ROM that shows its extension.

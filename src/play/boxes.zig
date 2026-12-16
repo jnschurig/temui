@@ -86,7 +86,7 @@ pub fn drawDimmed(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basi
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const TestScreen = @import("TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 const ctrl_c = [_][]const u8{"Press Ctrl-C again to quit"};
 const image: Rect = .{ .col = 5, .row = 2, .cols = 60, .rows = 20 };

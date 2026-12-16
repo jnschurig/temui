@@ -366,7 +366,7 @@ fn drawStatus(v: *View, w: *Writer, s: *const Screen, overflow: []const []const 
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
 const Store = @import("Store.zig");
-const TestScreen = @import("../play/TestScreen.zig");
+const TestScreen = @import("../testing/TestScreen.zig");
 
 const Harness = struct {
     cfg: ConfigFile = .{},
