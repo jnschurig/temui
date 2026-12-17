@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const Writer = Io.Writer;
 const cli = @import("../cli.zig");
 const layout = @import("layout.zig");
+const catalog = @import("../cores/catalog.zig");
 const atomic = @import("../fs/atomic.zig");
 
 const log = std.log.scoped(.saves);
@@ -31,7 +32,7 @@ pub fn run(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const 
     const rom_stat = cwd.statFile(io, rom, .{}) catch |e| return fail(err, "cannot read the ROM {s}: {s}", .{ rom, why(e) });
     if (rom_stat.kind == .directory) return fail(err, "{s} is a directory, not a ROM", .{rom});
     const system = layout.System.place(rom, "") orelse
-        return fail(err, "unknown system for {s}: expected a .sfc, .smc, .nes, .gb or .gbc ROM", .{rom});
+        return fail(err, "unknown system for {s}: expected a " ++ catalog.rom_extensions_or ++ " ROM", .{rom});
     const r = layout.Rom.init(rom, system) catch |e|
         return fail(err, "the ROM's file name can't be used for saves: {s} ({t})", .{ rom, e });
 

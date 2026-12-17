@@ -95,11 +95,11 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
             candidates = &one;
             missing = .{ .core = core_arg, .system = null };
         } else {
-            return report(err, "'{f}' is not a core path, a system (snes, nes, gb, gbc) or a core name ([a-z0-9_], 1-64 characters)", .{text.sanitized(core_arg)});
+            return report(err, "'{f}' is not a core path, a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")", .{text.sanitized(core_arg)});
         }
     } else {
         const s = catalog.systemForRom(rom) orelse
-            return report(err, "cannot tell the system from the extension of {f} (known: .sfc, .smc, .nes, .gb, .gbc); pass --core <name|path>", .{text.sanitized(rom)});
+            return report(err, "cannot tell the system from the extension of {f} (known: " ++ catalog.rom_extensions_text ++ "); pass --core <name|path>", .{text.sanitized(rom)});
         candidates = s.cores();
         missing = .{ .core = s.defaultCore(), .system = s };
     }

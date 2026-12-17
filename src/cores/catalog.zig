@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const term_text = @import("../term/text.zig");
 
 /// The six release targets (D2).
 pub const Platform = enum {
@@ -98,18 +99,40 @@ pub const System = enum {
     }
 };
 
+/// The ROM extensions and their systems.
+const rom_extensions = [_]struct { []const u8, System }{
+    .{ ".sfc", .snes }, .{ ".smc", .snes }, .{ ".nes", .nes },
+    .{ ".gb", .gb },    .{ ".gbc", .gbc },
+};
+
 /// The system a ROM's extension maps to (case-insensitive), or null.
 pub fn systemForRom(path: []const u8) ?System {
     const ext = std.fs.path.extension(path);
-    const map = [_]struct { []const u8, System }{
-        .{ ".sfc", .snes }, .{ ".smc", .snes }, .{ ".nes", .nes },
-        .{ ".gb", .gb },    .{ ".gbc", .gbc },
-    };
-    for (map) |m| if (std.ascii.eqlIgnoreCase(ext, m[0])) return m[1];
+    for (rom_extensions) |m| if (std.ascii.eqlIgnoreCase(ext, m[0])) return m[1];
     return null;
 }
 
 pub const max_core_name = 64;
+
+// ---- For messages ----------------------------------------------------
+
+/// `snes, nes, gb, gbc`.
+pub const systems_text = term_text.joinList(std.meta.fieldNames(System), ", ");
+
+/// `.sfc, .smc, .nes, .gb, .gbc`.
+pub const rom_extensions_text = term_text.joinList(&extension_names, ", ");
+
+/// `.sfc, .smc, .nes, .gb or .gbc`.
+pub const rom_extensions_or = term_text.joinList(&extension_names, " or ");
+
+const extension_names = blk: {
+    var out: [rom_extensions.len][]const u8 = undefined;
+    for (rom_extensions, &out) |m, *o| o.* = m[0];
+    break :blk out;
+};
+
+/// What `validCoreName` takes: `[a-z0-9_], 1-64 characters`.
+pub const core_name_rule = std.fmt.comptimePrint("[a-z0-9_], 1-{d} characters", .{max_core_name});
 
 /// A buildbot core name: `[a-z0-9_]`, 1–64 characters. Anything else could
 /// smuggle a path or URL piece into the download URL or the cores dir.
@@ -224,6 +247,13 @@ test "placeRom: --core first, then the extension" {
 
 const a64: [64]u8 = @splat('a');
 const a65: [65]u8 = @splat('a');
+
+test "message lists follow the tables" {
+    try testing.expectEqualStrings("snes, nes, gb, gbc", systems_text);
+    try testing.expectEqualStrings(".sfc, .smc, .nes, .gb, .gbc", rom_extensions_text);
+    try testing.expectEqualStrings(".sfc, .smc, .nes, .gb or .gbc", rom_extensions_or);
+    try testing.expectEqualStrings("[a-z0-9_], 1-64 characters", core_name_rule);
+}
 
 test "validCoreName" {
     try testing.expect(validCoreName("snes9x"));

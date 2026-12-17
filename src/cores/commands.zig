@@ -30,7 +30,7 @@ pub const Flags = struct {
 /// `name` as a system or core, or null after printing why it's neither.
 fn resolveName(ctx: *const Context, name: []const u8) !?catalog.Resolved {
     return catalog.resolveArg(name) catch {
-        try ctx.err.print("temui: '{f}' is not a system (snes, nes, gb, gbc) or a core name ([a-z0-9_], 1-64 characters)\n", .{text.sanitized(name)});
+        try ctx.err.print("temui: '{f}' is not a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")\n", .{text.sanitized(name)});
         log.warn("not a system or core name: '{f}'", .{text.sanitized(name)});
         return null;
     };

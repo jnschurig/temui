@@ -15,6 +15,7 @@ const SaveSystem = @import("saves/layout.zig").System;
 pub const StateArg = @import("saves/layout.zig").StateArg;
 const state_names = @import("saves/names.zig");
 const builtin = @import("builtin");
+const term_text = @import("term/text.zig");
 const System = map.System;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
@@ -360,9 +361,9 @@ pub const Error = struct {
             .missing_value => try w.print("temui: option '{s}' requires a value\n", .{e.arg}),
             .unexpected_argument => try w.print("temui: unexpected argument '{s}'\n", .{e.arg}),
             .run_only, .detect_only, .play_only, .core_only, .config_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
-            .invalid_choice => try w.print("temui: option '{s}' needs one of kitty, halfblock, ascii, auto; got '{s}'\n", .{ e.arg, e.value }),
+            .invalid_choice => try w.print("temui: option '{s}' needs one of " ++ comptime term_text.joinList(std.meta.fieldNames(Backend) ++ .{"auto"}, ", ") ++ "; got '{s}'\n", .{ e.arg, e.value }),
             .invalid_subcommand => {
-                const subs = if (eql(e.arg, "config")) "path, check or init" else if (eql(e.arg, "saves")) "import" else "install, list, update or remove";
+                const subs = if (eql(e.arg, "config")) subList(ConfigSub) else if (eql(e.arg, "saves")) subList(SavesSub) else subList(CoreSub);
                 if (e.value.len == 0)
                     try w.print("temui: {s} needs one of {s}\n", .{ e.arg, subs })
                 else
@@ -384,7 +385,7 @@ pub const Error = struct {
             .invalid_positive => try w.print("temui: option '{s}' needs a number from {d} to {d}, got '{s}'\n", .{ e.arg, min_number, max_number, e.value }),
             .malformed_option => try w.print("temui: option '{s}' needs <key>=<value>, got '{s}'\n", .{ e.arg, e.value }),
             .too_many_options => try w.print("temui: too many '{s}' options (at most {d})\n", .{ e.arg, max_core_options }),
-            .invalid_keyboard => try w.print("temui: option '{s}' needs one of auto, kitty, legacy; got '{s}'\n", .{ e.arg, e.value }),
+            .invalid_keyboard => try w.print("temui: option '{s}' needs one of " ++ comptime term_text.joinList(std.meta.fieldNames(Keyboard), ", ") ++ "; got '{s}'\n", .{ e.arg, e.value }),
             .relative_state => try w.print("temui: option '{s}': '{s}' is a relative path; use an absolute path or a state name\n", .{ e.arg, e.value }),
             .invalid_state => try w.print("temui: option '{s}': '{s}' is not a state name: {s}\n", .{
                 e.arg, e.value, if (state_names.validate(e.value)) |p| p.message() else "use 1-9, quick, a name or an absolute path",
@@ -800,10 +801,13 @@ fn flagList(comptime run: bool) []const u8 {
         for (schema.keys) |k| if (k.all_commands or (run and k.run_too)) {
             names = names ++ &[_][]const u8{"--" ++ k.path};
         };
-        var out: []const u8 = "";
-        for (names, 0..) |n, i| out = out ++ (if (i == 0) "" else if (i == names.len - 1) " and " else ", ") ++ n;
-        return out;
+        return term_text.joinList(names, " and ");
     }
+}
+
+/// A command's subcommands: `path, check or init`.
+fn subList(comptime E: type) []const u8 {
+    return comptime term_text.joinList(std.meta.fieldNames(E), " or ");
 }
 
 const Dotted = struct {

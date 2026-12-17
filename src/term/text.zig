@@ -317,6 +317,26 @@ pub fn lastCodePointStart(s: []const u8) usize {
     return i;
 }
 
+/// `names` joined for a message: `a, b` and then `last` before the final
+/// name, so `" or "` gives `a, b or c` and `", "` gives `a, b, c`.
+pub fn joinList(comptime names: []const []const u8, comptime last: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (names, 0..) |n, i| out = out ++ (if (i == 0) "" else if (i == names.len - 1) last else ", ") ++ n;
+        return out;
+    }
+}
+
+/// `names`, each in double quotes.
+pub fn quoted(comptime names: []const []const u8) []const []const u8 {
+    comptime {
+        var out: [names.len][]const u8 = undefined;
+        for (names, &out) |n, *o| o.* = "\"" ++ n ++ "\"";
+        const final = out;
+        return &final;
+    }
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -484,4 +504,11 @@ test "lastCodePointStart steps back over a whole UTF-8 sequence" {
     try testing.expectEqual(1, lastCodePointStart("ab"));
     try testing.expectEqual(1, lastCodePointStart("aé"));
     try testing.expectEqual(1, lastCodePointStart("a→"));
+}
+
+test "joinList" {
+    try testing.expectEqualStrings("a, b or c", comptime joinList(&.{ "a", "b", "c" }, " or "));
+    try testing.expectEqualStrings("a and b", comptime joinList(&.{ "a", "b" }, " and "));
+    try testing.expectEqualStrings("a", comptime joinList(&.{"a"}, " or "));
+    try testing.expectEqualStrings("\"a\", \"b\"", comptime joinList(quoted(&.{ "a", "b" }), ", "));
 }
