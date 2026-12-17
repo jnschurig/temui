@@ -317,6 +317,47 @@ pub fn lastCodePointStart(s: []const u8) usize {
     return i;
 }
 
+/// The longest prefix of `s` of at most `max` bytes that doesn't split a
+/// UTF-8 sequence.
+pub fn utf8Cut(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    while (n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
+    return s[0..n];
+}
+
+/// A one-line message in a fixed buffer: why something failed, a note.
+/// One too long is cut short, at a code point boundary.
+pub fn Message(comptime size: usize) type {
+    return struct {
+        buf: [size]u8 = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        pub fn set(m: *Self, comptime fmt: []const u8, args: anytype) void {
+            var w: std.Io.Writer = .fixed(&m.buf);
+            w.print(fmt, args) catch {
+                // The writer filled the buffer: drop a sequence cut short.
+                const s = w.buffered();
+                const last = lastCodePointStart(s);
+                const n = std.unicode.utf8ByteSequenceLength(s[last]) catch 1;
+                m.len = if (last + n > s.len) last else s.len;
+                return;
+            };
+            m.len = w.end;
+        }
+
+        pub fn message(m: *const Self) []const u8 {
+            return m.buf[0..m.len];
+        }
+
+        pub fn clear(m: *Self) void {
+            m.len = 0;
+        }
+    };
+}
+
 /// `names` joined for a message: `a, b` and then `last` before the final
 /// name, so `" or "` gives `a, b or c` and `", "` gives `a, b, c`.
 pub fn joinList(comptime names: []const []const u8, comptime last: []const u8) []const u8 {
@@ -511,4 +552,26 @@ test "joinList" {
     try testing.expectEqualStrings("a and b", comptime joinList(&.{ "a", "b" }, " and "));
     try testing.expectEqualStrings("a", comptime joinList(&.{"a"}, " or "));
     try testing.expectEqualStrings("\"a\", \"b\"", comptime joinList(quoted(&.{ "a", "b" }), ", "));
+}
+
+test "utf8Cut never splits a sequence" {
+    try testing.expectEqualStrings("abc", utf8Cut("abc", 5));
+    try testing.expectEqualStrings("ab", utf8Cut("abc", 2));
+    try testing.expectEqualStrings("a", utf8Cut("aé", 2)); // é is 2 bytes
+    try testing.expectEqualStrings("aé", utf8Cut("aéb", 3));
+    try testing.expectEqualStrings("", utf8Cut("→", 2));
+}
+
+test "Message cuts a long message at a code point" {
+    var m: Message(4) = .{};
+    m.set("{s}", .{"ab"});
+    try testing.expectEqualStrings("ab", m.message());
+    m.set("{s}", .{"abc→"}); // → is 3 bytes; only one fits
+    try testing.expectEqualStrings("abc", m.message());
+    m.set("{s}", .{"ab→"});
+    try testing.expectEqualStrings("ab", m.message());
+    m.set("{s}", .{"a→b"});
+    try testing.expectEqualStrings("a→", m.message());
+    m.clear();
+    try testing.expectEqualStrings("", m.message());
 }

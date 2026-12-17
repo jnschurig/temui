@@ -14,6 +14,7 @@
 const std = @import("std");
 const time = @import("../time.zig");
 const caps = @import("../term/caps.zig");
+const text = @import("../term/text.zig");
 const Renderer = @import("../render/Renderer.zig");
 const sgr = @import("../render/sgr.zig");
 const Engine = @import("Engine.zig");
@@ -271,10 +272,10 @@ fn audioHeader(buf: *[menu_header_len]u8, a: AudioStatus) []const u8 {
         // A long reason is cut; the box truncates to the screen anyway.
         .none => |why| blk: {
             const prefix = "no audio: ";
-            const n = @min(why.len, buf.len - prefix.len);
+            const cut = text.utf8Cut(why, buf.len - prefix.len);
             @memcpy(buf[0..prefix.len], prefix);
-            @memcpy(buf[prefix.len..][0..n], why[0..n]);
-            break :blk buf[0 .. prefix.len + n];
+            @memcpy(buf[prefix.len..][0..cut.len], cut);
+            break :blk buf[0 .. prefix.len + cut.len];
         },
     };
 }

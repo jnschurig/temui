@@ -9,6 +9,7 @@
 //! (see `Browser`). Everything here is pure and parametrized by OS.
 
 const std = @import("std");
+const term_text = @import("../term/text.zig");
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
 const path = @import("../fs/path.zig");
@@ -99,9 +100,7 @@ fn commonPrefixLen(cands: []const Candidate, os: Os) usize {
         while (i < n and i < c.name.len and sameByte(first[i], c.name[i], os)) i += 1;
         n = i;
     }
-    // Back off to a code point boundary.
-    while (n > 0 and n < first.len and first[n] & 0xC0 == 0x80) n -= 1;
-    return n;
+    return term_text.utf8Cut(first, n).len;
 }
 
 /// Completes `text`, whose last component is `prefix` (from

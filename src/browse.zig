@@ -770,11 +770,11 @@ const App = struct {
     /// Says why `rom` (owned by the caller) can't be launched.
     fn launchFailed(a: *App, rom: []const u8, reason: []const u8, stopped: bool) !void {
         log.err("cannot launch {f}: {f}", .{ text.escaped(rom), text.escaped(reason) });
-        var buf: [256]u8 = undefined;
-        const first = std.fmt.bufPrint(&buf, "Cannot launch {s}", .{std.fs.path.stem(rom)}) catch &buf;
+        var first: text.Message(256) = .{};
+        first.set("Cannot launch {s}", .{std.fs.path.stem(rom)});
         if (stopped) {
-            try a.browser.showError(&.{ first, reason, "No game is loaded." }, &a.fx);
-        } else try a.browser.showError(&.{ first, reason }, &a.fx);
+            try a.browser.showError(&.{ first.message(), reason, "No game is loaded." }, &a.fx);
+        } else try a.browser.showError(&.{ first.message(), reason }, &a.fx);
     }
 
     fn dropPendingLaunch(a: *App) void {
@@ -960,26 +960,26 @@ const App = struct {
                 const dir = f.path;
                 // The notice names roms.dir, not the saved directory.
                 const what: []const u8 = if (f.what == .roms_dir) "roms.dir " else "";
-                var buf: [256]u8 = undefined;
-                const msg = switch (why) {
-                    .slow => blk: {
+                var msg: text.Message(256) = .{};
+                switch (why) {
+                    .slow => {
                         a.reader.abandon();
                         a.browser.dropRead(&a.fx);
                         log.warn("{s} {f} didn't answer within 3 s; opening the working directory", .{ f.label(), text.escaped(dir) });
-                        break :blk std.fmt.bufPrint(&buf, "{s}{s} didn't answer within 3 s; showing the working directory", .{ what, dir });
+                        msg.set("{s}{s} didn't answer within 3 s; showing the working directory", .{ what, dir });
                     },
-                    .failed => blk: {
+                    .failed => {
                         a.browser.dropRead(&a.fx);
                         const reason = Listing.reason(a.startup_err);
                         log.warn("cannot read {s} {f}: {s}; opening the working directory", .{ f.label(), text.escaped(dir), reason });
-                        break :blk std.fmt.bufPrint(&buf, "Cannot read {s}{s}: {s}; showing the working directory", .{ what, dir, reason });
+                        msg.set("Cannot read {s}{s}: {s}; showing the working directory", .{ what, dir, reason });
                     },
-                    .abandoned => blk: {
+                    .abandoned => {
                         log.info("stopped reading {s} {f}; opening the working directory", .{ f.label(), text.escaped(dir) });
-                        break :blk std.fmt.bufPrint(&buf, "Stopped reading {s}{s}; showing the working directory", .{ what, dir });
+                        msg.set("Stopped reading {s}{s}; showing the working directory", .{ what, dir });
                     },
-                } catch &buf; // cut to the buffer
-                a.browser.setNotice(msg, t);
+                }
+                a.browser.setNotice(msg.message(), t);
                 try a.browser.open(a.cwd, .first, t, &a.fx);
             },
             .give_up => {

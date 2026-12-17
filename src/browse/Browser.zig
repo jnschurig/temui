@@ -541,9 +541,9 @@ pub fn setNotice(b: *Browser, msg: []const u8, now: i96) void {
 
 /// Shows `msg` as a notice for `duration` from `now`.
 pub fn setNoticeFor(b: *Browser, msg: []const u8, now: i96, duration: i96) void {
-    const n = utf8Cut(msg, b.notice_buf.len);
-    @memcpy(b.notice_buf[0..n], msg[0..n]);
-    b.notice = .{ .len = n, .until = now + duration };
+    const cut = text.utf8Cut(msg, b.notice_buf.len);
+    @memcpy(b.notice_buf[0..cut.len], cut);
+    b.notice = .{ .len = cut.len, .until = now + duration };
 }
 
 /// Asks before installing `core` for a launch: Enter emits `install`, any
@@ -1427,14 +1427,6 @@ fn freeSelect(b: *Browser, s: Select) void {
         .first => {},
         .name => |n| b.gpa.free(n),
     }
-}
-
-/// The longest prefix of `s` that fits `max` bytes, not splitting a UTF-8
-/// sequence.
-fn utf8Cut(s: []const u8, max: usize) usize {
-    var n = @min(s.len, max);
-    while (n < s.len and n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
-    return n;
 }
 
 /// The ROM's name without its directory or extension.

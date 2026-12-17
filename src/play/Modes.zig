@@ -45,6 +45,7 @@
 //! right after the leader and the mode key, and never reach the game.
 
 const std = @import("std");
+const term_text = @import("../term/text.zig");
 const time = @import("../time.zig");
 const keys = @import("../term/keys.zig");
 const host = @import("../libretro/host.zig");
@@ -892,10 +893,8 @@ fn openResetPrompt(m: *Modes, out: *Effects) void {
     // Cut a long name to the buffer; the box truncates to the screen.
     const suffix = "? Unsaved progress is lost.";
     const room = m.reset_buf.len - "Reset ".len - suffix.len;
-    var cut = @min(name.len, room);
-    while (cut < name.len and cut > 0 and name[cut] & 0xC0 == 0x80) cut -= 1; // not mid-sequence
     var w: std.Io.Writer = .fixed(&m.reset_buf);
-    w.print("Reset {s}{s}", .{ name[0..cut], suffix }) catch unreachable; // sized above
+    w.print("Reset {s}{s}", .{ term_text.utf8Cut(name, room), suffix }) catch unreachable; // sized above
     m.reset_lines = .{ w.buffered(), common.confirm_hint };
     m.openModal(.reset_prompt, out);
 }
