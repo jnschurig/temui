@@ -402,7 +402,7 @@ const Found = union(enum) {
 fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
     const dir = r.module_dir orelse return .{ .not_found = "no module directory" };
     if (!validModuleName(name)) return .{
-        .not_found = try std.fmt.allocPrint(r.arena, "not a module name temui can look up (dot-separated names of letters, digits, '_' and '-')", .{}),
+        .not_found = "not a module name temui can look up (dot-separated names of letters, digits, '_' and '-')",
     };
     // The name with '/' between parts: the chunk name, and on POSIX the path.
     const rel = try r.arena.dupe(u8, name);

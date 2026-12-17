@@ -131,7 +131,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
         });
         switch (loaded) {
             .defaults => |why| s.file = .{ .defaults = why },
-            .failed => |f| return fail(&cfg, .{ .kind = .file, .path = f.path, .messages = try one(arena, f.message) }),
+            .failed => |f| return fail(&cfg, .{ .kind = .file, .path = f.path, .messages = try arena.dupe([]const u8, &.{f.message}) }),
             .loaded => |l| {
                 s.file = if (l.builtin) .{ .defaults = .{ .missing = l.path } } else .{ .read = l.path };
                 invalid_path = if (!l.builtin) l.path else if (l.controls != null) l.controls_path else null;
@@ -180,12 +180,6 @@ fn playsGames(c: cli.Command) bool {
 fn fail(cfg: *Config, f: Failure) Result {
     cfg.deinit();
     return .{ .err = f };
-}
-
-fn one(arena: Allocator, m: []const u8) Allocator.Error![]const []const u8 {
-    const out = try arena.alloc([]const u8, 1);
-    out[0] = m;
-    return out;
 }
 
 /// Copies what the config sets (flags included) into the `play`, browser
@@ -242,6 +236,7 @@ fn noticeText(warnings: []const []const u8, lead: leader.Key, mappings: *const m
     for (found.slice()) |c| {
         var buf: [256]u8 = undefined;
         var cw: Writer = .fixed(&buf);
+        // A longer conflict is only cut short in the log line.
         conflicts.formatConflict(c, &cw) catch {};
         log.warn("input.leader {f} shadows {s}", .{ leader.fmt(lead), cw.buffered() });
     }
@@ -269,11 +264,7 @@ pub fn logStartup(s: *const Startup) void {
         var w: Writer = .fixed(&buf);
         // Fills the buffer, then fails: the value is cut there.
         const cut = if (schema.show(&s.cfg, i, &w)) false else |_| true;
-        var src_buf: [16]u8 = undefined;
-        const src = if (systemOf(i)) |sys|
-            @tagName(s.cfg.controls_from.get(sys))
-        else
-            std.fmt.bufPrint(&src_buf, "{t}", .{s.cfg.source[i]}) catch unreachable;
+        const src = if (systemOf(i)) |sys| @tagName(s.cfg.controls_from.get(sys)) else @tagName(s.cfg.source[i]);
         log.info("{s} = {s}{s} ({s})", .{ k.path, w.buffered(), if (cut) " ... (cut)" else "", src });
     }
     logControls(s);

@@ -819,7 +819,7 @@ fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, c
 }
 
 const component_expected = "a component: " ++ choices(statusline.Component);
-const segments = [_][]const u8{ "left", "center", "right" };
+const segments = std.meta.fieldNames(statusline.Layout);
 
 fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
     const S = struct {
@@ -831,18 +831,16 @@ fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
                     try ctx.warn("{s}[{f}]: unknown key, ignored", .{ p, described(e.key) });
                     continue;
                 };
-                const list = if (std.mem.eql(u8, seg, "left"))
-                    &lay.left
-                else if (std.mem.eql(u8, seg, "center"))
-                    &lay.center
-                else if (std.mem.eql(u8, seg, "right"))
-                    &lay.right
-                else {
+                const known = inline for (segments) |name| {
+                    if (std.mem.eql(u8, seg, name)) {
+                        @field(lay, name) = try components(ctx, seg, e.value);
+                        break true;
+                    }
+                } else false;
+                if (!known) {
                     const shown = try std.fmt.allocPrint(ctx.scratch, "{s}.{s}", .{ p, seg });
-                    try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, seg, &segments));
-                    continue;
-                };
-                list.* = try components(ctx, seg, e.value);
+                    try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, seg, segments));
+                }
             }
             field(p, ctx.cfg).* = lay;
         }
@@ -914,9 +912,9 @@ const GameName = struct {
     k: term_keys.Key,
 
     pub fn format(g: GameName, w: *Writer) Writer.Error!void {
-        var buf: [16]u8 = undefined;
+        var buf: [keyname.max_game_name]u8 = undefined;
         var bw: Writer = .fixed(&buf);
-        keyname.formatGame(g.k, &bw) catch {};
+        keyname.formatGame(g.k, &bw) catch unreachable; // sized for the longest
         try lua.writeString(w, bw.buffered());
     }
 };
@@ -1030,7 +1028,7 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
     }
     if (T == statusline.Layout) {
         try w.writeAll("{ ");
-        inline for (.{ "left", "center", "right" }, 0..) |seg, i| {
+        inline for (segments, 0..) |seg, i| {
             if (i > 0) try w.writeAll(", ");
             try w.writeAll(seg ++ " = {");
             for (@field(v, seg), 0..) |comp, j| try w.print("{s} \"{t}\"", .{ if (j == 0) "" else ",", comp });

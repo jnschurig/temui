@@ -193,6 +193,15 @@ pub fn formatGame(k: keys.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
     }
 }
 
+/// The longest text `formatGame` writes: a word, a key's tag name,
+/// `U+10FFFF`, or a code point (4 bytes).
+pub const max_game_name = blk: {
+    var n: usize = "U+10FFFF".len;
+    for (game_words) |g| n = @max(n, g[0].len);
+    for (std.meta.fieldNames(keys.Named)) |t| n = @max(n, t.len);
+    break :blk n;
+};
+
 pub fn gameFmt(k: keys.Key) std.fmt.Alt(keys.Key, formatGame) {
     return .{ .data = k };
 }
