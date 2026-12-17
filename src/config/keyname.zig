@@ -210,11 +210,14 @@ pub fn bindable(k: keys.Key) ?[]const u8 {
 }
 
 /// The keys temui takes before a game binding: the leader, the mode key
-/// and the quick save and load keys.
+/// and the quick save and load keys (the config's `input` section).
 pub const Reserved = struct {
     leader: Key = .space,
+    /// Always a `.ctrl` chord.
     mode_key: Key = .ctrl_bracket,
+    /// A Ctrl chord or a function key: writes the quick save state.
     quick_save: Key = .{ .ctrl = 's' },
+    /// A Ctrl chord or a function key: loads the quick save state.
     quick_load: Key = .{ .ctrl = 'l' },
 };
 

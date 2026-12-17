@@ -459,7 +459,7 @@ fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]cons
     };
     for (m.slice(), 1..) |*c, n| for (m.system.buttons()) |b| {
         const k = c.keys.get(b) orelse continue;
-        const why = keyname.reservedWhy(k, cfg.input.reserved()) orelse continue;
+        const why = keyname.reservedWhy(k, cfg.input) orelse continue;
         var flag: []const u8 = "";
         inline for (by_flag) |f| {
             if (std.mem.startsWith(u8, why, f[0]) and cfg.source[comptime find(f[1]).?] == .flag) flag = " (--" ++ f[1] ++ ")";
