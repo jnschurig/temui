@@ -12,6 +12,7 @@ const cli = @import("../cli.zig");
 const layout = @import("layout.zig");
 const catalog = @import("../cores/catalog.zig");
 const log_mod = @import("../log.zig");
+const fs_reason = @import("../fs/reason.zig");
 const atomic = @import("../fs/atomic.zig");
 
 const log = std.log.scoped(.saves);
@@ -91,17 +92,9 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
     if (exists) try out.print("kept the previous save as {s}\n", .{bak});
 }
 
-/// An error in words, for the common ones.
+/// An error in words.
 fn why(e: anyerror) []const u8 {
-    return switch (e) {
-        error.FileNotFound => "there is no such file",
-        error.AccessDenied, error.PermissionDenied => "permission denied",
-        error.NotDir => "a part of the path is not a directory",
-        error.IsDir => "it is a directory",
-        error.NoSpaceLeft => "no space left on the device",
-        error.ReadOnlyFileSystem => "the file system is read-only",
-        else => @errorName(e),
-    };
+    return if (e == error.FileNotFound) "there is no such file" else fs_reason.of(e);
 }
 
 // ---- Tests -------------------------------------------------------------
@@ -280,6 +273,7 @@ test "import errors exit 1 with a message" {
     try f.expectErr("no save directory: saves.dir isn't set and there is no home directory\n");
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", try f.argZ("roms/Game.gb") }, try f.path("not-a-dir"), null));
     try f.expectErr("cannot use the save directory ");
+    try f.expectErr(": not a directory\n");
     try testing.expectEqualStrings("", f.out.written());
     // Nothing reached the data directory.
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "data", .{}));

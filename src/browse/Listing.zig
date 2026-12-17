@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const catalog = @import("../cores/catalog.zig");
+const fs_reason = @import("../fs/reason.zig");
 
 const Listing = @This();
 
@@ -187,19 +188,7 @@ pub fn find(l: *const Listing, name: []const u8) ?usize {
 
 /// The text for "cannot read <dir>: <reason>".
 pub fn reason(err: anyerror) []const u8 {
-    return switch (err) {
-        error.FileNotFound => "no such directory",
-        error.NotDir => "not a directory",
-        error.AccessDenied, error.PermissionDenied => "permission denied",
-        error.NetworkNotFound => "network path not found",
-        error.Timeout => "timed out",
-        error.SymLinkLoop => "too many levels of symbolic links",
-        error.NameTooLong => "name too long",
-        error.BadPathName => "invalid path",
-        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => "too many open files",
-        error.SystemResources, error.OutOfMemory => "out of memory",
-        else => @errorName(err),
-    };
+    return if (err == error.FileNotFound) "no such directory" else fs_reason.of(err);
 }
 
 // ---- Tests -------------------------------------------------------------

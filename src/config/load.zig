@@ -19,6 +19,7 @@ const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
 const dirs = @import("../fs/dirs.zig");
 const path = @import("../fs/path.zig");
+const fs_reason = @import("../fs/reason.zig");
 const lua = @import("lua.zig");
 
 pub const file_name = "config.lua";
@@ -161,10 +162,7 @@ fn readFile(io: Io, arena: Allocator, p: []const u8) Allocator.Error!Read {
         error.FileNotFound => .missing,
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => .{ .failed = try std.fmt.allocPrint(arena, "larger than {d} KiB", .{max_bytes / 1024}) },
-        error.IsDir => .{ .failed = "is a directory" },
-        error.NotDir => .{ .failed = "a parent is not a directory" },
-        error.AccessDenied, error.PermissionDenied => .{ .failed = "permission denied" },
-        else => .{ .failed = try std.fmt.allocPrint(arena, "cannot read it: {t}", .{err}) },
+        else => .{ .failed = fs_reason.of(err) },
     };
     return .{ .bytes = bytes };
 }

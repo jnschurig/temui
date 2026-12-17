@@ -59,6 +59,7 @@ const Installer = @import("browse/Installer.zig");
 const path = @import("fs/path.zig");
 const state = @import("state.zig");
 const working = @import("fs/cwd.zig");
+const fs_reason = @import("fs/reason.zig");
 const resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
@@ -250,10 +251,10 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
     const dir = (path.parent(lr.path, os) orelse return null).dir;
     var l: OpenLast = .{ .dir = try arena.dupe(u8, dir), .rom = try arena.dupe(u8, lr.path), .core = try arena.dupe(u8, lr.core), .launch = false };
     const name = std.fs.path.basename(lr.path);
-    if (missing(io, lr.path)) |why| {
+    if (try missing(arena, io, lr.path)) |why| {
         log.warn("roms.open_last: the last ROM {f} {s}; opening its directory", .{ text.escaped(lr.path), why });
         l.notice = try std.fmt.allocPrint(arena, "Last ROM {s} {s}; showing its directory", .{ name, why });
-    } else if (if (core_flag) null else missing(io, lr.core)) |why| {
+    } else if (if (core_flag) null else try missing(arena, io, lr.core)) |why| {
         log.warn("roms.open_last: the core {f} of {f} {s}; opening its directory", .{ text.escaped(lr.core), text.escaped(lr.path), why });
         l.notice = try std.fmt.allocPrint(arena, "Last ROM {s}: its core {s} {s}; showing its directory", .{ name, std.fs.path.basename(lr.core), why });
     } else l.launch = true;
@@ -261,11 +262,10 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
 }
 
 /// Why the file `p` can't be loaded, or null if it is there.
-fn missing(io: Io, p: []const u8) ?[]const u8 {
+fn missing(arena: Allocator, io: Io, p: []const u8) Allocator.Error!?[]const u8 {
     const st = Io.Dir.cwd().statFile(io, p, .{}) catch |err| return switch (err) {
         error.FileNotFound => "is missing",
-        error.AccessDenied, error.PermissionDenied => "can't be opened (permission denied)",
-        else => "can't be opened",
+        else => try std.fmt.allocPrint(arena, "can't be opened ({s})", .{fs_reason.of(err)}),
     };
     return if (st.kind == .directory) "is a directory" else null;
 }

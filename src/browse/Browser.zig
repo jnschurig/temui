@@ -43,6 +43,7 @@ const KeySpec = keytable.KeySpec;
 const path = @import("../fs/path.zig");
 const pathinput = @import("pathinput.zig");
 const Listing = @import("Listing.zig");
+const fs_reason = @import("../fs/reason.zig");
 const catalog = @import("../cores/catalog.zig");
 
 const log = std.log.scoped(.browse);
@@ -529,7 +530,7 @@ fn pathEnterFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!vo
         error.FileNotFound => try b.setPromptMsg("no such file or directory: {s}", .{entered}),
         else => {
             log.info("path prompt: cannot open {f}: {t}", .{ text.escaped(entered), err });
-            try b.setPromptMsg("cannot open {s}: {s}", .{ entered, Listing.reason(err) });
+            try b.setPromptMsg("cannot open {s}: {s}", .{ entered, fs_reason.of(err) });
         },
     }
 }

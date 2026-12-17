@@ -22,6 +22,7 @@ const layout = @import("saves/layout.zig");
 const States = @import("saves/States.zig");
 const saves_import = @import("saves/import.zig");
 const fs_path = @import("fs/path.zig");
+const fs_reason = @import("fs/reason.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -315,7 +316,7 @@ fn resolveState(init: std.process.Init, env: dirs.Env, arg: cli.StateArg, rom: [
                 },
                 .path => try stderr.print("temui: cannot load the state {s}: there is no such file\n", .{file}),
             },
-            else => try stderr.print("temui: cannot load the state {s}: {t}\n", .{ file, err }),
+            else => try stderr.print("temui: cannot load the state {s}: {s}\n", .{ file, fs_reason.of(err) }),
         }
         std.log.err("--state: {s}: {t}", .{ file, err });
         try stderr.flush();
@@ -409,6 +410,7 @@ test {
     _ = @import("state.zig");
     _ = @import("fs/cwd.zig");
     _ = @import("fs/path.zig");
+    _ = fs_reason;
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");
     _ = @import("browse/pathinput.zig");

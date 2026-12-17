@@ -12,6 +12,7 @@ const dirs = @import("../fs/dirs.zig");
 const Config = @import("Config.zig");
 const schema = @import("schema.zig");
 const load = @import("load.zig");
+const fs_reason = @import("../fs/reason.zig");
 const controls_file = @import("../controls/file.zig");
 
 pub const Options = struct {
@@ -47,7 +48,7 @@ fn path(io: Io, arena: Allocator, lopts: load.Options, out: *Writer, err: *Write
     try out.print("{s}\n", .{p});
     Io.Dir.cwd().access(io, p, .{}) catch |e| switch (e) {
         error.FileNotFound => try err.writeAll("temui: no file there: built-in defaults apply ('temui config init' writes one)\n"),
-        else => try err.print("temui: cannot read it: {t}\n", .{e}),
+        else => try err.print("temui: cannot read it: {s}\n", .{fs_reason.of(e)}),
     };
     return 0;
 }
