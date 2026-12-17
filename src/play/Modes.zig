@@ -45,6 +45,8 @@
 //! right after the leader and the mode key, and never reach the game.
 
 const std = @import("std");
+const term_text = @import("../term/text.zig");
+const time = @import("../time.zig");
 const keys = @import("../term/keys.zig");
 const host = @import("../libretro/host.zig");
 const map = @import("../controls/map.zig");
@@ -416,11 +418,10 @@ pub fn tick(m: *Modes, now: i96, out: *Effects) void {
 
 /// When `tick` next has work, if ever.
 pub fn nextDeadline(m: *const Modes) ?i96 {
-    var d = if (m.path == .legacy and m.mode == .game) m.hold.nextDeadline() else null;
-    for ([_]?i96{ if (m.transient) |t| t.until else null, if (m.notice) |n| n.until else null }) |t| {
-        if (t) |x| d = if (d) |y| @min(x, y) else x;
-    }
-    return d;
+    const hold = if (m.path == .legacy and m.mode == .game) m.hold.nextDeadline() else null;
+    const transient = if (m.transient) |t| t.until else null;
+    const notice = if (m.notice) |n| n.until else null;
+    return time.earliest(time.earliest(hold, transient), notice);
 }
 
 pub fn view(m: *const Modes) View {
@@ -892,10 +893,8 @@ fn openResetPrompt(m: *Modes, out: *Effects) void {
     // Cut a long name to the buffer; the box truncates to the screen.
     const suffix = "? Unsaved progress is lost.";
     const room = m.reset_buf.len - "Reset ".len - suffix.len;
-    var cut = @min(name.len, room);
-    while (cut < name.len and cut > 0 and name[cut] & 0xC0 == 0x80) cut -= 1; // not mid-sequence
     var w: std.Io.Writer = .fixed(&m.reset_buf);
-    w.print("Reset {s}{s}", .{ name[0..cut], suffix }) catch unreachable; // sized above
+    w.print("Reset {s}{s}", .{ term_text.utf8Cut(name, room), suffix }) catch unreachable; // sized above
     m.reset_lines = .{ w.buffered(), common.confirm_hint };
     m.openModal(.reset_prompt, out);
 }

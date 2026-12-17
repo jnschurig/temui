@@ -16,6 +16,7 @@ const extract = @import("extract.zig");
 const sig = @import("sig.zig");
 const pin_mod = @import("pin.zig");
 const host = @import("../libretro/host.zig");
+const log_mod = @import("../log.zig");
 
 /// Failures are logged at warn: tests exercise them, and the test runner
 /// fails a test that logs an error.
@@ -30,7 +31,7 @@ pub const Flags = struct {
 /// `name` as a system or core, or null after printing why it's neither.
 fn resolveName(ctx: *const Context, name: []const u8) !?catalog.Resolved {
     return catalog.resolveArg(name) catch {
-        try ctx.err.print("temui: '{f}' is not a system (snes, nes, gb, gbc) or a core name ([a-z0-9_], 1-64 characters)\n", .{text.sanitized(name)});
+        try ctx.err.print("temui: '{f}' is not a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")\n", .{text.sanitized(name)});
         log.warn("not a system or core name: '{f}'", .{text.sanitized(name)});
         return null;
     };
@@ -174,14 +175,7 @@ fn notInstalled(ctx: *const Context, core: []const u8) !void {
 // ---- install ---------------------------------------------------------
 
 /// The failure was printed and logged; move on to the next name.
-const Reported = error{Reported};
-
-/// Prints `temui: <message>` and logs it, then returns `Reported`.
-fn report(ctx: *const Context, comptime fmt: []const u8, args: anytype) (Reported || Writer.Error) {
-    try ctx.err.print("temui: " ++ fmt ++ "\n", args);
-    log.warn(fmt, args);
-    return error.Reported;
-}
+const Reported = log_mod.Reported;
 
 pub const windows_aarch64_msg = "the libretro buildbot publishes no cores for windows-aarch64; download an ARM64 core yourself and pass --core <path>";
 pub const macos_note = "macOS cores are not signed by libretro; pinned by hash only";
@@ -288,13 +282,13 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         const res = r.fetcher.get(zip_url, &fw.interface, ctx.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             error.SinkFailed => return fw.err orelse err,
-            else => return report(ctx, "{s}: {s}", .{ core, diag.message() }),
+            else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
         };
         if (res.status == .not_found) {
             const alt: ?[]const u8 = if (system) |sys| sys.alternative() else null;
             if (alt != null and !std.mem.eql(u8, alt.?, core))
-                return report(ctx, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.platform.name(), alt.? });
-            return report(ctx, "{s} is not available for {s} on the buildbot", .{ core, ctx.platform.name() });
+                return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.platform.name(), alt.? });
+            return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot", .{ core, ctx.platform.name() });
         }
         fw.interface.flush() catch return fw.err.?;
         break :blk res.last_modified;
@@ -315,9 +309,9 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         break :blk extract.extractEntry(&zr, lib_name, &lw.interface, ctx.limits.lib_bytes) catch |err| switch (err) {
             error.Canceled => return err,
             error.WriteFailed => return lw.err orelse err,
-            error.EntryMissing => return report(ctx, "{s}: {f} has no {s}", .{ core, text.redacted(zip_url), lib_name }),
-            error.TooLarge => return report(ctx, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.limits.lib_bytes }),
-            else => return report(ctx, "{s}: {f} is not a usable zip archive ({t})", .{ core, text.redacted(zip_url), err }),
+            error.EntryMissing => return log_mod.report(.cores, ctx.err, "{s}: {f} has no {s}", .{ core, text.redacted(zip_url), lib_name }),
+            error.TooLarge => return log_mod.report(.cores, ctx.err, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.limits.lib_bytes }),
+            else => return log_mod.report(.cores, ctx.err, "{s}: {f} is not a usable zip archive ({t})", .{ core, text.redacted(zip_url), err }),
         };
     };
     log.info("extracted {s}: {d} bytes, sha256 {s}", .{ lib_name, ex.size, &pin_mod.hexHash(ex.sha256) });
@@ -348,7 +342,7 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     var hd: host.Diagnostic = .{};
     const info = host.probe(gpa, ctx.io, lib_path, &hd) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return report(ctx, "{s}: the post-install check failed: {s}", .{ core, hd.message() }),
+        else => return log_mod.report(.cores, ctx.err, "{s}: the post-install check failed: {s}", .{ core, hd.message() }),
     };
     log.info("{s}: probed {f} {f}", .{ core, text.sanitized(info.library_name), text.sanitized(info.library_version) });
 
@@ -376,10 +370,10 @@ fn checkCanceled(ctx: *const Context) error{Canceled}!void {
 fn verifySig(ctx: *const Context, core: []const u8, lib_name: []const u8, v: sig.Sig, lib_hash: [32]u8) !void {
     sig.verify(v, lib_name, lib_hash, ctx.keys) catch |err| return switch (err) {
         error.Malformed => unreachable, // parse checked it
-        error.UnknownKey => report(ctx, "{s}: {s}.sig is signed with an unknown key {s}; refusing", .{ core, lib_name, &std.fmt.bytesToHex(v.key_id, .lower) }),
-        error.BadSignature => report(ctx, "{s}: {s}.sig does not verify (bad signature); refusing", .{ core, lib_name }),
-        error.WrongName => report(ctx, "{s}: {s}.sig signs {f}, not {s}; refusing", .{ core, lib_name, text.sanitized(v.name), lib_name }),
-        error.Modified => report(ctx, "{s}: {s} does not match its signature (sha256 {s}, signed {s}); refusing", .{
+        error.UnknownKey => log_mod.report(.cores, ctx.err, "{s}: {s}.sig is signed with an unknown key {s}; refusing", .{ core, lib_name, &std.fmt.bytesToHex(v.key_id, .lower) }),
+        error.BadSignature => log_mod.report(.cores, ctx.err, "{s}: {s}.sig does not verify (bad signature); refusing", .{ core, lib_name }),
+        error.WrongName => log_mod.report(.cores, ctx.err, "{s}: {s}.sig signs {f}, not {s}; refusing", .{ core, lib_name, text.sanitized(v.name), lib_name }),
+        error.Modified => log_mod.report(.cores, ctx.err, "{s}: {s} does not match its signature (sha256 {s}, signed {s}); refusing", .{
             core, lib_name, &text.hexPrefix(lib_hash), &text.hexPrefix(v.hash),
         }),
     };
@@ -400,16 +394,16 @@ fn fetchSig(r: *Run, core: []const u8, lib_name: []const u8, buf: *[max_sig_byte
     var diag: Fetcher.Diagnostic = .{};
     const res = r.fetcher.get(url, &out, @min(ctx.limits.sig_bytes, buf.len), null, &diag) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => return err,
-        else => return report(ctx, "{s}: {s}", .{ core, diag.message() }),
+        else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
     };
     if (res.status == .not_found) {
         if (!r.flags.allow_unsigned)
-            return report(ctx, "{s}: the buildbot publishes no signature for {s} ({f}); refusing (use --allow-unsigned to install it unsigned)", .{ core, lib_name, text.redacted(url) });
+            return log_mod.report(.cores, ctx.err, "{s}: the buildbot publishes no signature for {s} ({f}); refusing (use --allow-unsigned to install it unsigned)", .{ core, lib_name, text.redacted(url) });
         log.info("{s}: no signature; installing unsigned (--allow-unsigned)", .{core});
         return null;
     }
     return sig.parse(out.buffered()) catch
-        return report(ctx, "{s}: {f} is malformed; refusing", .{ core, text.redacted(url) });
+        return log_mod.report(.cores, ctx.err, "{s}: {f} is malformed; refusing", .{ core, text.redacted(url) });
 }
 
 pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 {
@@ -430,7 +424,7 @@ pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8
 pub fn installForLaunch(ctx: *const Context, core: []const u8, system: ?catalog.System) (error{ Reported, Canceled, OutOfMemory } || Writer.Error)!void {
     installLaunchInner(ctx, core, system) catch |err| switch (err) {
         error.Reported, error.Canceled, error.OutOfMemory, error.WriteFailed => |e| return e,
-        else => return report(ctx, "{s}: {t}", .{ core, err }),
+        else => return log_mod.report(.cores, ctx.err, "{s}: {t}", .{ core, err }),
     };
 }
 
@@ -462,9 +456,9 @@ fn installOne(r: *Run, name: []const u8) anyerror!void {
                 log.info("{s} is already installed", .{core});
                 return;
             },
-            .modified => return report(ctx, "{s} was modified since it was pinned (its sha256 no longer matches); run: temui core update {s}", .{ core, core }),
-            .missing => return report(ctx, "{s} has a pin record but no library; run: temui core update {s}", .{ core, core }),
-            .broken => return report(ctx, "{s} has a broken pin record; run: temui core update {s} (or temui core remove {s})", .{ core, core, core }),
+            .modified => return log_mod.report(.cores, ctx.err, "{s} was modified since it was pinned (its sha256 no longer matches); run: temui core update {s}", .{ core, core }),
+            .missing => return log_mod.report(.cores, ctx.err, "{s} has a pin record but no library; run: temui core update {s}", .{ core, core }),
+            .broken => return log_mod.report(.cores, ctx.err, "{s} has a broken pin record; run: temui core update {s} (or temui core remove {s})", .{ core, core, core }),
         }
     } else |err| switch (err) {
         error.NotInstalled => {},
@@ -486,7 +480,7 @@ fn installOne(r: *Run, name: []const u8) anyerror!void {
 fn commit(r: *Run, core: []const u8, f: *Fetched) !void {
     const ctx = r.ctx;
     f.lib.commit() catch |err| return switch (err) {
-        error.InUse => report(ctx, "cannot replace {s}: a running temui is using {s}", .{ core, core }),
+        error.InUse => log_mod.report(.cores, ctx.err, "cannot replace {s}: a running temui is using {s}", .{ core, core }),
         else => err,
     };
     f.committed = true;
@@ -564,7 +558,7 @@ fn updateOne(r: *Run, name: []const u8) anyerror!void {
     const res = try resolveName(ctx, name) orelse return error.Reported;
     const core = res.core;
     const c = r.store.check(gpa, core) catch |err| switch (err) {
-        error.NotInstalled => return report(ctx, "{s} is not installed; run: temui core install {s}", .{ core, core }),
+        error.NotInstalled => return log_mod.report(.cores, ctx.err, "{s} is not installed; run: temui core install {s}", .{ core, core }),
         else => return err,
     };
     defer c.deinit();
@@ -632,7 +626,7 @@ fn refuseDowngrade(r: *Run, core: []const u8, old: pin_mod.Pin, new_time: ?u64) 
     const pinned = old.build_time orelse return;
     const offered = new_time orelse return;
     if (offered >= pinned) return;
-    return report(r.ctx, "{s}: buildbot offers {s}, older than pinned {s}; refusing (use --allow-downgrade)", .{
+    return log_mod.report(.cores, r.ctx.err, "{s}: buildbot offers {s}, older than pinned {s}; refusing (use --allow-downgrade)", .{
         core, &text.dateOf(offered), &text.dateOf(pinned),
     });
 }

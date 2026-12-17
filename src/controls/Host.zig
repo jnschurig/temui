@@ -14,6 +14,7 @@
 //! store, and `Modes` at its mappings.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const keys = @import("../term/keys.zig");
@@ -204,7 +205,7 @@ const Fixture = struct {
     path: []u8,
     cfg: ConfigFile = .{},
     h: Host = undefined,
-    fc: Engine.FakeClock = .{},
+    fc: time.FakeClock = .{},
     engine: Engine = undefined,
 
     /// Heap-allocated: the host must not move. `controls.lua` in a temp dir.

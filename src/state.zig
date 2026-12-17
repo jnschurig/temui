@@ -320,7 +320,7 @@ pub fn write(io: Io, gpa: Allocator, dir: Io.Dir, st: State) !void {
         .emit_null_optional_fields = false,
     });
     defer gpa.free(json);
-    try atomic.writeAtomic(io, dir, file_name, json);
+    try atomic.writeAtomic(io, dir, file_name, json, .{});
     log.debug("saved {s}", .{file_name});
 }
 

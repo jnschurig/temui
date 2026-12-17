@@ -108,8 +108,7 @@ pub fn init(io: Io, opts: Options) !Events {
         var p: [2]c.fd_t = undefined;
         if (c.pipe(&p) != 0) return error.PipeFailed;
         for (p) |fd| {
-            const fl = c.fcntl(fd, c.F.GETFL);
-            _ = c.fcntl(fd, c.F.SETFL, fl | nonblock);
+            _ = session.setNonblock(fd);
             _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
         }
         self.winch_read = p[0];
@@ -182,8 +181,6 @@ fn now(self: *const Events) i96 {
 }
 
 // ---------------------------------------------------------------- POSIX
-
-const nonblock: c_int = if (is_windows) 0 else @bitCast(@as(u32, @bitCast(c.O{ .NONBLOCK = true })));
 
 /// The self-pipe's write end, for the handlers. -1 when no instance
 /// exists. SIGWINCH writes `w`; a graceful termination writes `t`.

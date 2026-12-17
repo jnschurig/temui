@@ -151,7 +151,7 @@ pub fn query(arena: std.mem.Allocator, io: Io, cs: *Capabilities, in_fd: c.fd_t,
     const h: Handler = .{ .arena = arena, .cs = cs };
 
     const t0 = now(io);
-    try writeAll(out_fd, round1_queries);
+    try session.writeFd(out_fd, round1_queries);
     const done1 = try r.round(out_fd, opts.timeout_ms, h);
     log.debug("detect: round 1 {s} after {d} ms", .{ if (done1) "answered" else "timed out", msSince(io, t0) });
     if (cs.kitty_graphics) try probeTransports(arena, io, &r, out_fd, opts, h);
@@ -167,7 +167,7 @@ fn probeTransports(arena: std.mem.Allocator, io: Io, r: *Reader, out_fd: c.fd_t,
         log.warn("detect: kitty {t} probe not sent: {t}", .{ t, err });
     };
     const t1 = now(io);
-    try writeAll(out_fd, cmds.written());
+    try session.writeFd(out_fd, cmds.written());
     const done2 = try r.round(out_fd, opts.timeout_ms, h);
     log.debug("detect: round 2 {s} after {d} ms", .{ if (done2) "answered" else "timed out", msSince(io, t1) });
 }
@@ -229,7 +229,7 @@ const Reader = struct {
     /// Sends DA1 and handles events until its reply (true) or the timeout
     /// or end of input (false).
     fn round(r: *Reader, out_fd: c.fd_t, timeout_ms: u32, handler: Handler) !bool {
-        try writeAll(out_fd, da1);
+        try session.writeFd(out_fd, da1);
         r.pending_da1 += 1;
         return r.awaitDa1(timeout_ms, handler);
     }
@@ -341,18 +341,6 @@ const Probes = struct {
 /// zlib stream of one black RGB pixel (`00 00 00`), stored block.
 const zlib_black_pixel = [_]u8{ 0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01 };
 
-fn writeAll(fd: c.fd_t, bytes: []const u8) !void {
-    var rest = bytes;
-    while (rest.len > 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
-        if (n < 0) {
-            if (c._errno().* == @backingInt(c.E.INTR)) continue;
-            return error.WriteFailed;
-        }
-        rest = rest[@intCast(n)..];
-    }
-}
-
 fn now(io: Io) i96 {
     return Io.Clock.awake.now(io).nanoseconds;
 }
@@ -425,20 +413,7 @@ const posix_tests = struct {
         }
 
         fn reply(p: Pipes, bytes: []const u8) !void {
-            try writeAll(p.in[1], bytes);
-        }
-
-        /// Everything written to the "terminal" so far.
-        fn sent(p: Pipes, buf: []u8) ![]u8 {
-            var n: usize = 0;
-            while (n < buf.len) {
-                var fds = [_]c.pollfd{.{ .fd = p.out[0], .events = c.POLL.IN, .revents = 0 }};
-                if (c.poll(&fds, 1, 0) <= 0) break;
-                const k = c.read(p.out[0], buf[n..].ptr, buf.len - n);
-                if (k <= 0) break;
-                n += @intCast(k);
-            }
-            return buf[0..n];
+            try session.writeFd(p.in[1], bytes);
         }
     };
 
@@ -487,7 +462,7 @@ const posix_tests = struct {
             fn run(pp: Pipes) void {
                 var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
                 _ = c.poll(&fds, 1, 2000);
-                writeAll(pp.in[1], r1 ++ r2) catch {};
+                session.writeFd(pp.in[1], r1 ++ r2) catch {};
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
@@ -502,7 +477,7 @@ const posix_tests = struct {
         try testing.expect(cs.transports_ok.contains(.zlib));
 
         var buf: [4096]u8 = undefined;
-        const sent = try p.sent(&buf);
+        const sent = try session.readAvailable(p.out[0], &buf);
         try testing.expect(std.mem.startsWith(u8, sent, round1_queries ++ da1));
         try testing.expect(std.mem.indexOf(u8, sent, "a=q,f=32,t=s,S=4;") != null);
         try testing.expect(std.mem.indexOf(u8, sent, "a=q,f=32,t=t;") != null);
@@ -530,7 +505,7 @@ const posix_tests = struct {
             fn run(pp: Pipes) void {
                 var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
                 _ = c.poll(&fds, 1, 2000);
-                writeAll(pp.in[1], "\x1bP>|tmux 3.5a\x1b\\\x1b[?1;2;4c") catch {};
+                session.writeFd(pp.in[1], "\x1bP>|tmux 3.5a\x1b\\\x1b[?1;2;4c") catch {};
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
@@ -542,7 +517,7 @@ const posix_tests = struct {
         try testing.expectEqualStrings("tmux 3.5a", cs.xtversion.?);
 
         var buf: [1024]u8 = undefined;
-        try testing.expectEqualStrings(round1_queries ++ da1, try p.sent(&buf));
+        try testing.expectEqualStrings(round1_queries ++ da1, try session.readAvailable(p.out[0], &buf));
     }
 
     test "silent terminal: round 1 times out, nothing recorded" {
@@ -571,7 +546,7 @@ const posix_tests = struct {
             fn run(pp: Pipes) void {
                 var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
                 _ = c.poll(&fds, 1, 2000);
-                writeAll(pp.in[1], "\x1b_Gi=31;OK\x1b\\\x1b[?62c") catch {};
+                session.writeFd(pp.in[1], "\x1b_Gi=31;OK\x1b\\\x1b[?62c") catch {};
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
@@ -598,12 +573,12 @@ const posix_tests = struct {
             fn run(pp: Pipes) void {
                 var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
                 _ = c.poll(&fds, 1, 2000);
-                writeAll(pp.in[1], "\x1b_Gi=31;OK\x1b\\") catch {};
+                session.writeFd(pp.in[1], "\x1b_Gi=31;OK\x1b\\") catch {};
                 var none: [0]c.pollfd = .{};
                 _ = c.poll(&none, 0, 450);
-                writeAll(pp.in[1], "\x1bP>|slow 1\x1b\\\x1b[?62c") catch {};
+                session.writeFd(pp.in[1], "\x1bP>|slow 1\x1b\\\x1b[?62c") catch {};
                 _ = c.poll(&none, 0, 200);
-                writeAll(pp.in[1], "\x1b[?62c") catch {};
+                session.writeFd(pp.in[1], "\x1b[?62c") catch {};
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
@@ -628,7 +603,7 @@ const posix_tests = struct {
             fn run(pp: Pipes) void {
                 var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
                 _ = c.poll(&fds, 1, 2000);
-                writeAll(pp.in[1], "\x03") catch {};
+                session.writeFd(pp.in[1], "\x03") catch {};
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});

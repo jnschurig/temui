@@ -13,6 +13,7 @@
 //! handback.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const builtin = @import("builtin");
 const cli = @import("../cli.zig");
 const Config = @import("../config/Config.zig");
@@ -126,7 +127,7 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
     }
 
     // Armed just before the first wait (`armWatchdog`).
-    t.watchdog = .init(io, .{ .in = session.inFd() });
+    t.watchdog = .init(io, .{ .in = session.inFd(), .clock = time.awake(io) });
     t.events = Events.init(io, .{
         .in = session.inFd(),
         .out = session.outFd(),

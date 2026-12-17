@@ -12,7 +12,9 @@
 //! time), so a slow terminal shows up in the stats.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const caps = @import("../term/caps.zig");
+const text = @import("../term/text.zig");
 const Renderer = @import("../render/Renderer.zig");
 const sgr = @import("../render/sgr.zig");
 const Engine = @import("Engine.zig");
@@ -151,7 +153,7 @@ const menu_header_len = 160;
 
 gpa: std.mem.Allocator,
 renderer: Renderer,
-clock: Engine.Clock,
+clock: time.Clock,
 output: Output,
 /// Box and status colours: reverse video where the terminal may lack 256
 /// colours.
@@ -191,7 +193,7 @@ dimmed: ?bool = null,
 dim_buf: std.ArrayList(u8) = .empty,
 buf: std.Io.Writer.Allocating,
 
-pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: Engine.Clock, output: Output, cfg: Config) !Viewer {
+pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: time.Clock, output: Output, cfg: Config) !Viewer {
     std.debug.assert(cfg.present_fps > 0);
     var v: Viewer = .{
         .gpa = gpa,
@@ -270,10 +272,10 @@ fn audioHeader(buf: *[menu_header_len]u8, a: AudioStatus) []const u8 {
         // A long reason is cut; the box truncates to the screen anyway.
         .none => |why| blk: {
             const prefix = "no audio: ";
-            const n = @min(why.len, buf.len - prefix.len);
+            const cut = text.utf8Cut(why, buf.len - prefix.len);
             @memcpy(buf[0..prefix.len], prefix);
-            @memcpy(buf[prefix.len..][0..n], why[0..n]);
-            break :blk buf[0 .. prefix.len + n];
+            @memcpy(buf[prefix.len..][0..cut.len], cut);
+            break :blk buf[0 .. prefix.len + cut.len];
         },
     };
 }
@@ -343,10 +345,10 @@ pub fn nextPresent(next_ns: i96, now: i96, period_ns: i96) i96 {
 /// new frame) or input can make it need one.
 pub fn nextDeadline(v: *const Viewer, src_seq: u64, now: i96) ?i96 {
     if (v.force) return now;
-    var d: ?i96 = null;
-    if (src_seq != v.presented_seq) d = v.next_present_ns;
-    if (v.status_row != null) d = if (d) |x| @min(x, v.next_status_ns) else v.next_status_ns;
-    return d;
+    return time.earliest(
+        if (src_seq != v.presented_seq) v.next_present_ns else null,
+        if (v.status_row != null) v.next_status_ns else null,
+    );
 }
 
 /// Repaints everything on the next update (e.g. after a step).
@@ -661,7 +663,7 @@ const Harness = struct {
             .backend = .ascii,
             .ascii_color = .truecolor,
             .cell_px = .{ .w = 10, .h = 20 },
-        }, .{ .ctx = h, .nowFn = read }, .{ .ctx = h, .writeFn = write }, .{
+        }, .{ .custom = .{ .ctx = h, .nowFn = read } }, .{ .ctx = h, .writeFn = write }, .{
             .present_fps = 60,
             .detailed_stats = detailed,
             .window = .{ .cols = cols, .rows = rows, .px_w = 0, .px_h = 0 },

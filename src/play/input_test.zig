@@ -6,6 +6,7 @@
 //! frames line up with the fake clock exactly.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const testing = std.testing;
 const lr = @import("libretro");
 const host = @import("../libretro/host.zig");
@@ -19,7 +20,7 @@ const up: u16 = 1 << lr.RETRO_DEVICE_ID_JOYPAD_UP;
 const a_btn: u16 = 1 << lr.RETRO_DEVICE_ID_JOYPAD_A;
 
 const Rig = struct {
-    fc: Engine.FakeClock = .{},
+    fc: time.FakeClock = .{},
     engine: Engine,
     modes: Modes,
     fx: Modes.Effects = .{},

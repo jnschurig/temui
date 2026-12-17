@@ -38,20 +38,7 @@ pub const Options = struct {
 
 /// The one-line reason a request failed: names the URL (credentials removed)
 /// and what went wrong, with any server text sanitized.
-pub const Diagnostic = struct {
-    buf: [1024]u8 = undefined,
-    len: usize = 0,
-
-    pub fn message(d: *const Diagnostic) []const u8 {
-        return d.buf[0..d.len];
-    }
-
-    pub fn set(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
-        var w: Writer = .fixed(&d.buf);
-        w.print(fmt, args) catch {};
-        d.len = w.end;
-    }
-};
+pub const Diagnostic = @import("../term/text.zig").Message(1024);
 
 /// How a download shows its progress.
 pub const Progress = union(enum) {

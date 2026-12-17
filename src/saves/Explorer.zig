@@ -262,8 +262,7 @@ cycle: ?std.ArrayList(u8) = null,
 /// The help box's first line shown; the view clamps it.
 help_scroll: usize = 0,
 /// A message for the prompt line, until the next key.
-msg_buf: [256]u8 = undefined,
-msg_len: usize = 0,
+msg: text.Message(256) = .{},
 
 pub fn init(gpa: Allocator, config: Config) Explorer {
     return .{ .gpa = gpa, .config = config };
@@ -296,7 +295,7 @@ pub fn open(x: *Explorer, mode: common.StateDir, listing: []Entry, exists: Exist
     x.filter_prev = null;
     x.name.clearRetainingCapacity();
     x.endCycle();
-    x.msg_len = 0;
+    x.msg.clear();
     x.cursor.reset();
     try x.refilter();
     log.info("explorer opened to {t} ({d} named states)", .{ mode, listing.len });
@@ -328,7 +327,7 @@ pub fn setListing(x: *Explorer, listing: []Entry, out: *Effects) Allocator.Error
 
 /// A message on the prompt line until the next key (a failed delete).
 pub fn setMessage(x: *Explorer, msg: []const u8, out: *Effects) void {
-    x.setMsg("{s}", .{msg});
+    x.msg.set("{s}", .{msg});
     out.push(.redraw);
 }
 
@@ -374,7 +373,7 @@ pub fn keptFilter(x: *const Explorer) ?[]const u8 {
 
 /// The message until the next key: a refusal, "no matches".
 pub fn message(x: *const Explorer) ?[]const u8 {
-    return if (x.msg_len > 0) x.msg_buf[0..x.msg_len] else null;
+    return if (x.msg.len > 0) x.msg.message() else null;
 }
 
 fn confirmName(x: *const Explorer, c: Confirm) []const u8 {
@@ -418,9 +417,9 @@ pub fn handle(x: *Explorer, input: keys.Input, out: *Effects) Allocator.Error!vo
         return;
     }
 
-    const had_msg = x.msg_len > 0;
-    if (e.kind == .press) x.msg_len = 0;
-    defer if (had_msg and x.msg_len == 0) out.push(.redraw);
+    const had_msg = x.msg.len > 0;
+    if (e.kind == .press) x.msg.clear();
+    defer if (had_msg and x.msg.len == 0) out.push(.redraw);
 
     // The leader, ahead of every table; in a prompt a printable leader is
     // typed instead.
@@ -547,7 +546,7 @@ fn back(x: *Explorer, out: *Effects) Allocator.Error!void {
 fn close(x: *Explorer, out: *Effects) void {
     x.is_open = false;
     x.overlay = null;
-    x.msg_len = 0;
+    x.msg.clear();
     x.endCycle();
     log.info("explorer closed", .{});
     out.push(.closed);
@@ -622,9 +621,9 @@ fn typeChar(x: *Explorer, c: u21, out: *Effects) Allocator.Error!void {
         },
         .name => {
             out.push(.redraw);
-            if (names.refusedChar(c)) |why| return x.setMsg("{s}", .{why});
-            if (x.name.items.len == 0 and c == '.') return x.setMsg("{s}", .{names.Problem.leading_dot.message()});
-            if (!names.fits(x.name.items, c)) return x.setMsg("{s}", .{names.Problem.too_long.message()});
+            if (names.refusedChar(c)) |why| return x.msg.set("{s}", .{why});
+            if (x.name.items.len == 0 and c == '.') return x.msg.set("{s}", .{names.Problem.leading_dot.message()});
+            if (!names.fits(x.name.items, c)) return x.msg.set("{s}", .{names.Problem.too_long.message()});
             x.endCycle();
             try x.name.appendSlice(x.gpa, buf[0..n]);
         },
@@ -655,7 +654,7 @@ fn edit(x: *Explorer, how: enum { backspace, clear }, out: *Effects) Allocator.E
 fn saveTyped(x: *Explorer, out: *Effects) void {
     const n = x.name.items;
     out.push(.redraw);
-    if (names.validate(n)) |p| return x.setMsg("{s}", .{p.message()});
+    if (names.validate(n)) |p| return x.msg.set("{s}", .{p.message()});
     if (x.exists.call(n)) return x.openConfirm(.{ .kind = .overwrite, .entry = null }, out);
     log.info("explorer: save '{s}'", .{n});
     out.push(.{ .save = n });
@@ -692,7 +691,7 @@ fn complete(x: *Explorer, dir: enum { forward, back }, out: *Effects) Allocator.
     out.push(.redraw);
     const i = found orelse {
         x.endCycle();
-        return x.setMsg(no_matches_text, .{});
+        return x.msg.set(no_matches_text, .{});
     };
     x.cursor.sel = i;
     x.cursor.clamp(x.visible.items.len);
@@ -737,13 +736,6 @@ fn refilter(x: *Explorer) Allocator.Error!void {
         if (text.matches(x.filter.items, e.name)) try x.visible.append(x.gpa, i);
     }
     x.cursor.clamp(x.visible.items.len);
-}
-
-fn setMsg(x: *Explorer, comptime fmt: []const u8, args: anytype) void {
-    var w: Writer = .fixed(&x.msg_buf);
-    // The messages are short; one cut short is still shown.
-    w.print(fmt, args) catch {};
-    x.msg_len = w.end;
 }
 
 // ---------------------------------------------------------------- tests

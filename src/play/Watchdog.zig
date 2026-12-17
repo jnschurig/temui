@@ -14,6 +14,7 @@
 //! the stuck core may hold any of their locks.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const session = @import("../term/session.zig");
@@ -38,13 +39,6 @@ pub const Exit = struct {
     exitFn: *const fn (ctx: ?*anyopaque) void = quitNow,
 };
 
-/// Where the watchdog's time comes from. Production: `Io.Clock.awake`.
-/// Tests drive their own, with `step` in place of the thread.
-pub const Clock = struct {
-    ctx: ?*anyopaque = null,
-    nowFn: ?*const fn (ctx: ?*anyopaque) i64 = null,
-};
-
 pub const Options = struct {
     /// Terminal input (`session.inFd()`).
     in: Events.Fd,
@@ -53,12 +47,14 @@ pub const Options = struct {
     /// How often the thread checks, and how long one input read waits.
     tick_ms: u32 = 100,
     exit: Exit = .{},
-    clock: Clock = .{},
+    /// Production: `time.awake(io)`. Tests drive their own, with `step` in
+    /// place of the thread.
+    clock: time.Clock,
 };
 
 io: Io,
 opts: Options,
-/// When the loop left its wait, on `Io.Clock.awake`; 0 while in it (and
+/// When the loop left its wait, on `opts.clock`; 0 while in it (and
 /// before `start`).
 busy_since_ns: std.atomic.Value(i64) = .init(0),
 stop_flag: std.atomic.Value(bool) = .init(false),
@@ -132,7 +128,7 @@ pub fn isStale(busy_since_ns: i64, now_ns: i64, stale_ns: i64) bool {
 }
 
 fn now(self: *const Watchdog) i64 {
-    const t: i64 = if (self.opts.clock.nowFn) |f| f(self.opts.clock.ctx) else @intCast(Io.Clock.awake.now(self.io).nanoseconds);
+    const t: i64 = @intCast(self.opts.clock.now());
     // Never 0, which means "in the wait".
     return @max(1, t);
 }
@@ -342,18 +338,7 @@ const TestExit = struct {
     }
 };
 
-const FakeClock = struct {
-    t: i64 = 1000 * ms,
-
-    fn read(ctx: ?*anyopaque) i64 {
-        const f: *FakeClock = @ptrCast(@alignCast(ctx.?));
-        return f.t;
-    }
-
-    fn clock(f: *FakeClock) Clock {
-        return .{ .ctx = f, .nowFn = read };
-    }
-};
+const FakeClock = time.FakeClock;
 
 const ms = std.time.ns_per_ms;
 
@@ -374,7 +359,7 @@ test "a stuck loop: reads start at the threshold, two Ctrl-Cs quit, other bytes 
     const p = try testPipe();
     defer _ = c.close(p[0]);
     defer _ = c.close(p[1]);
-    var clock: FakeClock = .{};
+    var clock: FakeClock = .{ .t = 1000 * ms };
     var wd = stepped(p, &clock);
     // Busy from here on: no `enterWait`.
     wd.arm();
@@ -396,7 +381,7 @@ test "a responsive loop: the watchdog never reads" {
     const p = try testPipe();
     defer _ = c.close(p[0]);
     defer _ = c.close(p[1]);
-    var clock: FakeClock = .{};
+    var clock: FakeClock = .{ .t = 1000 * ms };
     var wd = stepped(p, &clock);
     wd.arm();
     var out: [handback_len]Raw = undefined;
@@ -415,7 +400,7 @@ test "a loop that recovers gets the bytes through Events.wait, and the count sta
     const p = try testPipe();
     defer _ = c.close(p[0]);
     defer _ = c.close(p[1]);
-    var clock: FakeClock = .{};
+    var clock: FakeClock = .{ .t = 1000 * ms };
     var wd = stepped(p, &clock);
     var ev: Events = try .init(testing.io, .{ .in = p[0], .out = undefined, .handback = wd.handback() });
     defer ev.deinit();
@@ -449,6 +434,7 @@ test "the thread: started, it quits a stuck loop on two Ctrl-Cs; stop joins it" 
         .stale_ns = 20 * ms,
         .tick_ms = 5,
         .exit = .{ .ctx = &exit, .exitFn = TestExit.exitFn },
+        .clock = time.awake(testing.io),
     });
     try wd.start();
     defer wd.stop();

@@ -17,6 +17,7 @@
 //! and re-bases the `Pacer` at now.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const host = @import("../libretro/host.zig");
 const Output = @import("../audio/Output.zig");
 const pace = @import("../audio/pace.zig");
@@ -28,16 +29,6 @@ const log = std.log.scoped(.play);
 pub const Speed = Pacer.Speed;
 
 const Engine = @This();
-
-/// Monotonic nanoseconds.
-pub const Clock = struct {
-    ctx: ?*anyopaque = null,
-    nowFn: *const fn (?*anyopaque) i96,
-
-    pub fn now(c: Clock) i96 {
-        return c.nowFn(c.ctx);
-    }
-};
 
 pub const Config = struct {
     speed: Speed = .normal,
@@ -81,7 +72,7 @@ const fallback_fps = 60;
 /// audio buffer can't pace it: the wall clock does until samples come back.
 pub const max_silent_frames = 8;
 
-clock: Clock,
+clock: time.Clock,
 pacer: Pacer,
 stats_: Stats,
 /// Incremented for every frame run; the viewer compares it to what it
@@ -104,7 +95,7 @@ silent_frames: u32 = 0,
 silent_logged: bool = false,
 
 /// Over the already-loaded `host`.
-pub fn init(clock: Clock, config: Config) Engine {
+pub fn init(clock: time.Clock, config: Config) Engine {
     const now = clock.now();
     var fps = host.avInfo().timing.fps;
     if (!(fps > 0) or !std.math.isFinite(fps)) {
@@ -315,22 +306,7 @@ pub fn quitRequested(e: *const Engine) bool {
 const testing = std.testing;
 const ns_per_s = std.time.ns_per_s;
 
-/// Every read advances it by `per_read`, then returns it: the cost of a
-/// frame, as the engine reads the clock once after each frame it runs.
-pub const FakeClock = struct {
-    t: i96 = 0,
-    per_read: i96 = 0,
-
-    fn read(ctx: ?*anyopaque) i96 {
-        const f: *FakeClock = @ptrCast(@alignCast(ctx.?));
-        f.t += f.per_read;
-        return f.t;
-    }
-
-    pub fn clock(f: *FakeClock) Clock {
-        return .{ .ctx = f, .nowFn = read };
-    }
-};
+const FakeClock = time.FakeClock;
 
 pub fn loadTestCore() !void {
     const o = @import("test_options");

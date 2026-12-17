@@ -25,6 +25,7 @@ const Config = @import("Config.zig");
 const keyname = @import("keyname.zig");
 const map = @import("../controls/map.zig");
 const term_keys = @import("../term/keys.zig");
+const term_text = @import("../term/text.zig");
 const suggest = @import("suggest.zig");
 const lua = @import("lua.zig");
 const Value = lua.Value;
@@ -633,7 +634,7 @@ fn positive(v: Value) ?f64 {
     return if (x >= cli.min_number and x <= cli.max_number) x else null;
 }
 
-const renderer_names = "\"auto\", \"kitty\", \"halfblock\" or \"ascii\"";
+const renderer_names = term_text.joinList(term_text.quoted(&[_][]const u8{"auto"} ++ std.meta.fieldNames(Backend)), " or ");
 
 /// A renderer name; null is `auto`.
 fn renderer(v: Value) error{Invalid}!?Backend {
@@ -671,15 +672,7 @@ pub const max_autosave_interval = 86400;
 
 /// `"a", "b" or "c"`.
 fn choices(comptime E: type) []const u8 {
-    return comptime blk: {
-        const names = std.meta.fieldNames(E);
-        var out: []const u8 = "";
-        for (names, 0..) |n, i| {
-            const sep = if (i == 0) "" else if (i == names.len - 1) " or " else ", ";
-            out = out ++ sep ++ "\"" ++ n ++ "\"";
-        }
-        break :blk out;
-    };
+    return comptime term_text.joinList(term_text.quoted(std.meta.fieldNames(E)), " or ");
 }
 
 // ---- Keys ----------------------------------------------------------------------
@@ -899,10 +892,9 @@ fn controlsKey(comptime sys: map.System) Key {
 fn buttonList(sys: map.System) []const u8 {
     return switch (sys) {
         inline else => |t| comptime blk: {
-            var out: []const u8 = "";
-            const bs = t.buttons();
-            for (bs, 0..) |b, i| out = out ++ (if (i == 0) "" else if (i == bs.len - 1) " or " else ", ") ++ @tagName(b);
-            break :blk out;
+            var names: []const []const u8 = &.{};
+            for (t.buttons()) |b| names = names ++ &[_][]const u8{@tagName(b)};
+            break :blk term_text.joinList(names, " or ");
         },
     };
 }
@@ -1108,6 +1100,10 @@ fn expectReport(c: *const Checked, errors: []const []const u8, warnings: []const
 fn sourceFor(buf: []u8, p: []const u8, value_lua: []const u8) ![]const u8 {
     const k = keys[find(p).?];
     return std.fmt.bufPrint(buf, "return {{ {s} = {{ {s} = {s} }} }}", .{ k.section(), k.name(), value_lua });
+}
+
+test "renderer_names lists auto and every backend" {
+    try testing.expectEqualStrings("\"auto\", \"kitty\", \"halfblock\" or \"ascii\"", renderer_names);
 }
 
 test "every key: its default" {

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const time = @import("../time.zig");
 
 pub const Buf = [11]u8;
 
@@ -28,17 +29,8 @@ pub fn format(buf: *Buf, unix_s: i64) []const u8 {
 const Parts = struct { month: u8, day: u8, hour: u8, minute: u8 };
 
 fn utc(unix_s: i64) Parts {
-    const secs: u64 = @intCast(@max(0, unix_s));
-    const es: std.time.epoch.EpochSeconds = .{ .secs = secs };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
-    return .{
-        .month = md.month.numeric(),
-        .day = md.day_index + 1,
-        .hour = ds.getHoursIntoDay(),
-        .minute = ds.getMinutesIntoHour(),
-    };
+    const t = time.utcParts(@intCast(@max(0, unix_s)));
+    return .{ .month = t.month, .day = t.day, .hour = t.hour, .minute = t.minute };
 }
 
 const local = switch (builtin.os.tag) {

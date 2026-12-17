@@ -20,6 +20,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
+const text = @import("../term/text.zig");
 const keyname = @import("../config/keyname.zig");
 const leader = @import("../ui/leader.zig");
 const keytable = @import("../ui/keytable.zig");
@@ -203,8 +204,7 @@ help_scroll: usize = 0,
 page_rows: usize = 1,
 /// A message for the status line (or the prompt's refusal), until the next
 /// key.
-msg_buf: [256]u8 = undefined,
-msg_len: usize = 0,
+msg: text.Message(256) = .{},
 err_buf: [1024]u8 = undefined,
 err_lines: [max_err_lines][]const u8 = undefined,
 err_len: usize = 0,
@@ -219,7 +219,7 @@ pub fn init(config: Config, store: *Store) Screen {
 pub fn open(s: *Screen, at: ?map.System, out: *Effects) void {
     s.is_open = true;
     s.overlay = null;
-    s.msg_len = 0;
+    s.msg.clear();
     s.layer = .list;
     if (at) |sys| s.openSystem(sys);
     log.info("controls opened at {s}", .{if (at) |sys| @tagName(sys) else "the system list"});
@@ -233,7 +233,7 @@ pub fn showError(s: *Screen, lines: []const []const u8, out: *Effects) void {
     for (lines[0..@min(lines.len, max_err_lines)]) |l| {
         const start = w.end;
         const room = w.buffer.len - w.end;
-        w.writeAll(l[0..utf8Cut(l, room)]) catch unreachable; // cut to fit
+        w.writeAll(text.utf8Cut(l, room)) catch unreachable; // cut to fit
         s.err_lines[n] = w.buffered()[start..];
         n += 1;
     }
@@ -264,7 +264,7 @@ pub fn slot(s: *const Screen) map.Slot {
 
 /// The message until the next key: a refusal, a note.
 pub fn message(s: *const Screen) ?[]const u8 {
-    return if (s.msg_len > 0) s.msg_buf[0..s.msg_len] else null;
+    return if (s.msg.len > 0) s.msg.message() else null;
 }
 
 pub fn errLines(s: *const Screen) []const []const u8 {
@@ -378,9 +378,9 @@ pub fn handle(s: *Screen, input: keys.Input, out: *Effects) void {
     if (s.overlay) |o| if (o == .prompt) return s.promptKey(e, out);
     if (e.isModifierKey()) return;
 
-    const had_msg = s.msg_len > 0;
-    if (e.kind == .press) s.msg_len = 0;
-    defer if (had_msg and s.msg_len == 0) out.push(.redraw);
+    const had_msg = s.msg.len > 0;
+    if (e.kind == .press) s.msg.clear();
+    defer if (had_msg and s.msg.len == 0) out.push(.redraw);
 
     if (leader.matches(s.config.leader, e)) {
         if (e.kind == .press) s.close(out);
@@ -467,7 +467,7 @@ fn toList(s: *Screen, out: *Effects) void {
 fn close(s: *Screen, out: *Effects) void {
     s.is_open = false;
     s.overlay = null;
-    s.msg_len = 0;
+    s.msg.clear();
     log.info("controls closed", .{});
     out.push(.closed);
 }
@@ -554,7 +554,7 @@ fn clearSelected(s: *Screen, out: *Effects) void {
 fn add(s: *Screen, out: *Effects) void {
     var m = s.mapping().*;
     m.addController() catch {
-        s.setMsg("{s} has at most {d} controllers", .{ systemLabel(s.system), s.system.maxCount() });
+        s.msg.set("{s} has at most {d} controllers", .{ systemLabel(s.system), s.system.maxCount() });
         out.push(.redraw);
         return;
     };
@@ -566,7 +566,7 @@ fn add(s: *Screen, out: *Effects) void {
 fn remove(s: *Screen, out: *Effects) void {
     const m = s.mapping();
     if (m.len <= 1) {
-        s.setMsg("controller 1 can't be removed", .{});
+        s.msg.set("controller 1 can't be removed", .{});
         out.push(.redraw);
         return;
     }
@@ -591,9 +591,9 @@ fn resetNow(s: *Screen, out: *Effects) void {
     if (s.tab >= s.mapping().len) s.tab = s.mapping().len - 1;
     log.info("{t}: reset", .{s.system});
     if (config_sets)
-        s.setMsg("config.lua sets {s} itself: its value applies from the next start", .{systemLabel(s.system)})
+        s.msg.set("config.lua sets {s} itself: its value applies from the next start", .{systemLabel(s.system)})
     else
-        s.setMsg("{s}: back to the built-in controls", .{systemLabel(s.system)});
+        s.msg.set("{s}: back to the built-in controls", .{systemLabel(s.system)});
     out.push(.{ .changed = s.system });
     out.push(.redraw);
 }
@@ -606,11 +606,11 @@ fn promptKey(s: *Screen, e: keys.Event, out: *Effects) void {
     const p = &s.overlay.?.prompt;
     if (actionFor(&prompt_keys, e)) |a| switch (a) {
         .back => {
-            s.msg_len = 0;
+            s.msg.clear();
             return s.closeOverlay(out);
         },
         .accept => if (p.move) |m| {
-            s.msg_len = 0;
+            s.msg.clear();
             return s.bindNow(p.slot, m.key, out);
         },
         else => unreachable,
@@ -624,13 +624,13 @@ fn capture(s: *Screen, e: keys.Event, out: *Effects) void {
     const p = &s.overlay.?.prompt;
     out.push(.redraw);
     p.move = null;
-    s.msg_len = 0;
+    s.msg.clear();
     const k = map.normalize(e.key);
     const modifier = e.isModifierKey();
-    if (e.mods.chord() and !modifier) return s.setMsg(chord_text, .{});
-    if (keyname.bindable(k)) |why| return s.setMsg("{f}: {s}", .{ quoted(k), why });
+    if (e.mods.chord() and !modifier) return s.msg.set(chord_text, .{});
+    if (keyname.bindable(k)) |why| return s.msg.set("{f}: {s}", .{ quoted(k), why });
     if (keyname.reservedWhy(k, s.config.reserved())) |why|
-        return s.setMsg("{f} can't be bound: it is {s}", .{ quoted(k), why });
+        return s.msg.set("{f} can't be bound: it is {s}", .{ quoted(k), why });
     if (s.mapping().find(k)) |at| {
         if (at.port == p.slot.port and at.button == p.slot.button) {
             s.overlay = null;
@@ -652,22 +652,6 @@ fn bindNow(s: *Screen, sl: map.Slot, k: keys.Key, out: *Effects) void {
 
 fn quoted(k: keys.Key) std.fmt.Alt(keys.Key, writeKeyQuoted) {
     return .{ .data = k };
-}
-
-fn setMsg(s: *Screen, comptime fmt: []const u8, args: anytype) void {
-    var w: Writer = .fixed(&s.msg_buf);
-    // The messages are short; one cut short is still shown.
-    w.print(fmt, args) catch {};
-    s.msg_len = w.end;
-}
-
-/// The longest prefix of `str` of at most `max` bytes that ends on a code
-/// point boundary.
-fn utf8Cut(str: []const u8, max: usize) usize {
-    if (str.len <= max) return str.len;
-    var n = max;
-    while (n > 0 and (str[n] & 0xc0) == 0x80) n -= 1;
-    return n;
 }
 
 // ---------------------------------------------------------------- tests

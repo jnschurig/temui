@@ -26,6 +26,7 @@
 //! after a change and on exit (`state.zig`).
 
 const std = @import("std");
+const time = @import("time.zig");
 const builtin = @import("builtin");
 const cli = @import("cli.zig");
 const host = @import("libretro/host.zig");
@@ -209,13 +210,13 @@ const Session = struct {
             } else {
                 try s.game.tick(now, s.modes, s.diag);
                 deadline = s.game.deadline(s.game.clock().now());
-                deadline = Game.earliest(deadline, s.modes.nextDeadline());
+                deadline = time.earliest(deadline, s.modes.nextDeadline());
             }
             s.store.tick(now);
 
-            deadline = Game.earliest(deadline, s.end_ns);
-            deadline = Game.earliest(deadline, s.store.deadline());
-            if (!is_windows) deadline = Game.earliest(deadline, s.term.decoder.deadline());
+            deadline = time.earliest(deadline, s.end_ns);
+            deadline = time.earliest(deadline, s.store.deadline());
+            if (!is_windows) deadline = time.earliest(deadline, s.term.decoder.deadline());
 
             try s.term.armWatchdog(s.diag);
 

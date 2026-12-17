@@ -81,11 +81,7 @@ pub const Result = struct {
 
 // ---------------------------------------------------------------- clock
 
-fn nowNs() u64 {
-    var ts: c.timespec = undefined;
-    _ = c.clock_gettime(.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
-}
+const nowNs = procstat.nowNs;
 
 fn sleepNs(ns: u64) void {
     var ts: c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
@@ -218,18 +214,7 @@ const Reader = struct {
     }
 };
 
-/// Writes all of `bytes` to `fd`, retrying on EINTR and short writes.
-fn writeAll(fd: c.fd_t, bytes: []const u8) !void {
-    var rest = bytes;
-    while (rest.len > 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
-        if (n < 0) {
-            if (c._errno().* == @backingInt(c.E.INTR)) continue;
-            return error.WriteFailed;
-        }
-        rest = rest[@intCast(n)..];
-    }
-}
+const writeAll = temui.term.session.writeFd;
 
 // ---------------------------------------------------------------- run
 

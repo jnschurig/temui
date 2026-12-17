@@ -14,6 +14,7 @@
 //! longer than 60 bytes down to their tail.
 
 const std = @import("std");
+const fs_reason = @import("../fs/reason.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -418,7 +419,7 @@ fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
             error.FileNotFound, error.NotDir => continue,
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: module is larger than {d} KiB", .{ c, max_module_bytes / 1024 }) },
-            else => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: cannot read it: {t}", .{ c, err }) },
+            else => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: {s}", .{ c, fs_reason.of(err) }) },
         };
         return .{ .source = .{ .bytes = bytes, .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{c}, 0) } };
     }

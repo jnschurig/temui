@@ -22,6 +22,7 @@ const layout = @import("saves/layout.zig");
 const States = @import("saves/States.zig");
 const saves_import = @import("saves/import.zig");
 const fs_path = @import("fs/path.zig");
+const fs_reason = @import("fs/reason.zig");
 
 pub const std_options: std.Options = .{
     // Compile debug logging in; `log` filters by level at runtime.
@@ -247,28 +248,23 @@ fn askOnTerminal(io: std.Io, question: []const u8) bool {
 /// printing why not. Runs before the terminal session starts, so the
 /// message lands on a normal screen.
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
-    const io = init.io;
-    const arena = init.arena.allocator();
-    const cores: core_resolve.Cores = if (core_arg.len > 0 and core_resolve.isPath(core_arg))
-        .none // unused: a path needs no cores dir
-    else
-        core_resolve.openCores(io, cores_dir) catch |err| switch (err) {
-            error.Canceled => return err,
-            else => {
-                std.log.err("cores directory {s}: {t}", .{ cores_dir.?, err });
-                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ cores_dir.?, err });
-                try stderr.flush();
-                return null;
-            },
-        };
-    defer core_resolve.closeCores(cores);
-    return core_resolve.resolve(arena, cores, core_arg, rom, stderr) catch |err| switch (err) {
-        error.Reported => {
-            try stderr.flush();
-            return null;
-        },
+    var why: core_resolve.Reason = .{};
+    const cores = core_resolve.openCoresFor(init.io, cores_dir, core_arg, &why) catch |err| switch (err) {
+        error.Reported => return noCore(stderr, &why),
         else => return err,
     };
+    defer core_resolve.closeCores(cores);
+    return core_resolve.resolve(init.arena.allocator(), cores, core_arg, rom, &why) catch |err| switch (err) {
+        error.Reported => return noCore(stderr, &why),
+        else => return err,
+    };
+}
+
+/// No core: prints why.
+fn noCore(stderr: *std.Io.Writer, why: *const core_resolve.Reason) std.Io.Writer.Error!?[]const u8 {
+    try stderr.print("temui: {s}\n", .{why.message()});
+    try stderr.flush();
+    return null;
 }
 
 const StateFile = union(enum) {
@@ -320,7 +316,7 @@ fn resolveState(init: std.process.Init, env: dirs.Env, arg: cli.StateArg, rom: [
                 },
                 .path => try stderr.print("temui: cannot load the state {s}: there is no such file\n", .{file}),
             },
-            else => try stderr.print("temui: cannot load the state {s}: {t}\n", .{ file, err }),
+            else => try stderr.print("temui: cannot load the state {s}: {s}\n", .{ file, fs_reason.of(err) }),
         }
         std.log.err("--state: {s}: {t}", .{ file, err });
         try stderr.flush();
@@ -352,8 +348,9 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
         },
         error.Canceled => return err,
         else => {
-            std.log.err("cores directory {s}: {t}", .{ path, err });
-            try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+            var why: core_resolve.Reason = .{};
+            core_resolve.cannotOpenCores(&why, path, err);
+            try stderr.print("temui: {s}\n", .{why.message()});
             return 1;
         },
     };
@@ -413,6 +410,7 @@ test {
     _ = @import("state.zig");
     _ = @import("fs/cwd.zig");
     _ = @import("fs/path.zig");
+    _ = fs_reason;
     _ = @import("browse/Listing.zig");
     _ = @import("browse/Reader.zig");
     _ = @import("browse/pathinput.zig");
@@ -452,6 +450,7 @@ test {
     _ = @import("ui/boxes.zig");
     _ = @import("ui/panel.zig");
     _ = @import("ui/effects.zig");
+    _ = @import("time.zig");
     _ = @import("ui/ListCursor.zig");
     _ = @import("testing/TestScreen.zig");
     _ = @import("controls/map.zig");

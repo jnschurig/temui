@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const keys = @import("../term/keys.zig");
+const term_text = @import("../term/text.zig");
 
 /// The named keys a Ctrl chord can take.
 pub const Named = enum {
@@ -116,8 +117,20 @@ pub fn parse(text: []const u8) ?Key {
 // `rshift`, and `esc` (which parses only so validation can say why it is
 // refused). Words are case-insensitive.
 
-/// What `parseGame` accepts, for messages.
-pub const expected_game = "a key name: \"space\", one printable character, \"enter\", \"tab\", \"backspace\", \"up\", \"down\", \"left\", \"right\", \"home\", \"end\", \"pageup\", \"pagedown\", \"insert\", \"delete\", \"f1\" to \"f12\", \"lshift\" or \"rshift\"";
+/// What `parseGame` accepts, for messages: `space`, a character, and the
+/// first spelling of each bindable word, with `f1`–`f12` before the shift
+/// keys.
+pub const expected_game = blk: {
+    var list: []const []const u8 = &.{ "\"space\"", "one printable character" };
+    var seen: []const keys.Named = &.{.escape}; // parses, but can't be bound
+    for (game_words) |g| {
+        if (std.mem.indexOfScalar(keys.Named, seen, g[1]) != null) continue;
+        seen = seen ++ &[_]keys.Named{g[1]};
+        if (g[1] == .left_shift) list = list ++ &[_][]const u8{"\"f1\" to \"f12\""};
+        list = list ++ &[_][]const u8{"\"" ++ g[0] ++ "\""};
+    }
+    break :blk "a key name: " ++ term_text.joinList(list, " or ");
+};
 
 /// Game key words, by every spelling `parseGame` takes; the first spelling
 /// of each key is the one `formatGame` writes.
@@ -398,6 +411,10 @@ test "parseGame refuses" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "expected_game lists the bindable words" {
+    try testing.expectEqualStrings("a key name: \"space\", one printable character, \"enter\", \"tab\", \"backspace\", \"up\", \"down\", \"left\", \"right\", \"home\", \"end\", \"pageup\", \"pagedown\", \"insert\", \"delete\", \"f1\" to \"f12\", \"lshift\" or \"rshift\"", expected_game);
 }
 
 test "bindable" {

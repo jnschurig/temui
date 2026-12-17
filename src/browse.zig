@@ -30,6 +30,7 @@
 //! be inside.
 
 const std = @import("std");
+const time = @import("time.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -58,6 +59,7 @@ const Installer = @import("browse/Installer.zig");
 const path = @import("fs/path.zig");
 const state = @import("state.zig");
 const working = @import("fs/cwd.zig");
+const fs_reason = @import("fs/reason.zig");
 const resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
@@ -249,10 +251,10 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
     const dir = (path.parent(lr.path, os) orelse return null).dir;
     var l: OpenLast = .{ .dir = try arena.dupe(u8, dir), .rom = try arena.dupe(u8, lr.path), .core = try arena.dupe(u8, lr.core), .launch = false };
     const name = std.fs.path.basename(lr.path);
-    if (missing(io, lr.path)) |why| {
+    if (try missing(arena, io, lr.path)) |why| {
         log.warn("roms.open_last: the last ROM {f} {s}; opening its directory", .{ text.escaped(lr.path), why });
         l.notice = try std.fmt.allocPrint(arena, "Last ROM {s} {s}; showing its directory", .{ name, why });
-    } else if (if (core_flag) null else missing(io, lr.core)) |why| {
+    } else if (if (core_flag) null else try missing(arena, io, lr.core)) |why| {
         log.warn("roms.open_last: the core {f} of {f} {s}; opening its directory", .{ text.escaped(lr.core), text.escaped(lr.path), why });
         l.notice = try std.fmt.allocPrint(arena, "Last ROM {s}: its core {s} {s}; showing its directory", .{ name, std.fs.path.basename(lr.core), why });
     } else l.launch = true;
@@ -260,11 +262,10 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
 }
 
 /// Why the file `p` can't be loaded, or null if it is there.
-fn missing(io: Io, p: []const u8) ?[]const u8 {
+fn missing(arena: Allocator, io: Io, p: []const u8) Allocator.Error!?[]const u8 {
     const st = Io.Dir.cwd().statFile(io, p, .{}) catch |err| return switch (err) {
         error.FileNotFound => "is missing",
-        error.AccessDenied, error.PermissionDenied => "can't be opened (permission denied)",
-        else => "can't be opened",
+        else => try std.fmt.allocPrint(arena, "can't be opened ({s})", .{fs_reason.of(err)}),
     };
     return if (st.kind == .directory) "is a directory" else null;
 }
@@ -395,15 +396,15 @@ const App = struct {
                 try a.game.tick(now_ns, &a.modes, a.diag);
                 const after = a.now();
                 deadline = a.game.deadline(after);
-                deadline = earliest(deadline, a.modes.nextDeadline());
+                deadline = time.earliest(deadline, a.modes.nextDeadline());
             } else {
                 if (a.dirty) try a.draw();
                 deadline = a.browser.nextDeadline();
             }
-            if (a.reader.current != null or a.installing()) deadline = earliest(deadline, now_ns + poll_ns);
-            if (a.startup.active()) deadline = earliest(deadline, a.startup.deadline);
-            deadline = earliest(deadline, a.store.deadline());
-            if (!is_windows) deadline = earliest(deadline, decoder.deadline());
+            if (a.reader.current != null or a.installing()) deadline = time.earliest(deadline, now_ns + poll_ns);
+            if (a.startup.active()) deadline = time.earliest(deadline, a.startup.deadline);
+            deadline = time.earliest(deadline, a.store.deadline());
+            if (!is_windows) deadline = time.earliest(deadline, decoder.deadline());
 
             try a.term.armWatchdog(a.diag);
             const wake = a.term.events.wait(deadline) catch |err| {
@@ -569,11 +570,10 @@ const App = struct {
         var owned = true;
         defer if (owned) a.gpa.free(rom);
 
-        var err: Io.Writer.Allocating = .init(a.gpa);
-        defer err.deinit();
-        const outcome = a.resolveCore(rom, &err.writer) catch |e| switch (e) {
+        var why: resolve.Reason = .{};
+        const outcome = a.resolveCore(rom, &why) catch |e| switch (e) {
             error.OutOfMemory => return e,
-            error.Reported => return a.launchFailed(rom, reported(err.written()), false),
+            error.Reported => return a.launchFailed(rom, why.message(), false),
             else => {
                 log.err("checking the installed cores for {f}: {t}", .{ text.escaped(rom), e });
                 return a.launchFailed(rom, @errorName(e), false);
@@ -608,21 +608,10 @@ const App = struct {
     }
 
     /// The library for `rom`: `--core` as a path, else from the cores dir.
-    fn resolveCore(a: *App, rom: []const u8, err: *Io.Writer) !resolve.Outcome {
-        const core_arg = a.opts.core;
-        const cores: resolve.Cores = if (core_arg.len > 0 and resolve.isPath(core_arg))
-            .none // unused: a path needs no cores dir
-        else
-            resolve.openCores(a.io, a.cores_path) catch |e| switch (e) {
-                error.Canceled => return e,
-                else => {
-                    err.print("temui: cannot open the cores directory {s}: {t}\n", .{ a.cores_path.?, e }) catch {};
-                    log.warn("cores directory {f}: {t}", .{ text.escaped(a.cores_path.?), e });
-                    return error.Reported;
-                },
-            };
+    fn resolveCore(a: *App, rom: []const u8, why: *resolve.Reason) !resolve.Outcome {
+        const cores = try resolve.openCoresFor(a.io, a.cores_path, a.opts.core, why);
         defer resolve.closeCores(cores);
-        return resolve.resolveOutcome(a.gpa, cores, core_arg, rom, err);
+        return resolve.resolveOutcome(a.gpa, cores, a.opts.core, rom, why);
     }
 
     /// Loads `rom` (owned) with `core` (owned) and shows it. On failure an
@@ -769,11 +758,11 @@ const App = struct {
     /// Says why `rom` (owned by the caller) can't be launched.
     fn launchFailed(a: *App, rom: []const u8, reason: []const u8, stopped: bool) !void {
         log.err("cannot launch {f}: {f}", .{ text.escaped(rom), text.escaped(reason) });
-        var buf: [256]u8 = undefined;
-        const first = std.fmt.bufPrint(&buf, "Cannot launch {s}", .{std.fs.path.stem(rom)}) catch &buf;
+        var first: text.Message(256) = .{};
+        first.set("Cannot launch {s}", .{std.fs.path.stem(rom)});
         if (stopped) {
-            try a.browser.showError(&.{ first, reason, "No game is loaded." }, &a.fx);
-        } else try a.browser.showError(&.{ first, reason }, &a.fx);
+            try a.browser.showError(&.{ first.message(), reason, "No game is loaded." }, &a.fx);
+        } else try a.browser.showError(&.{ first.message(), reason }, &a.fx);
     }
 
     fn dropPendingLaunch(a: *App) void {
@@ -865,12 +854,11 @@ const App = struct {
                 a.browser.installEnded(&a.fx);
                 a.pending_launch = null;
                 log.info("installed {s}; launching {f}", .{ pl.core, text.escaped(pl.rom) });
-                var err: Io.Writer.Allocating = .init(a.gpa);
-                defer err.deinit();
-                const outcome = a.resolveCore(pl.rom, &err.writer) catch |e| {
+                var why: resolve.Reason = .{};
+                const outcome = a.resolveCore(pl.rom, &why) catch |e| {
                     defer a.gpa.free(pl.rom);
                     if (e == error.OutOfMemory) return e;
-                    return a.launchFailed(pl.rom, if (e == error.Reported) reported(err.written()) else @errorName(e), false);
+                    return a.launchFailed(pl.rom, if (e == error.Reported) why.message() else @errorName(e), false);
                 };
                 switch (outcome) {
                     .path => |core| try a.switchTo(pl.rom, core, true),
@@ -959,26 +947,26 @@ const App = struct {
                 const dir = f.path;
                 // The notice names roms.dir, not the saved directory.
                 const what: []const u8 = if (f.what == .roms_dir) "roms.dir " else "";
-                var buf: [256]u8 = undefined;
-                const msg = switch (why) {
-                    .slow => blk: {
+                var msg: text.Message(256) = .{};
+                switch (why) {
+                    .slow => {
                         a.reader.abandon();
                         a.browser.dropRead(&a.fx);
                         log.warn("{s} {f} didn't answer within 3 s; opening the working directory", .{ f.label(), text.escaped(dir) });
-                        break :blk std.fmt.bufPrint(&buf, "{s}{s} didn't answer within 3 s; showing the working directory", .{ what, dir });
+                        msg.set("{s}{s} didn't answer within 3 s; showing the working directory", .{ what, dir });
                     },
-                    .failed => blk: {
+                    .failed => {
                         a.browser.dropRead(&a.fx);
                         const reason = Listing.reason(a.startup_err);
                         log.warn("cannot read {s} {f}: {s}; opening the working directory", .{ f.label(), text.escaped(dir), reason });
-                        break :blk std.fmt.bufPrint(&buf, "Cannot read {s}{s}: {s}; showing the working directory", .{ what, dir, reason });
+                        msg.set("Cannot read {s}{s}: {s}; showing the working directory", .{ what, dir, reason });
                     },
-                    .abandoned => blk: {
+                    .abandoned => {
                         log.info("stopped reading {s} {f}; opening the working directory", .{ f.label(), text.escaped(dir) });
-                        break :blk std.fmt.bufPrint(&buf, "Stopped reading {s}{s}; showing the working directory", .{ what, dir });
+                        msg.set("Stopped reading {s}{s}; showing the working directory", .{ what, dir });
                     },
-                } catch &buf; // cut to the buffer
-                a.browser.setNotice(msg, t);
+                }
+                a.browser.setNotice(msg.message(), t);
                 try a.browser.open(a.cwd, .first, t, &a.fx);
             },
             .give_up => {
@@ -1020,18 +1008,6 @@ const App = struct {
         a.dirty = false;
     }
 };
-
-/// The reason in `resolve`'s `temui: ` lines: the last one, without the
-/// prefix.
-fn reported(lines: []const u8) []const u8 {
-    const prefix = "temui: ";
-    var last: []const u8 = "the core can't be found";
-    var it = std.mem.splitScalar(u8, lines, '\n');
-    while (it.next()) |line| if (std.mem.startsWith(u8, line, prefix)) {
-        last = line[prefix.len..];
-    };
-    return last;
-}
 
 /// The startup policy (pure): read the first choice (the saved directory,
 /// else `roms.dir`), else the working directory, each within
@@ -1118,12 +1094,6 @@ pub const Startup = struct {
 /// `~` in the path prompt.
 fn home(env: *const std.process.Environ.Map) ?[]const u8 {
     return env.get(if (is_windows) "USERPROFILE" else "HOME");
-}
-
-fn earliest(a: ?i96, b: ?i96) ?i96 {
-    const x = a orelse return b;
-    const y = b orelse return x;
-    return @min(x, y);
 }
 
 // ---- Tests -------------------------------------------------------------

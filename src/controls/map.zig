@@ -83,17 +83,10 @@ pub const System = enum {
         };
     }
 
-    /// The system a game is played as. `--core` (`core_arg`, empty when not
-    /// given) wins when it names a system or a catalog core, as it picks the
-    /// core; then the ROM's extension; else `retropad` (a core path with an
-    /// unknown extension, the test core).
+    /// The system a game is played as (`catalog.placeRom`), else `retropad`
+    /// (a core path with an unknown extension, the test core).
     pub fn forRom(rom: []const u8, core_arg: []const u8) System {
-        if (catalog.System.fromName(core_arg)) |c| return fromCatalog(c);
-        for (std.enums.values(catalog.System)) |c| {
-            for (c.cores()) |name| if (std.mem.eql(u8, name, core_arg)) return fromCatalog(c);
-        }
-        if (catalog.systemForRom(rom)) |c| return fromCatalog(c);
-        return .retropad;
+        return if (catalog.placeRom(rom, core_arg)) |c| fromCatalog(c) else .retropad;
     }
 
     /// The built-in mapping: controller 1 as `layout` (the buttons the

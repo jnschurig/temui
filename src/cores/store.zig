@@ -96,7 +96,7 @@ pub const Store = struct {
 
     /// Writes `bytes` to `name` atomically.
     pub fn writeAtomic(s: Store, name: []const u8, bytes: []const u8) !void {
-        return atomic.writeAtomic(s.io, s.dir, name, bytes);
+        return atomic.writeAtomic(s.io, s.dir, name, bytes, .{});
     }
 
     pub fn writePin(s: Store, gpa: std.mem.Allocator, p: Pin) !void {

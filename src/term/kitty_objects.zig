@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const c = std.c;
+const session = @import("session.zig");
 
 const posix = builtin.os.tag != .windows;
 
@@ -22,15 +23,7 @@ pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
     if (fd < 0) return error.TempFileOpen;
     defer _ = c.close(fd);
     errdefer _ = c.unlink(path);
-    var rest = bytes;
-    while (rest.len > 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
-        if (n < 0) {
-            if (c._errno().* == @backingInt(c.E.INTR)) continue;
-            return error.TempFileWrite;
-        }
-        rest = rest[@intCast(n)..];
-    }
+    session.writeFd(fd, bytes) catch return error.TempFileWrite;
 }
 
 pub fn writeShm(name: [:0]const u8, bytes: []const u8) !void {

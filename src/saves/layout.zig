@@ -38,22 +38,9 @@ pub const System = enum {
         };
     }
 
-    /// The system for `rom`, found as `controls/map.zig`'s `System.forRom`
-    /// finds a mapping: `--core` (`core_arg`, empty when not given) first,
-    /// when it names a system or a catalog core, then the ROM's extension.
-    /// A core shared by GB and GBC (`gambatte`) leaves the choice to the
-    /// extension. Null when neither places it.
+    /// The system for `rom` (`catalog.placeRom`), or null.
     pub fn place(rom: []const u8, core_arg: []const u8) ?System {
-        if (catalog.System.fromName(core_arg)) |c| return fromCatalog(c);
-        const by_ext = catalog.systemForRom(rom);
-        if (by_ext) |e| if (runs(e, core_arg)) return fromCatalog(e);
-        for (std.enums.values(catalog.System)) |c| if (runs(c, core_arg)) return fromCatalog(c);
-        return if (by_ext) |e| fromCatalog(e) else null;
-    }
-
-    fn runs(s: catalog.System, core: []const u8) bool {
-        for (s.cores()) |name| if (std.mem.eql(u8, name, core)) return true;
-        return false;
+        return if (catalog.placeRom(rom, core_arg)) |c| fromCatalog(c) else null;
     }
 
     /// `place`, or `other`.

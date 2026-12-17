@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const epoch = std.time.epoch;
+const time = @import("time.zig");
 
 pub const Name = struct {
     /// Process start time, whole seconds since the Unix epoch (UTC).
@@ -24,15 +25,10 @@ pub const Name = struct {
 
     /// Writes the file name into `buf` and returns it.
     pub fn format(n: Name, buf: *[max_len]u8) []const u8 {
-        const es: epoch.EpochSeconds = .{ .secs = n.start };
-        const yd = es.getEpochDay().calculateYearDay();
-        const md = yd.calculateMonthDay();
-        const ds = es.getDaySeconds();
+        const t = time.utcParts(n.start);
         var w: Io.Writer = .fixed(buf);
         w.print("temui-{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z-{d}", .{
-            yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
-            ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-            n.pid,
+            t.year, t.month, t.day, t.hour, t.minute, t.second, n.pid,
         }) catch unreachable;
         if (n.seq != 0) w.print(".{d}", .{n.seq}) catch unreachable;
         w.writeAll(".log") catch unreachable;

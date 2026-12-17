@@ -28,6 +28,7 @@
 //! overlay is generated from, so the help can't drift from the bindings.
 
 const std = @import("std");
+const time = @import("../time.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
@@ -42,6 +43,7 @@ const KeySpec = keytable.KeySpec;
 const path = @import("../fs/path.zig");
 const pathinput = @import("pathinput.zig");
 const Listing = @import("Listing.zig");
+const fs_reason = @import("../fs/reason.zig");
 const catalog = @import("../cores/catalog.zig");
 
 const log = std.log.scoped(.browse);
@@ -528,7 +530,7 @@ fn pathEnterFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!vo
         error.FileNotFound => try b.setPromptMsg("no such file or directory: {s}", .{entered}),
         else => {
             log.info("path prompt: cannot open {f}: {t}", .{ text.escaped(entered), err });
-            try b.setPromptMsg("cannot open {s}: {s}", .{ entered, Listing.reason(err) });
+            try b.setPromptMsg("cannot open {s}: {s}", .{ entered, fs_reason.of(err) });
         },
     }
 }
@@ -540,9 +542,9 @@ pub fn setNotice(b: *Browser, msg: []const u8, now: i96) void {
 
 /// Shows `msg` as a notice for `duration` from `now`.
 pub fn setNoticeFor(b: *Browser, msg: []const u8, now: i96, duration: i96) void {
-    const n = utf8Cut(msg, b.notice_buf.len);
-    @memcpy(b.notice_buf[0..n], msg[0..n]);
-    b.notice = .{ .len = n, .until = now + duration };
+    const cut = text.utf8Cut(msg, b.notice_buf.len);
+    @memcpy(b.notice_buf[0..cut.len], cut);
+    b.notice = .{ .len = cut.len, .until = now + duration };
 }
 
 /// Asks before installing `core` for a launch: Enter emits `install`, any
@@ -682,13 +684,9 @@ pub fn tick(b: *Browser, now: i96, out: *Effects) void {
 
 /// When `tick` next has work, if ever.
 pub fn nextDeadline(b: *const Browser) ?i96 {
-    var d: ?i96 = if (b.notice) |n| n.until else null;
-    if (b.ctrl_c_until) |u| d = if (d) |x| @min(x, u) else u;
-    if (b.pending) |p| if (!p.shown) {
-        const due = p.since + reading_notice_ns;
-        d = if (d) |x| @min(x, due) else due;
-    };
-    return d;
+    const notice = if (b.notice) |n| n.until else null;
+    const reading_due = if (b.pending) |p| if (!p.shown) p.since + reading_notice_ns else null else null;
+    return time.earliest(time.earliest(notice, b.ctrl_c_until), reading_due);
 }
 
 fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator.Error!void {
@@ -1430,14 +1428,6 @@ fn freeSelect(b: *Browser, s: Select) void {
         .first => {},
         .name => |n| b.gpa.free(n),
     }
-}
-
-/// The longest prefix of `s` that fits `max` bytes, not splitting a UTF-8
-/// sequence.
-fn utf8Cut(s: []const u8, max: usize) usize {
-    var n = @min(s.len, max);
-    while (n < s.len and n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
-    return n;
 }
 
 /// The ROM's name without its directory or extension.

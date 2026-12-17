@@ -114,12 +114,8 @@ fn write(s: *const Store, io: Io, gpa: Allocator, p: []const u8) !void {
     defer aw.deinit();
     try file.write(&aw.writer, &saved);
 
-    const cwd = Io.Dir.cwd();
     const dir_path = std.fs.path.dirname(p) orelse ".";
-    try cwd.createDirPath(io, dir_path);
-    var dir = try cwd.openDir(io, dir_path, .{});
-    defer dir.close(io);
-    try atomic.writeAtomic(io, dir, std.fs.path.basename(p), aw.written());
+    try atomic.writeAtomicIn(io, Io.Dir.cwd(), dir_path, std.fs.path.basename(p), aw.written(), .{});
 }
 
 // ---------------------------------------------------------------- tests
