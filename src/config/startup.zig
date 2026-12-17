@@ -25,7 +25,6 @@ const caps = @import("../term/caps.zig");
 const leader = @import("../ui/leader.zig");
 const conflicts = @import("conflicts.zig");
 const map = @import("../controls/map.zig");
-const Speed = cli.Speed;
 
 const log = std.log.scoped(.config);
 
@@ -196,33 +195,23 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     opts.renderer_flag = cfg.source[comptime schema.find("video.renderer").?] == .flag;
     opts.status_line = cfg.status_line;
     opts.controls = .init(cfg, s.controls_path);
-    const start_volume: ?u8 = switch (cfg.audio.volume) {
-        .last => null,
-        .pct => |p| p,
+    const tuning: cli.Tuning = .{
+        .speed = cfg.emulation.speed,
+        .present_fps = cfg.video.present_fps,
+        .keys = cfg.input,
+        .volume_step = cfg.audio.step,
+        .volume = switch (cfg.audio.volume) {
+            .last => null,
+            .pct => |p| p,
+        },
+        .saves = cfg.saves,
     };
-    const p = &opts.play;
-    p.speed = cfg.emulation.speed;
-    p.present_fps = cfg.video.present_fps;
-    p.mode_key = cfg.input.mode_key;
-    p.leader = cfg.input.leader;
-    p.quick_save = cfg.input.quick_save;
-    p.quick_load = cfg.input.quick_load;
-    p.volume_step = cfg.audio.step;
-    p.volume = start_volume;
-    p.saves = cfg.saves;
+    opts.play.tuning = tuning;
     const b = &opts.browse;
-    b.speed = cfg.emulation.speed;
-    b.present_fps = cfg.video.present_fps;
-    b.mode_key = cfg.input.mode_key;
-    b.leader = cfg.input.leader;
-    b.quick_save = cfg.input.quick_save;
-    b.quick_load = cfg.input.quick_load;
-    b.volume_step = cfg.audio.step;
-    b.volume = start_volume;
+    b.tuning = tuning;
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
     b.open_last = cfg.roms.open_last;
-    b.saves = cfg.saves;
     opts.run.saves_dir = cfg.saves.dir;
     opts.saves.dir = cfg.saves.dir;
 }
@@ -513,8 +502,8 @@ test "a named mode key from a flag, as ctrl+ too" {
         defer r.deinit();
         var opts = cli.parse(args).ok;
         applyTo(&r, &opts);
-        try testing.expect(opts.play.mode_key.eql(.{ .ctrl_named = .tab }));
-        try testing.expect(opts.browse.mode_key.eql(.{ .ctrl_named = .tab }));
+        try testing.expect(opts.play.tuning.keys.mode_key.eql(.{ .ctrl_named = .tab }));
+        try testing.expect(opts.browse.tuning.keys.mode_key.eql(.{ .ctrl_named = .tab }));
     }
     const bad = try f.run(&.{ "play", "g", "--mode-key", "ctrl-c" });
     try testing.expectEqual(Failure.Kind.flags, bad.err.kind);
@@ -548,13 +537,13 @@ test "applyTo: play and the browser get speed, present fps, mode key, quick keys
         defer r.deinit();
         var opts = cli.parse(args).ok;
         applyTo(&r, &opts);
-        for ([_]Speed{ opts.play.speed, opts.browse.speed }) |s| try testing.expect(s.eql(.{ .x = 2 }));
-        try testing.expectEqual(@as(?f64, 30), opts.play.present_fps);
-        try testing.expectEqual(@as(?f64, 30), opts.browse.present_fps);
-        try testing.expect(opts.play.mode_key.eql(.{ .ctrl = 'g' }));
-        try testing.expect(opts.browse.mode_key.eql(.{ .ctrl = 'g' }));
-        for ([_]@import("keyname.zig").Key{ opts.play.quick_save, opts.browse.quick_save }) |k| try testing.expect(k.eql(.{ .function = 5 }));
-        for ([_]@import("keyname.zig").Key{ opts.play.quick_load, opts.browse.quick_load }) |k| try testing.expect(k.eql(.{ .function = 9 }));
+        for ([_]cli.Tuning{ opts.play.tuning, opts.browse.tuning }) |t| {
+            try testing.expect(t.speed.eql(.{ .x = 2 }));
+            try testing.expectEqual(@as(?f64, 30), t.present_fps);
+            try testing.expect(t.keys.mode_key.eql(.{ .ctrl = 'g' }));
+            try testing.expect(t.keys.quick_save.eql(.{ .function = 5 }));
+            try testing.expect(t.keys.quick_load.eql(.{ .function = 9 }));
+        }
         try testing.expectEqualStrings("https://mirror.example/nightly", opts.browse.buildbot_url.?);
         try testing.expectEqualStrings("/r/roms", opts.browse.roms_dir.?);
         try testing.expect(opts.browse.open_last);

@@ -75,8 +75,8 @@ pub fn run(
         store.flush();
         store.deinit();
     }
-    const level = store.startAudio(p.volume);
-    const save_dir = try layout.saveDir(arena_state.allocator(), p.saves.dir, env);
+    const level = store.startAudio(p.tuning.volume);
+    const save_dir = try layout.saveDir(arena_state.allocator(), p.tuning.saves.dir, env);
 
     var game: Game = undefined;
     try game.start(gpa, io, .{
@@ -85,26 +85,26 @@ pub fn run(
         .system_dir = p.system_dir,
         .save_dir = p.save_dir,
         .options = p.options(),
-        .speed = p.speed,
+        .speed = p.tuning.speed,
         .paused = p.paused,
-        .present_fps = p.present_fps,
+        .present_fps = p.tuning.present_fps,
         .detailed_stats = p.overlay,
         .audio = p.audio,
-        .volume_step = p.volume_step,
+        .volume_step = p.tuning.volume_step,
         .volume = level.volume_pct,
         .muted = level.muted,
         .choice = term.choice,
         .window = term.window(),
         .layout = opts.status_line.game,
         .icons = term.icons,
-        .explorer_keys = .{ .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load },
+        .explorer_keys = p.tuning.keys,
         .panel_layout = opts.status_line.browser,
         .drain = term.drainPtr(),
         .saves = .{
             .dir = save_dir,
             .system = p.save_system,
-            .autosave_interval = p.saves.autosave_interval,
-            .@"resume" = p.saves.@"resume",
+            .autosave_interval = p.tuning.saves.autosave_interval,
+            .@"resume" = p.tuning.saves.@"resume",
         },
         .state = if (p.state_file) |f| .{ .path = f, .arg = p.state.? } else null,
     }, diag);
@@ -119,7 +119,7 @@ pub fn run(
     // at once.
     var controls: ControlsHost = undefined;
     const ws = term.window();
-    controls.init(gpa, io, opts.controls, .{ .leader = p.leader, .mode_key = p.mode_key, .quick_save = p.quick_save, .quick_load = p.quick_load }, .{
+    controls.init(gpa, io, opts.controls, p.tuning.keys, .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
@@ -129,7 +129,7 @@ pub fn run(
     defer controls.deinit();
     log.info("controls: {t}", .{p.system});
     const name = std.fs.path.stem(p.rom);
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused, .quit_resumes = game.quitResumes() });
+    var modes: Modes = .init(.{ .path = term.path, .keys = p.tuning.keys, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused, .quit_resumes = game.quitResumes() });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
     const start = clock.now();
     const end_ns: ?i96 = if (p.duration_s) |s| start + @as(i96, @intFromFloat(s * ns_per_s)) else null;

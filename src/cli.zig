@@ -7,7 +7,7 @@ const schema = @import("config/schema.zig");
 pub const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
-const KeyName = @import("config/keyname.zig").Key;
+const Reserved = @import("config/keyname.zig").Reserved;
 const map = @import("controls/map.zig");
 const ControlsStore = @import("controls/Store.zig");
 const SavesConfig = @import("config/Config.zig").Saves;
@@ -129,6 +129,23 @@ pub const SavesCmd = struct {
     dir: ?[]const u8 = null,
 };
 
+/// What `play` and the browser take from the config (flags included), the
+/// same for both: `startup.applyTo` sets it.
+pub const Tuning = struct {
+    /// `emulation.speed` (`--speed` sets it).
+    speed: Speed = .normal,
+    /// `video.present_fps` (`--present-fps` sets it); null: the core's fps.
+    present_fps: ?f64 = null,
+    /// `input.*` (`--mode-key` sets the mode key).
+    keys: Reserved = .{},
+    /// `audio.step`: percent per volume key press.
+    volume_step: u8 = 20,
+    /// `audio.volume`: the start level in percent, unmuted; null: `"last"`.
+    volume: ?u8 = null,
+    /// `saves.*`.
+    saves: SavesConfig = .{},
+};
+
 /// Bare `temui`: the ROM browser. The options a launched game takes from
 /// the command line; the rest of `Play` has its defaults there.
 pub const Browse = struct {
@@ -137,26 +154,9 @@ pub const Browse = struct {
     overlay: bool = false,
     /// False with `--no-audio`.
     audio: bool = true,
-    /// From the config's `audio.step`, set by `main`: percent per volume
-    /// key press.
-    volume_step: u8 = 20,
-    /// From the config's `audio.volume`, set by `main`: the start level in
-    /// percent, unmuted; null: `"last"`.
-    volume: ?u8 = null,
     keyboard: Keyboard = .auto,
-    /// From the config's `input.mode_key`, set by `main`.
-    mode_key: KeyName = .ctrl_bracket,
-    /// From the config's `input.leader`, set by `main`.
-    leader: KeyName = .space,
-    /// From the config's `input.quick_save` and `input.quick_load`, set by
-    /// `main`.
-    quick_save: KeyName = .{ .ctrl = 's' },
-    quick_load: KeyName = .{ .ctrl = 'l' },
-    /// From the config's `emulation.speed`, set by `main`.
-    speed: Speed = .normal,
-    /// From the config's `video.present_fps`, set by `main`; null: the
-    /// core's rate.
-    present_fps: ?f64 = null,
+    /// From the config, set by `main`.
+    tuning: Tuning = .{},
     /// From the config's `cores.buildbot_url`, set by `main`; null: the
     /// default. `TEMUI_BUILDBOT_URL` wins.
     buildbot_url: ?[]const u8 = null,
@@ -166,8 +166,6 @@ pub const Browse = struct {
     /// From the config's `roms.open_last`, set by `main`: launch the last
     /// ROM played at startup.
     open_last: bool = false,
-    /// From the config's `saves.*`, set by `main`.
-    saves: SavesConfig = .{},
 };
 
 /// `temui core <sub> [<system|core>...]`. Install and remove have at least
@@ -243,39 +241,19 @@ pub const Play = struct {
     /// As for `Run.core`.
     core: []const u8 = "",
     rom: []const u8 = "",
-    /// From the config's `emulation.speed` (`--speed` sets it), set by `main`.
-    speed: Speed = .normal,
-    /// From the config's `video.present_fps` (`--present-fps` sets it), set
-    /// by `main`; null is the core's fps.
-    present_fps: ?f64 = null,
+    /// From the config, set by `main`.
+    tuning: Tuning = .{},
     /// `--overlay`: start with the detailed stats in the status line.
     overlay: bool = false,
     paused: bool = false,
     /// False with `--no-audio`: no device is opened.
     audio: bool = true,
-    /// From the config's `audio.step`, set by `main`: percent per volume
-    /// key press.
-    volume_step: u8 = 20,
-    /// From the config's `audio.volume`, set by `main`: the start level in
-    /// percent, unmuted; null: `"last"`.
-    volume: ?u8 = null,
     keyboard: Keyboard = .auto,
-    /// From the config's `input.mode_key` (`--mode-key` sets it), set by
-    /// `main`.
-    mode_key: KeyName = .ctrl_bracket,
-    /// From the config's `input.leader`, set by `main`.
-    leader: KeyName = .space,
-    /// From the config's `input.quick_save` and `input.quick_load`, set by
-    /// `main`.
-    quick_save: KeyName = .{ .ctrl = 's' },
-    quick_load: KeyName = .{ .ctrl = 'l' },
     /// The system the game is played as (its mapping), set by `main` from
     /// `--core` and the ROM before `core` is resolved to a path.
     system: System = .retropad,
     /// The system its saves go under, set by `main` as `system` is.
     save_system: SaveSystem = .other,
-    /// From the config's `saves.*`, set by `main`.
-    saves: SavesConfig = .{},
     /// `--duration`, in seconds of wall time.
     duration_s: ?f64 = null,
     /// `--state`, as parsed: loaded instead of the resume state.
@@ -1270,13 +1248,13 @@ test "play: required arguments and defaults" {
     const p = o.play;
     try testing.expectEqualStrings("c.so", p.core);
     try testing.expectEqualStrings("g.sfc", p.rom);
-    try testing.expect(p.speed.eql(.normal));
-    try testing.expectEqual(null, p.present_fps);
+    try testing.expect(p.tuning.speed.eql(.normal));
+    try testing.expectEqual(null, p.tuning.present_fps);
     try testing.expect(!p.overlay);
     try testing.expect(!p.paused);
     try testing.expectEqual(null, p.duration_s);
     try testing.expectEqual(Keyboard.auto, p.keyboard);
-    try testing.expect(p.mode_key.eql(.ctrl_bracket));
+    try testing.expect(p.tuning.keys.mode_key.eql(.ctrl_bracket));
     try testing.expectEqual(null, p.system_dir);
     try testing.expectEqual(null, p.save_dir);
     try testing.expectEqual(0, p.options().len);
@@ -1437,7 +1415,7 @@ test "browse: defaults and every allowed option" {
     try testing.expectEqualStrings("", d.browse.core);
     try testing.expect(!d.browse.overlay);
     try testing.expectEqual(Keyboard.auto, d.browse.keyboard);
-    try testing.expect(d.browse.mode_key.eql(.ctrl_bracket));
+    try testing.expect(d.browse.tuning.keys.mode_key.eql(.ctrl_bracket));
     try testing.expectEqual(null, d.renderer);
 
     const o = try expectBrowse(&.{ "--renderer", "halfblock", "--keyboard=kitty", "--mode-key", "ctrl-g", "--overlay", "--core", "snes9x" });

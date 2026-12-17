@@ -156,7 +156,7 @@ pub fn main(init: std.process.Init) !u8 {
         .play => {
             opts.play.system = .forRom(opts.play.rom, opts.play.core);
             opts.play.save_system = .forRom(opts.play.rom, opts.play.core);
-            if (opts.play.state) |st| switch (try resolveState(init, env, st, opts.play.rom, opts.play.core, opts.play.saves.dir, stderr)) {
+            if (opts.play.state) |st| switch (try resolveState(init, env, st, opts.play.rom, opts.play.core, opts.play.tuning.saves.dir, stderr)) {
                 .file => |f| opts.play.state_file = f,
                 .exit => |code| return code,
             };

@@ -34,19 +34,8 @@ const Screen = @This();
 
 const KeySpec = keytable.KeySpec;
 
-pub const Config = struct {
-    /// `input.leader`: closes the screen; never bindable.
-    leader: leader.Key = .space,
-    /// `input.mode_key`: never bindable.
-    mode_key: leader.Key = .ctrl_bracket,
-    /// `input.quick_save` and `input.quick_load`: never bindable.
-    quick_save: leader.Key = .{ .ctrl = 's' },
-    quick_load: leader.Key = .{ .ctrl = 'l' },
-
-    fn reserved(c: Config) keyname.Reserved {
-        return .{ .leader = c.leader, .mode_key = c.mode_key, .quick_save = c.quick_save, .quick_load = c.quick_load };
-    }
-};
+/// The reserved keys: none is bindable, and the leader closes the screen.
+pub const Config = keyname.Reserved;
 
 pub const not_saved_text = "--no-config: remaps here last only until temui quits";
 pub const not_required_text = "config.lua doesn't require \"controls\": remaps here last only until temui quits";
@@ -629,7 +618,7 @@ fn capture(s: *Screen, e: keys.Event, out: *Effects) void {
     const modifier = e.isModifierKey();
     if (e.mods.chord() and !modifier) return s.msg.set(chord_text, .{});
     if (keyname.bindable(k)) |why| return s.msg.set("{f}: {s}", .{ quoted(k), why });
-    if (keyname.reservedWhy(k, s.config.reserved())) |why|
+    if (keyname.reservedWhy(k, s.config)) |why|
         return s.msg.set("{f} can't be bound: it is {s}", .{ quoted(k), why });
     if (s.mapping().find(k)) |at| {
         if (at.port == p.slot.port and at.button == p.slot.button) {
