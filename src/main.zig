@@ -247,19 +247,21 @@ fn askOnTerminal(io: std.Io, question: []const u8) bool {
 /// printing why not. Runs before the terminal session starts, so the
 /// message lands on a normal screen.
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
-    const cores = core_resolve.openCoresFor(init.io, cores_dir, core_arg, stderr) catch |err| switch (err) {
-        error.Reported => return flushed(stderr),
+    var why: core_resolve.Reason = .{};
+    const cores = core_resolve.openCoresFor(init.io, cores_dir, core_arg, &why) catch |err| switch (err) {
+        error.Reported => return noCore(stderr, &why),
         else => return err,
     };
     defer core_resolve.closeCores(cores);
-    return core_resolve.resolve(init.arena.allocator(), cores, core_arg, rom, stderr) catch |err| switch (err) {
-        error.Reported => return flushed(stderr),
+    return core_resolve.resolve(init.arena.allocator(), cores, core_arg, rom, &why) catch |err| switch (err) {
+        error.Reported => return noCore(stderr, &why),
         else => return err,
     };
 }
 
-/// No core: the reason was printed to `stderr`, now flushed.
-fn flushed(stderr: *std.Io.Writer) std.Io.Writer.Error!?[]const u8 {
+/// No core: prints why.
+fn noCore(stderr: *std.Io.Writer, why: *const core_resolve.Reason) std.Io.Writer.Error!?[]const u8 {
+    try stderr.print("temui: {s}\n", .{why.message()});
     try stderr.flush();
     return null;
 }
@@ -345,7 +347,9 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
         },
         error.Canceled => return err,
         else => {
-            try core_resolve.cannotOpenCores(stderr, path, err);
+            var why: core_resolve.Reason = .{};
+            core_resolve.cannotOpenCores(&why, path, err);
+            try stderr.print("temui: {s}\n", .{why.message()});
             return 1;
         },
     };

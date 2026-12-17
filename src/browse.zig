@@ -570,11 +570,10 @@ const App = struct {
         var owned = true;
         defer if (owned) a.gpa.free(rom);
 
-        var err: Io.Writer.Allocating = .init(a.gpa);
-        defer err.deinit();
-        const outcome = a.resolveCore(rom, &err.writer) catch |e| switch (e) {
+        var why: resolve.Reason = .{};
+        const outcome = a.resolveCore(rom, &why) catch |e| switch (e) {
             error.OutOfMemory => return e,
-            error.Reported => return a.launchFailed(rom, reported(err.written()), false),
+            error.Reported => return a.launchFailed(rom, why.message(), false),
             else => {
                 log.err("checking the installed cores for {f}: {t}", .{ text.escaped(rom), e });
                 return a.launchFailed(rom, @errorName(e), false);
@@ -609,10 +608,10 @@ const App = struct {
     }
 
     /// The library for `rom`: `--core` as a path, else from the cores dir.
-    fn resolveCore(a: *App, rom: []const u8, err: *Io.Writer) !resolve.Outcome {
-        const cores = try resolve.openCoresFor(a.io, a.cores_path, a.opts.core, err);
+    fn resolveCore(a: *App, rom: []const u8, why: *resolve.Reason) !resolve.Outcome {
+        const cores = try resolve.openCoresFor(a.io, a.cores_path, a.opts.core, why);
         defer resolve.closeCores(cores);
-        return resolve.resolveOutcome(a.gpa, cores, a.opts.core, rom, err);
+        return resolve.resolveOutcome(a.gpa, cores, a.opts.core, rom, why);
     }
 
     /// Loads `rom` (owned) with `core` (owned) and shows it. On failure an
@@ -855,12 +854,11 @@ const App = struct {
                 a.browser.installEnded(&a.fx);
                 a.pending_launch = null;
                 log.info("installed {s}; launching {f}", .{ pl.core, text.escaped(pl.rom) });
-                var err: Io.Writer.Allocating = .init(a.gpa);
-                defer err.deinit();
-                const outcome = a.resolveCore(pl.rom, &err.writer) catch |e| {
+                var why: resolve.Reason = .{};
+                const outcome = a.resolveCore(pl.rom, &why) catch |e| {
                     defer a.gpa.free(pl.rom);
                     if (e == error.OutOfMemory) return e;
-                    return a.launchFailed(pl.rom, if (e == error.Reported) reported(err.written()) else @errorName(e), false);
+                    return a.launchFailed(pl.rom, if (e == error.Reported) why.message() else @errorName(e), false);
                 };
                 switch (outcome) {
                     .path => |core| try a.switchTo(pl.rom, core, true),
@@ -1010,18 +1008,6 @@ const App = struct {
         a.dirty = false;
     }
 };
-
-/// The reason in `resolve`'s `temui: ` lines: the last one, without the
-/// prefix.
-fn reported(lines: []const u8) []const u8 {
-    const prefix = "temui: ";
-    var last: []const u8 = "the core can't be found";
-    var it = std.mem.splitScalar(u8, lines, '\n');
-    while (it.next()) |line| if (std.mem.startsWith(u8, line, prefix)) {
-        last = line[prefix.len..];
-    };
-    return last;
-}
 
 /// The startup policy (pure): read the first choice (the saved directory,
 /// else `roms.dir`), else the working directory, each within

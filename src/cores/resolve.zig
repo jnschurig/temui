@@ -4,14 +4,17 @@
 //! still match its pin. Nothing here downloads.
 
 const std = @import("std");
-const Writer = std.Io.Writer;
 const catalog = @import("catalog.zig");
 const text = @import("text.zig");
 const store_mod = @import("store.zig");
-const log_mod = @import("../log.zig");
+const term_text = @import("../term/text.zig");
 const Store = store_mod.Store;
 
 const log = std.log.scoped(.cores);
+
+/// Why a core couldn't be resolved: one line, for `temui: ` on stderr or
+/// an error box. The same type as `host.Diagnostic`.
+pub const Reason = term_text.Message(1024);
 
 /// Where installed cores live, as far as `main` could tell.
 pub const Cores = union(enum) {
@@ -34,23 +37,23 @@ pub fn openCores(io: std.Io, path: ?[]const u8) std.Io.Dir.OpenError!Cores {
 }
 
 /// The cores dir `resolve` needs for `core_arg`: none for a path, else
-/// `openCores(path)`. A failure is printed to `err` as a `temui: ` line,
-/// logged, and returned as `error.Reported`.
-pub fn openCoresFor(io: std.Io, path: ?[]const u8, core_arg: []const u8, err: *Writer) (error{ Reported, Canceled } || Writer.Error)!Cores {
+/// `openCores(path)`. On failure `why` says why, the reason is logged, and
+/// the result is `error.Reported`.
+pub fn openCoresFor(io: std.Io, path: ?[]const u8, core_arg: []const u8, why: *Reason) error{ Reported, Canceled }!Cores {
     if (core_arg.len > 0 and isPath(core_arg)) return .none; // a path needs no cores dir
     return openCores(io, path) catch |e| switch (e) {
         error.Canceled => return error.Canceled,
         else => {
-            try cannotOpenCores(err, path.?, e);
+            cannotOpenCores(why, path.?, e);
             return error.Reported;
         },
     };
 }
 
-/// Prints `temui: cannot open the cores directory <path>: <e>` and logs
+/// Sets `why` to "cannot open the cores directory <path>: <e>" and logs
 /// it at err.
-pub fn cannotOpenCores(w: *Writer, path: []const u8, e: anyerror) Writer.Error!void {
-    try w.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, e });
+pub fn cannotOpenCores(why: *Reason, path: []const u8, e: anyerror) void {
+    why.set("cannot open the cores directory {s}: {t}", .{ path, e });
     log.err("cannot open the cores directory {f}: {t}", .{ text.sanitized(path), e });
 }
 
@@ -86,22 +89,22 @@ pub const NotInstalled = struct {
 };
 
 /// The library to load for `core_arg` (empty when `--core` wasn't given)
-/// and `rom`. On failure the reason is printed to `err` as a `temui: ` line
-/// and logged, and the result is `error.Reported`. Caller owns the path.
+/// and `rom`. On failure `why` says why, the reason is logged, and the
+/// result is `error.Reported`. Caller owns the path.
 ///
 /// The hash is checked here, before the library is loaded by path; anyone
 /// who can swap the file in between can already write the cores dir.
-pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, err: *Writer) ![]u8 {
-    return switch (try resolveOutcome(gpa, cores, core_arg, rom, err)) {
+pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, why: *Reason) ![]u8 {
+    return switch (try resolveOutcome(gpa, cores, core_arg, rom, why)) {
         .path => |p| p,
-        .not_installed => notInstalled(err, if (core_arg.len > 0) core_arg else @tagName(catalog.systemForRom(rom).?)),
+        .not_installed => notInstalled(why, if (core_arg.len > 0) core_arg else @tagName(catalog.systemForRom(rom).?)),
     };
 }
 
 /// As `resolve`, but a core that isn't installed is an outcome rather than
 /// a message, so the app can offer to install it. Every other failure is
 /// reported as `resolve` reports it.
-pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, err: *Writer) !Outcome {
+pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, why: *Reason) !Outcome {
     if (core_arg.len > 0 and isPath(core_arg)) return .{ .path = try gpa.dupe(u8, core_arg) };
 
     // The cores to try, in order, and what to install when none is.
@@ -117,11 +120,11 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
             candidates = &one;
             missing = .{ .core = core_arg, .system = null };
         } else {
-            return log_mod.report(.cores, err, "'{f}' is not a core path, a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")", .{text.sanitized(core_arg)});
+            return fail(why, "'{f}' is not a core path, a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")", .{text.sanitized(core_arg)});
         }
     } else {
         const s = catalog.systemForRom(rom) orelse
-            return log_mod.report(.cores, err, "cannot tell the system from the extension of {f} (known: " ++ catalog.rom_extensions_text ++ "); pass --core <name|path>", .{text.sanitized(rom)});
+            return fail(why, "cannot tell the system from the extension of {f} (known: " ++ catalog.rom_extensions_text ++ "); pass --core <name|path>", .{text.sanitized(rom)});
         candidates = s.cores();
         missing = .{ .core = s.defaultCore(), .system = s };
     }
@@ -130,7 +133,7 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
     const store = switch (cores) {
         .dir => |s| s,
         .none => return .{ .not_installed = missing },
-        .no_home => return log_mod.report(.cores, err, "no cores directory (home directory not set); pass --core <path>", .{}),
+        .no_home => return fail(why, "no cores directory (home directory not set); pass --core <path>", .{}),
     };
 
     for (candidates) |core| {
@@ -146,21 +149,28 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
                 log.info("--core {s}: {s} ({s})", .{ label, core, lib_path });
                 return .{ .path = lib_path };
             },
-            .modified => return log_mod.report(.cores, err, "{f} was modified since it was pinned (its sha256 no longer matches); run: temui core update {s}", .{ text.sanitized(lib_path), core }),
-            .missing => return log_mod.report(.cores, err, "{s} has a pin record but no library at {f}; run: temui core update {s}", .{ core, text.sanitized(lib_path), core }),
+            .modified => return fail(why, "{f} was modified since it was pinned (its sha256 no longer matches); run: temui core update {s}", .{ text.sanitized(lib_path), core }),
+            .missing => return fail(why, "{s} has a pin record but no library at {f}; run: temui core update {s}", .{ core, text.sanitized(lib_path), core }),
             .broken => {
                 var pbuf: store_mod.PinNameBuf = undefined;
                 const pin_path = try store.pathOf(gpa, Store.pinName(&pbuf, core));
                 defer gpa.free(pin_path);
-                return log_mod.report(.cores, err, "{s} has a broken pin record ({f}); run: temui core update {s}", .{ core, text.sanitized(pin_path), core });
+                return fail(why, "{s} has a broken pin record ({f}); run: temui core update {s}", .{ core, text.sanitized(pin_path), core });
             },
         }
     }
     return .{ .not_installed = missing };
 }
 
-fn notInstalled(err: *Writer, label: []const u8) (error{Reported} || Writer.Error) {
-    return log_mod.report(.cores, err, "no core installed for {s}; run: temui core install {s}", .{ label, label });
+fn notInstalled(why: *Reason, label: []const u8) error{Reported} {
+    return fail(why, "no core installed for {s}; run: temui core install {s}", .{ label, label });
+}
+
+/// Sets `why`, logs it at warn, and returns `error.Reported`.
+fn fail(why: *Reason, comptime fmt: []const u8, args: anytype) error{Reported} {
+    why.set(fmt, args);
+    log.warn(fmt, args);
+    return error.Reported;
 }
 
 // ---------------------------------------------------------------- tests
@@ -171,17 +181,16 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const Fixture = struct {
     tmp: testing.TmpDir,
-    err: Writer.Allocating,
+    why: Reason = .{},
 
     fn init() Fixture {
         // Refusals log warnings on purpose.
         testing.log_level = .err;
-        return .{ .tmp = testing.tmpDir(.{}), .err = .init(testing.allocator) };
+        return .{ .tmp = testing.tmpDir(.{}) };
     }
 
     fn deinit(f: *Fixture) void {
         testing.log_level = .warn;
-        f.err.deinit();
         f.tmp.cleanup();
     }
 
@@ -207,18 +216,21 @@ const Fixture = struct {
     }
 
     fn expectPath(f: *Fixture, want_core: []const u8, core_arg: []const u8, rom: []const u8) !void {
-        const got = try resolve(testing.allocator, f.cores(), core_arg, rom, &f.err.writer);
+        const got = try resolve(testing.allocator, f.cores(), core_arg, rom, &f.why);
         defer testing.allocator.free(got);
         const want = try f.store().libPath(testing.allocator, want_core);
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, got);
-        try testing.expectEqualStrings("", f.err.written());
+        try testing.expectEqualStrings("", f.why.message());
     }
 
+    /// `want` is the reason as `main` prints it.
     fn expectRefused(f: *Fixture, cores_: Cores, core_arg: []const u8, rom: []const u8, want: []const u8) !void {
-        f.err.clearRetainingCapacity();
-        try testing.expectError(error.Reported, resolve(testing.allocator, cores_, core_arg, rom, &f.err.writer));
-        try testing.expectEqualStrings(want, f.err.written());
+        f.why.clear();
+        try testing.expectError(error.Reported, resolve(testing.allocator, cores_, core_arg, rom, &f.why));
+        const got = try std.fmt.allocPrint(testing.allocator, "temui: {s}\n", .{f.why.message()});
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want, got);
     }
 };
 
@@ -231,7 +243,7 @@ test "a path is used as is, with no cores dir and no pin check" {
     var f: Fixture = .init();
     defer f.deinit();
     for ([_]Cores{ .none, .no_home, f.cores() }) |c| {
-        const got = try resolve(testing.allocator, c, "x/not_there.so", "g.zip", &f.err.writer);
+        const got = try resolve(testing.allocator, c, "x/not_there.so", "g.zip", &f.why);
         defer testing.allocator.free(got);
         try testing.expectEqualStrings("x/not_there.so", got);
     }
@@ -240,10 +252,10 @@ test "a path is used as is, with no cores dir and no pin check" {
 test "openCoresFor: a path needs no cores dir, and a missing one is none" {
     var f = Fixture.init();
     defer f.deinit();
-    try testing.expectEqual(.none, std.meta.activeTag(try openCoresFor(testing.io, "/nonexistent/cores", "./x_libretro.so", &f.err.writer)));
-    try testing.expectEqual(.none, std.meta.activeTag(try openCoresFor(testing.io, "/nonexistent/cores", "snes", &f.err.writer)));
-    try testing.expectEqual(.no_home, std.meta.activeTag(try openCoresFor(testing.io, null, "", &f.err.writer)));
-    try testing.expectEqualStrings("", f.err.written());
+    try testing.expectEqual(.none, std.meta.activeTag(try openCoresFor(testing.io, "/nonexistent/cores", "./x_libretro.so", &f.why)));
+    try testing.expectEqual(.none, std.meta.activeTag(try openCoresFor(testing.io, "/nonexistent/cores", "snes", &f.why)));
+    try testing.expectEqual(.no_home, std.meta.activeTag(try openCoresFor(testing.io, null, "", &f.why)));
+    try testing.expectEqualStrings("", f.why.message());
 }
 
 test "names and systems resolve to installed cores" {
@@ -298,18 +310,18 @@ test "resolveOutcome: not installed names the core to install" {
         .{ .cores = f.cores(), .arg = "gbc", .rom = "g.zip", .core = "gambatte", .system = .gbc },
         .{ .cores = f.cores(), .arg = "mgba", .rom = "g.gba", .core = "mgba", .system = null },
     }) |c| {
-        const o = try resolveOutcome(testing.allocator, c.cores, c.arg, c.rom, &f.err.writer);
+        const o = try resolveOutcome(testing.allocator, c.cores, c.arg, c.rom, &f.why);
         try testing.expectEqualStrings(c.core, o.not_installed.core);
         try testing.expectEqual(c.system, o.not_installed.system);
     }
-    try testing.expectEqualStrings("", f.err.written());
+    try testing.expectEqualStrings("", f.why.message());
 
     // Installed, and the other failures, are unchanged.
     try f.install("snes9x", "snes lib");
-    const o = try resolveOutcome(testing.allocator, f.cores(), "", "g.sfc", &f.err.writer);
+    const o = try resolveOutcome(testing.allocator, f.cores(), "", "g.sfc", &f.why);
     defer testing.allocator.free(o.path);
-    try testing.expectError(error.Reported, resolveOutcome(testing.allocator, .no_home, "", "g.sfc", &f.err.writer));
-    try testing.expectError(error.Reported, resolveOutcome(testing.allocator, f.cores(), "", "g.zip", &f.err.writer));
+    try testing.expectError(error.Reported, resolveOutcome(testing.allocator, .no_home, "", "g.sfc", &f.why));
+    try testing.expectError(error.Reported, resolveOutcome(testing.allocator, f.cores(), "", "g.zip", &f.why));
 }
 
 test "a modified, missing or broken core is refused with the update hint" {

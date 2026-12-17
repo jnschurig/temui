@@ -69,7 +69,9 @@ const Job = struct {
     fn install(job: *Job) Result {
         const io = job.cfg.io;
         const dir = Io.Dir.cwd().createDirPathOpen(io, job.cfg.cores_path, .{ .open_options = .{ .iterate = true } }) catch |err| {
-            resolve.cannotOpenCores(&job.err.writer, job.cfg.cores_path, err) catch {};
+            var why: resolve.Reason = .{};
+            resolve.cannotOpenCores(&why, job.cfg.cores_path, err);
+            job.err.writer.print("temui: {s}\n", .{why.message()}) catch {};
             return .failed;
         };
         defer dir.close(io);
