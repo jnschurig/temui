@@ -8,6 +8,7 @@ const Writer = std.Io.Writer;
 const catalog = @import("catalog.zig");
 const text = @import("text.zig");
 const store_mod = @import("store.zig");
+const log_mod = @import("../log.zig");
 const Store = store_mod.Store;
 
 const log = std.log.scoped(.cores);
@@ -95,11 +96,11 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
             candidates = &one;
             missing = .{ .core = core_arg, .system = null };
         } else {
-            return report(err, "'{f}' is not a core path, a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")", .{text.sanitized(core_arg)});
+            return log_mod.report(.cores, err, "'{f}' is not a core path, a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")", .{text.sanitized(core_arg)});
         }
     } else {
         const s = catalog.systemForRom(rom) orelse
-            return report(err, "cannot tell the system from the extension of {f} (known: " ++ catalog.rom_extensions_text ++ "); pass --core <name|path>", .{text.sanitized(rom)});
+            return log_mod.report(.cores, err, "cannot tell the system from the extension of {f} (known: " ++ catalog.rom_extensions_text ++ "); pass --core <name|path>", .{text.sanitized(rom)});
         candidates = s.cores();
         missing = .{ .core = s.defaultCore(), .system = s };
     }
@@ -108,7 +109,7 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
     const store = switch (cores) {
         .dir => |s| s,
         .none => return .{ .not_installed = missing },
-        .no_home => return report(err, "no cores directory (home directory not set); pass --core <path>", .{}),
+        .no_home => return log_mod.report(.cores, err, "no cores directory (home directory not set); pass --core <path>", .{}),
     };
 
     for (candidates) |core| {
@@ -124,13 +125,13 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
                 log.info("--core {s}: {s} ({s})", .{ label, core, lib_path });
                 return .{ .path = lib_path };
             },
-            .modified => return report(err, "{f} was modified since it was pinned (its sha256 no longer matches); run: temui core update {s}", .{ text.sanitized(lib_path), core }),
-            .missing => return report(err, "{s} has a pin record but no library at {f}; run: temui core update {s}", .{ core, text.sanitized(lib_path), core }),
+            .modified => return log_mod.report(.cores, err, "{f} was modified since it was pinned (its sha256 no longer matches); run: temui core update {s}", .{ text.sanitized(lib_path), core }),
+            .missing => return log_mod.report(.cores, err, "{s} has a pin record but no library at {f}; run: temui core update {s}", .{ core, text.sanitized(lib_path), core }),
             .broken => {
                 var pbuf: store_mod.PinNameBuf = undefined;
                 const pin_path = try store.pathOf(gpa, Store.pinName(&pbuf, core));
                 defer gpa.free(pin_path);
-                return report(err, "{s} has a broken pin record ({f}); run: temui core update {s}", .{ core, text.sanitized(pin_path), core });
+                return log_mod.report(.cores, err, "{s} has a broken pin record ({f}); run: temui core update {s}", .{ core, text.sanitized(pin_path), core });
             },
         }
     }
@@ -138,13 +139,7 @@ pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8
 }
 
 fn notInstalled(err: *Writer, label: []const u8) (error{Reported} || Writer.Error) {
-    return report(err, "no core installed for {s}; run: temui core install {s}", .{ label, label });
-}
-
-fn report(err: *Writer, comptime fmt: []const u8, args: anytype) (error{Reported} || Writer.Error) {
-    try err.print("temui: " ++ fmt ++ "\n", args);
-    log.warn(fmt, args);
-    return error.Reported;
+    return log_mod.report(.cores, err, "no core installed for {s}; run: temui core install {s}", .{ label, label });
 }
 
 // ---------------------------------------------------------------- tests

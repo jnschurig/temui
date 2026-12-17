@@ -16,6 +16,18 @@ const time = @import("time.zig");
 
 pub const default_roll_bytes: u64 = 5 * 1000 * 1000;
 
+/// The failure was printed and logged: the caller has nothing to add.
+pub const Reported = error{Reported};
+
+/// Prints `temui: <message>` to `w` (a command's stderr, or a buffer the
+/// caller shows), logs the message at warn under `scope`, and returns
+/// `error.Reported`.
+pub fn report(comptime scope: @EnumLiteral(), w: *Io.Writer, comptime fmt: []const u8, args: anytype) (Reported || Io.Writer.Error) {
+    try w.print("temui: " ++ fmt ++ "\n", args);
+    std.log.scoped(scope).warn(fmt, args);
+    return error.Reported;
+}
+
 pub const Logger = struct {
     io: Io,
     gpa: std.mem.Allocator,

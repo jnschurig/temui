@@ -11,6 +11,7 @@ const Writer = Io.Writer;
 const cli = @import("../cli.zig");
 const layout = @import("layout.zig");
 const catalog = @import("../cores/catalog.zig");
+const log_mod = @import("../log.zig");
 const atomic = @import("../fs/atomic.zig");
 
 const log = std.log.scoped(.saves);
@@ -26,27 +27,35 @@ pub const Confirm = *const fn (io: Io, question: []const u8) bool;
 /// (`saves.dir`, else the data directory), null when there is none.
 /// Messages go to `err`, the result to `out`.
 pub fn run(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8, confirm: ?Confirm, out: *Writer, err: *Writer) !u8 {
+    copy(io, arena, c, save_dir, confirm, out, err) catch |e| switch (e) {
+        error.Reported => return 1,
+        else => return e,
+    };
+    return 0;
+}
+
+fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8, confirm: ?Confirm, out: *Writer, err: *Writer) !void {
     const cwd = Io.Dir.cwd();
     const rom = c.rom;
 
-    const rom_stat = cwd.statFile(io, rom, .{}) catch |e| return fail(err, "cannot read the ROM {s}: {s}", .{ rom, why(e) });
-    if (rom_stat.kind == .directory) return fail(err, "{s} is a directory, not a ROM", .{rom});
+    const rom_stat = cwd.statFile(io, rom, .{}) catch |e| return log_mod.report(.saves, err, "cannot read the ROM {s}: {s}", .{ rom, why(e) });
+    if (rom_stat.kind == .directory) return log_mod.report(.saves, err, "{s} is a directory, not a ROM", .{rom});
     const system = layout.System.place(rom, "") orelse
-        return fail(err, "unknown system for {s}: expected a " ++ catalog.rom_extensions_or ++ " ROM", .{rom});
+        return log_mod.report(.saves, err, "unknown system for {s}: expected a " ++ catalog.rom_extensions_or ++ " ROM", .{rom});
     const r = layout.Rom.init(rom, system) catch |e|
-        return fail(err, "the ROM's file name can't be used for saves: {s} ({t})", .{ rom, e });
+        return log_mod.report(.saves, err, "the ROM's file name can't be used for saves: {s} ({t})", .{ rom, e });
 
     var nb: layout.PathBuf = undefined;
     const srm_name = r.sramName(&nb);
     const src = c.srm orelse try std.fs.path.join(arena, &.{ std.fs.path.dirname(rom) orelse ".", srm_name });
     const bytes = cwd.readFileAlloc(io, src, arena, .limited(max_srm_size)) catch |e| switch (e) {
-        error.FileNotFound => return fail(err, "no SRAM file at {s}{s}", .{ src, if (c.srm == null) " (name one: temui saves import <rom> <srm>)" else "" }),
-        error.StreamTooLong => return fail(err, "{s} is over {d} MiB: not an SRAM file", .{ src, max_srm_size >> 20 }),
-        else => return fail(err, "cannot read {s}: {s}", .{ src, why(e) }),
+        error.FileNotFound => return log_mod.report(.saves, err, "no SRAM file at {s}{s}", .{ src, if (c.srm == null) " (name one: temui saves import <rom> <srm>)" else "" }),
+        error.StreamTooLong => return log_mod.report(.saves, err, "{s} is over {d} MiB: not an SRAM file", .{ src, max_srm_size >> 20 }),
+        else => return log_mod.report(.saves, err, "cannot read {s}: {s}", .{ src, why(e) }),
     };
 
     const dir_path = save_dir orelse
-        return fail(err, "no save directory: saves.dir isn't set and there is no home directory", .{});
+        return log_mod.report(.saves, err, "no save directory: saves.dir isn't set and there is no home directory", .{});
     var db: layout.PathBuf = undefined;
     const sram_dir = r.sramDir(&db);
     // For messages: native separators (`sram_dir` uses `/`, which every OS opens).
@@ -55,38 +64,31 @@ pub fn run(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const 
     const bak = r.sramBakName(&bb);
 
     var root = layout.Root.open(io, dir_path) catch |e|
-        return fail(err, "cannot use the save directory {s}: {s}", .{ dir_path, why(e) });
+        return log_mod.report(.saves, err, "cannot use the save directory {s}: {s}", .{ dir_path, why(e) });
     defer root.close();
     var sdir = root.openDir(sram_dir) catch |e|
-        return fail(err, "cannot use the save directory {s}: {s}", .{ std.fs.path.dirname(target).?, why(e) });
+        return log_mod.report(.saves, err, "cannot use the save directory {s}: {s}", .{ std.fs.path.dirname(target).?, why(e) });
     defer sdir.close(io);
 
     try err.print("temui: warning: from now on temui reads and writes this game's save at\n  {s}\nnot {s}\n", .{ target, src });
 
     const exists = if (sdir.statFile(io, srm_name, .{})) |_| true else |e| switch (e) {
         error.FileNotFound => false,
-        else => return fail(err, "cannot read {s}: {s}", .{ target, why(e) }),
+        else => return log_mod.report(.saves, err, "cannot read {s}: {s}", .{ target, why(e) }),
     };
     if (exists and !c.force) {
         const ask = confirm orelse
-            return fail(err, "a save already exists there; nothing copied (--force replaces it, keeping it as {s})", .{bak});
+            return log_mod.report(.saves, err, "a save already exists there; nothing copied (--force replaces it, keeping it as {s})", .{bak});
         const q = try std.fmt.allocPrint(arena, "A save already exists there. Replace it? It is kept as {s} first. [y/N] ", .{bak});
-        if (!ask(io, q)) return fail(err, "nothing copied", .{});
+        if (!ask(io, q)) return log_mod.report(.saves, err, "nothing copied", .{});
     }
 
     atomic.writeAtomicIn(io, root.dir, sram_dir, srm_name, bytes, .{ .keep_bak = exists }) catch |e| {
-        log.err("import {s} -> {s}: {t}", .{ src, target, e });
-        return fail(err, "cannot write {s}: {s}", .{ target, why(e) });
+        return log_mod.report(.saves, err, "cannot write {s}: {s}", .{ target, why(e) });
     };
     log.info("imported {s} -> {s} ({d} bytes){s}", .{ src, target, bytes.len, if (exists) ", previous kept as .srm.bak" else "" });
     try out.print("imported {s} to {s}\n", .{ src, target });
     if (exists) try out.print("kept the previous save as {s}\n", .{bak});
-    return 0;
-}
-
-fn fail(err: *Writer, comptime fmt: []const u8, args: anytype) !u8 {
-    try err.print("temui: " ++ fmt ++ "\n", args);
-    return 1;
 }
 
 /// An error in words, for the common ones.
@@ -112,15 +114,20 @@ const Fixture = struct {
     base: []const u8,
     out: Writer.Allocating,
     err: Writer.Allocating,
+    log_level: std.log.Level,
 
     fn init() !Fixture {
-        var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .base = undefined, .out = .init(testing.allocator), .err = .init(testing.allocator) };
+        // Refusals log warnings on purpose.
+        const level = testing.log_level;
+        testing.log_level = .err;
+        var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .base = undefined, .out = .init(testing.allocator), .err = .init(testing.allocator), .log_level = level };
         f.base = try f.tmp.dir.realPathFileAlloc(testing.io, ".", f.arena.allocator());
         try f.tmp.dir.createDirPath(testing.io, "roms");
         return f;
     }
 
     fn deinit(f: *Fixture) void {
+        testing.log_level = f.log_level;
         f.out.deinit();
         f.err.deinit();
         f.arena.deinit();
