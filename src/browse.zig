@@ -610,20 +610,9 @@ const App = struct {
 
     /// The library for `rom`: `--core` as a path, else from the cores dir.
     fn resolveCore(a: *App, rom: []const u8, err: *Io.Writer) !resolve.Outcome {
-        const core_arg = a.opts.core;
-        const cores: resolve.Cores = if (core_arg.len > 0 and resolve.isPath(core_arg))
-            .none // unused: a path needs no cores dir
-        else
-            resolve.openCores(a.io, a.cores_path) catch |e| switch (e) {
-                error.Canceled => return e,
-                else => {
-                    err.print("temui: cannot open the cores directory {s}: {t}\n", .{ a.cores_path.?, e }) catch {};
-                    log.warn("cores directory {f}: {t}", .{ text.escaped(a.cores_path.?), e });
-                    return error.Reported;
-                },
-            };
+        const cores = try resolve.openCoresFor(a.io, a.cores_path, a.opts.core, err);
         defer resolve.closeCores(cores);
-        return resolve.resolveOutcome(a.gpa, cores, core_arg, rom, err);
+        return resolve.resolveOutcome(a.gpa, cores, a.opts.core, rom, err);
     }
 
     /// Loads `rom` (owned) with `core` (owned) and shows it. On failure an

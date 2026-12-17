@@ -247,28 +247,21 @@ fn askOnTerminal(io: std.Io, question: []const u8) bool {
 /// printing why not. Runs before the terminal session starts, so the
 /// message lands on a normal screen.
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
-    const io = init.io;
-    const arena = init.arena.allocator();
-    const cores: core_resolve.Cores = if (core_arg.len > 0 and core_resolve.isPath(core_arg))
-        .none // unused: a path needs no cores dir
-    else
-        core_resolve.openCores(io, cores_dir) catch |err| switch (err) {
-            error.Canceled => return err,
-            else => {
-                std.log.err("cores directory {s}: {t}", .{ cores_dir.?, err });
-                try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ cores_dir.?, err });
-                try stderr.flush();
-                return null;
-            },
-        };
-    defer core_resolve.closeCores(cores);
-    return core_resolve.resolve(arena, cores, core_arg, rom, stderr) catch |err| switch (err) {
-        error.Reported => {
-            try stderr.flush();
-            return null;
-        },
+    const cores = core_resolve.openCoresFor(init.io, cores_dir, core_arg, stderr) catch |err| switch (err) {
+        error.Reported => return flushed(stderr),
         else => return err,
     };
+    defer core_resolve.closeCores(cores);
+    return core_resolve.resolve(init.arena.allocator(), cores, core_arg, rom, stderr) catch |err| switch (err) {
+        error.Reported => return flushed(stderr),
+        else => return err,
+    };
+}
+
+/// No core: the reason was printed to `stderr`, now flushed.
+fn flushed(stderr: *std.Io.Writer) std.Io.Writer.Error!?[]const u8 {
+    try stderr.flush();
+    return null;
 }
 
 const StateFile = union(enum) {
@@ -352,8 +345,7 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
         },
         error.Canceled => return err,
         else => {
-            std.log.err("cores directory {s}: {t}", .{ path, err });
-            try stderr.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, err });
+            try core_resolve.cannotOpenCores(stderr, path, err);
             return 1;
         },
     };

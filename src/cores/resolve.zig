@@ -33,6 +33,27 @@ pub fn openCores(io: std.Io, path: ?[]const u8) std.Io.Dir.OpenError!Cores {
     return .{ .dir = .{ .io = io, .dir = dir, .path = p, .platform = .native() } };
 }
 
+/// The cores dir `resolve` needs for `core_arg`: none for a path, else
+/// `openCores(path)`. A failure is printed to `err` as a `temui: ` line,
+/// logged, and returned as `error.Reported`.
+pub fn openCoresFor(io: std.Io, path: ?[]const u8, core_arg: []const u8, err: *Writer) (error{ Reported, Canceled } || Writer.Error)!Cores {
+    if (core_arg.len > 0 and isPath(core_arg)) return .none; // a path needs no cores dir
+    return openCores(io, path) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
+        else => {
+            try cannotOpenCores(err, path.?, e);
+            return error.Reported;
+        },
+    };
+}
+
+/// Prints `temui: cannot open the cores directory <path>: <e>` and logs
+/// it at err.
+pub fn cannotOpenCores(w: *Writer, path: []const u8, e: anyerror) Writer.Error!void {
+    try w.print("temui: cannot open the cores directory {s}: {t}\n", .{ path, e });
+    log.err("cannot open the cores directory {f}: {t}", .{ text.sanitized(path), e });
+}
+
 pub fn closeCores(cores: Cores) void {
     switch (cores) {
         .dir => |s| s.dir.close(s.io),
@@ -214,6 +235,15 @@ test "a path is used as is, with no cores dir and no pin check" {
         defer testing.allocator.free(got);
         try testing.expectEqualStrings("x/not_there.so", got);
     }
+}
+
+test "openCoresFor: a path needs no cores dir, and a missing one is none" {
+    var f = Fixture.init();
+    defer f.deinit();
+    try testing.expectEqual(.none, std.meta.activeTag(try openCoresFor(testing.io, "/nonexistent/cores", "./x_libretro.so", &f.err.writer)));
+    try testing.expectEqual(.none, std.meta.activeTag(try openCoresFor(testing.io, "/nonexistent/cores", "snes", &f.err.writer)));
+    try testing.expectEqual(.no_home, std.meta.activeTag(try openCoresFor(testing.io, null, "", &f.err.writer)));
+    try testing.expectEqualStrings("", f.err.written());
 }
 
 test "names and systems resolve to installed cores" {

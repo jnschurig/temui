@@ -17,6 +17,7 @@ const Writer = Io.Writer;
 const Context = @import("../cores/Context.zig");
 const text = @import("../term/text.zig");
 const commands = @import("../cores/commands.zig");
+const resolve = @import("../cores/resolve.zig");
 const catalog = @import("../cores/catalog.zig");
 const Fetcher = @import("../cores/Fetcher.zig");
 const sig = @import("../cores/sig.zig");
@@ -68,8 +69,7 @@ const Job = struct {
     fn install(job: *Job) Result {
         const io = job.cfg.io;
         const dir = Io.Dir.cwd().createDirPathOpen(io, job.cfg.cores_path, .{ .open_options = .{ .iterate = true } }) catch |err| {
-            job.err.writer.print("temui: cannot open the cores directory {s}: {t}\n", .{ job.cfg.cores_path, err }) catch {};
-            log.warn("cores directory {s}: {t}", .{ job.cfg.cores_path, err });
+            resolve.cannotOpenCores(&job.err.writer, job.cfg.cores_path, err) catch {};
             return .failed;
         };
         defer dir.close(io);
