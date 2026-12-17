@@ -100,12 +100,13 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer log.deinit();
 
-    std.log.debug("temui {s} ({t}-{t}-{t}) miniaudio {s} args: {f}", .{
+    std.log.debug("temui {s} ({t}-{t}-{t}) miniaudio {s} {s} args: {f}", .{
         build_options.version,
         builtin.cpu.arch,
         builtin.os.tag,
         builtin.abi,
         @import("audio/ma.zig").version(),
+        @import("config/lua.zig").version(),
         std.json.fmt(args[1..], .{}),
     });
     startup.logStartup(&started);
