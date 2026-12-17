@@ -219,27 +219,53 @@ pub const Reserved = struct {
     quick_save: Key = .{ .ctrl = 's' },
     /// A Ctrl chord or a function key: loads the quick save state.
     quick_load: Key = .{ .ctrl = 'l' },
+
+    /// One of the keys, by name (the config path is `input.` and the name).
+    pub const Which = std.meta.FieldEnum(Reserved);
+
+    pub fn get(r: Reserved, w: Which) Key {
+        return switch (w) {
+            inline else => |t| @field(r, @tagName(t)),
+        };
+    }
+};
+
+/// Why a key isn't free for a game binding.
+pub const Reason = struct {
+    /// To follow "is": "the leader", "a speed key".
+    text: []const u8,
+    /// The reserved key that takes it; null: Esc or a speed key.
+    by: ?Reserved.Which = null,
 };
 
 /// Null if `k` is free for a game binding, else what it is, to follow
-/// "is": "the leader", "a speed key". A Ctrl key in `r` also takes the
-/// plain key it arrives as without the kitty keyboard protocol (Ctrl-I as
-/// Tab, Ctrl-H as Backspace, Ctrl-J and Ctrl-M as Enter, Ctrl-[ as Esc).
-/// `+`/`=`, `-` and `0` change the speed in game mode (D15).
+/// "is": "the leader", "a speed key" (`reservedReason`'s text).
 pub fn reservedWhy(k: keys.Key, r: Reserved) ?[]const u8 {
-    if (k == .named and k.named == .escape) return "Esc, which leaves game mode and backs out of menus";
-    const named = [_]struct { Key, []const u8, []const u8 }{
-        .{ r.leader, "the leader", "the leader, as it arrives without the kitty keyboard protocol" },
-        .{ r.mode_key, "the mode key", "the mode key, as it arrives without the kitty keyboard protocol" },
-        .{ r.quick_save, "the quick-save key", "the quick-save key, as it arrives without the kitty keyboard protocol" },
-        .{ r.quick_load, "the quick-load key", "the quick-load key, as it arrives without the kitty keyboard protocol" },
+    return (reservedReason(k, r) orelse return null).text;
+}
+
+/// Null if `k` is free for a game binding, else why not. A Ctrl key in `r`
+/// also takes the plain key it arrives as without the kitty keyboard
+/// protocol (Ctrl-I as Tab, Ctrl-H as Backspace, Ctrl-J and Ctrl-M as
+/// Enter, Ctrl-[ as Esc). `+`/`=`, `-` and `0` change the speed in game
+/// mode (D15).
+pub fn reservedReason(k: keys.Key, r: Reserved) ?Reason {
+    if (k == .named and k.named == .escape) return .{ .text = "Esc, which leaves game mode and backs out of menus" };
+    const named = [_]struct { Reserved.Which, []const u8, []const u8 }{
+        .{ .leader, "the leader", "the leader, as it arrives without the kitty keyboard protocol" },
+        .{ .mode_key, "the mode key", "the mode key, as it arrives without the kitty keyboard protocol" },
+        .{ .quick_save, "the quick-save key", "the quick-save key, as it arrives without the kitty keyboard protocol" },
+        .{ .quick_load, "the quick-load key", "the quick-load key, as it arrives without the kitty keyboard protocol" },
     };
-    for (named) |n| if (takes(n[0], k)) |how| return switch (how) {
-        .itself => n[1],
-        .legacy => n[2],
+    for (named) |n| if (takes(r.get(n[0]), k)) |how| return .{
+        .text = switch (how) {
+            .itself => n[1],
+            .legacy => n[2],
+        },
+        .by = n[0],
     };
     if (k == .char) switch (k.char) {
-        '+', '=', '-', '0' => return "a speed key",
+        '+', '=', '-', '0' => return .{ .text = "a speed key" },
         else => {},
     };
     return null;

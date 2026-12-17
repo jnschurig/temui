@@ -413,17 +413,17 @@ pub fn keepRunKeys(cfg: *Config) void {
 /// (`shadowedInControlsLua`).
 pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    const in = &cfg.input;
-    const pairs = [_]struct { []const u8, keyname.Key, []const u8, keyname.Key }{
-        .{ "input.leader", in.leader, "input.mode_key", in.mode_key },
-        .{ "input.quick_save", in.quick_save, "input.leader", in.leader },
-        .{ "input.quick_save", in.quick_save, "input.mode_key", in.mode_key },
-        .{ "input.quick_load", in.quick_load, "input.leader", in.leader },
-        .{ "input.quick_load", in.quick_load, "input.mode_key", in.mode_key },
-        .{ "input.quick_load", in.quick_load, "input.quick_save", in.quick_save },
+    // The first is named first in the message.
+    const pairs = [_][2]keyname.Reserved.Which{
+        .{ .leader, .mode_key },
+        .{ .quick_save, .leader },
+        .{ .quick_save, .mode_key },
+        .{ .quick_load, .leader },
+        .{ .quick_load, .mode_key },
+        .{ .quick_load, .quick_save },
     };
-    for (pairs) |p| if (p[1].eql(p[3]))
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}: the same key as {s} ({f}); they must differ", .{ p[0], p[2], p[1] }));
+    for (pairs) |p| if (cfg.input.get(p[0]).eql(cfg.input.get(p[1])))
+        try out.append(scratch, try std.fmt.allocPrint(scratch, "input.{t}: the same key as input.{t} ({f}); they must differ", .{ p[0], p[1], cfg.input.get(p[0]) }));
     for (std.enums.values(map.System)) |sys| {
         if (cfg.controls_from.get(sys) == .config)
             try reservedIn(cfg, scratch, &out, "controls.", @tagName(sys), cfg.controlsFor(sys), "");
@@ -450,21 +450,22 @@ pub fn shadowedInControlsLua(cfg: *const Config, scratch: Allocator) Allocator.E
 }
 
 fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]const u8), label: []const u8, sys_name: []const u8, m: *const map.Mapping, suffix: []const u8) Allocator.Error!void {
-    // A reserved key set by a flag is named, as the clash may be the flag's.
-    const by_flag = [_]struct { []const u8, []const u8 }{
-        .{ "the leader", "input.leader" },
-        .{ "the mode key", "input.mode_key" },
-        .{ "the quick-save key", "input.quick_save" },
-        .{ "the quick-load key", "input.quick_load" },
-    };
     for (m.slice(), 1..) |*c, n| for (m.system.buttons()) |b| {
         const k = c.keys.get(b) orelse continue;
-        const why = keyname.reservedWhy(k, cfg.input) orelse continue;
+        const why = keyname.reservedReason(k, cfg.input) orelse continue;
+        // A reserved key set by a flag is named, as the clash may be the flag's.
         var flag: []const u8 = "";
-        inline for (by_flag) |f| {
-            if (std.mem.startsWith(u8, why, f[0]) and cfg.source[comptime find(f[1]).?] == .flag) flag = " (--" ++ f[1] ++ ")";
-        }
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why, flag, suffix }));
+        if (why.by) |w| if (cfg.source[reservedIndex(w)] == .flag) {
+            flag = try std.fmt.allocPrint(scratch, " (--input.{t})", .{w});
+        };
+        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why.text, flag, suffix }));
+    };
+}
+
+/// The index in `keys` of `input.<w>`.
+pub fn reservedIndex(w: keyname.Reserved.Which) usize {
+    return switch (w) {
+        inline else => |t| comptime find("input." ++ @tagName(t)).?,
     };
 }
 

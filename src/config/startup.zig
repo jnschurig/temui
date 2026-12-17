@@ -20,6 +20,7 @@ const dirs = @import("../fs/dirs.zig");
 const Config = @import("Config.zig");
 const statusline = @import("../ui/statusline.zig");
 const schema = @import("schema.zig");
+const keyname = @import("keyname.zig");
 const load = @import("load.zig");
 const caps = @import("../term/caps.zig");
 const leader = @import("../ui/leader.zig");
@@ -155,8 +156,8 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
     if (clashes.len > 0) {
         // From the file alone, or with a flag's help.
         var from_flag = false;
-        inline for (.{ "input.leader", "input.mode_key", "input.quick_save", "input.quick_load" }) |k| {
-            if (cfg.source[comptime schema.find(k).?] == .flag) from_flag = true;
+        for (std.enums.values(keyname.Reserved.Which)) |w| {
+            if (cfg.source[schema.reservedIndex(w)] == .flag) from_flag = true;
         }
         return fail(&cfg, if (from_flag or invalid_path == null)
             .{ .kind = .flags, .messages = clashes }
