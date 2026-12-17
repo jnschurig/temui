@@ -678,9 +678,14 @@ fn choices(comptime E: type) []const u8 {
 
 // ---- Keys ----------------------------------------------------------------------
 
-fn applyRomsDir(ctx: *Ctx, v: Value) Fail!void {
+/// A path: a non-empty string without NUL, `~` expanded.
+fn pathValue(ctx: *Ctx, v: Value) Fail![]const u8 {
     if (v != .string or v.string.len == 0 or std.mem.indexOfScalar(u8, v.string, 0) != null) return error.Invalid;
-    ctx.cfg.roms.dir = try path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
+    return path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
+}
+
+fn applyRomsDir(ctx: *Ctx, v: Value) Fail!void {
+    ctx.cfg.roms.dir = try pathValue(ctx, v);
 }
 
 fn applyLeader(ctx: *Ctx, v: Value) Fail!void {
@@ -710,12 +715,12 @@ fn quickKeyFor(comptime p: []const u8, comptime doc: []const u8) Key {
     return .{ .path = p, .doc = doc, .expected = quick_key_expected, .apply = S.apply };
 }
 
+/// Absolute as the browser takes it (`C:saves` is `C:\saves`), and
+/// normalized, so the OS opens it as shown.
 fn applySavesDir(ctx: *Ctx, v: Value) Fail!void {
-    if (v != .string or v.string.len == 0 or std.mem.indexOfScalar(u8, v.string, 0) != null) return error.Invalid;
-    const p = try path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
-    const abs = if (ctx.opts.os == .windows) std.fs.path.isAbsoluteWindows(p) else std.fs.path.isAbsolutePosix(p);
-    if (!abs) return error.Invalid;
-    ctx.cfg.saves.dir = p;
+    const p = try pathValue(ctx, v);
+    if (!path_mod.isAbsolute(p, ctx.opts.os)) return error.Invalid;
+    ctx.cfg.saves.dir = try path_mod.normalize(ctx.cfg.allocator(), p, ctx.opts.os);
 }
 
 fn applyAutosaveInterval(ctx: *Ctx, v: Value) Fail!void {
@@ -1293,7 +1298,8 @@ test "every flag key: valid and invalid text" {
         .{ "cores.buildbot_url", "https://m.example/x", "\"https://m.example/x\"" },
         .{ "cores.buildbot_url", "ftp://x", null },
         .{ "saves.dir", "~", "\"/h\"" },
-        .{ "saves.dir", "/s/", "\"/s/\"" },
+        .{ "saves.dir", "/s/", "\"/s\"" },
+        .{ "saves.dir", "/s/./a/../b", "\"/s/b\"" },
         .{ "saves.dir", "s", null },
         .{ "saves.autosave_interval", "5", "5" },
         .{ "saves.autosave_interval", "max", null },
@@ -1328,6 +1334,27 @@ test "every flag key: valid and invalid text" {
         "--emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got \"fast\"",
         (try applyText(&cfg, arena.allocator(), find("emulation.speed").?, "fast", "--emulation.speed", .{})).?,
     );
+}
+
+test "saves.dir on Windows: a drive letter is enough, a rooted path without one isn't, stored normalized" {
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "C:saves", "\"C:\\\\saves\"" },
+        .{ "c:/a//b/", "\"C:\\\\a\\\\b\"" },
+        .{ "\\\\srv\\share\\s", "\"\\\\\\\\srv\\\\share\\\\s\"" },
+        .{ "\\saves", null },
+        .{ "saves", null },
+    };
+    for (cases) |cs| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var cfg: Config = try .init(testing.allocator);
+        defer cfg.deinit();
+        const msg = try applyText(&cfg, arena.allocator(), find("saves.dir").?, cs[0], "--saves.dir", .{ .os = .windows });
+        if (cs[1]) |want| {
+            try testing.expectEqual(null, msg);
+            try testing.expectEqualStrings(want, try showOf(&cfg, "saves.dir"));
+        } else try testing.expect(msg != null);
+    }
 }
 
 test "only table-valued keys are not flags" {
