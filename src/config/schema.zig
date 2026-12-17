@@ -339,7 +339,7 @@ pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: 
 }
 
 /// Before a message about `controls.lua`'s value.
-pub const controls_label = "controls.lua: ";
+pub const controls_label = @import("../controls/file.zig").name ++ ": ";
 
 const system_names = blk: {
     const vs = std.enums.values(map.System);
