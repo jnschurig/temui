@@ -44,6 +44,7 @@ const session = @import("term/session.zig");
 const keys = @import("term/keys.zig");
 const text = @import("term/text.zig");
 const Game = @import("play/Game.zig");
+const play = @import("play.zig");
 const Modes = @import("play/Modes.zig");
 const map = @import("controls/map.zig");
 const ControlsHost = @import("controls/Host.zig");
@@ -624,30 +625,16 @@ const App = struct {
         };
         var diag: host.Diagnostic = .{};
         const level = a.audio_level orelse a.store.startAudio(a.opts.tuning.volume);
-        a.game.start(a.gpa, a.io, .{
-            .core_path = core,
-            .rom_path = rom,
-            .speed = a.opts.tuning.speed,
-            .present_fps = a.opts.tuning.present_fps,
-            .detailed_stats = a.opts.overlay,
+        a.game.start(a.gpa, a.io, play.gameConfig(.{
+            .core = core,
+            .rom = rom,
+            .overlay = a.opts.overlay,
             .audio = a.opts.audio,
-            .volume_step = a.opts.tuning.volume_step,
-            .volume = level.volume_pct,
-            .muted = level.muted,
-            .choice = a.term.choice,
-            .window = a.term.window(),
             .layout = a.game_layout,
-            .icons = a.term.icons,
-            .explorer_keys = a.opts.tuning.keys,
             .panel_layout = a.view.frame.layout,
-            .drain = a.term.drainPtr(),
-            .saves = .{
-                .dir = a.save_dir,
-                .system = .forRom(rom, a.opts.core),
-                .autosave_interval = a.opts.tuning.saves.autosave_interval,
-                .@"resume" = a.opts.tuning.saves.@"resume",
-            },
-        }, &diag) catch |e| {
+            .save_dir = a.save_dir,
+            .save_system = .forRom(rom, a.opts.core),
+        }, &a.opts.tuning, a.term, level), &diag) catch |e| {
             if (e == error.OutOfMemory) return e;
             const msg = if (diag.len > 0) diag.message() else @errorName(e);
             return a.launchFailed(rom, msg, stopped);
