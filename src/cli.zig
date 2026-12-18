@@ -1399,6 +1399,49 @@ test "usage documents play" {
     }
 }
 
+test "usage's game keys are controls/map.zig's defaults" {
+    var buf: [16384]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try usage(&w, "/logs", "/cores", "/cfg");
+    // The two "Game:" lines: groups set apart by two or more spaces, keys
+    // then their names ("e s d f  Up Left Down Right").
+    const out = w.buffered();
+    const start = std.mem.indexOf(u8, out, "  Game:").? + "  Game:".len;
+    const first_end = std.mem.indexOfScalarPos(u8, out, start, '\n').?;
+    const end = std.mem.indexOfScalarPos(u8, out, first_end + 1, '\n').?;
+    var groups: std.ArrayList([]const u8) = .empty;
+    defer groups.deinit(testing.allocator);
+    for ([_][]const u8{ out[start..first_end], out[first_end + 1 .. end] }) |line| {
+        var it = std.mem.tokenizeSequence(u8, line, "  ");
+        while (it.next()) |g| try groups.append(testing.allocator, std.mem.trim(u8, g, " "));
+    }
+    try testing.expect(groups.items.len % 2 == 0);
+
+    var shown: std.EnumArray(map.Button, ?u8) = .initFill(null);
+    var g: usize = 0;
+    while (g < groups.items.len) : (g += 2) {
+        var keys_it = std.mem.tokenizeScalar(u8, groups.items[g], ' ');
+        var names_it = std.mem.tokenizeScalar(u8, groups.items[g + 1], ' ');
+        while (keys_it.next()) |key| {
+            try testing.expectEqual(1, key.len);
+            var lower: [16]u8 = undefined;
+            const name = std.ascii.lowerString(&lower, names_it.next().?);
+            // Other keys share the lines ("+ - 0  Faster, slower, ...").
+            const btn = std.meta.stringToEnum(map.Button, name) orelse continue;
+            shown.set(btn, key[0]);
+        }
+    }
+
+    const defaults = map.System.retropad.defaults();
+    for (std.enums.values(map.Button)) |btn| {
+        const want: ?u8 = if (defaults.controllers[0].keys.get(btn)) |k| @intCast(k.char) else null;
+        if (want != shown.get(btn)) {
+            std.debug.print("{t}: the default is {?c}, the help shows {?c}\n", .{ btn, want, shown.get(btn) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 fn expectBrowse(args: []const [:0]const u8) !Options {
     const r = parse(args);
     if (r == .err) {
