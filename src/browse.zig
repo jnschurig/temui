@@ -66,7 +66,6 @@ const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
 const commands = @import("cores/commands.zig");
 const sig = @import("cores/sig.zig");
-const Fetcher = @import("cores/Fetcher.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;
@@ -762,12 +761,10 @@ const App = struct {
     /// The install confirmation was accepted.
     fn startInstall(a: *App) !void {
         const pl = a.pending_launch orelse return;
-        const inst = switch (a.getInstaller()) {
-            .ok => |i| i,
-            .refused => |reason| {
-                defer a.dropPendingLaunch();
-                return a.launchFailed(pl.rom, reason, false);
-            },
+        var why: text.Message(256) = .{};
+        const inst = a.getInstaller(&why) orelse {
+            defer a.dropPendingLaunch();
+            return a.launchFailed(pl.rom, why.message(), false);
         };
         const started = inst.start(pl.core, pl.system) catch |e| {
             if (e == error.OutOfMemory) return e;
@@ -793,13 +790,18 @@ const App = struct {
         }
     }
 
-    /// The installer, created on first use, else the reason to show.
-    fn getInstaller(a: *App) union(enum) { ok: *Installer, refused: []const u8 } {
-        if (a.installer) |*i| return .{ .ok = i };
-        const cores_path = a.cores_path orelse return .{ .refused = "no cores directory (home directory not set)" };
-        const base_url = CoreContext.chooseBaseUrl(a.env.get(CoreContext.base_url_env), a.opts.buildbot_url) catch {
-            log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, Fetcher.url_rule });
-            return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ Fetcher.url_rule };
+    /// The installer, created on first use, else null with the reason to
+    /// show in `why` (`launchFailed` logs it).
+    fn getInstaller(a: *App, why: *text.Message(256)) ?*Installer {
+        if (a.installer) |*i| return i;
+        const cores_path = a.cores_path orelse {
+            why.set("no cores directory (home directory not set)", .{});
+            return null;
+        };
+        const env_url = a.env.get(CoreContext.base_url_env);
+        const base_url = CoreContext.chooseBaseUrl(env_url, a.opts.buildbot_url) catch {
+            why.set("{f}", .{CoreContext.badBaseUrl(env_url.?)});
+            return null;
         };
         a.installer = .init(.{
             .io = a.io,
@@ -810,7 +812,7 @@ const App = struct {
             .keys = &sig.libretro_keys,
             .fetch = .{ .proxy_env = a.env },
         });
-        return .{ .ok = &a.installer.? };
+        return &a.installer.?;
     }
 
     /// Esc on the progress box: the launch is dropped now, and the job's

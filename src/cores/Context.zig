@@ -121,10 +121,20 @@ pub fn chooseBaseUrl(env_value: ?[]const u8, configured: ?[]const u8) error{Inva
     return configured orelse default_base_url;
 }
 
-/// The message for `InvalidBaseUrl`, without the `temui: ` prefix.
-pub fn badBaseUrl(w: *Writer, env_value: []const u8) Writer.Error!void {
-    try w.print("{s}={f} is not allowed: {s}\n", .{ base_url_env, @import("text.zig").redacted(env_value), Fetcher.url_rule });
+/// The message for `InvalidBaseUrl`, with `{f}`: `env_value` (the
+/// environment's `TEMUI_BUILDBOT_URL`) redacted, no `temui: ` prefix and no
+/// newline.
+pub fn badBaseUrl(env_value: []const u8) BadBaseUrl {
+    return .{ .env_value = env_value };
 }
+
+pub const BadBaseUrl = struct {
+    env_value: []const u8,
+
+    pub fn format(b: BadBaseUrl, w: *Writer) Writer.Error!void {
+        try w.print("{s}={f} is not allowed: {s}", .{ base_url_env, @import("text.zig").redacted(b.env_value), Fetcher.url_rule });
+    }
+};
 
 const testing = std.testing;
 
@@ -151,7 +161,7 @@ test "chooseBaseUrl: the environment, then the config, then the default" {
 test "badBaseUrl redacts credentials" {
     var buf: [256]u8 = undefined;
     var w: Writer = .fixed(&buf);
-    try badBaseUrl(&w, "http://u:p@mirror.example/x");
+    try w.print("{f}", .{badBaseUrl("http://u:p@mirror.example/x")});
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "u:p") == null);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "TEMUI_BUILDBOT_URL=http://mirror.example/x is not allowed: only https://"));
 }

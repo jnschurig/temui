@@ -342,8 +342,7 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
     const create = c.sub == .install or c.sub == .update;
     var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, buildbot_url, create, stdout, stderr) catch |err| switch (err) {
         error.InvalidBaseUrl => {
-            try stderr.writeAll("temui: ");
-            try CoreContext.badBaseUrl(stderr, init.environ_map.get(CoreContext.base_url_env).?);
+            try stderr.print("temui: {f}\n", .{CoreContext.badBaseUrl(init.environ_map.get(CoreContext.base_url_env).?)});
             return 1;
         },
         error.Canceled => return err,
