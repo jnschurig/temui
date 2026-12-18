@@ -49,7 +49,6 @@ pub const Command = union(enum) {
     /// The console's reset button (`retro_reset`). Pause, speed and input
     /// are unchanged.
     reset,
-    quit,
 };
 
 pub const PortInput = struct {
@@ -78,7 +77,6 @@ stats_: Stats,
 /// Incremented for every frame run; the viewer compares it to what it
 /// last presented.
 frame_seq: u64 = 0,
-quit_requested: bool = false,
 /// The last tick ran every frame that was due (it was not cut short by
 /// its time budget). Always true unthrottled or paused.
 on_schedule: bool = true,
@@ -124,7 +122,6 @@ pub fn apply(e: *Engine, cmd: Command, now: i96) void {
             log.info("reset", .{});
             host.reset();
         },
-        .quit => e.quit_requested = true,
     }
     e.syncAudio(now);
 }
@@ -297,10 +294,6 @@ pub fn onSchedule(e: *const Engine) bool {
     return e.on_schedule;
 }
 
-pub fn quitRequested(e: *const Engine) bool {
-    return e.quit_requested;
-}
-
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -444,7 +437,7 @@ test "pause runs nothing; a long stall is counted as a re-base" {
     try testing.expectEqual(1, e.stats().rebases);
 }
 
-test "speed commands walk the ladder; quit is recorded" {
+test "speed commands walk the ladder" {
     try loadTestCore();
     defer host.unload();
     var fc: FakeClock = .{};
@@ -458,9 +451,6 @@ test "speed commands walk the ladder; quit is recorded" {
     try testing.expect(e.speed().eql(.max));
     e.apply(.reset_speed, 0);
     try testing.expect(e.speed().eql(.normal));
-    try testing.expect(!e.quitRequested());
-    e.apply(.quit, 0);
-    try testing.expect(e.quitRequested());
 }
 
 test "set_input reaches the core on the next frame and stays until changed" {
