@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
             var diag: host.Diagnostic = .{};
             // Returns with the terminal restored, on success and on error.
-            browse.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
+            browse.run(init.gpa, io, init.environ_map, &opts, cores_dir, &diag) catch |err| {
                 if (err == error.Interrupted) return 130;
                 return commandFailed(stderr, "browser", &diag, err);
             };

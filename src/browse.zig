@@ -80,11 +80,14 @@ const poll_ns: i96 = 100 * ns_per_ms;
 
 /// Runs the browser until the user quits. On failure `diag` says why, with
 /// the terminal restored. `error.Interrupted`: Ctrl-C during detection.
+/// `cores_path` is where installed cores live, null without a home
+/// directory; it must outlive the call.
 pub fn run(
     gpa: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
     opts: *const cli.Options,
+    cores_path: ?[]const u8,
     diag: *host.Diagnostic,
 ) !void {
     const b = &opts.browse;
@@ -107,10 +110,6 @@ pub fn run(
     const last: ?OpenLast = if (b.open_last) try openLast(arena, io, store.state.last_rom, b.core.len > 0) else null;
     const saved: ?[]u8 = if (store.state.dir) |d| try arena.dupe(u8, d) else null;
     const first: ?StartDir = if (last) |l| .{ .path = l.dir, .what = .last_rom } else if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
-    const cores_path: ?[]const u8 = dirs.coresDir(arena, os, dirs.envFromProcess(env)) catch |err| switch (err) {
-        error.NoHomeDirectory => null,
-        error.OutOfMemory => return err,
-    };
     const save_dir = try layout.saveDir(arena, b.tuning.saves.dir, env);
 
     var a: App = .{
@@ -125,7 +124,7 @@ pub fn run(
         .modes = .init(.{ .path = term.path, .keys = b.tuning.keys, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
-        .browser = .init(gpa, .{ .home = home(env), .leader = b.tuning.keys.leader, .roms_dir = roms_dir }),
+        .browser = .init(gpa, .{ .home = dirs.homeDir(os, dirs.envFromProcess(env)), .leader = b.tuning.keys.leader, .roms_dir = roms_dir }),
         .view = undefined,
         .out = .init(gpa),
         .store = &store,
@@ -1077,11 +1076,6 @@ pub const Startup = struct {
         };
     }
 };
-
-/// `~` in the path prompt.
-fn home(env: *const std.process.Environ.Map) ?[]const u8 {
-    return env.get(if (is_windows) "USERPROFILE" else "HOME");
-}
 
 // ---- Tests -------------------------------------------------------------
 
