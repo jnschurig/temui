@@ -195,7 +195,7 @@ pub const Core = struct {
                 const a = it.rest[it.i];
                 it.i += 1;
                 if (a.len > 1 and a[0] == '-') {
-                    const separate = if (matchValued(a)) |m| m.inline_value == null else if (dottedFlag(a)) |d| d.inline_value == null else false;
+                    const separate = if (matchOpt(a)) |m| opt_table.get(m.which).valued and m.inline_value == null else if (dottedFlag(a)) |d| d.inline_value == null else false;
                     if (separate) it.i += 1;
                     continue;
                 }
@@ -372,30 +372,60 @@ pub const Result = union(enum) {
     err: Error,
 };
 
-/// Options that take a value, as `--name value` or `--name=value`.
-const Valued = enum { log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state };
+/// Every long option but `--help`, `--version` and `--verbose` (global,
+/// with short forms). Its name is `--` and the tag with `_` as `-`
+/// (`opt_names`); `opt_table` says whether it takes a value and where it is
+/// valid, and `parse` has one arm per option.
+const Opt = enum { headless, json, overlay, paused, no_audio, allow_unsigned, allow_downgrade, check, force, no_config, log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state };
 
-fn valuedName(v: Valued) []const u8 {
-    return switch (v) {
-        .log_file => "--log-file",
-        .config => "--config",
-        .renderer => "--renderer",
-        .core => "--core",
-        .rom => "--rom",
-        .frames => "--frames",
-        .dump_ppm => "--dump-ppm",
-        .dump_every => "--dump-every",
-        .option => "--option",
-        .system_dir => "--system-dir",
-        .save_dir => "--save-dir",
-        .speed => "--speed",
-        .present_fps => "--present-fps",
-        .duration => "--duration",
-        .keyboard => "--keyboard",
-        .mode_key => "--mode-key",
-        .state => "--state",
-    };
-}
+const OptInfo = struct {
+    /// Takes a value, as `--name value` or `--name=value`.
+    valued: bool = false,
+    /// The commands it is valid with; null: every command.
+    where: ?Where,
+};
+
+const opt_table: std.EnumArray(Opt, OptInfo) = .init(.{
+    .headless = .{ .where = .run },
+    .json = .{ .where = .detect },
+    .overlay = .{ .where = .play_browse },
+    .paused = .{ .where = .play },
+    .no_audio = .{ .where = .play_browse },
+    .allow_unsigned = .{ .where = .core_install_update },
+    .allow_downgrade = .{ .where = .core_update },
+    .check = .{ .where = .core_update },
+    .force = .{ .where = .force },
+    .no_config = .{ .where = .reads_config },
+    .log_file = .{ .valued = true, .where = null },
+    .config = .{ .valued = true, .where = .config_path },
+    .renderer = .{ .valued = true, .where = .detect_play_browse },
+    .core = .{ .valued = true, .where = .run_play_browse },
+    .rom = .{ .valued = true, .where = .run },
+    .frames = .{ .valued = true, .where = .run },
+    .dump_ppm = .{ .valued = true, .where = .run },
+    .dump_every = .{ .valued = true, .where = .run },
+    .option = .{ .valued = true, .where = .run_play },
+    .system_dir = .{ .valued = true, .where = .run_play },
+    .save_dir = .{ .valued = true, .where = .run_play },
+    .speed = .{ .valued = true, .where = .play_browse },
+    .present_fps = .{ .valued = true, .where = .play_browse },
+    .duration = .{ .valued = true, .where = .play },
+    .keyboard = .{ .valued = true, .where = .play_browse },
+    .mode_key = .{ .valued = true, .where = .play_browse },
+    .state = .{ .valued = true, .where = .run_play },
+});
+
+/// `--dump-ppm` for `.dump_ppm`.
+const opt_names: std.EnumArray(Opt, []const u8) = blk: {
+    var names: std.EnumArray(Opt, []const u8) = .initUndefined();
+    for (std.enums.values(Opt)) |o| {
+        var name = ("--" ++ @tagName(o)).*;
+        std.mem.replaceScalar(u8, &name, '_', '-');
+        const final = name;
+        names.set(o, &final);
+    }
+    break :blk names;
+};
 
 /// Which commands a command-specific option is valid with. `browse` is bare
 /// `temui`, which parses as `Command.none` until the end.
@@ -457,18 +487,7 @@ const Where = enum {
 
 /// Null for global options (and unknown names).
 fn whereOf(name: []const u8) ?Where {
-    const table = [_]struct { []const u8, Where }{
-        .{ "--headless", .run },                .{ "--rom", .run },                            .{ "--frames", .run },
-        .{ "--dump-ppm", .run },                .{ "--dump-every", .run },                     .{ "--core", .run_play_browse },
-        .{ "--option", .run_play },             .{ "--system-dir", .run_play },                .{ "--save-dir", .run_play },
-        .{ "--speed", .play_browse },           .{ "--present-fps", .play_browse },            .{ "--duration", .play },
-        .{ "--overlay", .play_browse },         .{ "--paused", .play },                        .{ "--json", .detect },
-        .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
-        .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
-        .{ "--check", .core_update },           .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
-        .{ "--force", .force },                 .{ "--state", .run_play },
-    };
-    for (table) |e| if (eql(e[0], name)) return e[1];
+    for (std.enums.values(Opt)) |o| if (eql(opt_names.get(o), name)) return opt_table.get(o).where;
     return null;
 }
 
@@ -516,34 +535,24 @@ pub fn parse(args: []const [:0]const u8) Result {
             if (opts.command != .help) opts.command = .version;
         } else if (eql(arg, "-v") or eql(arg, "--verbose")) {
             if (addSet(&opts, key_log_level, "debug", "--verbose")) |e| return .{ .err = e };
-        } else if (eql(arg, "--no-config")) {
-            opts.no_config = true;
-        } else if (eql(arg, "--headless")) {
-            headless = true;
-        } else if (eql(arg, "--json")) {
-            opts.json = true;
-        } else if (eql(arg, "--overlay")) {
-            opts.play.overlay = true;
-        } else if (eql(arg, "--paused")) {
-            opts.play.paused = true;
-        } else if (eql(arg, "--no-audio")) {
-            opts.play.audio = false;
-        } else if (eql(arg, "--allow-unsigned")) {
-            opts.core.allow_unsigned = true;
-        } else if (eql(arg, "--allow-downgrade")) {
-            opts.core.allow_downgrade = true;
-        } else if (eql(arg, "--check")) {
-            opts.core.check = true;
-        } else if (eql(arg, "--force")) {
-            force = true;
-        } else if (matchValued(arg)) |m| {
-            const value = m.inline_value orelse blk: {
+        } else if (matchOpt(arg)) |m| {
+            const name = opt_names.get(m.which);
+            const value = if (!opt_table.get(m.which).valued) "" else m.inline_value orelse blk: {
                 i += 1;
                 break :blk if (i < args.len) args[i] else "";
             };
-            const name = valuedName(m.which);
-            if (value.len == 0) return .{ .err = .{ .kind = .missing_value, .arg = name } };
+            if (opt_table.get(m.which).valued and value.len == 0) return .{ .err = .{ .kind = .missing_value, .arg = name } };
             switch (m.which) {
+                .no_config => opts.no_config = true,
+                .headless => headless = true,
+                .json => opts.json = true,
+                .overlay => opts.play.overlay = true,
+                .paused => opts.play.paused = true,
+                .no_audio => opts.play.audio = false,
+                .allow_unsigned => opts.core.allow_unsigned = true,
+                .allow_downgrade => opts.core.allow_downgrade = true,
+                .check => opts.core.check = true,
+                .force => force = true,
                 .log_file => opts.log_file = value,
                 .config => opts.config_path = value,
                 .renderer => {
@@ -642,10 +651,9 @@ pub fn parse(args: []const [:0]const u8) Result {
             return .{ .err = .{ .kind = .unexpected_argument, .arg = arg } };
         }
         // Options only reach here; positionals `continue` above.
-        const name = if (matchValued(arg)) |m| valuedName(m.which) else arg;
-        if (whereOf(name)) |w| {
-            if (first.get(w) == null) first.set(w, .{ .name = name, .pos = pos });
-        }
+        if (matchOpt(arg)) |m| if (opt_table.get(m.which).where) |w| {
+            if (first.get(w) == null) first.set(w, .{ .name = opt_names.get(m.which), .pos = pos });
+        };
     }
 
     if (opts.command != .none) return .{ .ok = opts };
@@ -793,16 +801,16 @@ fn dottedFlag(arg: []const u8) ?Dotted {
     return .{ .path = p, .flag = arg[0..end], .inline_value = if (end < arg.len) arg[end + 1 ..] else null };
 }
 
-const Match = struct { which: Valued, inline_value: ?[]const u8 };
+const Match = struct { which: Opt, inline_value: ?[]const u8 };
 
-/// Recognises `--name` and `--name=value` for every valued option.
-fn matchValued(arg: []const u8) ?Match {
-    inline for (@typeInfo(Valued).@"enum".field_names) |field| {
-        const v = @field(Valued, field);
-        const name = valuedName(v);
-        if (eql(arg, name)) return .{ .which = v, .inline_value = null };
-        if (std.mem.startsWith(u8, arg, name) and arg.len > name.len and arg[name.len] == '=')
-            return .{ .which = v, .inline_value = arg[name.len + 1 ..] };
+/// Recognises `--name` for every option in `Opt`, and `--name=value` for
+/// the valued ones.
+fn matchOpt(arg: []const u8) ?Match {
+    for (std.enums.values(Opt)) |o| {
+        const name = opt_names.get(o);
+        if (eql(arg, name)) return .{ .which = o, .inline_value = null };
+        if (opt_table.get(o).valued and std.mem.startsWith(u8, arg, name) and arg.len > name.len and arg[name.len] == '=')
+            return .{ .which = o, .inline_value = arg[name.len + 1 ..] };
     }
     return null;
 }
