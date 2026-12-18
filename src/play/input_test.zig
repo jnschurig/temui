@@ -62,7 +62,7 @@ const Rig = struct {
         r.modes.tick(r.fc.t, &r.fx);
         r.apply();
         r.engine.apply(.step, r.fc.t);
-        try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+        try testing.expectEqual(1, try r.engine.tick(r.fc.t, Engine.no_budget));
         return Engine.coreButtons(0);
     }
 };
@@ -195,15 +195,15 @@ test "kitty, paused in game mode: `.` steps one frame with the held buttons, and
     r.initWith(.kitty, &m);
     r.key(keys.Event.char('e'));
     r.key(keys.Event.char('.'));
-    try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    try testing.expectEqual(1, try r.engine.tick(r.fc.t, Engine.no_budget));
     try testing.expectEqual(up, Engine.coreButtons(0));
     // A repeat steps once more; nothing ran in between.
-    try testing.expectEqual(0, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    try testing.expectEqual(0, try r.engine.tick(r.fc.t, Engine.no_budget));
     r.key(kind('.', .repeat));
-    try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    try testing.expectEqual(1, try r.engine.tick(r.fc.t, Engine.no_budget));
     r.key(kind('e', .release));
     r.key(kind('.', .release));
     r.key(keys.Event.char('.'));
-    try testing.expectEqual(1, (try r.engine.tick(r.fc.t, Engine.no_budget)).ran);
+    try testing.expectEqual(1, try r.engine.tick(r.fc.t, Engine.no_budget));
     try testing.expectEqual(0, Engine.coreButtons(0));
 }
