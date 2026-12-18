@@ -396,16 +396,20 @@ test "--no-config and --config" {
 test "run keeps only the keys every command uses, and saves.dir" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("return { emulation = { speed = 2 }, log = { level = 'warn' }, saves = { dir = '/s', resume = false } }");
+    // saves.dir must be absolute on this OS: Windows wants a drive, and stores it normalized.
+    const windows = builtin.os.tag == .windows;
+    const dir_in = if (windows) "C:/s" else "/s";
+    const dir_out = if (windows) "C:\\s" else "/s";
+    try f.writeConfig("return { emulation = { speed = 2 }, log = { level = 'warn' }, saves = { dir = '" ++ dir_in ++ "', resume = false } }");
     var r = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer r.deinit();
     try testing.expectEqualStrings("1", try showOf(&r.cfg, "emulation.speed"));
     // `saves.dir` too, to find `--state` by name; not the other saves keys.
-    try testing.expectEqualStrings("\"/s\"", try showOf(&r.cfg, "saves.dir"));
+    try testing.expectEqualStrings(if (windows) "\"C:\\\\s\"" else "\"/s\"", try showOf(&r.cfg, "saves.dir"));
     try testing.expectEqualStrings("true", try showOf(&r.cfg, "saves.resume"));
     var opts = cli.parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }).ok;
     applyTo(&r, &opts);
-    try testing.expectEqualStrings("/s", opts.run.saves_dir.?);
+    try testing.expectEqualStrings(dir_out, opts.run.saves_dir.?);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("emulation.speed").?]);
     try testing.expectEqualStrings("\"warn\"", try showOf(&r.cfg, "log.level"));
     // `core` reads the whole file.
