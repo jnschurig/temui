@@ -914,6 +914,8 @@ fn heldIndex(m: *const Modes, k: keys.Key) ?usize {
 /// them, have changed. Ports past the mapping's controllers read nothing
 /// pressed (a mapping that shrank lets go of them).
 fn syncButtons(m: *Modes, out: *Effects) void {
+    // Every port sent here indexes `Engine.input`.
+    comptime std.debug.assert(map.max_controllers <= host.max_ports);
     var b: [map.max_controllers]host.Buttons = @splat(@splat(false));
     if (m.mode == .game and m.modal == .none and m.menu_open == null) {
         switch (m.path) {
