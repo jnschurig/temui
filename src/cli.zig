@@ -4,7 +4,7 @@ const std = @import("std");
 const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
-pub const Speed = @import("play/Pacer.zig").Speed;
+const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
 const Reserved = @import("config/keyname.zig").Reserved;
@@ -12,7 +12,7 @@ const map = @import("controls/map.zig");
 const ControlsStore = @import("controls/Store.zig");
 const SavesConfig = @import("config/Config.zig").Saves;
 const SaveSystem = @import("saves/layout.zig").System;
-pub const StateArg = @import("saves/layout.zig").StateArg;
+const StateArg = @import("saves/layout.zig").StateArg;
 const state_names = @import("saves/names.zig");
 const builtin = @import("builtin");
 const term_text = @import("term/text.zig");
@@ -272,12 +272,6 @@ pub const Play = struct {
     }
 };
 
-/// The range `--speed`, `--present-fps` and `--duration` take. Both ends
-/// keep later conversions to nanoseconds far from overflow: a frame period
-/// at the smallest speed or present rate is still well inside an i96.
-pub const min_number: f64 = 0.001;
-pub const max_number: f64 = 1_000_000;
-
 pub const Error = struct {
     kind: Kind,
     /// The offending argument (or the option's name), as given.
@@ -360,7 +354,7 @@ pub const Error = struct {
             .headless_required => try w.writeAll("temui: run requires --headless (interactive run arrives in a later item)\n"),
             .missing_required => try w.print("temui: {s} requires '{s}'\n", .{ e.value, e.arg }),
             .invalid_number => try w.print("temui: option '{s}' needs a positive integer, got '{s}'\n", .{ e.arg, e.value }),
-            .invalid_positive => try w.print("temui: option '{s}' needs a number from {d} to {d}, got '{s}'\n", .{ e.arg, min_number, max_number, e.value }),
+            .invalid_positive => try w.print("temui: option '{s}' needs a number from {d} to {d}, got '{s}'\n", .{ e.arg, schema.min_number, schema.max_number, e.value }),
             .malformed_option => try w.print("temui: option '{s}' needs <key>=<value>, got '{s}'\n", .{ e.arg, e.value }),
             .too_many_options => try w.print("temui: too many '{s}' options (at most {d})\n", .{ e.arg, max_core_options }),
             .invalid_keyboard => try w.print("temui: option '{s}' needs one of " ++ comptime term_text.joinList(std.meta.fieldNames(Keyboard), ", ") ++ "; got '{s}'\n", .{ e.arg, e.value }),
@@ -594,7 +588,7 @@ pub fn parse(args: []const [:0]const u8) Result {
                 .speed => if (addSet(&opts, comptime schema.find("emulation.speed").?, value, name)) |e| return .{ .err = e },
                 .present_fps => if (addSet(&opts, comptime schema.find("video.present_fps").?, value, name)) |e| return .{ .err = e },
                 .mode_key => if (addSet(&opts, comptime schema.find("input.mode_key").?, value, name)) |e| return .{ .err = e },
-                .duration => opts.play.duration_s = parsePositive(value) orelse
+                .duration => opts.play.duration_s = schema.positiveText(value) orelse
                     return .{ .err = .{ .kind = .invalid_positive, .arg = name, .value = value } },
                 .keyboard => opts.play.keyboard = std.meta.stringToEnum(Keyboard, value) orelse
                     return .{ .err = .{ .kind = .invalid_keyboard, .arg = name, .value = value } },
@@ -739,12 +733,6 @@ pub fn parse(args: []const [:0]const u8) Result {
 
 fn missingRequired(arg: []const u8, command: []const u8) Result {
     return .{ .err = .{ .kind = .missing_required, .arg = arg, .value = command } };
-}
-
-/// A decimal number from `min_number` to `max_number`: digits with at most
-/// one '.', so no signs, exponents, `inf` or `nan`. The config's parser.
-fn parsePositive(value: []const u8) ?f64 {
-    return schema.positiveText(value);
 }
 
 const key_log_level = schema.find("log.level").?;

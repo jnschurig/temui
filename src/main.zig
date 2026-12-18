@@ -280,7 +280,7 @@ const StateFile = union(enum) {
 /// needs the core, so `play` and `run` report that themselves.
 /// `core_arg` is `--core` as given, which places the ROM's system as
 /// for its saves.
-fn resolveState(init: std.process.Init, env: dirs.Env, arg: cli.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
+fn resolveState(init: std.process.Init, env: dirs.Env, arg: layout.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
     const arena = init.arena.allocator();
     const os = builtin.os.tag;
     const file = switch (arg) {

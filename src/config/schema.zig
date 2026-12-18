@@ -20,7 +20,6 @@ const statusline = @import("../ui/statusline.zig");
 const path_mod = @import("../fs/path.zig");
 const cores_context = @import("../cores/Context.zig");
 const Fetcher = @import("../cores/Fetcher.zig");
-const cli = @import("../cli.zig");
 const Config = @import("Config.zig");
 const keyname = @import("keyname.zig");
 const map = @import("../controls/map.zig");
@@ -177,14 +176,14 @@ pub const keys = [_]Key{
     .{
         .path = "video.present_fps",
         .doc = "Draw at most this many frames per second; nil: the core's fps",
-        .expected = std.fmt.comptimePrint("a number from {d} to {d}", .{ cli.min_number, cli.max_number }),
+        .expected = std.fmt.comptimePrint("a number from {d} to {d}", .{ min_number, max_number }),
         .text = .number,
         .apply = applyPresentFps,
     },
     .{
         .path = "emulation.speed",
         .doc = "Starting speed: a multiple such as 0.25 or 4, or \"max\"",
-        .expected = std.fmt.comptimePrint("a number from {d} to {d}, or \"max\"", .{ cli.min_number, cli.max_number }),
+        .expected = std.fmt.comptimePrint("a number from {d} to {d}, or \"max\"", .{ min_number, max_number }),
         .text = .number,
         .apply = applySpeed,
     },
@@ -624,15 +623,23 @@ fn integer(v: Value, lo: i64, hi: i64) ?i64 {
     return if (n >= lo and n <= hi) n else null;
 }
 
-/// A flag's text as a number in `cli`'s range for speeds and rates.
+/// The range `--speed`, `--present-fps`, `--duration` and their config
+/// keys take. Both ends keep later conversions to nanoseconds far from
+/// overflow: a frame period at the smallest speed or present rate is still
+/// well inside an i96.
+pub const min_number: f64 = 0.001;
+pub const max_number: f64 = 1_000_000;
+
+/// A flag's text as a number from `min_number` to `max_number`: digits with
+/// at most one '.', so no signs, exponents, `inf` or `nan`.
 pub fn positiveText(s: []const u8) ?f64 {
     return positive(numeric(s) orelse return null);
 }
 
-/// A number in `cli`'s range for speeds and rates.
+/// A number from `min_number` to `max_number`.
 fn positive(v: Value) ?f64 {
     const x = number(v) orelse return null;
-    return if (x >= cli.min_number and x <= cli.max_number) x else null;
+    return if (x >= min_number and x <= max_number) x else null;
 }
 
 const renderer_names = term_text.joinList(term_text.quoted(&[_][]const u8{"auto"} ++ std.meta.fieldNames(Backend)), " or ");
