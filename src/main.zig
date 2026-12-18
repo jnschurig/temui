@@ -116,29 +116,31 @@ pub fn main(init: std.process.Init) !u8 {
         opts.startup_notice = try startup.startupNotice(init.arena.allocator(), &started);
 
     const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
-    switch (opts.command) {
+    const code: u8 = switch (opts.command) {
         // `parse` never returns `.none`.
-        .none, .help => try printUsage(stdout, log_dir, cores_dir, config_path),
-        .browse => {
+        .none, .help => blk: {
+            try printUsage(stdout, log_dir, cores_dir, config_path);
+            break :blk 0;
+        },
+        .browse => blk: {
             // Not in a terminal (a pipe, a script): show usage instead.
             if (!(try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io))) {
                 try printUsage(stdout, log_dir, cores_dir, config_path);
-                try stdout.flush();
-                return 0;
+                break :blk 0;
             }
             var diag: host.Diagnostic = .{};
             // Returns with the terminal restored, on success and on error.
             browse.run(init.gpa, io, init.environ_map, &opts, &diag) catch |err| {
                 if (err == error.Interrupted) return 130;
-                const msg = if (diag.len > 0) diag.message() else @errorName(err);
-                std.log.err("browser failed: {s}", .{msg});
-                try stderr.print("temui: {s}\n", .{msg});
-                try stderr.flush();
-                return 1;
+                return commandFailed(stderr, "browser", &diag, err);
             };
+            break :blk 0;
         },
-        .version => try stdout.print("temui {s}\n", .{build_options.version}),
-        .detect => {
+        .version => blk: {
+            try stdout.print("temui {s}\n", .{build_options.version});
+            break :blk 0;
+        },
+        .detect => blk: {
             const arena = init.arena.allocator();
             // Windows sends no queries, so it never polls stdin.
             const code = if (comptime builtin.os.tag == .windows)
@@ -152,9 +154,9 @@ pub fn main(init: std.process.Init) !u8 {
                     },
                     else => return err,
                 };
-            if (code != 0) return code;
+            break :blk code;
         },
-        .play => {
+        .play => blk: {
             opts.play.system = .forRom(opts.play.rom, opts.play.core);
             opts.play.save_system = .forRom(opts.play.rom, opts.play.core);
             if (opts.play.state) |st| switch (try resolveState(init, env, st, opts.play.rom, opts.play.core, opts.play.tuning.saves.dir, stderr)) {
@@ -168,42 +170,22 @@ pub fn main(init: std.process.Init) !u8 {
             // Returns with the terminal restored, on success and on error.
             play.run(init.gpa, io, init.environ_map, &opts, &summary, &diag) catch |err| {
                 if (err == error.Interrupted) return 130;
-                const msg = if (diag.len > 0) diag.message() else @errorName(err);
-                std.log.err("play failed: {s}", .{msg});
-                try stderr.print("temui: {s}\n", .{msg});
-                try stderr.flush();
-                return 1;
+                return commandFailed(stderr, "play", &diag, err);
             };
             try stdout.writeAll(summary.buffered());
+            break :blk 0;
         },
-        .config => {
-            // init asks before replacing files only when someone can answer.
-            const tty = try std.Io.File.stdin().isTty(io) and try std.Io.File.stderr().isTty(io);
-            const code = try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{
-                .env = env,
-                .confirm = if (tty) askOnTerminal else null,
-            }, stdout, stderr);
-            try stdout.flush();
-            try stderr.flush();
-            return code;
-        },
-        .saves => {
-            // Asks before replacing a save only when someone can answer.
-            const tty = try std.Io.File.stdin().isTty(io) and try std.Io.File.stderr().isTty(io);
+        .config => try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{
+            .env = env,
+            .confirm = try confirmer(io),
+        }, stdout, stderr),
+        .saves => blk: {
             const arena = init.arena.allocator();
             const dir = try layout.saveDir(arena, opts.saves.dir, init.environ_map);
-            const code = try saves_import.run(io, arena, &opts.saves, dir, if (tty) askOnTerminal else null, stdout, stderr);
-            try stdout.flush();
-            try stderr.flush();
-            return code;
+            break :blk try saves_import.run(io, arena, &opts.saves, dir, try confirmer(io), stdout, stderr);
         },
-        .core => {
-            const code = try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr);
-            try stdout.flush();
-            try stderr.flush();
-            return code;
-        },
-        .run => {
+        .core => try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr),
+        .run => blk: {
             if (opts.run.state) |st| switch (try resolveState(init, env, st, opts.run.rom, opts.run.core, opts.run.saves_dir, stderr)) {
                 .file => |f| opts.run.state_file = f,
                 .exit => |code| return code,
@@ -211,17 +193,34 @@ pub fn main(init: std.process.Init) !u8 {
             opts.run.core = try resolveCore(init, cores_dir, opts.run.core, opts.run.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
             run.run(init.gpa, io, &opts.run, stdout, stderr, &diag) catch |err| {
-                const msg = if (diag.len > 0) diag.message() else @errorName(err);
-                std.log.err("run failed: {s}", .{msg});
+                // What the run printed first, then why it stopped.
                 try stdout.flush();
-                try stderr.print("temui: {s}\n", .{msg});
-                try stderr.flush();
-                return 1;
+                return commandFailed(stderr, "run", &diag, err);
             };
+            break :blk 0;
         },
-    }
+    };
     try stdout.flush();
-    return 0;
+    try stderr.flush();
+    return code;
+}
+
+/// A command that failed: logs "<what> failed: <why>", prints `temui: <why>`
+/// and returns the exit status. The reason is `diag`'s, else the error's name.
+fn commandFailed(stderr: *std.Io.Writer, what: []const u8, diag: *const host.Diagnostic, err: anyerror) std.Io.Writer.Error!u8 {
+    const msg = if (diag.len > 0) diag.message() else @errorName(err);
+    std.log.err("{s} failed: {s}", .{ what, msg });
+    try stderr.print("temui: {s}\n", .{msg});
+    try stderr.flush();
+    return 1;
+}
+
+/// `askOnTerminal` when someone can answer it (stdin and stderr are
+/// terminals), else null: `config init` and `saves import` then don't ask
+/// before replacing a file.
+fn confirmer(io: std.Io) !?*const fn (std.Io, []const u8) bool {
+    const tty = try std.Io.File.stdin().isTty(io) and try std.Io.File.stderr().isTty(io);
+    return if (tty) askOnTerminal else null;
 }
 
 fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const u8, config_path: ?[]const u8) !void {
