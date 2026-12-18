@@ -351,7 +351,7 @@ pub const Error = struct {
             else
                 try w.print("temui: option '{s}' has no effect with '{s}'\n", .{ e.arg, e.value }),
             .too_many_sets => try w.print("temui: too many config-key options (at most {d})\n", .{max_sets}),
-            .headless_required => try w.writeAll("temui: run requires --headless (interactive run arrives in a later item)\n"),
+            .headless_required => try w.writeAll("temui: run requires --headless (to play interactively, use 'temui play')\n"),
             .missing_required => try w.print("temui: {s} requires '{s}'\n", .{ e.value, e.arg }),
             .invalid_number => try w.print("temui: option '{s}' needs a positive integer, got '{s}'\n", .{ e.arg, e.value }),
             .invalid_positive => try w.print("temui: option '{s}' needs a number from {d} to {d}, got '{s}'\n", .{ e.arg, schema.min_number, schema.max_number, e.value }),
@@ -896,7 +896,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --json              Print the result as JSON
         \\
         \\Run options:
-        \\      --headless          Run without a display (required for now)
+        \\      --headless          Run without a display (required)
         \\      --core <name|path>  The core: a library path, or an installed core or system
         \\                          (default: the system for the ROM's extension)
         \\      --rom <path>        The content to load
@@ -1200,6 +1200,9 @@ test "run error messages" {
         "temui: option '--frames' needs a positive integer, got '0'\nTry 'temui --help' for more information.\n",
         w.buffered(),
     );
+    w.end = 0;
+    try (Error{ .kind = .headless_required, .arg = "run" }).write(&w);
+    try testing.expectStringStartsWith(w.buffered(), "temui: run requires --headless (to play interactively, use 'temui play')\n");
 }
 
 test "detect: command, --json and --renderer" {
