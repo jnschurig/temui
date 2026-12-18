@@ -464,6 +464,7 @@ pub fn buttons(m: *const Modes, port: u8) host.Buttons {
     return m.sent[port];
 }
 
+/// The quit menu: `q` quits, `r` (under the browser) closes the game.
 fn quitItems(m: *const Modes) []const MenuItem {
     return if (m.config.browser) &quit_items_browser else &quit_items;
 }
@@ -503,11 +504,11 @@ fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) vo
     if (m.menu_open) |k| {
         if (e.kind == .press and m.isLeader(e)) return m.closeMenu(out);
         if (e.kind == .press) switch (k) {
-            .leader => m.menuKey(e, paused, out),
+            .leader => m.listKey(m.menu(), e, paused, out),
             .audio => m.audioKey(e, paused, out),
             .save => m.stateKey(.save, e, out),
             .load => m.stateKey(.load, e, out),
-            .quit => m.quitKey(e, paused, out),
+            .quit => m.listKey(m.quitItems(), e, paused, out),
         };
         return;
     }
@@ -581,7 +582,7 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, paused: bool, out: *Effects) v
     }
     if (m.quickKey(e)) |cmd| {
         // Never the game's: its repeats and release are swallowed too.
-        if (e.kind == .press) m.quick(cmd, out);
+        if (e.kind == .press) quick(cmd, out);
         return;
     }
     if (speedKey(e)) |a| {
@@ -645,7 +646,7 @@ fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     // does nothing. The leader comes first.
     if (m.isLeader(e)) return m.openMenu(out);
     if (m.isModeKey(e)) return m.enterGame(paused, out);
-    if (m.quickKey(e)) |cmd| return m.quick(cmd, out);
+    if (m.quickKey(e)) |cmd| return quick(cmd, out);
     if (e.mods.chord()) return;
     switch (e.key) {
         .named => |n| switch (n) {
@@ -660,73 +661,55 @@ fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     }
 }
 
-fn menuKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
-    if (e.mods.chord()) return;
+/// The key typed in an open menu, lowercased: null for a chord or a named
+/// key. Esc closes the menu.
+fn menuChar(m: *Modes, e: keys.Event, out: *Effects) ?u21 {
+    if (e.mods.chord()) return null;
     switch (e.key) {
-        .named => |n| if (n == .escape) m.closeMenu(out),
-        .char => {
-            const c = keys.lower(e.produced().?);
-            const item = itemFor(m.menu(), c) orelse return;
-            m.closeMenu(out);
-            m.run(item.action, paused, out);
+        .named => |n| {
+            if (n == .escape) m.closeMenu(out);
+            return null;
         },
+        .char => return keys.lower(e.produced().?),
     }
+}
+
+/// The leader and quit menus: an item's key closes the menu and runs it;
+/// Esc (or the leader, in `handleKey`) closes it.
+fn listKey(m: *Modes, items: []const MenuItem, e: keys.Event, paused: bool, out: *Effects) void {
+    const c = m.menuChar(e, out) orelse return;
+    const item = itemFor(items, c) orelse return;
+    m.closeMenu(out);
+    m.run(item.action, paused, out);
 }
 
 /// The audio menu: its keys act and leave it open; Esc (or the leader,
 /// in `handleKey`) closes it.
 fn audioKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
-    if (e.mods.chord()) return;
-    switch (e.key) {
-        .named => |n| switch (n) {
-            .escape => m.closeMenu(out),
-            .up => m.run(.volume_up, paused, out),
-            .down => m.run(.volume_down, paused, out),
-            else => {},
-        },
-        .char => {
-            const c = keys.lower(e.produced().?);
-            const item = itemFor(&audio_items, c) orelse return;
-            m.run(item.action, paused, out);
-        },
-    }
+    if (!e.mods.chord() and e.key == .named) switch (e.key.named) {
+        .up => return m.run(.volume_up, paused, out),
+        .down => return m.run(.volume_down, paused, out),
+        else => {},
+    };
+    const c = m.menuChar(e, out) orelse return;
+    const item = itemFor(&audio_items, c) orelse return;
+    m.run(item.action, paused, out);
 }
 
 /// A state menu: a slot key saves or loads that slot, `e` opens the
 /// explorer; either closes the menu, back to the mode it was opened from.
 /// Esc (or the leader, in `handleKey`) closes it.
 fn stateKey(m: *Modes, dir: StateDir, e: keys.Event, out: *Effects) void {
-    if (e.mods.chord()) return;
-    switch (e.key) {
-        .named => |n| if (n == .escape) m.closeMenu(out),
-        .char => {
-            const c = keys.lower(e.produced().?);
-            const item = itemFor(&state_items, c) orelse return;
-            m.closeMenu(out);
-            const n: u8 = @intCast(c - '0');
-            out.push(.{ .state = switch (item.action) {
-                .slot => if (dir == .save) .{ .save_slot = n } else .{ .load_slot = n },
-                .named_states => .{ .open_explorer = dir },
-                else => unreachable,
-            } });
-            log.info("state menu: {t} {u}", .{ dir, c });
-        },
-    }
-}
-
-/// The quit menu: `q` quits, `r` (under the browser) closes the game; Esc
-/// (or the leader, in `handleKey`) closes it.
-fn quitKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
-    if (e.mods.chord()) return;
-    switch (e.key) {
-        .named => |n| if (n == .escape) m.closeMenu(out),
-        .char => {
-            const c = keys.lower(e.produced().?);
-            const item = itemFor(m.quitItems(), c) orelse return;
-            m.closeMenu(out);
-            m.run(item.action, paused, out);
-        },
-    }
+    const c = m.menuChar(e, out) orelse return;
+    const item = itemFor(&state_items, c) orelse return;
+    m.closeMenu(out);
+    const n: u8 = @intCast(c - '0');
+    out.push(.{ .state = switch (item.action) {
+        .slot => if (dir == .save) .{ .save_slot = n } else .{ .load_slot = n },
+        .named_states => .{ .open_explorer = dir },
+        else => unreachable,
+    } });
+    log.info("state menu: {t} {u}", .{ dir, c });
 }
 
 /// The quick save or load `e` is, if either.
@@ -736,8 +719,7 @@ fn quickKey(m: *const Modes, e: keys.Event) ?StateCmd {
     return null;
 }
 
-fn quick(m: *Modes, cmd: StateCmd, out: *Effects) void {
-    _ = m;
+fn quick(cmd: StateCmd, out: *Effects) void {
     log.info("{t}", .{cmd});
     out.push(.{ .state = cmd });
     out.push(.layers_changed);
