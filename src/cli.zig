@@ -4,7 +4,7 @@ const std = @import("std");
 const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
-pub const Speed = @import("play/Pacer.zig").Speed;
+const Speed = @import("play/Pacer.zig").Speed;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
 const Reserved = @import("config/keyname.zig").Reserved;
@@ -12,7 +12,7 @@ const map = @import("controls/map.zig");
 const ControlsStore = @import("controls/Store.zig");
 const SavesConfig = @import("config/Config.zig").Saves;
 const SaveSystem = @import("saves/layout.zig").System;
-pub const StateArg = @import("saves/layout.zig").StateArg;
+const StateArg = @import("saves/layout.zig").StateArg;
 const state_names = @import("saves/names.zig");
 const builtin = @import("builtin");
 const term_text = @import("term/text.zig");
@@ -195,7 +195,7 @@ pub const Core = struct {
                 const a = it.rest[it.i];
                 it.i += 1;
                 if (a.len > 1 and a[0] == '-') {
-                    const separate = if (matchValued(a)) |m| m.inline_value == null else if (dottedFlag(a)) |d| d.inline_value == null else false;
+                    const separate = if (matchOpt(a)) |m| opt_table.get(m.which).valued and m.inline_value == null else if (dottedFlag(a)) |d| d.inline_value == null else false;
                     if (separate) it.i += 1;
                     continue;
                 }
@@ -271,12 +271,6 @@ pub const Play = struct {
         return self.option_buf[0..self.option_len];
     }
 };
-
-/// The range `--speed`, `--present-fps` and `--duration` take. Both ends
-/// keep later conversions to nanoseconds far from overflow: a frame period
-/// at the smallest speed or present rate is still well inside an i96.
-pub const min_number: f64 = 0.001;
-pub const max_number: f64 = 1_000_000;
 
 pub const Error = struct {
     kind: Kind,
@@ -357,10 +351,10 @@ pub const Error = struct {
             else
                 try w.print("temui: option '{s}' has no effect with '{s}'\n", .{ e.arg, e.value }),
             .too_many_sets => try w.print("temui: too many config-key options (at most {d})\n", .{max_sets}),
-            .headless_required => try w.writeAll("temui: run requires --headless (interactive run arrives in a later item)\n"),
+            .headless_required => try w.writeAll("temui: run requires --headless (to play interactively, use 'temui play')\n"),
             .missing_required => try w.print("temui: {s} requires '{s}'\n", .{ e.value, e.arg }),
             .invalid_number => try w.print("temui: option '{s}' needs a positive integer, got '{s}'\n", .{ e.arg, e.value }),
-            .invalid_positive => try w.print("temui: option '{s}' needs a number from {d} to {d}, got '{s}'\n", .{ e.arg, min_number, max_number, e.value }),
+            .invalid_positive => try w.print("temui: option '{s}' needs a number from {d} to {d}, got '{s}'\n", .{ e.arg, schema.min_number, schema.max_number, e.value }),
             .malformed_option => try w.print("temui: option '{s}' needs <key>=<value>, got '{s}'\n", .{ e.arg, e.value }),
             .too_many_options => try w.print("temui: too many '{s}' options (at most {d})\n", .{ e.arg, max_core_options }),
             .invalid_keyboard => try w.print("temui: option '{s}' needs one of " ++ comptime term_text.joinList(std.meta.fieldNames(Keyboard), ", ") ++ "; got '{s}'\n", .{ e.arg, e.value }),
@@ -378,30 +372,60 @@ pub const Result = union(enum) {
     err: Error,
 };
 
-/// Options that take a value, as `--name value` or `--name=value`.
-const Valued = enum { log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state };
+/// Every long option but `--help`, `--version` and `--verbose` (global,
+/// with short forms). Its name is `--` and the tag with `_` as `-`
+/// (`opt_names`); `opt_table` says whether it takes a value and where it is
+/// valid, and `parse` has one arm per option.
+const Opt = enum { headless, json, overlay, paused, no_audio, allow_unsigned, allow_downgrade, check, force, no_config, log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state };
 
-fn valuedName(v: Valued) []const u8 {
-    return switch (v) {
-        .log_file => "--log-file",
-        .config => "--config",
-        .renderer => "--renderer",
-        .core => "--core",
-        .rom => "--rom",
-        .frames => "--frames",
-        .dump_ppm => "--dump-ppm",
-        .dump_every => "--dump-every",
-        .option => "--option",
-        .system_dir => "--system-dir",
-        .save_dir => "--save-dir",
-        .speed => "--speed",
-        .present_fps => "--present-fps",
-        .duration => "--duration",
-        .keyboard => "--keyboard",
-        .mode_key => "--mode-key",
-        .state => "--state",
-    };
-}
+const OptInfo = struct {
+    /// Takes a value, as `--name value` or `--name=value`.
+    valued: bool = false,
+    /// The commands it is valid with; null: every command.
+    where: ?Where,
+};
+
+const opt_table: std.EnumArray(Opt, OptInfo) = .init(.{
+    .headless = .{ .where = .run },
+    .json = .{ .where = .detect },
+    .overlay = .{ .where = .play_browse },
+    .paused = .{ .where = .play },
+    .no_audio = .{ .where = .play_browse },
+    .allow_unsigned = .{ .where = .core_install_update },
+    .allow_downgrade = .{ .where = .core_update },
+    .check = .{ .where = .core_update },
+    .force = .{ .where = .force },
+    .no_config = .{ .where = .reads_config },
+    .log_file = .{ .valued = true, .where = null },
+    .config = .{ .valued = true, .where = .config_path },
+    .renderer = .{ .valued = true, .where = .detect_play_browse },
+    .core = .{ .valued = true, .where = .run_play_browse },
+    .rom = .{ .valued = true, .where = .run },
+    .frames = .{ .valued = true, .where = .run },
+    .dump_ppm = .{ .valued = true, .where = .run },
+    .dump_every = .{ .valued = true, .where = .run },
+    .option = .{ .valued = true, .where = .run_play },
+    .system_dir = .{ .valued = true, .where = .run_play },
+    .save_dir = .{ .valued = true, .where = .run_play },
+    .speed = .{ .valued = true, .where = .play_browse },
+    .present_fps = .{ .valued = true, .where = .play_browse },
+    .duration = .{ .valued = true, .where = .play },
+    .keyboard = .{ .valued = true, .where = .play_browse },
+    .mode_key = .{ .valued = true, .where = .play_browse },
+    .state = .{ .valued = true, .where = .run_play },
+});
+
+/// `--dump-ppm` for `.dump_ppm`.
+const opt_names: std.EnumArray(Opt, []const u8) = blk: {
+    var names: std.EnumArray(Opt, []const u8) = .initUndefined();
+    for (std.enums.values(Opt)) |o| {
+        var name = ("--" ++ @tagName(o)).*;
+        std.mem.replaceScalar(u8, &name, '_', '-');
+        const final = name;
+        names.set(o, &final);
+    }
+    break :blk names;
+};
 
 /// Which commands a command-specific option is valid with. `browse` is bare
 /// `temui`, which parses as `Command.none` until the end.
@@ -463,18 +487,7 @@ const Where = enum {
 
 /// Null for global options (and unknown names).
 fn whereOf(name: []const u8) ?Where {
-    const table = [_]struct { []const u8, Where }{
-        .{ "--headless", .run },                .{ "--rom", .run },                            .{ "--frames", .run },
-        .{ "--dump-ppm", .run },                .{ "--dump-every", .run },                     .{ "--core", .run_play_browse },
-        .{ "--option", .run_play },             .{ "--system-dir", .run_play },                .{ "--save-dir", .run_play },
-        .{ "--speed", .play_browse },           .{ "--present-fps", .play_browse },            .{ "--duration", .play },
-        .{ "--overlay", .play_browse },         .{ "--paused", .play },                        .{ "--json", .detect },
-        .{ "--renderer", .detect_play_browse }, .{ "--keyboard", .play_browse },               .{ "--mode-key", .play_browse },
-        .{ "--no-audio", .play_browse },        .{ "--allow-unsigned", .core_install_update }, .{ "--allow-downgrade", .core_update },
-        .{ "--check", .core_update },           .{ "--config", .config_path },                 .{ "--no-config", .reads_config },
-        .{ "--force", .force },                 .{ "--state", .run_play },
-    };
-    for (table) |e| if (eql(e[0], name)) return e[1];
+    for (std.enums.values(Opt)) |o| if (eql(opt_names.get(o), name)) return opt_table.get(o).where;
     return null;
 }
 
@@ -522,34 +535,24 @@ pub fn parse(args: []const [:0]const u8) Result {
             if (opts.command != .help) opts.command = .version;
         } else if (eql(arg, "-v") or eql(arg, "--verbose")) {
             if (addSet(&opts, key_log_level, "debug", "--verbose")) |e| return .{ .err = e };
-        } else if (eql(arg, "--no-config")) {
-            opts.no_config = true;
-        } else if (eql(arg, "--headless")) {
-            headless = true;
-        } else if (eql(arg, "--json")) {
-            opts.json = true;
-        } else if (eql(arg, "--overlay")) {
-            opts.play.overlay = true;
-        } else if (eql(arg, "--paused")) {
-            opts.play.paused = true;
-        } else if (eql(arg, "--no-audio")) {
-            opts.play.audio = false;
-        } else if (eql(arg, "--allow-unsigned")) {
-            opts.core.allow_unsigned = true;
-        } else if (eql(arg, "--allow-downgrade")) {
-            opts.core.allow_downgrade = true;
-        } else if (eql(arg, "--check")) {
-            opts.core.check = true;
-        } else if (eql(arg, "--force")) {
-            force = true;
-        } else if (matchValued(arg)) |m| {
-            const value = m.inline_value orelse blk: {
+        } else if (matchOpt(arg)) |m| {
+            const name = opt_names.get(m.which);
+            const value = if (!opt_table.get(m.which).valued) "" else m.inline_value orelse blk: {
                 i += 1;
                 break :blk if (i < args.len) args[i] else "";
             };
-            const name = valuedName(m.which);
-            if (value.len == 0) return .{ .err = .{ .kind = .missing_value, .arg = name } };
+            if (opt_table.get(m.which).valued and value.len == 0) return .{ .err = .{ .kind = .missing_value, .arg = name } };
             switch (m.which) {
+                .no_config => opts.no_config = true,
+                .headless => headless = true,
+                .json => opts.json = true,
+                .overlay => opts.play.overlay = true,
+                .paused => opts.play.paused = true,
+                .no_audio => opts.play.audio = false,
+                .allow_unsigned => opts.core.allow_unsigned = true,
+                .allow_downgrade => opts.core.allow_downgrade = true,
+                .check => opts.core.check = true,
+                .force => force = true,
                 .log_file => opts.log_file = value,
                 .config => opts.config_path = value,
                 .renderer => {
@@ -594,7 +597,7 @@ pub fn parse(args: []const [:0]const u8) Result {
                 .speed => if (addSet(&opts, comptime schema.find("emulation.speed").?, value, name)) |e| return .{ .err = e },
                 .present_fps => if (addSet(&opts, comptime schema.find("video.present_fps").?, value, name)) |e| return .{ .err = e },
                 .mode_key => if (addSet(&opts, comptime schema.find("input.mode_key").?, value, name)) |e| return .{ .err = e },
-                .duration => opts.play.duration_s = parsePositive(value) orelse
+                .duration => opts.play.duration_s = schema.positiveText(value) orelse
                     return .{ .err = .{ .kind = .invalid_positive, .arg = name, .value = value } },
                 .keyboard => opts.play.keyboard = std.meta.stringToEnum(Keyboard, value) orelse
                     return .{ .err = .{ .kind = .invalid_keyboard, .arg = name, .value = value } },
@@ -648,10 +651,9 @@ pub fn parse(args: []const [:0]const u8) Result {
             return .{ .err = .{ .kind = .unexpected_argument, .arg = arg } };
         }
         // Options only reach here; positionals `continue` above.
-        const name = if (matchValued(arg)) |m| valuedName(m.which) else arg;
-        if (whereOf(name)) |w| {
-            if (first.get(w) == null) first.set(w, .{ .name = name, .pos = pos });
-        }
+        if (matchOpt(arg)) |m| if (opt_table.get(m.which).where) |w| {
+            if (first.get(w) == null) first.set(w, .{ .name = opt_names.get(m.which), .pos = pos });
+        };
     }
 
     if (opts.command != .none) return .{ .ok = opts };
@@ -741,12 +743,6 @@ fn missingRequired(arg: []const u8, command: []const u8) Result {
     return .{ .err = .{ .kind = .missing_required, .arg = arg, .value = command } };
 }
 
-/// A decimal number from `min_number` to `max_number`: digits with at most
-/// one '.', so no signs, exponents, `inf` or `nan`. The config's parser.
-fn parsePositive(value: []const u8) ?f64 {
-    return schema.positiveText(value);
-}
-
 const key_log_level = schema.find("log.level").?;
 
 /// Records `--<flag> text` for `schema.keys[key]`.
@@ -805,16 +801,16 @@ fn dottedFlag(arg: []const u8) ?Dotted {
     return .{ .path = p, .flag = arg[0..end], .inline_value = if (end < arg.len) arg[end + 1 ..] else null };
 }
 
-const Match = struct { which: Valued, inline_value: ?[]const u8 };
+const Match = struct { which: Opt, inline_value: ?[]const u8 };
 
-/// Recognises `--name` and `--name=value` for every valued option.
-fn matchValued(arg: []const u8) ?Match {
-    inline for (@typeInfo(Valued).@"enum".field_names) |field| {
-        const v = @field(Valued, field);
-        const name = valuedName(v);
-        if (eql(arg, name)) return .{ .which = v, .inline_value = null };
-        if (std.mem.startsWith(u8, arg, name) and arg.len > name.len and arg[name.len] == '=')
-            return .{ .which = v, .inline_value = arg[name.len + 1 ..] };
+/// Recognises `--name` for every option in `Opt`, and `--name=value` for
+/// the valued ones.
+fn matchOpt(arg: []const u8) ?Match {
+    for (std.enums.values(Opt)) |o| {
+        const name = opt_names.get(o);
+        if (eql(arg, name)) return .{ .which = o, .inline_value = null };
+        if (opt_table.get(o).valued and std.mem.startsWith(u8, arg, name) and arg.len > name.len and arg[name.len] == '=')
+            return .{ .which = o, .inline_value = arg[name.len + 1 ..] };
     }
     return null;
 }
@@ -900,7 +896,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --json              Print the result as JSON
         \\
         \\Run options:
-        \\      --headless          Run without a display (required for now)
+        \\      --headless          Run without a display (required)
         \\      --core <name|path>  The core: a library path, or an installed core or system
         \\                          (default: the system for the ROM's extension)
         \\      --rom <path>        The content to load
@@ -1204,6 +1200,9 @@ test "run error messages" {
         "temui: option '--frames' needs a positive integer, got '0'\nTry 'temui --help' for more information.\n",
         w.buffered(),
     );
+    w.end = 0;
+    try (Error{ .kind = .headless_required, .arg = "run" }).write(&w);
+    try testing.expectStringStartsWith(w.buffered(), "temui: run requires --headless (to play interactively, use 'temui play')\n");
 }
 
 test "detect: command, --json and --renderer" {
@@ -1395,6 +1394,49 @@ test "usage documents play" {
     for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--no-audio", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
         if (std.mem.indexOf(u8, w.buffered(), want) == null) {
             std.debug.print("usage lacks '{s}'\n", .{want});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "usage's game keys are controls/map.zig's defaults" {
+    var buf: [16384]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try usage(&w, "/logs", "/cores", "/cfg");
+    // The two "Game:" lines: groups set apart by two or more spaces, keys
+    // then their names ("e s d f  Up Left Down Right").
+    const out = w.buffered();
+    const start = std.mem.indexOf(u8, out, "  Game:").? + "  Game:".len;
+    const first_end = std.mem.indexOfScalarPos(u8, out, start, '\n').?;
+    const end = std.mem.indexOfScalarPos(u8, out, first_end + 1, '\n').?;
+    var groups: std.ArrayList([]const u8) = .empty;
+    defer groups.deinit(testing.allocator);
+    for ([_][]const u8{ out[start..first_end], out[first_end + 1 .. end] }) |line| {
+        var it = std.mem.tokenizeSequence(u8, line, "  ");
+        while (it.next()) |g| try groups.append(testing.allocator, std.mem.trim(u8, g, " "));
+    }
+    try testing.expect(groups.items.len % 2 == 0);
+
+    var shown: std.EnumArray(map.Button, ?u8) = .initFill(null);
+    var g: usize = 0;
+    while (g < groups.items.len) : (g += 2) {
+        var keys_it = std.mem.tokenizeScalar(u8, groups.items[g], ' ');
+        var names_it = std.mem.tokenizeScalar(u8, groups.items[g + 1], ' ');
+        while (keys_it.next()) |key| {
+            try testing.expectEqual(1, key.len);
+            var lower: [16]u8 = undefined;
+            const name = std.ascii.lowerString(&lower, names_it.next().?);
+            // Other keys share the lines ("+ - 0  Faster, slower, ...").
+            const btn = std.meta.stringToEnum(map.Button, name) orelse continue;
+            shown.set(btn, key[0]);
+        }
+    }
+
+    const defaults = map.System.retropad.defaults();
+    for (std.enums.values(map.Button)) |btn| {
+        const want: ?u8 = if (defaults.controllers[0].keys.get(btn)) |k| @intCast(k.char) else null;
+        if (want != shown.get(btn)) {
+            std.debug.print("{t}: the default is {?c}, the help shows {?c}\n", .{ btn, want, shown.get(btn) });
             return error.TestUnexpectedResult;
         }
     }

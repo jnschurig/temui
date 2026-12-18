@@ -66,7 +66,6 @@ const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
 const commands = @import("cores/commands.zig");
 const sig = @import("cores/sig.zig");
-const Fetcher = @import("cores/Fetcher.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;
@@ -80,11 +79,14 @@ const poll_ns: i96 = 100 * ns_per_ms;
 
 /// Runs the browser until the user quits. On failure `diag` says why, with
 /// the terminal restored. `error.Interrupted`: Ctrl-C during detection.
+/// `cores_path` is where installed cores live, null without a home
+/// directory; it must outlive the call.
 pub fn run(
     gpa: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
     opts: *const cli.Options,
+    cores_path: ?[]const u8,
     diag: *host.Diagnostic,
 ) !void {
     const b = &opts.browse;
@@ -107,10 +109,6 @@ pub fn run(
     const last: ?OpenLast = if (b.open_last) try openLast(arena, io, store.state.last_rom, b.core.len > 0) else null;
     const saved: ?[]u8 = if (store.state.dir) |d| try arena.dupe(u8, d) else null;
     const first: ?StartDir = if (last) |l| .{ .path = l.dir, .what = .last_rom } else if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
-    const cores_path: ?[]const u8 = dirs.coresDir(arena, os, dirs.envFromProcess(env)) catch |err| switch (err) {
-        error.NoHomeDirectory => null,
-        error.OutOfMemory => return err,
-    };
     const save_dir = try layout.saveDir(arena, b.tuning.saves.dir, env);
 
     var a: App = .{
@@ -125,7 +123,7 @@ pub fn run(
         .modes = .init(.{ .path = term.path, .keys = b.tuning.keys, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
-        .browser = .init(gpa, .{ .home = home(env), .leader = b.tuning.keys.leader, .roms_dir = roms_dir }),
+        .browser = .init(gpa, .{ .home = dirs.homeDir(os, dirs.envFromProcess(env)), .leader = b.tuning.keys.leader, .roms_dir = roms_dir }),
         .view = undefined,
         .out = .init(gpa),
         .store = &store,
@@ -763,12 +761,10 @@ const App = struct {
     /// The install confirmation was accepted.
     fn startInstall(a: *App) !void {
         const pl = a.pending_launch orelse return;
-        const inst = switch (a.getInstaller()) {
-            .ok => |i| i,
-            .refused => |reason| {
-                defer a.dropPendingLaunch();
-                return a.launchFailed(pl.rom, reason, false);
-            },
+        var why: text.Message(256) = .{};
+        const inst = a.getInstaller(&why) orelse {
+            defer a.dropPendingLaunch();
+            return a.launchFailed(pl.rom, why.message(), false);
         };
         const started = inst.start(pl.core, pl.system) catch |e| {
             if (e == error.OutOfMemory) return e;
@@ -794,13 +790,18 @@ const App = struct {
         }
     }
 
-    /// The installer, created on first use, else the reason to show.
-    fn getInstaller(a: *App) union(enum) { ok: *Installer, refused: []const u8 } {
-        if (a.installer) |*i| return .{ .ok = i };
-        const cores_path = a.cores_path orelse return .{ .refused = "no cores directory (home directory not set)" };
-        const base_url = CoreContext.chooseBaseUrl(a.env.get(CoreContext.base_url_env), a.opts.buildbot_url) catch {
-            log.err("{s} is not allowed: {s}", .{ CoreContext.base_url_env, Fetcher.url_rule });
-            return .{ .refused = CoreContext.base_url_env ++ " is not allowed: " ++ Fetcher.url_rule };
+    /// The installer, created on first use, else null with the reason to
+    /// show in `why` (`launchFailed` logs it).
+    fn getInstaller(a: *App, why: *text.Message(256)) ?*Installer {
+        if (a.installer) |*i| return i;
+        const cores_path = a.cores_path orelse {
+            why.set("no cores directory (home directory not set)", .{});
+            return null;
+        };
+        const env_url = a.env.get(CoreContext.base_url_env);
+        const base_url = CoreContext.chooseBaseUrl(env_url, a.opts.buildbot_url) catch {
+            why.set("{f}", .{CoreContext.badBaseUrl(env_url.?)});
+            return null;
         };
         a.installer = .init(.{
             .io = a.io,
@@ -811,7 +812,7 @@ const App = struct {
             .keys = &sig.libretro_keys,
             .fetch = .{ .proxy_env = a.env },
         });
-        return .{ .ok = &a.installer.? };
+        return &a.installer.?;
     }
 
     /// Esc on the progress box: the launch is dropped now, and the job's
@@ -1077,11 +1078,6 @@ pub const Startup = struct {
         };
     }
 };
-
-/// `~` in the path prompt.
-fn home(env: *const std.process.Environ.Map) ?[]const u8 {
-    return env.get(if (is_windows) "USERPROFILE" else "HOME");
-}
 
 // ---- Tests -------------------------------------------------------------
 

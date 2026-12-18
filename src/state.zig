@@ -157,15 +157,16 @@ pub const Store = struct {
 
 /// Whether `p` can be remembered: absolute, and storable in JSON.
 fn usable(what: []const u8, p: []const u8) bool {
-    if (!path.isAbsolute(p, os)) {
-        log.warn("not remembering {s} {f}: it isn't absolute", .{ what, text.escaped(p) });
-        return false;
-    }
-    if (!path.storable(p, os)) {
-        log.warn("not remembering {s} {f}: it isn't valid {s}", .{ what, text.escaped(p), if (os == .windows) "WTF-8" else "UTF-8" });
-        return false;
-    }
-    return true;
+    const why = pathProblem(p) orelse return true;
+    log.warn("not remembering {s} {f}: {s}", .{ what, text.escaped(p), why });
+    return false;
+}
+
+/// Why `p` can't go in the state file, or null if it can.
+fn pathProblem(p: []const u8) ?[]const u8 {
+    if (!path.isAbsolute(p, os)) return "it isn't absolute";
+    if (!path.storable(p, os)) return if (os == .windows) "it isn't valid WTF-8" else "it isn't valid UTF-8";
+    return null;
 }
 
 fn replace(gpa: Allocator, field: *?[]const u8, value: []const u8) void {
@@ -257,33 +258,38 @@ fn pathField(gpa: Allocator, file: []const u8, obj: std.json.ObjectMap, key: []c
     const v = obj.get(key) orelse return null;
     const s = switch (v) {
         .string => |s| s,
-        else => return unusable(file, key, "not a string"),
+        else => {
+            warnUnusable(file, key, "not a string");
+            return error.Unusable;
+        },
     };
-    if (s.len == 0 or !path.isAbsolute(s, os)) return unusable(file, key, "not an absolute path");
-    if (!path.storable(s, os)) return unusable(file, key, "not a usable path");
-    return gpa.dupe(u8, s) catch return unusable(file, key, "out of memory");
+    const why = pathProblem(s) orelse return gpa.dupe(u8, s) catch {
+        warnUnusable(file, key, "out of memory");
+        return error.Unusable;
+    };
+    warnUnusable(file, key, why);
+    return error.Unusable;
 }
 
-fn unusable(file: []const u8, key: []const u8, why: []const u8) error{Unusable} {
+fn warnUnusable(file: []const u8, key: []const u8, why: []const u8) void {
     log.warn("{s}: ignoring {s}: {s}", .{ file, key, why });
-    return error.Unusable;
 }
 
 fn lastRomField(gpa: Allocator, file: []const u8, v: std.json.Value) ?LastRom {
     const obj = switch (v) {
         .object => |o| o,
         else => {
-            unusable(file, "last_rom", "not an object") catch {};
+            warnUnusable(file, "last_rom", "not an object");
             return null;
         },
     };
     const p = (pathField(gpa, file, obj, "path") catch return null) orelse {
-        unusable(file, "last_rom", "no path") catch {};
+        warnUnusable(file, "last_rom", "no path");
         return null;
     };
     const c = (pathField(gpa, file, obj, "core") catch null) orelse {
         gpa.free(p);
-        unusable(file, "last_rom", "no usable core") catch {};
+        warnUnusable(file, "last_rom", "no usable core");
         return null;
     };
     return .{ .path = p, .core = c };
@@ -293,14 +299,14 @@ fn audioField(file: []const u8, v: std.json.Value) ?Audio {
     const obj = switch (v) {
         .object => |o| o,
         else => {
-            unusable(file, "audio", "not an object") catch {};
+            warnUnusable(file, "audio", "not an object");
             return null;
         },
     };
     const pct = obj.get("volume_pct") orelse .null;
     const muted = obj.get("muted") orelse .null;
     if (pct != .integer or pct.integer < 0 or pct.integer > 100 or muted != .bool) {
-        unusable(file, "audio", "expected volume_pct 0-100 and muted true or false") catch {};
+        warnUnusable(file, "audio", "expected volume_pct 0-100 and muted true or false");
         return null;
     }
     return .{ .volume_pct = @intCast(pct.integer), .muted = muted.bool };
