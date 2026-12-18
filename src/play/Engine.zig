@@ -184,22 +184,29 @@ pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     var ran: u64 = 0;
     var end = now;
     while (ran < due) {
-        e.sendInput();
-        try host.runFrame();
-        e.heard(host.drainAudio().len); // not played: see `audioPaced`
+        e.heard((try e.runOne()).len); // not played: see `audioPaced`
         ran += 1;
-        e.frame_seq += 1;
         end = e.clock.now();
         if (end - now >= @as(i96, budget_ns)) break;
     }
-    e.pacer.ran(ran);
-    if (ran > 0) e.stats_.emulated(end, ran);
+    e.finish(ran, end);
     e.on_schedule = e.pacer.speed == .max or e.pacer.paused or ran == due;
     return ran;
 }
 
-fn sendInput(e: *const Engine) void {
+/// Runs one frame on the current input and returns its samples, which the
+/// caller plays, counts (`heard`) or drops.
+fn runOne(e: *Engine) error{OutOfMemory}![]const i16 {
     for (e.input, 0..) |b, port| host.setInput(@intCast(port), b);
+    try host.runFrame();
+    e.frame_seq += 1;
+    return host.drainAudio();
+}
+
+/// After a tick: `ran` frames, the last finished at `end`.
+fn finish(e: *Engine, ran: u64, end: i96) void {
+    e.pacer.ran(ran);
+    if (ran > 0) e.stats_.emulated(end, ran);
 }
 
 /// Audio-paced: runs frames, pushing their samples, until the buffer holds
@@ -215,17 +222,13 @@ fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
             cut_short = true;
             break;
         }
-        e.sendInput();
-        try host.runFrame();
-        const samples = host.drainAudio();
+        const samples = try e.runOne();
         e.heard(samples.len);
         o.push(samples);
         ran += 1;
-        e.frame_seq += 1;
         end = e.clock.now();
     }
-    e.pacer.ran(ran);
-    if (ran > 0) e.stats_.emulated(end, ran);
+    e.finish(ran, end);
     e.on_schedule = !cut_short;
     if (e.refilling and !pace.due(o.fillFrames(), tgt)) {
         e.refilling = false;
@@ -238,10 +241,7 @@ fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
 /// while paused): its audio is dropped, and the schedule and stats don't
 /// count it. The caller loads the state again afterwards.
 pub fn preview(e: *Engine) error{OutOfMemory}!void {
-    e.sendInput();
-    try host.runFrame();
-    _ = host.drainAudio();
-    e.frame_seq += 1;
+    _ = try e.runOne();
 }
 
 /// When the next frame is due; null when paused or unthrottled.
