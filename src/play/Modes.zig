@@ -587,15 +587,7 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, paused: bool, out: *Effects) v
     if (speedKey(e)) |a| {
         // No RetroPad button is on these keys. A press steps once; repeats
         // and the release are swallowed.
-        if (e.kind == .press) {
-            log.debug("action: {t} (game mode)", .{a});
-            out.push(.{ .engine = switch (a) {
-                .faster => .faster,
-                .slower => .slower,
-                else => .reset_speed,
-            } });
-            out.push(.layers_changed);
-        }
+        if (e.kind == .press) m.run(a, paused, out);
         return;
     }
     // Paused, `.` steps (presses and repeats) and never reaches the game.
