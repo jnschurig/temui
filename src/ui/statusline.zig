@@ -106,8 +106,11 @@ pub const Audio = union(enum) {
     hidden,
     /// No audio output: `no audio`.
     none,
-    on: struct { volume: u8, muted: bool },
+    on: Volume,
 };
+
+/// The volume in percent, and whether it is muted.
+pub const Volume = struct { volume: u8, muted: bool };
 
 pub const State = struct {
     mode: Label,

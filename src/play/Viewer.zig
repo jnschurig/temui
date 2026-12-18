@@ -93,7 +93,7 @@ const no_slots: [9]States.Slot = @splat(.empty);
 pub const AudioStatus = union(enum) {
     /// No output: why (`--no-audio`, no device, the device stopped).
     none: []const u8,
-    on: struct { volume: u8, muted: bool },
+    on: statusline.Volume,
 };
 
 /// One box on screen: where, and what it says. The menu's lines are
@@ -541,7 +541,7 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
         .held_pause = src.view.held_pause,
         .audio = switch (src.audio) {
             .none => .none,
-            .on => |a| .{ .on = .{ .volume = a.volume, .muted = a.muted } },
+            .on => |a| .{ .on = a },
         },
         .icons = v.icons,
     }, v.status_layout, v.window_cols);
