@@ -44,7 +44,7 @@ const session = @import("term/session.zig");
 const keys = @import("term/keys.zig");
 const text = @import("term/text.zig");
 const Game = @import("play/Game.zig");
-const play = @import("play.zig");
+const Session = @import("play/Session.zig");
 const Modes = @import("play/Modes.zig");
 const map = @import("controls/map.zig");
 const ControlsHost = @import("controls/Host.zig");
@@ -623,7 +623,7 @@ const App = struct {
         };
         var diag: host.Diagnostic = .{};
         const level = a.audio_level orelse a.store.startAudio(a.opts.tuning.volume);
-        a.game.start(a.gpa, a.io, play.gameConfig(.{
+        a.game.start(a.gpa, a.io, Session.gameConfig(.{
             .core = core,
             .rom = rom,
             .overlay = a.opts.overlay,
