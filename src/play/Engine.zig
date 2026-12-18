@@ -49,20 +49,12 @@ pub const Command = union(enum) {
     /// The console's reset button (`retro_reset`). Pause, speed and input
     /// are unchanged.
     reset,
-    quit,
 };
 
 pub const PortInput = struct {
     /// 0-based, below `host.max_ports`.
     port: u8,
     buttons: host.Buttons,
-};
-
-pub const Tick = struct {
-    /// Frames run in this tick.
-    ran: u64 = 0,
-    /// The current frame differs from the one before the tick.
-    frame_changed: bool = false,
 };
 
 /// Used when a core reports no usable fps.
@@ -78,7 +70,6 @@ stats_: Stats,
 /// Incremented for every frame run; the viewer compares it to what it
 /// last presented.
 frame_seq: u64 = 0,
-quit_requested: bool = false,
 /// The last tick ran every frame that was due (it was not cut short by
 /// its time budget). Always true unthrottled or paused.
 on_schedule: bool = true,
@@ -124,7 +115,6 @@ pub fn apply(e: *Engine, cmd: Command, now: i96) void {
             log.info("reset", .{});
             host.reset();
         },
-        .quit => e.quit_requested = true,
     }
     e.syncAudio(now);
 }
@@ -177,10 +167,10 @@ fn heard(e: *Engine, n: usize) void {
     }
 }
 
-/// Runs the frames due at `now`, back to back. Stops early once `budget_ns`
-/// has passed (always the case unthrottled), leaving the rest for the next
-/// tick.
-pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
+/// Runs the frames due at `now`, back to back, and returns how many ran.
+/// Stops early once `budget_ns` has passed (always the case unthrottled),
+/// leaving the rest for the next tick.
+pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     e.syncAudio(now);
     if (e.audio_paced) return e.tickAudio(now, budget_ns);
     const rebases = e.pacer.rebases;
@@ -191,34 +181,40 @@ pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
             @divTrunc(Pacer.max_lag_ns, std.time.ns_per_ms), e.pacer.rebases,
         });
     }
-    var t: Tick = .{};
+    var ran: u64 = 0;
     var end = now;
-    while (t.ran < due) {
-        e.sendInput();
-        try host.runFrame();
-        e.heard(host.drainAudio().len); // not played: see `audioPaced`
-        t.ran += 1;
-        e.frame_seq += 1;
+    while (ran < due) {
+        e.heard((try e.runOne()).len); // not played: see `audioPaced`
+        ran += 1;
         end = e.clock.now();
         if (end - now >= @as(i96, budget_ns)) break;
     }
-    e.pacer.ran(t.ran);
-    if (t.ran > 0) e.stats_.emulated(end, t.ran);
-    t.frame_changed = t.ran > 0;
-    e.on_schedule = e.pacer.speed == .max or e.pacer.paused or t.ran == due;
-    return t;
+    e.finish(ran, end);
+    e.on_schedule = e.pacer.speed == .max or e.pacer.paused or ran == due;
+    return ran;
 }
 
-fn sendInput(e: *const Engine) void {
+/// Runs one frame on the current input and returns its samples, which the
+/// caller plays, counts (`heard`) or drops.
+fn runOne(e: *Engine) error{OutOfMemory}![]const i16 {
     for (e.input, 0..) |b, port| host.setInput(@intCast(port), b);
+    try host.runFrame();
+    e.frame_seq += 1;
+    return host.drainAudio();
+}
+
+/// After a tick: `ran` frames, the last finished at `end`.
+fn finish(e: *Engine, ran: u64, end: i96) void {
+    e.pacer.ran(ran);
+    if (ran > 0) e.stats_.emulated(end, ran);
 }
 
 /// Audio-paced: runs frames, pushing their samples, until the buffer holds
 /// its target, then fades in if it was refilling.
-fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
+fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     const o = e.audio.?;
     const tgt = pace.target(o.rate);
-    var t: Tick = .{};
+    var ran: u64 = 0;
     var end = now;
     var cut_short = false;
     while (pace.due(o.fillFrames(), tgt) and e.silent_frames < max_silent_frames) {
@@ -226,34 +222,26 @@ fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!Tick {
             cut_short = true;
             break;
         }
-        e.sendInput();
-        try host.runFrame();
-        const samples = host.drainAudio();
+        const samples = try e.runOne();
         e.heard(samples.len);
         o.push(samples);
-        t.ran += 1;
-        e.frame_seq += 1;
+        ran += 1;
         end = e.clock.now();
     }
-    e.pacer.ran(t.ran);
-    if (t.ran > 0) e.stats_.emulated(end, t.ran);
-    t.frame_changed = t.ran > 0;
+    e.finish(ran, end);
     e.on_schedule = !cut_short;
     if (e.refilling and !pace.due(o.fillFrames(), tgt)) {
         e.refilling = false;
         o.setPlaying(true);
     }
-    return t;
+    return ran;
 }
 
 /// Runs one frame only to show the core's current state (after a load
 /// while paused): its audio is dropped, and the schedule and stats don't
 /// count it. The caller loads the state again afterwards.
 pub fn preview(e: *Engine) error{OutOfMemory}!void {
-    e.sendInput();
-    try host.runFrame();
-    _ = host.drainAudio();
-    e.frame_seq += 1;
+    _ = try e.runOne();
 }
 
 /// When the next frame is due; null when paused or unthrottled.
@@ -295,10 +283,6 @@ pub fn paused(e: *const Engine) bool {
 
 pub fn onSchedule(e: *const Engine) bool {
     return e.on_schedule;
-}
-
-pub fn quitRequested(e: *const Engine) bool {
-    return e.quit_requested;
 }
 
 // ---------------------------------------------------------------- tests
@@ -346,14 +330,12 @@ test "N steps while paused advance the core's frame counter by exactly N" {
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{ .paused = true });
-    try testing.expectEqual(0, (try e.tick(fc.t, no_budget)).ran);
+    try testing.expectEqual(0, try e.tick(fc.t, no_budget));
     const before = coreFrames();
     for (0..7) |_| {
         e.apply(.step, fc.t);
-        const t = try e.tick(fc.t, no_budget);
-        try testing.expectEqual(1, t.ran);
-        try testing.expect(t.frame_changed);
-        try testing.expectEqual(0, (try e.tick(fc.t, no_budget)).ran);
+        try testing.expectEqual(1, try e.tick(fc.t, no_budget));
+        try testing.expectEqual(0, try e.tick(fc.t, no_budget));
     }
     try testing.expectEqual(before + 7, coreFrames());
     try testing.expectEqual(7, e.frameSeq());
@@ -375,7 +357,7 @@ test "reset zeroes the test core's frame counter and keeps the pause" {
     try testing.expect(e.paused());
     // The step that shows the reset state runs the first frame after it.
     e.apply(.step, fc.t);
-    try testing.expectEqual(1, (try e.tick(fc.t, no_budget)).ran);
+    try testing.expectEqual(1, try e.tick(fc.t, no_budget));
     try testing.expectEqual(1, coreFrames());
     try testing.expect(e.paused());
 }
@@ -405,8 +387,7 @@ test "unthrottled stops at the budget" {
     var fc: FakeClock = .{ .per_read = std.time.ns_per_ms };
     var e: Engine = .init(fc.clock(), .{ .speed = .max });
     try testing.expectEqual(null, e.nextDeadline(fc.t));
-    const t = try e.tick(fc.t, 16 * std.time.ns_per_ms);
-    try testing.expectEqual(16, t.ran);
+    try testing.expectEqual(16, try e.tick(fc.t, 16 * std.time.ns_per_ms));
     try testing.expect(e.onSchedule());
 }
 
@@ -420,9 +401,9 @@ test "a catch-up burst cut by the budget is off schedule until it finishes" {
     fc.per_read = std.time.ns_per_ms;
     const now = e.nextDeadline(fc.t).? + 90 * std.time.ns_per_ms;
     fc.t = now;
-    try testing.expectEqual(3, (try e.tick(now, 3 * std.time.ns_per_ms)).ran);
+    try testing.expectEqual(3, try e.tick(now, 3 * std.time.ns_per_ms));
     try testing.expect(!e.onSchedule());
-    try testing.expectEqual(3, (try e.tick(fc.t, no_budget)).ran);
+    try testing.expectEqual(3, try e.tick(fc.t, no_budget));
     try testing.expect(e.onSchedule());
     try testing.expectEqual(0, e.stats().rebases);
 }
@@ -435,16 +416,16 @@ test "pause runs nothing; a long stall is counted as a re-base" {
     _ = try e.tick(0, no_budget);
     e.apply(.pause, 0);
     try testing.expect(e.paused());
-    try testing.expectEqual(0, (try e.tick(5 * ns_per_s, no_budget)).ran);
+    try testing.expectEqual(0, try e.tick(5 * ns_per_s, no_budget));
     e.apply(.@"resume", 5 * ns_per_s);
-    try testing.expectEqual(1, (try e.tick(5 * ns_per_s, no_budget)).ran);
+    try testing.expectEqual(1, try e.tick(5 * ns_per_s, no_budget));
     try testing.expectEqual(0, e.stats().rebases);
     // 200 ms stall: re-base, one frame, counted.
-    try testing.expectEqual(1, (try e.tick(5 * ns_per_s + 200 * std.time.ns_per_ms, no_budget)).ran);
+    try testing.expectEqual(1, try e.tick(5 * ns_per_s + 200 * std.time.ns_per_ms, no_budget));
     try testing.expectEqual(1, e.stats().rebases);
 }
 
-test "speed commands walk the ladder; quit is recorded" {
+test "speed commands walk the ladder" {
     try loadTestCore();
     defer host.unload();
     var fc: FakeClock = .{};
@@ -458,9 +439,6 @@ test "speed commands walk the ladder; quit is recorded" {
     try testing.expect(e.speed().eql(.max));
     e.apply(.reset_speed, 0);
     try testing.expect(e.speed().eql(.normal));
-    try testing.expect(!e.quitRequested());
-    e.apply(.quit, 0);
-    try testing.expect(e.quitRequested());
 }
 
 test "set_input reaches the core on the next frame and stays until changed" {
@@ -475,7 +453,7 @@ test "set_input reaches the core on the next frame and stays until changed" {
 
     e.apply(.{ .set_input = .{ .port = 0, .buttons = b } }, fc.t);
     e.apply(.step, fc.t);
-    try testing.expectEqual(1, (try e.tick(fc.t, no_budget)).ran);
+    try testing.expectEqual(1, try e.tick(fc.t, no_budget));
     try testing.expectEqual(mask, coreButtons(0));
     try testing.expectEqual(0, coreButtons(1));
     // Held: still there on the next frame without another command.
@@ -555,8 +533,7 @@ const Sim = struct {
     /// paused), with the device's callbacks in between.
     fn run(s: *Sim, end: i96) !void {
         while (s.fc.t < end) {
-            const t = try s.e.tick(s.fc.t, no_budget);
-            s.max_ran = @max(s.max_ran, t.ran);
+            s.max_ran = @max(s.max_ran, try s.e.tick(s.fc.t, no_budget));
             s.noteFill();
             const next = @min(end, s.e.nextDeadline(s.fc.t) orelse s.fc.t + 10 * ms);
             while (s.dev_t <= next) : (s.dev_t += 10 * ms) {
@@ -623,13 +600,12 @@ test "pause, resume and speed changes: refill of at most 4 frames, no burst leav
 
     // Step while paused: one frame, silent.
     s.e.apply(.step, s.fc.t);
-    try testing.expectEqual(1, (try s.e.tick(s.fc.t, no_budget)).ran);
+    try testing.expectEqual(1, try s.e.tick(s.fc.t, no_budget));
     try testing.expectEqual(0, s.o.fillFrames());
 
     // Resume: refill, then play.
     s.e.apply(.@"resume", s.fc.t);
-    const t = try s.e.tick(s.fc.t, no_budget);
-    try testing.expect(t.ran <= 4);
+    try testing.expect(try s.e.tick(s.fc.t, no_budget) <= 4);
     try testing.expect(s.o.playing.load(.monotonic));
     try s.run(s.fc.t + ns_per_s);
 
@@ -637,7 +613,7 @@ test "pause, resume and speed changes: refill of at most 4 frames, no burst leav
     s.e.apply(.faster, s.fc.t);
     try testing.expect(!s.e.audio_paced);
     try testing.expect(!s.o.playing.load(.monotonic));
-    try testing.expectEqual(1, (try s.e.tick(s.fc.t, no_budget)).ran);
+    try testing.expectEqual(1, try s.e.tick(s.fc.t, no_budget));
     const at_2x = s.e.frameSeq();
     s.max_ran = 0;
     try s.run(s.fc.t + ns_per_s);
@@ -648,7 +624,7 @@ test "pause, resume and speed changes: refill of at most 4 frames, no burst leav
     // Back to 1x: refill again.
     s.e.apply(.reset_speed, s.fc.t);
     try testing.expect(s.e.audio_paced);
-    try testing.expect((try s.e.tick(s.fc.t, no_budget)).ran <= 4);
+    try testing.expect(try s.e.tick(s.fc.t, no_budget) <= 4);
     try testing.expect(s.o.playing.load(.monotonic));
     const underruns = s.o.underruns.load(.monotonic);
     try s.run(s.fc.t + ns_per_s);
@@ -690,7 +666,7 @@ test "a device failure mid-run goes on with the wall clock, no stall or burst" {
 
     s.o.lost.store(true, .release); // as the stop notification does
     const at = s.e.frameSeq();
-    try testing.expectEqual(1, (try s.e.tick(s.fc.t, no_budget)).ran);
+    try testing.expectEqual(1, try s.e.tick(s.fc.t, no_budget));
     try testing.expect(!s.e.audio_paced);
     try testing.expectEqual(s.fc.t + 16_666_666, s.e.nextDeadline(s.fc.t).?);
     s.max_ran = 0;

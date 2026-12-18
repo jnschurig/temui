@@ -4,9 +4,9 @@
 //! The schedule is absolute: frame `base_frame + k` is due at
 //! `base_ns + k·period`, so jitter in when the loop wakes never accumulates
 //! into drift. It is re-based (to "now", next frame due immediately) on
-//! resume, on a speed change, and when emulation falls more than `max_lag_ns`
-//! behind; only the last counts as a re-base in `rebases`, since it is the
-//! one the user sees as lag.
+//! resume, on a speed change, when audio stops pacing (`Engine`), and when
+//! emulation falls more than `max_lag_ns` behind; only the last counts as a
+//! re-base in `rebases`, since it is the one the user sees as lag.
 
 const std = @import("std");
 
@@ -96,7 +96,9 @@ fn deadline(p: *const Pacer, k: u64, r: f64) i96 {
     return p.base_ns + @as(i96, @intFromFloat(@floor(off)));
 }
 
-fn rebase(p: *Pacer, now_ns: i96) void {
+/// Restarts the schedule at `now_ns` (next frame due then), without counting
+/// a re-base. `Engine` calls it when audio stops pacing.
+pub fn rebaseAt(p: *Pacer, now_ns: i96) void {
     p.base_ns = now_ns;
     p.base_frame = p.frames;
 }
@@ -112,7 +114,7 @@ pub fn due(p: *Pacer, now_ns: i96) u64 {
     const next = p.deadline(k, r);
     if (now_ns < next) return 0;
     if (now_ns - next > max_lag_ns) {
-        p.rebase(now_ns);
+        p.rebaseAt(now_ns);
         p.rebases += 1;
         return 1;
     }
@@ -148,13 +150,7 @@ pub fn resumeAt(p: *Pacer, now_ns: i96) void {
     if (!p.paused) return;
     p.paused = false;
     p.step_credit = 0;
-    p.rebase(now_ns);
-}
-
-/// Restarts the schedule at `now_ns` (next frame due then), without counting
-/// a re-base: for when another clock (audio) was pacing until now.
-pub fn rebaseAt(p: *Pacer, now_ns: i96) void {
-    p.rebase(now_ns);
+    p.rebaseAt(now_ns);
 }
 
 /// While paused, grants exactly one more frame; otherwise ignored.
@@ -165,7 +161,7 @@ pub fn step(p: *Pacer) void {
 pub fn setSpeed(p: *Pacer, speed: Speed, now_ns: i96) void {
     if (speed == .x) std.debug.assert(speed.x > 0);
     p.speed = speed;
-    p.rebase(now_ns);
+    p.rebaseAt(now_ns);
 }
 
 // ---------------------------------------------------------------- tests

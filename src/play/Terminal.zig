@@ -246,7 +246,7 @@ fn resolveIcons(setting: Config.Icons, xtversion: ?[]const u8, term_program: ?[]
             log.info("status line icons: {t} (status_line.icons)", .{setting});
             return if (setting == .ascii) .ascii else .nerdfont;
         },
-        .auto => if (statusline.nerdFontTerminal(xtversion, term_program)) |name| {
+        .auto => if (nerdFontTerminal(xtversion, term_program)) |name| {
             log.info("status line icons: nerdfont ({s} ships Nerd Font symbols)", .{name});
             return .nerdfont;
         } else {
@@ -254,6 +254,34 @@ fn resolveIcons(setting: Config.Icons, xtversion: ?[]const u8, term_program: ?[]
             return .ascii;
         },
     }
+}
+
+/// The terminal that ships Nerd Font symbols, by XTVERSION (`ghostty
+/// 1.2.3`, `kitty(0.39.1)`) and then `TERM_PROGRAM`, or null. Kitty
+/// counts from 0.36, so only by XTVERSION, which has its version.
+fn nerdFontTerminal(xtversion: ?[]const u8, term_program: ?[]const u8) ?[]const u8 {
+    if (xtversion) |v| {
+        var it = std.mem.tokenizeAny(u8, v, " (");
+        if (it.next()) |name| {
+            if (shipsNerdFont(name)) return name;
+            if (std.ascii.eqlIgnoreCase(name, "kitty") and kittyHasNerdFont(it.rest())) return name;
+        }
+    }
+    if (term_program) |n| if (shipsNerdFont(n)) return n;
+    return null;
+}
+
+fn shipsNerdFont(name: []const u8) bool {
+    for ([_][]const u8{ "ghostty", "rex", "wezterm" }) |t| if (std.ascii.eqlIgnoreCase(name, t)) return true;
+    return false;
+}
+
+/// `0.39.1)` (after `kitty(`) is 0.36 or later.
+fn kittyHasNerdFont(version: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, version, ".)");
+    const major = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    const minor = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    return major > 0 or minor >= 36;
 }
 
 fn inputPath(k: cli.Keyboard, detected: bool, windows: bool) Modes.Path {
@@ -323,4 +351,31 @@ test "resolveIcons: a set value wins; auto follows the terminal" {
     try t.expectEqual(statusline.Icons.nerdfont, resolveIcons(.nerdfont, null, null));
     try t.expectEqual(statusline.Icons.nerdfont, resolveIcons(.auto, "kitty(0.39.1)", null));
     try t.expectEqual(statusline.Icons.ascii, resolveIcons(.auto, "XTerm(390)", null));
+}
+
+test "nerdFontTerminal: XTVERSION, then TERM_PROGRAM; kitty from 0.36" {
+    const Case = struct { xt: ?[]const u8, tp: ?[]const u8, want: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .xt = "ghostty 1.2.3", .tp = null, .want = "ghostty" },
+        .{ .xt = "rex 0.1.0-preview.19", .tp = "Rex", .want = "rex" },
+        .{ .xt = "WezTerm 20240203-110809-5046fc22", .tp = null, .want = "WezTerm" },
+        .{ .xt = "kitty(0.39.1)", .tp = null, .want = "kitty" },
+        .{ .xt = "kitty(0.36.0)", .tp = null, .want = "kitty" },
+        .{ .xt = "kitty(1.0.0)", .tp = null, .want = "kitty" },
+        .{ .xt = "kitty(0.35.2)", .tp = null, .want = null },
+        .{ .xt = "kitty(odd)", .tp = null, .want = null },
+        .{ .xt = "kitty", .tp = null, .want = null },
+        // No XTVERSION reply, or a multiplexer's: the environment decides.
+        .{ .xt = null, .tp = "ghostty", .want = "ghostty" },
+        .{ .xt = null, .tp = "WezTerm", .want = "WezTerm" },
+        .{ .xt = "tmux 3.5a", .tp = "Rex", .want = "Rex" },
+        .{ .xt = "tmux 3.5a", .tp = "tmux", .want = null },
+        .{ .xt = "XTerm(390)", .tp = null, .want = null },
+        .{ .xt = null, .tp = "iTerm.app", .want = null },
+        .{ .xt = null, .tp = null, .want = null },
+    };
+    for (cases) |c| {
+        const got = nerdFontTerminal(c.xt, c.tp);
+        if (c.want) |w| try std.testing.expectEqualStrings(w, got.?) else try std.testing.expectEqual(@as(?[]const u8, null), got);
+    }
 }

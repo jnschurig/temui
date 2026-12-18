@@ -99,34 +99,6 @@ pub const Icons = enum { ascii, nerdfont };
 pub const volume_icon = "\u{F057E}";
 pub const mute_icon = "\u{F0581}";
 
-/// The terminal that ships Nerd Font symbols, by XTVERSION (`ghostty
-/// 1.2.3`, `kitty(0.39.1)`) and then `TERM_PROGRAM`, or null. Kitty
-/// counts from 0.36, so only by XTVERSION, which has its version.
-pub fn nerdFontTerminal(xtversion: ?[]const u8, term_program: ?[]const u8) ?[]const u8 {
-    if (xtversion) |v| {
-        var it = std.mem.tokenizeAny(u8, v, " (");
-        if (it.next()) |name| {
-            if (shipsNerdFont(name)) return name;
-            if (std.ascii.eqlIgnoreCase(name, "kitty") and kittyHasNerdFont(it.rest())) return name;
-        }
-    }
-    if (term_program) |n| if (shipsNerdFont(n)) return n;
-    return null;
-}
-
-fn shipsNerdFont(name: []const u8) bool {
-    for ([_][]const u8{ "ghostty", "rex", "wezterm" }) |t| if (std.ascii.eqlIgnoreCase(name, t)) return true;
-    return false;
-}
-
-/// `0.39.1)` (after `kitty(`) is 0.36 or later.
-fn kittyHasNerdFont(version: []const u8) bool {
-    var it = std.mem.tokenizeAny(u8, version, ".)");
-    const major = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
-    const minor = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
-    return major > 0 or minor >= 36;
-}
-
 /// The audio setting, not what is audible: paused or fast, it still
 /// reads `vol 60%`.
 pub const Audio = union(enum) {
@@ -134,8 +106,11 @@ pub const Audio = union(enum) {
     hidden,
     /// No audio output: `no audio`.
     none,
-    on: struct { volume: u8, muted: bool },
+    on: Volume,
 };
+
+/// The volume in percent, and whether it is muted.
+pub const Volume = struct { volume: u8, muted: bool };
 
 pub const State = struct {
     mode: Label,
@@ -675,31 +650,4 @@ test "Nerd Font icons: the audio item, its strike after the icon, one cell each"
     // No output keeps its words.
     row = format(&buf, .{ .mode = .game, .audio = .none, .icons = .nerdfont }, default_layout, 16);
     try testing.expectEqualStrings(" GAME  no audio ", row.text);
-}
-
-test "nerdFontTerminal: XTVERSION, then TERM_PROGRAM; kitty from 0.36" {
-    const Case = struct { xt: ?[]const u8, tp: ?[]const u8, want: ?[]const u8 };
-    const cases = [_]Case{
-        .{ .xt = "ghostty 1.2.3", .tp = null, .want = "ghostty" },
-        .{ .xt = "rex 0.1.0-preview.19", .tp = "Rex", .want = "rex" },
-        .{ .xt = "WezTerm 20240203-110809-5046fc22", .tp = null, .want = "WezTerm" },
-        .{ .xt = "kitty(0.39.1)", .tp = null, .want = "kitty" },
-        .{ .xt = "kitty(0.36.0)", .tp = null, .want = "kitty" },
-        .{ .xt = "kitty(1.0.0)", .tp = null, .want = "kitty" },
-        .{ .xt = "kitty(0.35.2)", .tp = null, .want = null },
-        .{ .xt = "kitty(odd)", .tp = null, .want = null },
-        .{ .xt = "kitty", .tp = null, .want = null },
-        // No XTVERSION reply, or a multiplexer's: the environment decides.
-        .{ .xt = null, .tp = "ghostty", .want = "ghostty" },
-        .{ .xt = null, .tp = "WezTerm", .want = "WezTerm" },
-        .{ .xt = "tmux 3.5a", .tp = "Rex", .want = "Rex" },
-        .{ .xt = "tmux 3.5a", .tp = "tmux", .want = null },
-        .{ .xt = "XTerm(390)", .tp = null, .want = null },
-        .{ .xt = null, .tp = "iTerm.app", .want = null },
-        .{ .xt = null, .tp = null, .want = null },
-    };
-    for (cases) |c| {
-        const got = nerdFontTerminal(c.xt, c.tp);
-        if (c.want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expectEqual(@as(?[]const u8, null), got);
-    }
 }

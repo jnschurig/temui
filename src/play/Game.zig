@@ -119,12 +119,7 @@ pub const Outcome = struct {
     audio_changed: bool = false,
 
     fn merge(a: *Outcome, b: Outcome) void {
-        a.quit = a.quit or b.quit;
-        a.open_browser = a.open_browser or b.open_browser;
-        a.close_game = a.close_game or b.close_game;
-        a.open_controls = a.open_controls or b.open_controls;
-        a.recheck_keyboard = a.recheck_keyboard or b.recheck_keyboard;
-        a.audio_changed = a.audio_changed or b.audio_changed;
+        inline for (@typeInfo(Outcome).@"struct".field_names) |name| @field(a, name) = @field(a, name) or @field(b, name);
     }
 };
 
@@ -731,7 +726,9 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
             out.audio_changed = true;
         },
         // Never on Windows: the console path always has releases.
-        .recheck_keyboard => if (builtin.os.tag != .windows) out.merge(.{ .recheck_keyboard = true }),
+        .recheck_keyboard => if (builtin.os.tag != .windows) {
+            out.recheck_keyboard = true;
+        },
         .state => |cmd| g.applyState(cmd),
         .quit => out.quit = true,
         .open_browser => out.open_browser = true,
@@ -762,10 +759,7 @@ pub fn explorerOpen(g: *const Game) bool {
 /// Opens the explorer over this game (a notice instead when there are no
 /// save states to name). A running game is paused and every port let go of.
 fn openExplorer(g: *Game, mode: common.StateDir, t: i96) void {
-    const verb = switch (mode) {
-        .save => "save",
-        .load => "load",
-    };
+    const verb = @tagName(mode);
     const st = g.statesOrNotice(verb) orelse return;
     if (!States.supported()) return g.setNotice("Can't {s}: this core doesn't support save states", .{verb});
     const listing = st.listNamed(g.gpa) catch return g.setNotice("Can't open the named states: out of memory", .{});
