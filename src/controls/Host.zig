@@ -147,12 +147,7 @@ pub fn resize(h: *Host, cols: u32, rows: u32) void {
 /// Draws the screen: a panel over `game`'s dimmed still frame, or the
 /// whole window (no game, or a window too small for a panel).
 pub fn draw(h: *Host, game: ?*Game, ws: ?caps.WinSize) !void {
-    const rect = if (game != null) panel.panelFor(h.view.frame.cols, h.view.frame.rows) else null;
-    if (game) |g| if (h.backdrop_stale or !std.meta.eql(rect, h.view.frame.panel)) {
-        if (rect) |p| try g.backdrop(p, ws) else try g.@"suspend"();
-    };
-    h.backdrop_stale = false;
-    h.view.frame.panel = rect;
+    try Game.showPanel(game, &h.view.frame, ws, &h.backdrop_stale);
     h.out.clearRetainingCapacity();
     try h.view.draw(&h.out.writer, &h.screen);
     try session.writeOut(h.out.written());

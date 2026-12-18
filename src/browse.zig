@@ -596,10 +596,7 @@ const App = struct {
         try a.browser.setLoaded(rom, stem);
         a.sess.modes.prepareLaunch(stem, a.sess.controls.mapping(system), a.sess.game.quitResumes());
         // Clears the browser off the screen.
-        a.sess.game.resumeView(a.sess.term.window()) catch |e| {
-            a.sess.diag.set("drawing failed: {t}", .{e});
-            return e;
-        };
+        try a.sess.game.resumeView(a.sess.term.window(), a.sess.diag);
 
         const dir = if (path.parent(rom, os)) |p| p.dir else null;
         // `--core` may be relative.
@@ -679,10 +676,7 @@ const App = struct {
         const l = &(a.loaded orelse return);
         if (l.shown) return;
         l.shown = true;
-        a.sess.game.resumeView(a.sess.term.window()) catch |e| {
-            a.sess.diag.set("drawing failed: {t}", .{e});
-            return e;
-        };
+        try a.sess.game.resumeView(a.sess.term.window(), a.sess.diag);
         if (l.was_running) a.sess.game.engine.apply(.@"resume", t);
         log.info("back to the game{s}", .{if (l.was_running) ", running" else ", paused"});
     }
@@ -916,16 +910,10 @@ const App = struct {
     fn draw(a: *App) !void {
         // Over a loaded game the browser is a panel, with the game dimmed
         // around it; in a window too small for one, the whole window.
-        const rect = if (a.loaded != null) panel.panelFor(a.view.frame.cols, a.view.frame.rows) else null;
-        if (a.loaded != null and (a.backdrop_stale or !std.meta.eql(rect, a.view.frame.panel))) {
-            const drawn = if (rect) |p| a.sess.game.backdrop(p, a.sess.term.window()) else a.sess.game.@"suspend"();
-            drawn catch |e| {
-                a.sess.diag.set("drawing failed: {t}", .{e});
-                return e;
-            };
-        }
-        a.backdrop_stale = false;
-        a.view.frame.panel = rect;
+        Game.showPanel(a.game(), &a.view.frame, a.sess.term.window(), &a.backdrop_stale) catch |e| {
+            a.sess.diag.set("drawing failed: {t}", .{e});
+            return e;
+        };
         a.out.clearRetainingCapacity();
         try a.view.draw(&a.out.writer, &a.browser);
         session.writeOut(a.out.written()) catch |err| {

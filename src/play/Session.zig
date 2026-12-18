@@ -229,10 +229,7 @@ pub fn controlsKey(s: *Session, in: keys.Input, t: i96) ControlsHost.Outcome {
 /// panel, at the window's size now, then `handoff` (Ctrl-C: the quit
 /// prompt, as from the game), if any. Returns its outcome.
 pub fn backToGame(s: *Session, handoff: ?keys.Event, t: i96) !Game.Outcome {
-    s.game.resumeView(s.term.window()) catch |err| {
-        s.diag.set("drawing failed: {t}", .{err});
-        return err;
-    };
+    try s.game.resumeView(s.term.window(), s.diag);
     const e = handoff orelse return .{};
     return s.gameKey(.{ .key = e }, t);
 }

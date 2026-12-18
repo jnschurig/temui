@@ -605,10 +605,7 @@ pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void 
     if (g.ex.repaint) {
         g.ex.repaint = false;
         // A full repaint over the panel, at the window's size now.
-        g.resumeView(g.window) catch |err| {
-            diag.set("drawing failed: {t}", .{err});
-            return err;
-        };
+        try g.resumeView(g.window, diag);
     }
     var now = now_in;
     g.tickSaves(now);
@@ -667,14 +664,23 @@ pub fn resize(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
     };
 }
 
-/// Removes the image and clears the screen, for the browser to draw over.
-pub fn @"suspend"(g: *Game) !void {
-    try g.viewer.resize(null, g.engine.stats());
+/// Lays out a panel (the browser, the controls screen, the explorer) over
+/// `game`, if any: around its paused frame, dimmed, or over a cleared
+/// screen when the window has no room for one (`panel.panelFor`). The
+/// backdrop is drawn again when `stale.*` or the panel moved. Without a
+/// game the panel is the whole window.
+pub fn showPanel(game: ?*Game, frame: *panel.Frame, ws: ?caps.WinSize, stale: *bool) !void {
+    const rect = if (game != null) panel.panelFor(frame.cols, frame.rows) else null;
+    if (game) |g| if (stale.* or !std.meta.eql(rect, frame.panel)) {
+        if (rect) |p| try g.backdrop(p, ws) else try g.viewer.resize(null, g.engine.stats());
+    };
+    stale.* = false;
+    frame.panel = rect;
 }
 
-/// Clears the screen and draws the paused game, dimmed, around `area`,
-/// the browser's panel (see `Viewer.backdrop`), in `ws`.
-pub fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
+/// Clears the screen and draws the paused game, dimmed, around `area`
+/// (see `Viewer.backdrop`), in `ws`.
+fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
     try g.viewer.backdrop(
         Renderer.frameFrom(g.engine.frame()),
         if (g.engine.aspect()) |a| @floatCast(a) else null,
@@ -684,10 +690,14 @@ pub fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
     );
 }
 
-/// Shows the game again in `ws`: a full repaint on the next tick.
-pub fn resumeView(g: *Game, ws: ?caps.WinSize) !void {
+/// Shows the game again in `ws`: a full repaint on the next tick. On
+/// failure `diag` says why.
+pub fn resumeView(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
     if (ws) |s| g.window = s;
-    try g.viewer.resize(ws, g.engine.stats());
+    g.viewer.resize(ws, g.engine.stats()) catch |err| {
+        diag.set("drawing failed: {t}", .{err});
+        return err;
+    };
 }
 
 /// Routes one key to the explorer while it is open, else to the shared
@@ -875,12 +885,7 @@ fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void
 
 fn drawExplorer(g: *Game) !void {
     const e = &g.ex;
-    const rect = panel.panelFor(g.window.cols, g.window.rows);
-    if (e.backdrop_stale or !std.meta.eql(rect, e.view.frame.panel)) {
-        if (rect) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
-    }
-    e.backdrop_stale = false;
-    e.view.frame.panel = rect;
+    try showPanel(g, &e.view.frame, g.window, &e.backdrop_stale);
     e.out.clearRetainingCapacity();
     try e.view.draw(&e.out.writer, &e.x);
     try g.output.writeFn(g.output.ctx, e.out.written());
