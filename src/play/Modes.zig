@@ -53,6 +53,7 @@ const map = @import("../controls/map.zig");
 const Engine = @import("Engine.zig");
 const FixedHold = @import("FixedHold.zig");
 const leader = @import("../ui/leader.zig");
+const keyname = @import("../config/keyname.zig");
 const common = @import("../ui/common.zig");
 const effects = @import("../ui/effects.zig");
 
@@ -76,11 +77,11 @@ pub const Path = enum {
 
 pub const Config = struct {
     path: Path,
-    /// The mode key (`input.mode_key`): a Ctrl chord.
-    mode_key: leader.Key = .ctrl_bracket,
-    /// The leader (`input.leader`): opens and closes the menus, ahead of
-    /// every other binding.
-    leader: leader.Key = .space,
+    /// The mode key (a Ctrl chord); the leader, which opens and closes the
+    /// menus ahead of every other binding; and the quick save and load
+    /// keys, which act at once in game and TUI mode and never reach the
+    /// game.
+    keys: keyname.Reserved = .{},
     /// The running game's mapping. Read on every key and frame, so a change
     /// made through the pointer applies at once.
     mapping: *const map.Mapping = &default_mapping,
@@ -90,10 +91,6 @@ pub const Config = struct {
     browser: bool = false,
     /// The game starts paused (`--paused`): seeds `held_pause`.
     paused: bool = false,
-    /// `input.quick_save` and `input.quick_load`: act at once in game and
-    /// TUI mode, and never reach the game.
-    quick_save: leader.Key = .{ .ctrl = 's' },
-    quick_load: leader.Key = .{ .ctrl = 'l' },
     /// Quitting writes a resume state (D11): for the log.
     quit_resumes: bool = false,
 };
@@ -456,7 +453,7 @@ pub fn view(m: *const Modes) View {
             else => null,
         } else null,
         .box = box,
-        .leader = m.config.leader,
+        .leader = m.config.keys.leader,
         .notice = if (m.notice) |n| n.text else null,
         .held_pause = m.held_pause,
     };
@@ -742,8 +739,8 @@ fn quitKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
 
 /// The quick save or load `e` is, if either.
 fn quickKey(m: *const Modes, e: keys.Event) ?StateCmd {
-    if (leader.matches(m.config.quick_save, e)) return .quick_save;
-    if (leader.matches(m.config.quick_load, e)) return .quick_load;
+    if (leader.matches(m.config.keys.quick_save, e)) return .quick_save;
+    if (leader.matches(m.config.keys.quick_load, e)) return .quick_load;
     return null;
 }
 
@@ -832,11 +829,11 @@ pub fn labelOf(a: Action) []const u8 {
 }
 
 fn isLeader(m: *const Modes, e: keys.Event) bool {
-    return leader.matches(m.config.leader, e);
+    return leader.matches(m.config.keys.leader, e);
 }
 
 fn isModeKey(m: *const Modes, e: keys.Event) bool {
-    if (leader.matches(m.config.mode_key, e)) return true;
+    if (leader.matches(m.config.keys.mode_key, e)) return true;
     return m.path.hasReleases() and e.key == .named and e.key.named == .escape and !e.mods.chord();
 }
 
@@ -1269,7 +1266,7 @@ test "+ (or =), - and 0 change the speed in game mode too, once per press" {
 }
 
 test "--mode-key changes the chord; Ctrl-] then is just unbound" {
-    var h: Harness = .init(.{ .path = .kitty, .mode_key = .{ .ctrl = 'g' } });
+    var h: Harness = .init(.{ .path = .kitty, .keys = .{ .mode_key = .{ .ctrl = 'g' } } });
     _ = h.key(ctrl(']'), 0);
     try testing.expectEqual(Mode.game, h.m.view().mode);
     _ = h.key(ctrl('g'), 1);
@@ -1283,7 +1280,7 @@ test "a named mode key: Ctrl-Tab and Ctrl-Enter toggle, plain Tab and Enter don'
         }
     }.ev;
     for ([_]struct { leader.Key, keys.Named }{ .{ .{ .ctrl_named = .tab }, .tab }, .{ .{ .ctrl_named = .enter }, .enter } }) |c| {
-        var h: Harness = .init(.{ .path = .kitty, .mode_key = c[0] });
+        var h: Harness = .init(.{ .path = .kitty, .keys = .{ .mode_key = c[0] } });
         // The plain key in game mode stays in game mode; Ctrl-] is unbound.
         _ = h.key(named(c[1]), 0);
         _ = h.key(ctrl(']'), 1);
@@ -1298,7 +1295,7 @@ test "a named mode key: Ctrl-Tab and Ctrl-Enter toggle, plain Tab and Enter don'
         try testing.expectEqual(Mode.game, h.m.view().mode);
     }
     // Plain Tab in TUI mode doesn't enter game mode.
-    var h: Harness = .init(.{ .path = .kitty, .mode_key = .{ .ctrl_named = .tab } });
+    var h: Harness = .init(.{ .path = .kitty, .keys = .{ .mode_key = .{ .ctrl_named = .tab } } });
     _ = h.key(named(.escape), 0);
     try testing.expectEqual(Mode.tui, h.m.view().mode);
     _ = h.key(named(.tab), 1);
@@ -2258,7 +2255,7 @@ test "leader: a configured leader opens and closes the menus in both modes, and 
     try table.addController();
     _ = table.bind(.{ .port = 1, .button = .l }, .{ .char = ' ' });
     for ([_]leader.Key{ .{ .char = ',' }, .{ .function = 1 }, .{ .ctrl = 'g' }, .{ .ctrl_named = .tab } }) |lead| {
-        var h: Harness = .init(.{ .path = .kitty, .leader = lead, .mapping = &table });
+        var h: Harness = .init(.{ .path = .kitty, .keys = .{ .leader = lead }, .mapping = &table });
         const press_l = leader.event(lead);
         var release_l = press_l;
         release_l.kind = .release;
@@ -2293,7 +2290,7 @@ test "leader: a configured leader opens and closes the menus in both modes, and 
 }
 
 test "leader: it wins over a binding it shadows" {
-    var h: Harness = .init(.{ .path = .kitty, .leader = .{ .char = 'k' } });
+    var h: Harness = .init(.{ .path = .kitty, .keys = .{ .leader = .{ .char = 'k' } } });
     // `k` is B in game mode: it opens the menu instead.
     _ = h.key(press('k'), 1);
     try testing.expect(h.m.view().menu != null);
@@ -2558,7 +2555,7 @@ test "quick keys: act at once in game and TUI mode, on presses only, and never r
 }
 
 test "quick keys: configurable; a modal box or an open menu takes them" {
-    var h: Harness = .init(.{ .path = .kitty, .quick_save = .{ .function = 5 }, .quick_load = .{ .function = 9 } });
+    var h: Harness = .init(.{ .path = .kitty, .keys = .{ .quick_save = .{ .function = 5 }, .quick_load = .{ .function = 9 } } });
     try testing.expect(stateFx(h.key(ctrl('s'), 0)) == null);
     try testing.expectEqual(StateCmd.quick_save, stateFx(h.key(named(.f5), 1)).?);
     try testing.expectEqual(StateCmd.quick_load, stateFx(h.key(named(.f9), 2)).?);

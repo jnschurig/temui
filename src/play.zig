@@ -43,10 +43,58 @@ const working = @import("fs/cwd.zig");
 const path = @import("fs/path.zig");
 const layout = @import("saves/layout.zig");
 const session = @import("term/session.zig");
+const statusline = @import("ui/statusline.zig");
 
 const log = std.log.scoped(.play);
 const is_windows = builtin.os.tag == .windows;
 const ns_per_s = std.time.ns_per_s;
+
+/// What a launch adds to `gameConfig`'s shared values, from `play`'s
+/// command line or the browser's.
+pub const Launch = struct {
+    core: []const u8,
+    rom: []const u8,
+    /// `--overlay`: the detailed stats.
+    overlay: bool,
+    /// False with `--no-audio`.
+    audio: bool,
+    /// `status_line.game` and `status_line.browser` (the explorer's).
+    layout: statusline.Layout,
+    panel_layout: statusline.Layout,
+    /// `layout.saveDir`'s; null: saving is off.
+    save_dir: ?[]const u8,
+    save_system: layout.System,
+};
+
+/// `Game.start`'s config, as `play` and the browser launch a game: from
+/// the config-derived `t`, the terminal and the start volume. `play` adds
+/// what only it takes (`--option`, `--paused`, `--state` and the dirs).
+pub fn gameConfig(l: Launch, t: *const cli.Tuning, term: *Terminal, level: state.Audio) Game.Config {
+    return .{
+        .core_path = l.core,
+        .rom_path = l.rom,
+        .speed = t.speed,
+        .present_fps = t.present_fps,
+        .detailed_stats = l.overlay,
+        .audio = l.audio,
+        .volume_step = t.volume_step,
+        .volume = level.volume_pct,
+        .muted = level.muted,
+        .choice = term.choice,
+        .window = term.window(),
+        .layout = l.layout,
+        .icons = term.icons,
+        .explorer_keys = t.keys,
+        .panel_layout = l.panel_layout,
+        .drain = term.drainPtr(),
+        .saves = .{
+            .dir = l.save_dir,
+            .system = l.save_system,
+            .autosave_interval = t.saves.autosave_interval,
+            .@"resume" = t.saves.@"resume",
+        },
+    };
+}
 
 /// Runs `play` until the user quits, `--duration` ends or input closes.
 /// On success the exit summary is written to `summary` (print it once this
@@ -75,39 +123,26 @@ pub fn run(
         store.flush();
         store.deinit();
     }
-    const level = store.startAudio(p.volume);
-    const save_dir = try layout.saveDir(arena_state.allocator(), p.saves.dir, env);
+    const level = store.startAudio(p.tuning.volume);
+    const save_dir = try layout.saveDir(arena_state.allocator(), p.tuning.saves.dir, env);
 
-    var game: Game = undefined;
-    try game.start(gpa, io, .{
-        .core_path = p.core,
-        .rom_path = p.rom,
-        .system_dir = p.system_dir,
-        .save_dir = p.save_dir,
-        .options = p.options(),
-        .speed = p.speed,
-        .paused = p.paused,
-        .present_fps = p.present_fps,
-        .detailed_stats = p.overlay,
+    var cfg = gameConfig(.{
+        .core = p.core,
+        .rom = p.rom,
+        .overlay = p.overlay,
         .audio = p.audio,
-        .volume_step = p.volume_step,
-        .volume = level.volume_pct,
-        .muted = level.muted,
-        .choice = term.choice,
-        .window = term.window(),
         .layout = opts.status_line.game,
-        .icons = term.icons,
-        .explorer_keys = .{ .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load },
         .panel_layout = opts.status_line.browser,
-        .drain = term.drainPtr(),
-        .saves = .{
-            .dir = save_dir,
-            .system = p.save_system,
-            .autosave_interval = p.saves.autosave_interval,
-            .@"resume" = p.saves.@"resume",
-        },
-        .state = if (p.state_file) |f| .{ .path = f, .arg = p.state.? } else null,
-    }, diag);
+        .save_dir = save_dir,
+        .save_system = p.save_system,
+    }, &p.tuning, &term, level);
+    cfg.system_dir = p.system_dir;
+    cfg.save_dir = p.save_dir;
+    cfg.options = p.options();
+    cfg.paused = p.paused;
+    cfg.state = if (p.state_file) |f| .{ .path = f, .arg = p.state.? } else null;
+    var game: Game = undefined;
+    try game.start(gpa, io, cfg, diag);
     defer game.stop();
     // Runs before the teardown above: nothing below may race the thread.
     defer term.watchdog.stop();
@@ -119,7 +154,7 @@ pub fn run(
     // at once.
     var controls: ControlsHost = undefined;
     const ws = term.window();
-    controls.init(gpa, io, opts.controls, .{ .leader = p.leader, .mode_key = p.mode_key, .quick_save = p.quick_save, .quick_load = p.quick_load }, .{
+    controls.init(gpa, io, opts.controls, p.tuning.keys, .{
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
@@ -129,7 +164,7 @@ pub fn run(
     defer controls.deinit();
     log.info("controls: {t}", .{p.system});
     const name = std.fs.path.stem(p.rom);
-    var modes: Modes = .init(.{ .path = term.path, .mode_key = p.mode_key, .leader = p.leader, .quick_save = p.quick_save, .quick_load = p.quick_load, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused, .quit_resumes = game.quitResumes() });
+    var modes: Modes = .init(.{ .path = term.path, .keys = p.tuning.keys, .mapping = controls.mapping(p.system), .game_name = name, .paused = p.paused, .quit_resumes = game.quitResumes() });
     if (opts.startup_notice.len > 0) modes.showNotice(opts.startup_notice, clock.now());
     const start = clock.now();
     const end_ns: ?i96 = if (p.duration_s) |s| start + @as(i96, @intFromFloat(s * ns_per_s)) else null;

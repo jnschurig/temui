@@ -18,7 +18,7 @@ const schema = @import("schema.zig");
 const Config = @This();
 
 roms: Roms = .{},
-input: Input = .{},
+input: keyname.Reserved = .{},
 audio: Audio = .{},
 video: Video = .{},
 emulation: Emulation = .{},
@@ -47,21 +47,6 @@ pub const Roms = struct {
     dir: ?[]const u8 = null,
     /// Bare `temui` opens the last ROM played.
     open_last: bool = false,
-};
-
-pub const Input = struct {
-    leader: keyname.Key = .space,
-    /// Always a `.ctrl` chord.
-    mode_key: keyname.Key = .ctrl_bracket,
-    /// A Ctrl chord or a function key: writes the quick save state.
-    quick_save: keyname.Key = .{ .ctrl = 's' },
-    /// A Ctrl chord or a function key: loads the quick save state.
-    quick_load: keyname.Key = .{ .ctrl = 'l' },
-
-    /// The keys a game binding can't take.
-    pub fn reserved(i: Input) keyname.Reserved {
-        return .{ .leader = i.leader, .mode_key = i.mode_key, .quick_save = i.quick_save, .quick_load = i.quick_load };
-    }
 };
 
 pub const Audio = struct {

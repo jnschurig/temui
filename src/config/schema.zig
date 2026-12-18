@@ -339,7 +339,7 @@ pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: 
 }
 
 /// Before a message about `controls.lua`'s value.
-pub const controls_label = "controls.lua: ";
+pub const controls_label = @import("../controls/file.zig").name ++ ": ";
 
 const system_names = blk: {
     const vs = std.enums.values(map.System);
@@ -413,17 +413,17 @@ pub fn keepRunKeys(cfg: *Config) void {
 /// (`shadowedInControlsLua`).
 pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    const in = &cfg.input;
-    const pairs = [_]struct { []const u8, keyname.Key, []const u8, keyname.Key }{
-        .{ "input.leader", in.leader, "input.mode_key", in.mode_key },
-        .{ "input.quick_save", in.quick_save, "input.leader", in.leader },
-        .{ "input.quick_save", in.quick_save, "input.mode_key", in.mode_key },
-        .{ "input.quick_load", in.quick_load, "input.leader", in.leader },
-        .{ "input.quick_load", in.quick_load, "input.mode_key", in.mode_key },
-        .{ "input.quick_load", in.quick_load, "input.quick_save", in.quick_save },
+    // The first is named first in the message.
+    const pairs = [_][2]keyname.Reserved.Which{
+        .{ .leader, .mode_key },
+        .{ .quick_save, .leader },
+        .{ .quick_save, .mode_key },
+        .{ .quick_load, .leader },
+        .{ .quick_load, .mode_key },
+        .{ .quick_load, .quick_save },
     };
-    for (pairs) |p| if (p[1].eql(p[3]))
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}: the same key as {s} ({f}); they must differ", .{ p[0], p[2], p[1] }));
+    for (pairs) |p| if (cfg.input.get(p[0]).eql(cfg.input.get(p[1])))
+        try out.append(scratch, try std.fmt.allocPrint(scratch, "input.{t}: the same key as input.{t} ({f}); they must differ", .{ p[0], p[1], cfg.input.get(p[0]) }));
     for (std.enums.values(map.System)) |sys| {
         if (cfg.controls_from.get(sys) == .config)
             try reservedIn(cfg, scratch, &out, "controls.", @tagName(sys), cfg.controlsFor(sys), "");
@@ -450,21 +450,22 @@ pub fn shadowedInControlsLua(cfg: *const Config, scratch: Allocator) Allocator.E
 }
 
 fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]const u8), label: []const u8, sys_name: []const u8, m: *const map.Mapping, suffix: []const u8) Allocator.Error!void {
-    // A reserved key set by a flag is named, as the clash may be the flag's.
-    const by_flag = [_]struct { []const u8, []const u8 }{
-        .{ "the leader", "input.leader" },
-        .{ "the mode key", "input.mode_key" },
-        .{ "the quick-save key", "input.quick_save" },
-        .{ "the quick-load key", "input.quick_load" },
-    };
     for (m.slice(), 1..) |*c, n| for (m.system.buttons()) |b| {
         const k = c.keys.get(b) orelse continue;
-        const why = keyname.reservedWhy(k, cfg.input.reserved()) orelse continue;
+        const why = keyname.reservedReason(k, cfg.input) orelse continue;
+        // A reserved key set by a flag is named, as the clash may be the flag's.
         var flag: []const u8 = "";
-        inline for (by_flag) |f| {
-            if (std.mem.startsWith(u8, why, f[0]) and cfg.source[comptime find(f[1]).?] == .flag) flag = " (--" ++ f[1] ++ ")";
-        }
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why, flag, suffix }));
+        if (why.by) |w| if (cfg.source[reservedIndex(w)] == .flag) {
+            flag = try std.fmt.allocPrint(scratch, " (--input.{t})", .{w});
+        };
+        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why.text, flag, suffix }));
+    };
+}
+
+/// The index in `keys` of `input.<w>`.
+pub fn reservedIndex(w: keyname.Reserved.Which) usize {
+    return switch (w) {
+        inline else => |t| comptime find("input." ++ @tagName(t)).?,
     };
 }
 
@@ -677,9 +678,14 @@ fn choices(comptime E: type) []const u8 {
 
 // ---- Keys ----------------------------------------------------------------------
 
-fn applyRomsDir(ctx: *Ctx, v: Value) Fail!void {
+/// A path: a non-empty string without NUL, `~` expanded.
+fn pathValue(ctx: *Ctx, v: Value) Fail![]const u8 {
     if (v != .string or v.string.len == 0 or std.mem.indexOfScalar(u8, v.string, 0) != null) return error.Invalid;
-    ctx.cfg.roms.dir = try path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
+    return path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
+}
+
+fn applyRomsDir(ctx: *Ctx, v: Value) Fail!void {
+    ctx.cfg.roms.dir = try pathValue(ctx, v);
 }
 
 fn applyLeader(ctx: *Ctx, v: Value) Fail!void {
@@ -709,12 +715,12 @@ fn quickKeyFor(comptime p: []const u8, comptime doc: []const u8) Key {
     return .{ .path = p, .doc = doc, .expected = quick_key_expected, .apply = S.apply };
 }
 
+/// Absolute as the browser takes it (`C:saves` is `C:\saves`), and
+/// normalized, so the OS opens it as shown.
 fn applySavesDir(ctx: *Ctx, v: Value) Fail!void {
-    if (v != .string or v.string.len == 0 or std.mem.indexOfScalar(u8, v.string, 0) != null) return error.Invalid;
-    const p = try path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
-    const abs = if (ctx.opts.os == .windows) std.fs.path.isAbsoluteWindows(p) else std.fs.path.isAbsolutePosix(p);
-    if (!abs) return error.Invalid;
-    ctx.cfg.saves.dir = p;
+    const p = try pathValue(ctx, v);
+    if (!path_mod.isAbsolute(p, ctx.opts.os)) return error.Invalid;
+    ctx.cfg.saves.dir = try path_mod.normalize(ctx.cfg.allocator(), p, ctx.opts.os);
 }
 
 fn applyAutosaveInterval(ctx: *Ctx, v: Value) Fail!void {
@@ -813,7 +819,7 @@ fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, c
 }
 
 const component_expected = "a component: " ++ choices(statusline.Component);
-const segments = [_][]const u8{ "left", "center", "right" };
+const segments = std.meta.fieldNames(statusline.Layout);
 
 fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
     const S = struct {
@@ -825,18 +831,16 @@ fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
                     try ctx.warn("{s}[{f}]: unknown key, ignored", .{ p, described(e.key) });
                     continue;
                 };
-                const list = if (std.mem.eql(u8, seg, "left"))
-                    &lay.left
-                else if (std.mem.eql(u8, seg, "center"))
-                    &lay.center
-                else if (std.mem.eql(u8, seg, "right"))
-                    &lay.right
-                else {
+                const known = inline for (segments) |name| {
+                    if (std.mem.eql(u8, seg, name)) {
+                        @field(lay, name) = try components(ctx, seg, e.value);
+                        break true;
+                    }
+                } else false;
+                if (!known) {
                     const shown = try std.fmt.allocPrint(ctx.scratch, "{s}.{s}", .{ p, seg });
-                    try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, seg, &segments));
-                    continue;
-                };
-                list.* = try components(ctx, seg, e.value);
+                    try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, seg, segments));
+                }
             }
             field(p, ctx.cfg).* = lay;
         }
@@ -908,9 +912,9 @@ const GameName = struct {
     k: term_keys.Key,
 
     pub fn format(g: GameName, w: *Writer) Writer.Error!void {
-        var buf: [16]u8 = undefined;
+        var buf: [keyname.max_game_name]u8 = undefined;
         var bw: Writer = .fixed(&buf);
-        keyname.formatGame(g.k, &bw) catch {};
+        keyname.formatGame(g.k, &bw) catch unreachable; // sized for the longest
         try lua.writeString(w, bw.buffered());
     }
 };
@@ -1024,7 +1028,7 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
     }
     if (T == statusline.Layout) {
         try w.writeAll("{ ");
-        inline for (.{ "left", "center", "right" }, 0..) |seg, i| {
+        inline for (segments, 0..) |seg, i| {
             if (i > 0) try w.writeAll(", ");
             try w.writeAll(seg ++ " = {");
             for (@field(v, seg), 0..) |comp, j| try w.print("{s} \"{t}\"", .{ if (j == 0) "" else ",", comp });
@@ -1292,7 +1296,8 @@ test "every flag key: valid and invalid text" {
         .{ "cores.buildbot_url", "https://m.example/x", "\"https://m.example/x\"" },
         .{ "cores.buildbot_url", "ftp://x", null },
         .{ "saves.dir", "~", "\"/h\"" },
-        .{ "saves.dir", "/s/", "\"/s/\"" },
+        .{ "saves.dir", "/s/", "\"/s\"" },
+        .{ "saves.dir", "/s/./a/../b", "\"/s/b\"" },
         .{ "saves.dir", "s", null },
         .{ "saves.autosave_interval", "5", "5" },
         .{ "saves.autosave_interval", "max", null },
@@ -1327,6 +1332,27 @@ test "every flag key: valid and invalid text" {
         "--emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got \"fast\"",
         (try applyText(&cfg, arena.allocator(), find("emulation.speed").?, "fast", "--emulation.speed", .{})).?,
     );
+}
+
+test "saves.dir on Windows: a drive letter is enough, a rooted path without one isn't, stored normalized" {
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "C:saves", "\"C:\\\\saves\"" },
+        .{ "c:/a//b/", "\"C:\\\\a\\\\b\"" },
+        .{ "\\\\srv\\share\\s", "\"\\\\\\\\srv\\\\share\\\\s\"" },
+        .{ "\\saves", null },
+        .{ "saves", null },
+    };
+    for (cases) |cs| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var cfg: Config = try .init(testing.allocator);
+        defer cfg.deinit();
+        const msg = try applyText(&cfg, arena.allocator(), find("saves.dir").?, cs[0], "--saves.dir", .{ .os = .windows });
+        if (cs[1]) |want| {
+            try testing.expectEqual(null, msg);
+            try testing.expectEqualStrings(want, try showOf(&cfg, "saves.dir"));
+        } else try testing.expect(msg != null);
+    }
 }
 
 test "only table-valued keys are not flags" {

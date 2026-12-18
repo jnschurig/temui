@@ -26,7 +26,7 @@ pub const file_name = "config.lua";
 
 /// The module temui writes remaps to, and its file.
 pub const controls_module = "controls";
-pub const controls_file = "controls.lua";
+pub const controls_file = @import("../controls/file.zig").name;
 
 /// What runs when there is no `config.lua` at the default path.
 pub const builtin_config = "return { controls = require \"controls\" }";

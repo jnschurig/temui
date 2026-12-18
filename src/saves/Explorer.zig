@@ -35,6 +35,7 @@ const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
 const text = @import("../term/text.zig");
 const leader = @import("../ui/leader.zig");
+const keyname = @import("../config/keyname.zig");
 const common = @import("../ui/common.zig");
 const keytable = @import("../ui/keytable.zig");
 const ListCursor = @import("../ui/ListCursor.zig");
@@ -64,13 +65,9 @@ pub const Exists = struct {
     }
 };
 
-pub const Config = struct {
-    /// `input.leader`: closes the explorer (outside the prompts).
-    leader: leader.Key = .space,
-    /// `input.quick_save` and `input.quick_load`: handed off in the list.
-    quick_save: leader.Key = .{ .ctrl = 's' },
-    quick_load: leader.Key = .{ .ctrl = 'l' },
-};
+/// The reserved keys: the leader closes the explorer (outside the
+/// prompts), and the quick save and load keys are handed off in the list.
+pub const Config = keyname.Reserved;
 
 pub const Effect = union(enum) {
     /// Anything shown changed: redraw.

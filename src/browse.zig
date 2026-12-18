@@ -44,6 +44,7 @@ const session = @import("term/session.zig");
 const keys = @import("term/keys.zig");
 const text = @import("term/text.zig");
 const Game = @import("play/Game.zig");
+const play = @import("play.zig");
 const Modes = @import("play/Modes.zig");
 const map = @import("controls/map.zig");
 const ControlsHost = @import("controls/Host.zig");
@@ -110,7 +111,7 @@ pub fn run(
         error.NoHomeDirectory => null,
         error.OutOfMemory => return err,
     };
-    const save_dir = try layout.saveDir(arena, b.saves.dir, env);
+    const save_dir = try layout.saveDir(arena, b.tuning.saves.dir, env);
 
     var a: App = .{
         .gpa = gpa,
@@ -121,10 +122,10 @@ pub fn run(
         .controls = undefined,
         .diag = diag,
         .term = &term,
-        .modes = .init(.{ .path = term.path, .mode_key = b.mode_key, .leader = b.leader, .quick_save = b.quick_save, .quick_load = b.quick_load, .browser = true }),
+        .modes = .init(.{ .path = term.path, .keys = b.tuning.keys, .browser = true }),
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
-        .browser = .init(gpa, .{ .home = home(env), .leader = b.leader, .roms_dir = roms_dir }),
+        .browser = .init(gpa, .{ .home = home(env), .leader = b.tuning.keys.leader, .roms_dir = roms_dir }),
         .view = undefined,
         .out = .init(gpa),
         .store = &store,
@@ -147,7 +148,7 @@ pub fn run(
     };
     a.view = .init(frame);
     // In place: the host must not move, and `a` doesn't.
-    a.controls.init(gpa, io, opts.controls, .{ .leader = b.leader, .mode_key = b.mode_key, .quick_save = b.quick_save, .quick_load = b.quick_load }, frame);
+    a.controls.init(gpa, io, opts.controls, b.tuning.keys, frame);
     defer a.controls.deinit();
     // Before the terminal is left: cores print in `retro_deinit` too.
     defer a.shutdown();
@@ -623,31 +624,17 @@ const App = struct {
             a.gpa.free(rom);
         };
         var diag: host.Diagnostic = .{};
-        const level = a.audio_level orelse a.store.startAudio(a.opts.volume);
-        a.game.start(a.gpa, a.io, .{
-            .core_path = core,
-            .rom_path = rom,
-            .speed = a.opts.speed,
-            .present_fps = a.opts.present_fps,
-            .detailed_stats = a.opts.overlay,
+        const level = a.audio_level orelse a.store.startAudio(a.opts.tuning.volume);
+        a.game.start(a.gpa, a.io, play.gameConfig(.{
+            .core = core,
+            .rom = rom,
+            .overlay = a.opts.overlay,
             .audio = a.opts.audio,
-            .volume_step = a.opts.volume_step,
-            .volume = level.volume_pct,
-            .muted = level.muted,
-            .choice = a.term.choice,
-            .window = a.term.window(),
             .layout = a.game_layout,
-            .icons = a.term.icons,
-            .explorer_keys = .{ .leader = a.modes.config.leader, .quick_save = a.modes.config.quick_save, .quick_load = a.modes.config.quick_load },
             .panel_layout = a.view.frame.layout,
-            .drain = a.term.drainPtr(),
-            .saves = .{
-                .dir = a.save_dir,
-                .system = .forRom(rom, a.opts.core),
-                .autosave_interval = a.opts.saves.autosave_interval,
-                .@"resume" = a.opts.saves.@"resume",
-            },
-        }, &diag) catch |e| {
+            .save_dir = a.save_dir,
+            .save_system = .forRom(rom, a.opts.core),
+        }, &a.opts.tuning, a.term, level), &diag) catch |e| {
             if (e == error.OutOfMemory) return e;
             const msg = if (diag.len > 0) diag.message() else @errorName(e);
             return a.launchFailed(rom, msg, stopped);
