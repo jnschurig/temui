@@ -198,7 +198,9 @@ fn readInput(self: *Watchdog, buf: []Raw) []Raw {
     if (c.poll(&fds, 1, @intCast(self.opts.tick_ms)) != 1) return buf[0..0];
     if (fds[0].revents & c.POLL.IN == 0) {
         // Hang-up or error with nothing to read: the loop sees it too.
-        // Don't spin on it.
+        // Don't spin on it. The sleep fails only on cancelation, which
+        // this thread never gets: `stop` sets `stop_flag`, which `run`
+        // checks once this returns.
         self.io.sleep(.fromMilliseconds(self.opts.tick_ms), .awake) catch {};
         return buf[0..0];
     }
