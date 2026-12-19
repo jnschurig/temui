@@ -108,6 +108,7 @@ fn writePpm(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
 }
 
 const testing = std.testing;
+const testcore = @import("testcore_spec");
 
 /// A temp dir under the working directory, addressable by path.
 const TmpPath = struct {
@@ -172,8 +173,8 @@ test "run dumps every K-th frame and the last, and prints a summary" {
 
     const data = try dir.readFileAlloc(testing.io, "frame-000005.ppm", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(data);
-    const header = ppm.header(256, 224);
-    try testing.expectEqual(header.len + 256 * 224 * 3, data.len);
+    const header = ppm.header(testcore.width, testcore.height);
+    try testing.expectEqual(header.len + testcore.width * testcore.height * 3, data.len);
     try testing.expectEqualStrings(header, data[0..header.len]);
 }
 
@@ -211,7 +212,7 @@ test "frame 60 matches the committed golden for each pixel format" {
         var opts = testRun(60);
         opts.dump_ppm = t.join("out");
         opts.dump_every = 60;
-        opts.option_buf[0] = .{ .key = "temui_test_pixel_format", .value = format };
+        opts.option_buf[0] = .{ .key = testcore.pixel_format_key, .value = format };
         opts.option_len = 1;
 
         var out_buf: [256]u8 = undefined;
@@ -235,10 +236,7 @@ test "frame 60 matches the committed golden for each pixel format" {
 /// Writes a state of the test core after `frames` frames to `sub` in
 /// `dir`, with the ROM hash changed by `hash_delta`.
 fn writeTestState(dir: std.Io.Dir, sub: []const u8, frames: u64, hash_delta: u64) !void {
-    const o = @import("test_options");
-    const rom_dir = std.fs.path.dirname(o.testcore_rom) orelse ".";
-    var diag: host.Diagnostic = .{};
-    try host.load(testing.allocator, testing.io, .{ .core_path = o.test_core_path, .rom_path = o.testcore_rom, .system_dir = rom_dir, .save_dir = rom_dir }, &diag);
+    try host.loadTestCore(&.{});
     defer host.unload();
     for (0..frames) |_| try host.runFrame();
     const payload = try testing.allocator.alloc(u8, host.serializeSize());

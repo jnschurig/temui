@@ -1,5 +1,7 @@
 //! temui's test core (D14): a tiny, deterministic libretro core used by every
 //! test that needs a core, so CI never downloads one. MIT, like temui.
+//! The sizes, option keys and SRAM layout below are declared in `spec.zig`,
+//! which tests import as `testcore_spec`.
 //!
 //! - Video: 256×224 at 60 fps in the pixel format chosen by the core option
 //!   `temui_test_pixel_format` (xrgb8888 | rgb565 | 0rgb1555). Integer math
@@ -21,7 +23,7 @@
 //!   `retro_serialize_size` is 0 and serializing and unserializing fail, as
 //!   in a core without save states.
 //! - Stdout: with the core option `temui_test_stdout_marker=on` (default off),
-//!   prints `stdout_marker` with C stdio on load, as real cores do (D13). Off
+//!   prints `spec.stdout_marker` with C stdio on load, as real cores do (D13). Off
 //!   by default: in-process tests share the test runner's stdout, its IPC.
 //! - Hang: with the core option `temui_test_hang_after=<frames>` (default 0,
 //!   off), `retro_run` sleeps forever once that many frames have run, so the
@@ -36,20 +38,19 @@
 
 const std = @import("std");
 const c = @import("libretro");
+const spec = @import("spec.zig");
 
-pub const width = 256;
-pub const height = 224;
-pub const fps = 60;
-pub const sample_rate = 48000;
-pub const audio_frames = sample_rate / fps; // 800
-pub const sram_size = 8192;
-pub const option_key = "temui_test_pixel_format";
-pub const marker_key = "temui_test_stdout_marker";
-pub const stdout_marker = "temui test core: stdout marker";
-pub const hang_key = "temui_test_hang_after";
-pub const tone_key = "temui_test_tone";
-pub const sram_key = "temui_test_sram";
-pub const serialize_key = "temui_test_serialize";
+const width = spec.width;
+const height = spec.height;
+const sample_rate = spec.sample_rate;
+const audio_frames = spec.audio_frames;
+const sram_size = spec.sram_size;
+const pixel_format_key = spec.pixel_format_key;
+const marker_key = spec.marker_key;
+const hang_key = spec.hang_key;
+const tone_key = spec.tone_key;
+const sram_key = spec.sram_key;
+const serialize_key = spec.serialize_key;
 
 extern "c" fn puts(s: [*:0]const u8) c_int;
 extern "c" fn usleep(us: c_uint) c_int;
@@ -61,14 +62,13 @@ fn sleepForever() noreturn {
     }
 }
 
-const tone_hz = 440;
 /// Phase step per sample in 2^32 units per cycle.
-const phase_step: u32 = @intCast((@as(u64, tone_hz) << 32) / sample_rate);
-const sine_table: [256]i16 = blk: {
-    var t: [256]i16 = undefined;
+const phase_step: u32 = @intCast((@as(u64, spec.tone_hz) << 32) / sample_rate);
+const sine_table: [spec.tone_table_len]i16 = blk: {
+    var t: [spec.tone_table_len]i16 = undefined;
     for (&t, 0..) |*s, i| {
-        const x = @as(f64, @floatFromInt(i)) * 2.0 * std.math.pi / 256.0;
-        s.* = @intFromFloat(@round(@sin(x) * 8192.0));
+        const x = @as(f64, @floatFromInt(i)) * 2.0 * std.math.pi / spec.tone_table_len;
+        s.* = @intFromFloat(@round(@sin(x) * spec.tone_amplitude));
     }
     break :blk t;
 };
@@ -141,7 +141,7 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
     cb.env = f;
     cb.log = null;
     const vars = [_]c.struct_retro_variable{
-        .{ .key = option_key, .value = "Pixel format; xrgb8888|rgb565|0rgb1555" },
+        .{ .key = pixel_format_key, .value = "Pixel format; xrgb8888|rgb565|0rgb1555" },
         .{ .key = marker_key, .value = "Print a marker on stdout at load; off|on" },
         .{ .key = hang_key, .value = "Hang forever after N frames (0 = never); 0|1|30|60|300" },
         .{ .key = tone_key, .value = "Play the 440 Hz tone (off: silent samples); on|off" },
@@ -199,7 +199,7 @@ export fn retro_get_system_av_info(info: ?*c.struct_retro_system_av_info) void {
             .max_height = height,
             .aspect_ratio = 0,
         },
-        .timing = .{ .fps = fps, .sample_rate = sample_rate },
+        .timing = .{ .fps = spec.fps, .sample_rate = sample_rate },
     };
 }
 
@@ -226,7 +226,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     const data = @as([*]const u8, @ptrCast(data_ptr))[0..gi.size];
     game.seed = std.hash.Crc32.hash(data);
 
-    if (optionValue(option_key)) |value| {
+    if (optionValue(pixel_format_key)) |value| {
         game.format = if (std.mem.eql(u8, value, "rgb565"))
             .rgb565
         else if (std.mem.eql(u8, value, "0rgb1555"))
@@ -245,7 +245,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
             }
         },
     }
-    if (optionIs(marker_key, "on")) _ = puts(stdout_marker);
+    if (optionIs(marker_key, "on")) _ = puts(spec.stdout_marker);
     if (optionValue(hang_key)) |v| game.hang_after = std.fmt.parseInt(u32, v, 10) catch 0;
     game.silent = optionIs(tone_key, "off");
     game.no_sram = optionIs(sram_key, "off");
@@ -312,12 +312,12 @@ export fn retro_run() void {
     // The host loads SRAM (or a state) between the load and the first frame.
     if (game.fresh) {
         game.fresh = false;
-        if (game.frame == 0) game.frame = std.mem.readInt(u32, game.sram[0..4], .little);
+        if (game.frame == 0) game.frame = spec.sramFrames(&game.sram);
     }
     game.frame +%= 1;
-    std.mem.writeInt(u32, game.sram[0..4], game.frame, .little);
-    std.mem.writeInt(u16, game.sram[4..6], ports[0], .little);
-    std.mem.writeInt(u16, game.sram[6..8], ports[1], .little);
+    spec.setSramFrames(&game.sram, game.frame);
+    spec.setSramButtons(&game.sram, 0, ports[0]);
+    spec.setSramButtons(&game.sram, 1, ports[1]);
 
     const pitch = drawFrame(buttons);
     if (cb.video) |f| f(&video_buf, width, height, pitch);

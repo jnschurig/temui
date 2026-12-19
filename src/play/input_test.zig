@@ -74,7 +74,7 @@ fn kind(c: u21, k: keys.Kind) keys.Event {
 }
 
 test "kitty: press, hold, release; a mode switch releases; a key held through the return stays released" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var r: Rig = undefined;
     r.init(.kitty);
@@ -114,7 +114,7 @@ test "kitty: press, hold, release; a mode switch releases; a key held through th
 }
 
 test "legacy: the fixed hold: a tap lasts 100 ms, a resent key stays down, Ctrl-] releases" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var r: Rig = undefined;
     r.init(.legacy);
@@ -145,7 +145,7 @@ test "legacy: the fixed hold: a tap lasts 100 ms, a resent key stays down, Ctrl-
 }
 
 test "disabled: game keys never reach the core" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     // Disabling game input logs at warn level.
     const lv = testing.log_level;
@@ -168,7 +168,7 @@ test "disabled: game keys never reach the core" {
 }
 
 test "kitty: a controller 2 key reaches port 1; controller 1 stays on port 0" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var m = map.System.snes.defaults();
     _ = m.bind(.{ .port = 1, .button = .a }, .{ .char = 'm' });
@@ -187,7 +187,7 @@ test "kitty: a controller 2 key reaches port 1; controller 1 stays on port 0" {
 }
 
 test "kitty, paused in game mode: `.` steps one frame with the held buttons, and never reaches the core" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var m = map.System.retropad.defaults();
     _ = m.bind(.{ .port = 0, .button = .a }, .{ .char = '.' });

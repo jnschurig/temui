@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const testcore = @import("testcore_spec");
 const test_options = @import("test_options");
 const layout = @import("layout.zig");
 const CellPx = @import("../term/caps.zig").CellPx;
@@ -18,11 +19,13 @@ pub const rect: layout.Rect = .{ .col = 1, .row = 1, .cols = 80, .rows = 24 };
 pub fn loadFrame60(gpa: std.mem.Allocator) !layout.Frame {
     const data = try std.Io.Dir.cwd().readFileAlloc(testing.io, test_options.golden_xrgb8888, gpa, .limited(1 << 20));
     errdefer gpa.free(data);
-    const header = ppm.header(256, 224);
-    if (!std.mem.startsWith(u8, data, header) or data.len != header.len + 256 * 224 * 3) return error.BadPpm;
+    const w = testcore.width;
+    const h = testcore.height;
+    const header = ppm.header(w, h);
+    if (!std.mem.startsWith(u8, data, header) or data.len != header.len + w * h * 3) return error.BadPpm;
     std.mem.copyForwards(u8, data, data[header.len..]);
-    const rgb = try gpa.realloc(data, 256 * 224 * 3);
-    return .{ .width = 256, .height = 224, .rgb = rgb };
+    const rgb = try gpa.realloc(data, w * h * 3);
+    return .{ .width = w, .height = h, .rgb = rgb };
 }
 
 /// Compares `got` with `testdata/golden/<name>`. With `-Dupdate-goldens`, a

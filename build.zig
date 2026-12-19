@@ -71,6 +71,8 @@ pub fn build(b: *std.Build) !void {
     test_options.addOption([]const u8, "golden_dir", try b.root.joinString(b.allocator, "testdata/golden"));
     const test_mod = makeModule(b, target, optimize, "src/main.zig");
     test_mod.addImport("test_options", test_options.createModule());
+    // The test core's sizes, option keys and SRAM layout (testcore/spec.zig).
+    test_mod.addImport("testcore_spec", b.createModule(.{ .root_source_file = b.path("testcore/spec.zig") }));
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this (repeatable)") orelse &.{};
     const tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);

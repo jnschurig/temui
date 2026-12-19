@@ -292,41 +292,22 @@ const ns_per_s = std.time.ns_per_s;
 
 const FakeClock = time.FakeClock;
 
-pub fn loadTestCore() !void {
-    const o = @import("test_options");
-    const dir = std.fs.path.dirname(o.testcore_rom) orelse ".";
-    var diag: host.Diagnostic = .{};
-    host.load(testing.allocator, testing.io, .{
-        .core_path = o.test_core_path,
-        .rom_path = o.testcore_rom,
-        .system_dir = dir,
-        .save_dir = dir,
-    }, &diag) catch |err| {
-        std.debug.print("load failed: {s}\n", .{diag.message()});
-        return err;
-    };
-}
-
+const testcore = @import("testcore_spec");
 const lr = @import("libretro");
 
-/// The test core's frame counter: u32 LE at SRAM offset 0.
 fn coreFrames() u32 {
-    const sram = host.memory(lr.RETRO_MEMORY_SAVE_RAM).?;
-    return std.mem.readInt(u32, sram[0..4], .little);
+    return testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
 }
 
-/// The input bitmask the test core saw on `port` (0 or 1) on its last
-/// frame: u16 LE at SRAM offset 4, port 1's at 6.
+/// The buttons the test core saw on `port` on its last frame.
 pub fn coreButtons(port: u1) u16 {
-    const sram = host.memory(lr.RETRO_MEMORY_SAVE_RAM).?;
-    const at = 4 + @as(usize, port) * 2;
-    return std.mem.readInt(u16, sram[at..][0..2], .little);
+    return testcore.sramButtons(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?, port);
 }
 
 pub const no_budget = std.math.maxInt(u64);
 
 test "N steps while paused advance the core's frame counter by exactly N" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{ .paused = true });
@@ -343,7 +324,7 @@ test "N steps while paused advance the core's frame counter by exactly N" {
 }
 
 test "reset zeroes the test core's frame counter and keeps the pause" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{ .paused = true });
@@ -363,7 +344,7 @@ test "reset zeroes the test core's frame counter and keeps the pause" {
 }
 
 test "one simulated second at 1x runs 60 frames" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{ .t = 10 * ns_per_s };
     var e: Engine = .init(fc.clock(), .{});
@@ -381,7 +362,7 @@ test "one simulated second at 1x runs 60 frames" {
 }
 
 test "unthrottled stops at the budget" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     // Each frame costs 1 ms; a 16 ms budget runs 16.
     var fc: FakeClock = .{ .per_read = std.time.ns_per_ms };
@@ -392,7 +373,7 @@ test "unthrottled stops at the budget" {
 }
 
 test "a catch-up burst cut by the budget is off schedule until it finishes" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{});
@@ -409,7 +390,7 @@ test "a catch-up burst cut by the budget is off schedule until it finishes" {
 }
 
 test "pause runs nothing; a long stall is counted as a re-base" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{});
@@ -426,7 +407,7 @@ test "pause runs nothing; a long stall is counted as a re-base" {
 }
 
 test "speed commands walk the ladder" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{ .speed = .{ .x = 3 } });
@@ -442,7 +423,7 @@ test "speed commands walk the ladder" {
 }
 
 test "set_input reaches the core on the next frame and stays until changed" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{ .paused = true });
@@ -468,7 +449,7 @@ test "set_input reaches the core on the next frame and stays until changed" {
 }
 
 test "set_input on port 1 reaches the core's port 1, and zeroing it reads 0" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
     var e: Engine = .init(fc.clock(), .{ .paused = true });
@@ -549,7 +530,7 @@ test "120 s at 1x, audio-paced: no underruns, steady fill, fps within 0.1 %" {
     // A steady fill already rules out drift over any length of run; 120 s
     // keeps `zig build test` fast in Debug.
     const secs = 120;
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var s: Sim = .{};
     try s.init(.{});
@@ -578,7 +559,7 @@ test "120 s at 1x, audio-paced: no underruns, steady fill, fps within 0.1 %" {
 }
 
 test "pause, resume and speed changes: refill of at most 4 frames, no burst leaving" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var s: Sim = .{};
     try s.init(.{});
@@ -644,7 +625,7 @@ fn framesIn(secs: i96, muted: bool, volume_pct: u8) !u64 {
 }
 
 test "mute and volume 0 don't change pacing" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     const audible = try framesIn(10, false, 100);
     try testing.expectEqual(audible, try framesIn(10, true, 100));
@@ -656,7 +637,7 @@ test "a device failure mid-run goes on with the wall clock, no stall or burst" {
     const prev = testing.log_level;
     testing.log_level = .err;
     defer testing.log_level = prev;
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var s: Sim = .{};
     try s.init(.{});
@@ -678,7 +659,7 @@ test "a device failure mid-run goes on with the wall clock, no stall or burst" {
 }
 
 test "a core that produces no samples is paced by the wall clock until it does" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var s: Sim = .{};
     try s.init(.{});

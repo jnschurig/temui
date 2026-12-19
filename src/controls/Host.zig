@@ -253,7 +253,7 @@ const Fixture = struct {
 };
 
 test "a rebind reaches the running core on the next frame, and is saved" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f = try Fixture.create();
     defer f.destroy();
@@ -292,7 +292,7 @@ test "a rebind reaches the running core on the next frame, and is saved" {
 }
 
 test "close resumes only a game that was running; from the browser it opens at the list" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f = try Fixture.create();
     defer f.destroy();
@@ -319,7 +319,7 @@ test "close resumes only a game that was running; from the browser it opens at t
 }
 
 test "opening lets go of every port; Ctrl-C closes, resumes and is handed on" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f = try Fixture.create();
     defer f.destroy();

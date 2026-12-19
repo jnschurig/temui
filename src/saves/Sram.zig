@@ -140,7 +140,7 @@ pub fn onResult(s: *Sram, r: *const Writer.Result) void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
-const loadTestCore = @import("../play/Engine.zig").loadTestCore;
+const testcore = @import("testcore_spec");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -175,12 +175,8 @@ const Fixture = struct {
     }
 };
 
-fn frameCounter(mem: []const u8) u32 {
-    return std.mem.readInt(u32, mem[0..4], .little);
-}
-
 test "no file: nothing loaded, nothing written until SRAM changes" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f: Fixture = undefined;
     try f.init();
@@ -196,18 +192,18 @@ test "no file: nothing loaded, nothing written until SRAM changes" {
     try testing.expect(!s.changed());
     const got = try f.read("saves/snes/Game.srm");
     defer testing.allocator.free(got);
-    try testing.expectEqual(@as(u32, 1), frameCounter(got));
+    try testing.expectEqual(@as(u32, 1), testcore.sramFrames(got));
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "saves/snes/Game.srm.bak", .{}));
 }
 
 test "a file is loaded before the first frame, and kept as .srm.bak at the first write" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    var bytes: [8192]u8 = @splat(0);
-    std.mem.writeInt(u32, bytes[0..4], 500, .little);
+    var bytes: [testcore.sram_size]u8 = @splat(0);
+    testcore.setSramFrames(&bytes, 500);
     try f.tmp.dir.createDirPath(testing.io, "saves/snes");
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/snes/Game.srm", .data = &bytes });
 
@@ -216,7 +212,7 @@ test "a file is loaded before the first frame, and kept as .srm.bak at the first
     try testing.expect(!s.changed());
     // The test core's frame counter picks up from SRAM.
     try host.runFrame();
-    try testing.expectEqual(@as(u32, 501), frameCounter(memory().?));
+    try testing.expectEqual(@as(u32, 501), testcore.sramFrames(memory().?));
     try testing.expect(try s.writeIfChanged(&f.w));
     try host.runFrame();
     try testing.expect(try s.writeIfChanged(&f.w));
@@ -227,11 +223,11 @@ test "a file is loaded before the first frame, and kept as .srm.bak at the first
     try testing.expectEqualSlices(u8, &bytes, bak);
     const now = try f.read("saves/snes/Game.srm");
     defer testing.allocator.free(now);
-    try testing.expectEqual(@as(u32, 502), frameCounter(now));
+    try testing.expectEqual(@as(u32, 502), testcore.sramFrames(now));
 }
 
 test "a file of another size is loaded up to the smaller size" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f: Fixture = undefined;
     try f.init();
@@ -240,17 +236,17 @@ test "a file of another size is loaded up to the smaller size" {
     testing.log_level = .err; // the warning is expected
     defer testing.log_level = prev;
     var short: [4]u8 = undefined;
-    std.mem.writeInt(u32, &short, 77, .little);
+    testcore.setSramFrames(&short, 77);
     try f.tmp.dir.createDirPath(testing.io, "saves/snes");
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/snes/Game.srm", .data = &short });
     var s = try load(testing.allocator, &f.root, &f.rom);
     defer s.deinit();
-    try testing.expectEqual(@as(u32, 77), frameCounter(memory().?));
+    try testing.expectEqual(@as(u32, 77), testcore.sramFrames(memory().?));
     try testing.expectEqual(@as(usize, 4), s.original.?.len);
 }
 
 test "an unreadable file is an error, so it is never overwritten" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f: Fixture = undefined;
     try f.init();
@@ -264,7 +260,7 @@ test "an unreadable file is an error, so it is never overwritten" {
 }
 
 test "a failed write is retried at the next check; an earlier result changes nothing" {
-    try loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f: Fixture = undefined;
     try f.init();
