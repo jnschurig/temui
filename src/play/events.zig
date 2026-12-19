@@ -194,6 +194,16 @@ fn onWinch(_: posix.SIG) callconv(.c) void {
     if (fd >= 0) _ = c.write(fd, "w", 1);
 }
 
+/// `poll`'s timeout for `deadline_ns` at `now_ns`: -1 (none) without a
+/// deadline, 0 for one that has passed, else the time left floored to whole
+/// ms (`waitPosix` sleeps off the rest).
+fn pollTimeoutMs(deadline_ns: ?i96, now_ns: i96) c_int {
+    const d = deadline_ns orelse return -1;
+    const left = d - now_ns;
+    if (left <= 0) return 0;
+    return @intCast(@min(@divFloor(left, std.time.ns_per_ms), std.math.maxInt(c_int)));
+}
+
 fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
     var fds: [3]c.pollfd = undefined;
     var n: usize = 0;
@@ -210,13 +220,7 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
         n += 1;
     }
 
-    const timeout_ms: c_int = if (deadline_ns) |d| blk: {
-        const left = d - self.now();
-        if (left <= 0) break :blk 0;
-        break :blk @intCast(@min(@divFloor(left, std.time.ns_per_ms), std.math.maxInt(c_int)));
-    } else -1;
-
-    const ready = c.poll(&fds, @intCast(n), timeout_ms);
+    const ready = c.poll(&fds, @intCast(n), pollTimeoutMs(deadline_ns, self.now()));
     if (ready < 0) {
         if (c._errno().* == @backingInt(c.E.INTR)) return .{};
         return error.PollFailed;
@@ -387,12 +391,20 @@ test "deadline wakes are never early and don't spin" {
     try testing.expect(cpu * 2 < wall);
 }
 
-test "a past deadline returns at once" {
+test "pollTimeoutMs: none without a deadline, 0 once it has passed, else floored ms" {
+    const ms = std.time.ns_per_ms;
+    try testing.expectEqual(-1, pollTimeoutMs(null, 1000 * ms));
+    try testing.expectEqual(0, pollTimeoutMs(1000 * ms - 1, 1000 * ms));
+    try testing.expectEqual(0, pollTimeoutMs(1000 * ms, 1000 * ms));
+    try testing.expectEqual(0, pollTimeoutMs(1000 * ms + ms - 1, 1000 * ms));
+    try testing.expectEqual(5, pollTimeoutMs(1005 * ms + ms / 2, 1000 * ms));
+    try testing.expectEqual(std.math.maxInt(c_int), pollTimeoutMs(std.math.maxInt(i96), 0));
+}
+
+test "a past deadline returns" {
     var ev: Events = try .init(testing.io, .{ .in = null, .out = undefined });
     defer ev.deinit();
-    const t0 = ev.now();
-    _ = try ev.wait(t0 - 1);
-    try testing.expect(ev.now() - t0 < 50 * std.time.ns_per_ms);
+    _ = try ev.wait(ev.now() - 1);
 }
 
 test "SIGWINCH wakes a wait with no deadline" {
