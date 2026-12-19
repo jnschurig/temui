@@ -44,12 +44,11 @@ const session = @import("term/session.zig");
 const keys = @import("term/keys.zig");
 const text = @import("term/text.zig");
 const Game = @import("play/Game.zig");
-const play = @import("play.zig");
+const Session = @import("play/Session.zig");
 const Modes = @import("play/Modes.zig");
 const map = @import("controls/map.zig");
 const ControlsHost = @import("controls/Host.zig");
 const Terminal = @import("play/Terminal.zig");
-const stdio = @import("play/stdio.zig");
 const statusline = @import("ui/statusline.zig");
 const Browser = @import("browse/Browser.zig");
 const View = @import("browse/View.zig");
@@ -117,16 +116,12 @@ pub fn run(
         .env = env,
         .opts = b,
         .game_layout = opts.status_line.game,
-        .controls = undefined,
-        .diag = diag,
-        .term = &term,
-        .modes = .init(.{ .path = term.path, .keys = b.tuning.keys, .browser = true }),
+        .sess = .{ .modes = .init(.{ .path = term.path, .keys = b.tuning.keys, .browser = true }), .store = &store, .term = &term, .diag = diag },
         // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
         .browser = .init(gpa, .{ .home = dirs.homeDir(os, dirs.envFromProcess(env)), .leader = b.tuning.keys.leader, .roms_dir = roms_dir }),
         .view = undefined,
         .out = .init(gpa),
-        .store = &store,
         .save_dir = save_dir,
         .cores_path = cores_path,
         .first = first,
@@ -140,14 +135,14 @@ pub fn run(
         .cols = ws.cols,
         .rows = ws.rows,
         .basic_color = term.choice.backend == .ascii and term.choice.ascii_color == .none,
-        .flag = a.modes.view().flag,
+        .flag = a.sess.modes.view().flag,
         .layout = opts.status_line.browser,
         .icons = term.icons,
     };
     a.view = .init(frame);
     // In place: the host must not move, and `a` doesn't.
-    a.controls.init(gpa, io, opts.controls, b.tuning.keys, frame);
-    defer a.controls.deinit();
+    a.sess.controls.init(gpa, io, opts.controls, b.tuning.keys, frame);
+    defer a.sess.controls.deinit();
     // Before the terminal is left: cores print in `retro_deinit` too.
     defer a.shutdown();
 
@@ -173,7 +168,7 @@ pub fn run(
             };
             try a.switchTo(rom, core, false);
         }
-        if (a.gameShown() and notice.len > 0) a.modes.showNotice(notice, a.now());
+        if (a.gameShown() and notice.len > 0) a.sess.modes.showNotice(notice, a.now());
     };
 
     if (a.loop()) |_| {} else |e| {
@@ -198,7 +193,7 @@ pub fn run(
 
     // A graceful end (quit, input closed, a termination signal): the resume
     // state, before `shutdown` unloads the game.
-    if (a.loaded != null) a.game.writeResume();
+    if (a.loaded != null) a.sess.game.writeResume();
 
     if (a.reader.pending()) {
         // A thread may be inside a call that never returns (a hard NFS
@@ -311,29 +306,23 @@ const App = struct {
     opts: *const cli.Browse,
     /// `status_line.game`, for launched games.
     game_layout: statusline.Layout,
-    diag: *host.Diagnostic,
-    term: *Terminal,
-    modes: Modes,
-    /// The controls screen (leader `c`) and every system's mapping; a
-    /// launch points `modes` at its game's. Initialized in place by `run`.
-    controls: ControlsHost,
-    /// The controls screen must be drawn again.
-    controls_dirty: bool = false,
+    /// The game half: the loaded game, `Modes` and the controls screen,
+    /// with the store, terminal and diagnostic. A launch points `Modes` at
+    /// its game's mapping. The controls host is initialized in place by
+    /// `run`.
+    sess: Session,
     reader: Reader,
     browser: Browser,
     view: View,
     /// The frame being drawn, sent in one write.
     out: Io.Writer.Allocating,
     fx: Browser.Effects = .{},
-    mfx: Modes.Effects = .{},
     /// Something the browser shows changed: draw before the next wait.
     dirty: bool = false,
     /// The game behind the browser must be drawn again (the browser was
     /// just opened over it, or the window changed size).
     backdrop_stale: bool = false,
     quit: bool = false,
-    /// `state.json`.
-    store: *state.Store,
     /// The level the last game ended at, for the next launch in this
     /// process; null until the volume or mute changes.
     audio_level: ?state.Audio = null,
@@ -344,10 +333,8 @@ const App = struct {
     /// Created by the first install.
     installer: ?Installer = null,
     pending_launch: ?PendingLaunch = null,
-    /// `game` is started.
+    /// `sess.game` is started.
     loaded: ?Loaded = null,
-    /// Valid while `loaded` is set. Never moves: `App` doesn't.
-    game: Game = undefined,
     /// The last ROM's directory (`roms.open_last`), else the saved
     /// directory, else `roms.dir`, if any.
     first: ?StartDir,
@@ -372,108 +359,85 @@ const App = struct {
     }
 
     fn loop(a: *App) !void {
-        const decoder = &a.term.decoder;
+        const sess = &a.sess;
         while (true) {
             // Checked first: once a termination signal came, nothing more
             // is drawn.
-            if (session.terminationRequested()) return log.info("termination signal; quitting", .{});
+            if (Session.terminated(log)) return;
             const now_ns = a.now();
-            a.store.tick(now_ns);
+            sess.store.tick(now_ns);
             try a.pollReader(now_ns);
             if (a.startup.active()) _ = try a.startupEvent(.tick, now_ns);
             if (a.installing()) try a.pollInstaller();
-            if (!a.gameShown() and !a.controls.isOpen()) a.browser.tick(now_ns, &a.fx);
+            if (!a.gameShown() and !sess.controls.isOpen()) a.browser.tick(now_ns, &a.fx);
             try a.applyEffects(now_ns);
             if (a.quit) return;
 
             var deadline: ?i96 = null;
-            if (a.controls.isOpen()) {
+            if (sess.controls.isOpen()) {
                 // Over the paused game or the browser, neither of which
                 // ticks until it closes.
-                if (a.controls_dirty) try a.drawControls();
+                try sess.drawControls(a.game());
             } else if (a.gameShown()) {
-                try a.game.tick(now_ns, &a.modes, a.diag);
-                const after = a.now();
-                deadline = a.game.deadline(after);
-                deadline = time.earliest(deadline, a.modes.nextDeadline());
+                deadline = try sess.tickGame(now_ns);
             } else {
                 if (a.dirty) try a.draw();
                 deadline = a.browser.nextDeadline();
             }
             if (a.reader.current != null or a.installing()) deadline = time.earliest(deadline, now_ns + poll_ns);
             if (a.startup.active()) deadline = time.earliest(deadline, a.startup.deadline);
-            deadline = time.earliest(deadline, a.store.deadline());
-            if (!is_windows) deadline = time.earliest(deadline, decoder.deadline());
+            deadline = time.earliest(deadline, sess.store.deadline());
+            if (!is_windows) deadline = time.earliest(deadline, sess.term.decoder.deadline());
 
-            try a.term.armWatchdog(a.diag);
-            const wake = a.term.events.wait(deadline) catch |err| {
-                a.diag.set("waiting for input failed: {t}", .{err});
-                return err;
-            };
-            if (wake.terminate) return log.info("termination signal; quitting", .{});
-            if (wake.eof) {
-                log.info("terminal input closed; quitting", .{});
-                return;
-            }
-            if (wake.resized) if (a.term.events.winSize()) |s| {
+            const wake = try sess.wait(deadline, log) orelse return;
+            if (wake.resized) if (sess.term.events.winSize()) |s| {
                 a.view.frame.resize(s.cols, s.rows);
-                a.controls.resize(s.cols, s.rows);
-                if (a.controls.isOpen()) a.controls_dirty = true;
                 if (!a.gameShown()) {
                     a.dirty = true;
                     a.backdrop_stale = true;
-                } else if (!a.controls.isOpen()) try a.game.resize(s, a.diag);
-                // Else closing the screen repaints the game at the new size.
+                }
+                try sess.resized(s, a.gameShown());
             };
-            if (wake.stdio_ready) if (a.term.drainPtr()) |d| d.drain(stdio.LogSink{});
 
             const t = a.now();
-            if (is_windows) {
-                for (wake.keys) |in| if (try a.key(in, t)) return;
-            } else {
-                if (wake.input.len > 0) log.debug("input: \"{f}\"", .{std.ascii.hexEscape(wake.input, .lower)});
-                var it = decoder.feed(wake.input, t);
-                while (it.next()) |in| if (try a.key(in, t)) return;
-                if (decoder.expire(t)) |in| if (try a.key(in, t)) return;
-                const paused = if (a.loaded != null) a.game.engine.paused() else false;
-                if (a.term.afterKeys(&a.modes, paused, t, &a.mfx)) {
-                    if (a.controls.isOpen()) {
-                        a.controls.view.frame.flag = a.modes.view().flag;
-                        a.controls_dirty = true;
-                    }
-                    if (a.gameShown()) {
-                        if (try a.gameOutcome(a.game.applyEffects(&a.mfx, t), t)) return;
-                    } else {
-                        // The game, if any, is paused already.
-                        a.mfx.clear();
-                        a.view.frame.flag = a.modes.view().flag;
-                        a.dirty = true;
-                    }
+            if (try sess.feedKeys(wake, t, a, log)) return;
+            const paused = if (a.loaded != null) sess.game.engine.paused() else false;
+            if (sess.afterKeys(paused, t)) {
+                if (a.gameShown()) {
+                    if (try a.gameOutcome(sess.applyEffects(t), t)) return;
+                } else {
+                    // The game, if any, is paused already.
+                    sess.mfx.clear();
+                    a.view.frame.flag = sess.modes.view().flag;
+                    a.dirty = true;
                 }
             }
-            if (a.gameShown() and !a.controls.isOpen()) {
-                a.modes.tick(t, &a.mfx);
-                if (try a.gameOutcome(a.game.applyEffects(&a.mfx, t), t)) return;
+            if (a.gameShown() and !sess.controls.isOpen()) {
+                if (try a.gameOutcome(sess.tickModes(t), t)) return;
             }
         }
     }
 
+    /// The loaded game, if any.
+    fn game(a: *App) ?*Game {
+        return if (a.loaded != null) &a.sess.game else null;
+    }
+
     /// One key to the controls screen while it is open, else the game or
     /// the browser, whichever is shown. Returns true to quit.
-    fn key(a: *App, in: keys.Input, t: i96) !bool {
-        if (a.controls.isOpen()) return a.controlsOutcome(a.controls.handle(in, t), t);
-        if (a.gameShown()) return a.gameOutcome(a.game.handle(&a.modes, in, t, &a.mfx), t);
+    pub fn key(a: *App, in: keys.Input, t: i96) !bool {
+        if (a.sess.controls.isOpen()) return a.controlsKey(in, t);
+        if (a.gameShown()) return a.gameOutcome(a.sess.gameKey(in, t), t);
         try a.browser.handle(in, t, &a.fx);
         try a.applyEffects(t);
         return a.quit;
     }
 
     /// Acts on what the game's effects asked for. Returns true to quit.
-    fn gameOutcome(a: *App, o: Game.Outcome, t: i96) !bool {
-        if (o.recheck_keyboard) a.term.recheckKeyboard(t);
-        if (o.audio_changed) if (a.game.audioLevel()) |l| {
+    fn gameOutcome(a: *App, o_in: Game.Outcome, t: i96) !bool {
+        const o = a.sess.outcome(o_in, t);
+        if (o.audio_changed) if (a.sess.game.audioLevel()) |l| {
             a.audio_level = l;
-            a.store.setAudio(l, t);
         };
         if (o.quit) {
             a.quit = true;
@@ -481,46 +445,29 @@ const App = struct {
         }
         if (o.open_browser) try a.openBrowser(t);
         if (o.close_game) try a.closeGame(t);
-        if (o.open_controls) {
-            // `Modes` stays in its mode: closing returns to it.
-            const origin: ControlsHost.Origin = if (a.modes.view().mode == .game) .game_mode else .tui_mode;
-            a.openControls(origin, t);
-        }
+        if (o.open_controls) a.openControls(a.sess.gameOrigin(), t);
         return false;
     }
 
     /// Leader `c`: the controls screen, over the loaded game if any.
     fn openControls(a: *App, origin: ControlsHost.Origin, t: i96) void {
-        a.controls.view.frame.flag = a.modes.view().flag;
-        const over: ?ControlsHost.Over = if (a.loaded) |l| .{ .engine = &a.game.engine, .name = l.stem, .system = l.system } else null;
-        const o = a.controls.open(origin, over, t);
-        std.debug.assert(o.closed == null);
-        a.controls_dirty = true;
+        const over: ?ControlsHost.Over = if (a.loaded) |l| a.sess.over(l.stem, l.system) else null;
+        a.sess.openControls(origin, over, t);
     }
 
-    /// Acts on what a key to the controls screen asked for. Returns true
-    /// to quit.
-    fn controlsOutcome(a: *App, o: ControlsHost.Outcome, t: i96) !bool {
-        if (o.redraw) a.controls_dirty = true;
+    /// One key to the open controls screen. Returns true to quit.
+    fn controlsKey(a: *App, in: keys.Input, t: i96) !bool {
+        const o = a.sess.controlsKey(in, t);
         const origin = o.closed orelse return false;
-        a.controls_dirty = false;
-        if (origin == .browser) {
-            a.dirty = true;
-            a.backdrop_stale = true;
-            // Ctrl-C: the quit prompt, as from the browser.
-            if (o.handoff) |e| {
-                try a.browser.handle(.{ .key = e }, t, &a.fx);
-                try a.applyEffects(t);
-            }
-            return a.quit;
+        if (origin != .browser) return a.gameOutcome(try a.sess.backToGame(o.handoff, t), t);
+        a.dirty = true;
+        a.backdrop_stale = true;
+        // Ctrl-C: the quit prompt, as from the browser.
+        if (o.handoff) |e| {
+            try a.browser.handle(.{ .key = e }, t, &a.fx);
+            try a.applyEffects(t);
         }
-        // A full repaint over the panel, at the window's size now.
-        a.game.resumeView(a.term.window()) catch |e| {
-            a.diag.set("drawing failed: {t}", .{e});
-            return e;
-        };
-        if (o.handoff) |e| return a.gameOutcome(a.game.handle(&a.modes, .{ .key = e }, t, &a.mfx), t);
-        return false;
+        return a.quit;
     }
 
     fn applyEffects(a: *App, t: i96) !void {
@@ -600,7 +547,7 @@ const App = struct {
     fn switchTo(a: *App, rom: []u8, core: []u8, installed: bool) !void {
         const stopped = a.loaded != null;
         if (stopped) {
-            a.game.writeResume();
+            a.sess.game.writeResume();
             a.stopGame();
         }
         try a.startGame(rom, core, installed, stopped);
@@ -622,8 +569,8 @@ const App = struct {
             a.gpa.free(rom);
         };
         var diag: host.Diagnostic = .{};
-        const level = a.audio_level orelse a.store.startAudio(a.opts.tuning.volume);
-        a.game.start(a.gpa, a.io, play.gameConfig(.{
+        const level = a.audio_level orelse a.sess.store.startAudio(a.opts.tuning.volume);
+        a.sess.game.start(a.gpa, a.io, Session.gameConfig(.{
             .core = core,
             .rom = rom,
             .overlay = a.opts.overlay,
@@ -632,13 +579,13 @@ const App = struct {
             .panel_layout = a.view.frame.layout,
             .save_dir = a.save_dir,
             .save_system = .forRom(rom, a.opts.core),
-        }, &a.opts.tuning, a.term, level), &diag) catch |e| {
+        }, &a.opts.tuning, a.sess.term, level), &diag) catch |e| {
             if (e == error.OutOfMemory) return e;
             const msg = if (diag.len > 0) diag.message() else @errorName(e);
             return a.launchFailed(rom, msg, stopped);
         };
         const stem = a.gpa.dupe(u8, std.fs.path.stem(rom)) catch |e| {
-            a.game.stop();
+            a.sess.game.stop();
             return e;
         };
         keep = true;
@@ -647,18 +594,15 @@ const App = struct {
         log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
         log.info("controls: {t}", .{system});
         try a.browser.setLoaded(rom, stem);
-        a.modes.prepareLaunch(stem, a.controls.mapping(system), a.game.quitResumes());
+        a.sess.modes.prepareLaunch(stem, a.sess.controls.mapping(system), a.sess.game.quitResumes());
         // Clears the browser off the screen.
-        a.game.resumeView(a.term.window()) catch |e| {
-            a.diag.set("drawing failed: {t}", .{e});
-            return e;
-        };
+        try a.sess.game.resumeView(a.sess.term.window(), a.sess.diag);
 
         const dir = if (path.parent(rom, os)) |p| p.dir else null;
         // `--core` may be relative.
         const abs_core = try path.join(a.gpa, a.cwd, core, os);
         defer a.gpa.free(abs_core);
-        a.store.launched(dir, rom, abs_core);
+        a.sess.store.launched(dir, rom, abs_core);
     }
 
     /// Unloads the game. The browser is on screen, or about to be.
@@ -667,11 +611,11 @@ const App = struct {
         log.info("stopping {f}", .{text.escaped(l.rom)});
         // Nothing below may race the thread (as `play`); the loop arms it
         // again.
-        a.term.watchdog.stop();
-        a.game.stop();
+        a.sess.term.watchdog.stop();
+        a.sess.game.stop();
         a.browser.clearLoaded();
-        a.modes.config.game_name = "";
-        a.modes.config.quit_resumes = false;
+        a.sess.modes.config.game_name = "";
+        a.sess.modes.config.quit_resumes = false;
         a.gpa.free(l.rom);
         a.gpa.free(l.core);
         a.gpa.free(l.stem);
@@ -683,13 +627,13 @@ const App = struct {
     /// in the ROM's directory with the ROM selected.
     fn openBrowser(a: *App, t: i96) !void {
         const l = &(a.loaded orelse return);
-        l.was_running = !a.game.engine.paused();
-        if (l.was_running) a.game.engine.apply(.pause, t);
-        for (0..host.max_ports) |port| a.game.engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
+        l.was_running = !a.sess.game.engine.paused();
+        if (l.was_running) a.sess.game.engine.apply(.pause, t);
+        for (0..host.max_ports) |port| a.sess.game.engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
         log.info("to the browser: game paused{s}", .{if (l.was_running) "" else " (it already was)"});
         l.shown = false;
         a.backdrop_stale = true;
-        a.view.frame.flag = a.modes.view().flag;
+        a.view.frame.flag = a.sess.modes.view().flag;
         a.dirty = true;
 
         if (a.browser.pending != null) {
@@ -716,9 +660,9 @@ const App = struct {
         const name = if (p) |x| try a.gpa.dupe(u8, x.child_name) else null;
         errdefer if (name) |n| a.gpa.free(n);
 
-        a.game.writeResume();
+        a.sess.game.writeResume();
         a.stopGame();
-        a.view.frame.flag = a.modes.view().flag;
+        a.view.frame.flag = a.sess.modes.view().flag;
         if (a.browser.pending != null) {
             a.reader.abandon();
             a.browser.dropRead(&a.fx);
@@ -732,11 +676,8 @@ const App = struct {
         const l = &(a.loaded orelse return);
         if (l.shown) return;
         l.shown = true;
-        a.game.resumeView(a.term.window()) catch |e| {
-            a.diag.set("drawing failed: {t}", .{e});
-            return e;
-        };
-        if (l.was_running) a.game.engine.apply(.@"resume", t);
+        try a.sess.game.resumeView(a.sess.term.window(), a.sess.diag);
+        if (l.was_running) a.sess.game.engine.apply(.@"resume", t);
         log.info("back to the game{s}", .{if (l.was_running) ", running" else ", paused"});
     }
 
@@ -879,7 +820,7 @@ const App = struct {
         }
         a.dropPendingLaunch();
         a.stopGame();
-        a.store.flush();
+        a.sess.store.flush();
     }
 
     // ---- Reading -----------------------------------------------------------
@@ -966,31 +907,17 @@ const App = struct {
         return false;
     }
 
-    fn drawControls(a: *App) !void {
-        a.controls.draw(if (a.loaded != null) &a.game else null, a.term.window()) catch |e| {
-            a.diag.set("drawing failed: {t}", .{e});
-            return e;
-        };
-        a.controls_dirty = false;
-    }
-
     fn draw(a: *App) !void {
         // Over a loaded game the browser is a panel, with the game dimmed
         // around it; in a window too small for one, the whole window.
-        const rect = if (a.loaded != null) panel.panelFor(a.view.frame.cols, a.view.frame.rows) else null;
-        if (a.loaded != null and (a.backdrop_stale or !std.meta.eql(rect, a.view.frame.panel))) {
-            const drawn = if (rect) |p| a.game.backdrop(p, a.term.window()) else a.game.@"suspend"();
-            drawn catch |e| {
-                a.diag.set("drawing failed: {t}", .{e});
-                return e;
-            };
-        }
-        a.backdrop_stale = false;
-        a.view.frame.panel = rect;
+        Game.showPanel(a.game(), &a.view.frame, a.sess.term.window(), &a.backdrop_stale) catch |e| {
+            a.sess.diag.set("drawing failed: {t}", .{e});
+            return e;
+        };
         a.out.clearRetainingCapacity();
         try a.view.draw(&a.out.writer, &a.browser);
         session.writeOut(a.out.written()) catch |err| {
-            a.diag.set("drawing failed: {t}", .{err});
+            a.sess.diag.set("drawing failed: {t}", .{err});
             return err;
         };
         a.dirty = false;

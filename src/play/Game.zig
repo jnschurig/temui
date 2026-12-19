@@ -30,11 +30,10 @@ const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
 const state = @import("../state.zig");
 const layout = @import("../saves/layout.zig");
-const Sram = @import("../saves/Sram.zig");
-const Writer = @import("../saves/Writer.zig");
 const States = @import("../saves/States.zig");
 const Explorer = @import("../saves/Explorer.zig");
 const ExplorerView = @import("../saves/ExplorerView.zig");
+const GameSaves = @import("GameSaves.zig");
 const panel = @import("../ui/panel.zig");
 
 const Game = @This();
@@ -71,10 +70,10 @@ pub const Config = struct {
     /// The session's stdio drain, if any: drained each tick and on stop.
     drain: ?*stdio.Drain = null,
     /// Saving (D11); null: none (`run`).
-    saves: ?SavesConfig = null,
+    saves: ?GameSaves.Config = null,
     /// `--state`: loaded after SRAM instead of the resume state. A failure
     /// to load it fails the start.
-    state: ?StartState = null,
+    state: ?GameSaves.StartState = null,
     /// Where the viewer draws; null: the terminal.
     output: ?Viewer.Output = null,
     /// The named-state explorer's keys (`input.leader`, `input.quick_save`
@@ -83,25 +82,6 @@ pub const Config = struct {
     /// The explorer's status line (`status_line.browser`, as the controls
     /// screen's).
     panel_layout: statusline.Layout = statusline.browser_layout,
-};
-
-pub const SavesConfig = struct {
-    /// The save directory (`saves.dir`, else the data directory), absolute;
-    /// null: there is none (no home directory), so saving is off.
-    dir: ?[]const u8,
-    system: layout.System,
-    /// `saves.autosave_interval`; 0: SRAM is written only on reset, unload
-    /// and exit.
-    autosave_interval: u32 = 10,
-    @"resume": bool = true,
-};
-
-/// `--state`'s file.
-pub const StartState = struct {
-    /// Absolute.
-    path: []const u8,
-    /// As given, for the notice.
-    arg: layout.StateArg,
 };
 
 /// What the caller does after effects are applied.
@@ -139,18 +119,13 @@ no_audio: NoAudio,
 /// `no_audio`, formatted for the audio menu.
 no_audio_buf: [160]u8,
 no_audio_text: []const u8,
-/// Saving; null when it is off.
-saves: ?Saves,
-/// A status-line notice for `Modes`, shown at the next tick
-/// (`notice_pending`).
-notice_buf: [160]u8,
-notice_len: usize,
-notice_pending: bool,
+/// Saving, off or on.
+saves: GameSaves,
+/// A status-line notice for `Modes`, shown at the next tick.
+notice: GameSaves.Notice,
 /// What `Modes` shows of ours: the notice, after another one already
 /// showing (`showNotice`). `Modes` keeps a slice of it.
 shown_buf: [512]u8,
-/// The slots' times for the state menus, read as one opens.
-slot_times: [9]States.Slot,
 /// Where the viewer and the explorer draw.
 output: Viewer.Output,
 /// The window, as last known.
@@ -179,23 +154,6 @@ const ExplorerHost = struct {
     repaint: bool = false,
 };
 
-/// What saving needs while a game is loaded.
-const Saves = struct {
-    root: layout.Root,
-    rom: layout.Rom,
-    writer: Writer,
-    /// Null without SRAM, or when the file couldn't be read.
-    sram: ?Sram = null,
-    /// Null when the ROM couldn't be hashed.
-    states: ?States = null,
-    /// 0: no autosave checks.
-    interval_ns: i96,
-    /// The next autosave check.
-    next_check: ?i96 = null,
-    /// `saves.resume`.
-    @"resume": bool,
-};
-
 /// Why a game has no audio output.
 pub const NoAudio = union(enum) {
     /// It has one.
@@ -219,17 +177,15 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.io = io;
     g.gpa = gpa;
     g.drain = cfg.drain;
-    g.saves = null;
-    g.notice_len = 0;
-    g.notice_pending = false;
-    g.slot_times = @splat(.empty);
+    g.notice = .{};
+    g.saves = .init(gpa, io, &g.notice);
     g.output = cfg.output orelse .{ .writeFn = writeTerminal };
     g.window = cfg.window;
     const rom_dir = std.fs.path.dirname(cfg.rom_path) orelse ".";
     // The core's own files go under `saves/<system>/` too.
-    const core_save_dir = if (cfg.saves) |sc| try g.openSaves(sc, cfg.rom_path) else null;
+    const core_save_dir = if (cfg.saves) |sc| try g.saves.open(sc, cfg.rom_path) else null;
     defer if (core_save_dir) |d| gpa.free(d);
-    errdefer g.closeSaves();
+    errdefer g.saves.close();
     try host.load(gpa, io, .{
         .core_path = cfg.core_path,
         .rom_path = cfg.rom_path,
@@ -268,7 +224,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     errdefer g.viewer.deinit(g.engine.stats());
 
     // SRAM before the first frame, `--paused`'s included.
-    try g.startSaving(clk.now());
+    try g.saves.start(clk.now());
     g.ex = .{
         .x = .init(gpa, cfg.explorer_keys),
         .view = .{
@@ -289,7 +245,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     }
 
     // After SRAM, before `--paused`'s first frame, so that shows it.
-    if (cfg.state) |st| try g.loadStartState(st, diag) else g.loadResume();
+    if (cfg.state) |st| try g.saves.loadStartState(st, diag) else g.saves.loadResume();
     // `--paused` shows the first frame: one step, presented at once.
     if (cfg.paused) g.engine.apply(.step, clk.now());
     g.next_log = clk.now() + ns_per_s;
@@ -302,234 +258,37 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
 pub fn stop(g: *Game) void {
     g.ex.x.deinit();
     g.ex.out.deinit();
-    g.writeSram();
+    g.saves.writeSram();
     g.viewer.deinit(g.engine.stats());
     g.closeAudio();
     host.unload();
     session.flushContained();
     if (g.drain) |d| d.drain(stdio.LogSink{});
-    g.closeSaves();
+    g.saves.close();
     g.gpa.free(g.label);
     g.* = undefined;
 }
 
 // ---- Saves ---------------------------------------------------------------
 
-/// Opens the save directory and creates `saves/<system>/` for `rom_path`.
-/// Returns that directory's absolute path (owned), for the core's own
-/// files. Any failure turns saving off, with a warning and a notice.
-fn openSaves(g: *Game, sc: SavesConfig, rom_path: []const u8) error{OutOfMemory}!?[]u8 {
-    const dir = sc.dir orelse {
-        g.savingOff("there is no data directory (no home directory) and saves.dir isn't set", .{});
-        return null;
-    };
-    const rom = layout.Rom.init(rom_path, sc.system) catch |err| {
-        g.savingOff("the ROM's file name can't be used ({t})", .{err});
-        return null;
-    };
-    var root = layout.Root.open(g.io, dir) catch |err| {
-        g.savingOff("cannot open the save directory {s}: {t}", .{ dir, err });
-        return null;
-    };
-    var pb: layout.PathBuf = undefined;
-    const sub = rom.sramDir(&pb);
-    var d = root.openDir(sub) catch |err| {
-        root.close();
-        g.savingOff("cannot create {s} in {s}: {t}", .{ sub, dir, err });
-        return null;
-    };
-    d.close(g.io);
-    const abs = std.fs.path.join(g.gpa, &.{ dir, sub }) catch |e| {
-        root.close();
-        return e;
-    };
-    g.saves = .{
-        .root = root,
-        .rom = rom,
-        .writer = .init(g.gpa, g.io, root.dir),
-        .interval_ns = @as(i96, sc.autosave_interval) * ns_per_s,
-        .@"resume" = sc.@"resume",
-    };
-    log.info("saves: in {s} as {t}/{s}", .{ dir, sc.system, rom.stem() });
-    return abs;
-}
-
-fn savingOff(g: *Game, comptime fmt: []const u8, args: anytype) void {
-    log.warn("saves: off: " ++ fmt, args);
-    g.setNotice("Saving is off: the save directory can't be used (see the log)", .{});
-}
-
-/// Loads SRAM, if the core has any, and starts the writer.
-fn startSaving(g: *Game, now: i96) error{OutOfMemory}!void {
-    const s = if (g.saves) |*x| x else return;
-    if (Sram.memory() != null) {
-        if (Sram.load(g.gpa, &s.root, &s.rom)) |sr| {
-            s.sram = sr;
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => g.setNotice("The game's save couldn't be read ({t}); it won't be saved", .{err}),
-        }
-    } else log.info("saves: the core has no SRAM", .{});
-    s.writer.start() catch |err| log.warn("saves: no writer thread ({t}); writing on the loop", .{err});
-    if (States.init(g.gpa, &s.root, &s.rom, &s.writer)) |st| {
-        s.states = st;
-        if (!States.supported()) log.info("saves: the core doesn't support save states", .{});
-    } else |err| log.warn("saves: no save states: the ROM couldn't be hashed ({t})", .{err});
-    if (s.sram != null and s.interval_ns > 0) s.next_check = now + s.interval_ns;
-}
-
-/// Waits for pending writes, then closes everything saving holds.
-fn closeSaves(g: *Game) void {
-    const s = if (g.saves) |*x| x else return;
-    s.writer.deinit();
-    if (s.sram) |*sr| sr.deinit();
-    if (s.states) |*st| st.deinit();
-    s.root.close();
-    g.saves = null;
-}
-
-/// Queues a write of SRAM if it changed since the last one.
-fn writeSram(g: *Game) void {
-    const s = if (g.saves) |*x| x else return;
-    const sr = if (s.sram) |*x| x else return;
-    _ = sr.writeIfChanged(&s.writer) catch |err| {
-        log.warn("saves: could not queue the SRAM write: {t}", .{err});
-        g.setNotice("Couldn't save SRAM ({t})", .{err});
-    };
-}
-
-/// Takes in the writer's results, and checks SRAM when it is due.
-fn tickSaves(g: *Game, now: i96) void {
-    const s = if (g.saves) |*x| x else return;
-    while (s.writer.poll()) |r| {
-        if (s.sram) |*sr| sr.onResult(&r);
-        // The writer logged failures.
-        switch (Sram.Tag.of(r.tag).kind) {
-            .state => if (s.states) |*st| {
-                var nb: States.Notice = undefined;
-                if (st.onResult(&r, &nb)) |n| g.setNotice("{s}", .{n});
-            },
-            .sram => if (r.err) |err| g.setNotice("Couldn't save SRAM ({t}); retrying", .{err}),
-            .sram_bak => if (r.err) |err| g.setNotice("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
-            _ => if (r.err) |err| g.setNotice("Couldn't write {s} ({t})", .{ r.path(), err }),
-        }
-    }
-    const due = s.next_check orelse return;
-    if (now < due) return;
-    g.writeSram();
-    s.next_check = now + s.interval_ns;
-}
-
-/// Whether quitting writes a resume state: `saves.resume` is on, saving is
-/// on, and the core can save states. Then quitting needs no confirmation.
+/// Whether quitting writes a resume state (`GameSaves.quitResumes`). Then
+/// quitting needs no confirmation.
 pub fn quitResumes(g: *const Game) bool {
-    const s = g.saves orelse return false;
-    return s.@"resume" and s.states != null and States.supported();
+    return g.saves.quitResumes();
 }
 
 /// Queues the resume state's write, when quitting resumes (`quitResumes`).
 /// Every graceful exit or unload calls it before `stop`, which then writes
 /// SRAM and waits for both; an exit on an error doesn't.
 pub fn writeResume(g: *Game) void {
-    if (!g.quitResumes()) return;
-    g.saves.?.states.?.save(.@"resume") catch |err| {
-        var nb: States.Notice = undefined;
-        log.warn("saves: no resume state: {s}", .{States.saveFailedText(&nb, .@"resume", err)});
-    };
+    g.saves.writeResume();
 }
 
-/// Loads the resume state, if there is one and `quitResumes`. One that
-/// fails its checks is left as it is (the next quit replaces it), with a
-/// notice, and the game starts fresh.
-fn loadResume(g: *Game) void {
-    if (!g.quitResumes()) return;
-    var nb: States.Notice = undefined;
-    var l = g.saves.?.states.?.load(.@"resume") catch |err| switch (err) {
-        // Logged.
-        error.Empty => return,
-        else => return g.setNotice("{s}; starting fresh", .{States.loadFailedText(&nb, .@"resume", err)}),
-    };
-    defer l.deinit();
-    g.setNotice("{s}", .{States.loadedText(&nb, .@"resume", &l)});
-}
-
-/// Loads `--state`'s file in place of the resume state, which is left as
-/// it is. Any failure is the start's: `diag` says why.
-fn loadStartState(g: *Game, st: StartState, diag: *host.Diagnostic) error{StateLoadFailed}!void {
-    const known: ?u64 = if (g.saves) |s| if (s.states) |x| x.rom_hash else null else null;
-    const hash = known orelse States.romHash(g.io) catch |err| {
-        log.warn("saves: --state: the ROM couldn't be hashed: {t}", .{err});
-        diag.set("cannot load the state {s}: the ROM couldn't be read ({t})", .{ st.path, err });
-        return error.StateLoadFailed;
-    };
-    var l = States.loadFile(g.gpa, g.io, std.Io.Dir.cwd(), st.path, hash, "--state") catch |err| {
-        diag.set("cannot load the state {s}: {s}", .{ st.path, States.loadFailedReason(err) });
-        return error.StateLoadFailed;
-    };
-    defer l.deinit();
-    if (g.quitResumes()) log.info("saves: --state given, so the resume state isn't loaded (it stays until the next quit)", .{});
-    var nb: States.Notice = undefined;
-    switch (st.arg) {
-        .which => |w| g.setNotice("{s}", .{States.loadedText(&nb, w, &l)}),
-        .path => g.setNotice("Loaded {s}{s}", .{
-            std.fs.path.basename(st.path),
-            if (l.version_differs) " (saved by another version of the core)" else "",
-        }),
-    }
-}
-
-/// The game's save states, or null (with a notice) when saving is off.
-fn statesOrNotice(g: *Game, verb: []const u8) ?*States {
-    if (g.saves) |*s| if (s.states) |*st| return st;
-    g.setNotice("Can't {s}: saving is off (see the log)", .{verb});
-    return null;
-}
-
-/// Saves a state; its notice comes when the writer reports it, or at once
-/// on failure.
-pub fn saveState(g: *Game, which: layout.Which) void {
-    const st = g.statesOrNotice("save") orelse return;
-    st.save(which) catch |err| {
-        var nb: States.Notice = undefined;
-        g.setNotice("{s}", .{States.saveFailedText(&nb, which, err)});
-    };
-}
-
-/// Loads a state, with a notice either way. A paused game shows it: one
-/// frame runs to draw it (its audio dropped), then the state is loaded
-/// again, so the next step or resume starts from the saved frame.
+/// Loads a state, with a notice either way; a paused game shows it
+/// (`GameSaves.load`).
 pub fn loadState(g: *Game, which: layout.Which) void {
-    const st = g.statesOrNotice("load") orelse return;
-    var nb: States.Notice = undefined;
-    var l = st.load(which) catch |err| {
-        g.setNotice("{s}", .{States.loadFailedText(&nb, which, err)});
-        return;
-    };
-    defer l.deinit();
-    if (g.engine.paused()) {
-        g.engine.preview() catch |err| log.warn("saves: could not draw the loaded state: {t}", .{err});
-        l.reapply() catch |err| {
-            g.setNotice("{s}", .{States.loadFailedText(&nb, which, err)});
-            return;
-        };
-    }
+    g.saves.load(which, &g.engine);
     g.viewer.statusChanged();
-    g.setNotice("{s}", .{States.loadedText(&nb, which, &l)});
-}
-
-fn setNotice(g: *Game, comptime fmt: []const u8, args: anytype) void {
-    var w: std.Io.Writer = .fixed(&g.notice_buf);
-    // Cut to the buffer if long.
-    w.print(fmt, args) catch {};
-    g.notice_len = w.buffered().len;
-    g.notice_pending = true;
-}
-
-/// The notice set since the last call, if any.
-fn takeNotice(g: *Game) ?[]const u8 {
-    if (!g.notice_pending) return null;
-    g.notice_pending = false;
-    return g.notice_buf[0..g.notice_len];
 }
 
 /// Shows `text` in `modes`, after the notice already showing unless that
@@ -605,14 +364,11 @@ pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void 
     if (g.ex.repaint) {
         g.ex.repaint = false;
         // A full repaint over the panel, at the window's size now.
-        g.resumeView(g.window) catch |err| {
-            diag.set("drawing failed: {t}", .{err});
-            return err;
-        };
+        try g.resumeView(g.window, diag);
     }
     var now = now_in;
-    g.tickSaves(now);
-    if (g.takeNotice()) |n| g.showNotice(modes, n, now);
+    g.saves.tick(now);
+    if (g.notice.take()) |n| g.showNotice(modes, n, now);
     const view = modes.view();
     _ = try g.engine.tick(now, engineBudget(now, g.viewer.next_present_ns, g.viewer.present_cost_ns));
     if (g.drain) |d| d.drain(stdio.LogSink{});
@@ -627,7 +383,7 @@ pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void 
         .view = view,
         .game = g.label,
         .audio = g.audioStatus(),
-        .slots = &g.slot_times,
+        .slots = &g.saves.slot_times,
     }, g.engine.stats(), now) catch |err| {
         diag.set("drawing failed: {t}", .{err});
         return err;
@@ -647,8 +403,8 @@ pub fn deadline(g: *const Game, now: i96) ?i96 {
     if (g.ex.repaint) return now;
     var d: ?i96 = if (g.engine.speed() == .max and !g.engine.paused()) now else g.engine.nextDeadline(now);
     d = time.earliest(d, g.viewer.nextDeadline(g.engine.frameSeq(), now));
-    if (g.saves) |s| d = time.earliest(d, s.next_check);
-    if (g.notice_pending) d = now;
+    d = time.earliest(d, g.saves.nextCheck());
+    if (g.notice.pending) d = now;
     return time.earliest(d, g.next_log);
 }
 
@@ -667,14 +423,23 @@ pub fn resize(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
     };
 }
 
-/// Removes the image and clears the screen, for the browser to draw over.
-pub fn @"suspend"(g: *Game) !void {
-    try g.viewer.resize(null, g.engine.stats());
+/// Lays out a panel (the browser, the controls screen, the explorer) over
+/// `game`, if any: around its paused frame, dimmed, or over a cleared
+/// screen when the window has no room for one (`panel.panelFor`). The
+/// backdrop is drawn again when `stale.*` or the panel moved. Without a
+/// game the panel is the whole window.
+pub fn showPanel(game: ?*Game, frame: *panel.Frame, ws: ?caps.WinSize, stale: *bool) !void {
+    const rect = if (game != null) panel.panelFor(frame.cols, frame.rows) else null;
+    if (game) |g| if (stale.* or !std.meta.eql(rect, frame.panel)) {
+        if (rect) |p| try g.backdrop(p, ws) else try g.viewer.resize(null, g.engine.stats());
+    };
+    stale.* = false;
+    frame.panel = rect;
 }
 
-/// Clears the screen and draws the paused game, dimmed, around `area`,
-/// the browser's panel (see `Viewer.backdrop`), in `ws`.
-pub fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
+/// Clears the screen and draws the paused game, dimmed, around `area`
+/// (see `Viewer.backdrop`), in `ws`.
+fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
     try g.viewer.backdrop(
         Renderer.frameFrom(g.engine.frame()),
         if (g.engine.aspect()) |a| @floatCast(a) else null,
@@ -684,10 +449,14 @@ pub fn backdrop(g: *Game, area: Renderer.Rect, ws: ?caps.WinSize) !void {
     );
 }
 
-/// Shows the game again in `ws`: a full repaint on the next tick.
-pub fn resumeView(g: *Game, ws: ?caps.WinSize) !void {
+/// Shows the game again in `ws`: a full repaint on the next tick. On
+/// failure `diag` says why.
+pub fn resumeView(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
     if (ws) |s| g.window = s;
-    try g.viewer.resize(ws, g.engine.stats());
+    g.viewer.resize(ws, g.engine.stats()) catch |err| {
+        diag.set("drawing failed: {t}", .{err});
+        return err;
+    };
 }
 
 /// Routes one key to the explorer while it is open, else to the shared
@@ -705,7 +474,7 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
     for (fx.slice()) |e| switch (e) {
         .engine => |cmd| {
             // The game's save as it was, before the console resets.
-            if (cmd == .reset) g.writeSram();
+            if (cmd == .reset) g.saves.writeSram();
             g.engine.apply(cmd, t);
             if (cmd != .set_input) g.viewer.statusChanged();
         },
@@ -740,11 +509,11 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
 
 fn applyState(g: *Game, cmd: Modes.StateCmd) void {
     switch (cmd) {
-        .save_slot => |n| g.saveState(.{ .slot = n }),
+        .save_slot => |n| g.saves.save(.{ .slot = n }),
         .load_slot => |n| g.loadState(.{ .slot = n }),
-        .quick_save => g.saveState(.quick),
+        .quick_save => g.saves.save(.quick),
         .quick_load => g.loadState(.quick),
-        .read_slots => g.readSlots(),
+        .read_slots => g.saves.readSlots(),
         .open_explorer => |mode| g.openExplorer(mode, g.clock().now()),
     }
     g.viewer.statusChanged();
@@ -760,9 +529,9 @@ pub fn explorerOpen(g: *const Game) bool {
 /// save states to name). A running game is paused and every port let go of.
 fn openExplorer(g: *Game, mode: common.StateDir, t: i96) void {
     const verb = @tagName(mode);
-    const st = g.statesOrNotice(verb) orelse return;
-    if (!States.supported()) return g.setNotice("Can't {s}: this core doesn't support save states", .{verb});
-    const listing = st.listNamed(g.gpa) catch return g.setNotice("Can't open the named states: out of memory", .{});
+    const st = g.saves.statesOrNotice(verb) orelse return;
+    if (!States.supported()) return g.notice.set("Can't {s}: this core doesn't support save states", .{verb});
+    const listing = st.listNamed(g.gpa) catch return g.notice.set("Can't open the named states: out of memory", .{});
     const e = &g.ex;
     e.was_running = !g.engine.paused();
     if (e.was_running) g.engine.apply(.pause, t);
@@ -776,14 +545,14 @@ fn openExplorer(g: *Game, mode: common.StateDir, t: i96) void {
         // It holds the listing; it frees it on the next open or `stop`.
         e.x.is_open = false;
         g.closeExplorer(t);
-        return g.setNotice("Can't open the named states: out of memory", .{});
+        return g.notice.set("Can't open the named states: out of memory", .{});
     };
     log.info("saves: {t} explorer opened{s}", .{ mode, if (e.was_running) ": game paused" else "" });
 }
 
 fn namedExists(ctx: *anyopaque, name: []const u8) bool {
     const g: *Game = @ptrCast(@alignCast(ctx));
-    return g.saves.?.states.?.namedExists(name);
+    return g.saves.saving.?.states.?.namedExists(name);
 }
 
 /// One input to the open explorer, then its effects.
@@ -800,7 +569,7 @@ fn explorerKey(g: *Game, modes: *Modes, in: keys.Input, t: i96, fx: *Modes.Effec
     var i: usize = 0;
     while (i < e.fx.len) : (i += 1) switch (e.fx.buf[i]) {
         .redraw => e.dirty = true,
-        .save => |name| g.saveState(.{ .named = name }),
+        .save => |name| g.saves.save(.{ .named = name }),
         .load => |name| g.loadState(.{ .named = name }),
         .delete => |name| g.deleteNamed(name),
         .closed => g.closeExplorer(t),
@@ -821,7 +590,7 @@ fn explorerKey(g: *Game, modes: *Modes, in: keys.Input, t: i96, fx: *Modes.Effec
 /// Deletes a named state, then gives the explorer the new listing, with
 /// the result on its prompt line.
 fn deleteNamed(g: *Game, name: []const u8) void {
-    const st = &g.saves.?.states.?;
+    const st = &g.saves.saving.?.states.?;
     var mb: States.Notice = undefined;
     var w: std.Io.Writer = .fixed(&mb);
     // `name` is the listing's, freed by `setListing`: the message first.
@@ -856,8 +625,8 @@ fn closeExplorer(g: *Game, t: i96) void {
 /// dimmed still frame.
 fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void {
     const e = &g.ex;
-    g.tickSaves(now);
-    if (g.takeNotice()) |n| {
+    g.saves.tick(now);
+    if (g.notice.take()) |n| {
         g.showNotice(modes, n, now);
         e.dirty = true;
     }
@@ -875,12 +644,7 @@ fn tickExplorer(g: *Game, now: i96, modes: *Modes, diag: *host.Diagnostic) !void
 
 fn drawExplorer(g: *Game) !void {
     const e = &g.ex;
-    const rect = panel.panelFor(g.window.cols, g.window.rows);
-    if (e.backdrop_stale or !std.meta.eql(rect, e.view.frame.panel)) {
-        if (rect) |p| try g.backdrop(p, g.window) else try g.@"suspend"();
-    }
-    e.backdrop_stale = false;
-    e.view.frame.panel = rect;
+    try showPanel(g, &e.view.frame, g.window, &e.backdrop_stale);
     e.out.clearRetainingCapacity();
     try e.view.draw(&e.out.writer, &e.x);
     try g.output.writeFn(g.output.ctx, e.out.written());
@@ -889,22 +653,13 @@ fn drawExplorer(g: *Game) !void {
 /// While the explorer is open: a redraw or a notice due, the autosave
 /// check, and the writer's results (polled while it has work).
 fn explorerDeadline(g: *const Game, now: i96) ?i96 {
-    if (g.ex.dirty or g.notice_pending) return now;
-    const s = if (g.saves) |*x| x else return null;
-    // The writer's mutex is the only thing changed.
-    if (@constCast(&s.writer).pending()) return time.earliest(s.next_check, now + writer_poll_ns);
-    return s.next_check;
+    if (g.ex.dirty or g.notice.pending) return now;
+    const next = g.saves.nextCheck();
+    if (g.saves.writerPending()) return time.earliest(next, now + writer_poll_ns);
+    return next;
 }
 
 const writer_poll_ns: i96 = 20 * std.time.ns_per_ms;
-
-/// Reads the slots' times for a state menu (all empty when saving is off).
-fn readSlots(g: *Game) void {
-    g.slot_times = @splat(.empty);
-    const s = if (g.saves) |*x| x else return;
-    const st = if (s.states) |*x| x else return;
-    g.slot_times = st.slotTimes();
-}
 
 /// The level to remember, or null without an audio output (nothing to
 /// change).
@@ -1050,7 +805,7 @@ const SaveHarness = struct {
         dir: ?[]const u8 = null,
         options: []const env.Override = &.{},
         @"resume": bool = true,
-        state: ?StartState = null,
+        state: ?GameSaves.StartState = null,
         diag: ?*host.Diagnostic = null,
     }) !void {
         const opts = @import("test_options");
@@ -1086,7 +841,7 @@ const SaveHarness = struct {
     /// Makes the autosave check due, ticks, waits for the writes and takes
     /// their results in. Returns how many SRAM writes were queued.
     fn autosave(h: *SaveHarness) !u24 {
-        const s = &h.g.saves.?;
+        const s = &h.g.saves.saving.?;
         const before = s.sram.?.seq;
         s.next_check = 0;
         try h.tick();
@@ -1155,9 +910,9 @@ test "reset and stop write SRAM; stop waits for the write" {
     try h.start(.{});
     var fx: Modes.Effects = .{};
     fx.push(.{ .engine = .reset });
-    const seq = h.g.saves.?.sram.?.seq;
+    const seq = h.g.saves.saving.?.sram.?.seq;
     _ = h.g.applyEffects(&fx, h.g.clock().now());
-    try testing.expectEqual(seq +% 1, h.g.saves.?.sram.?.seq);
+    try testing.expectEqual(seq +% 1, h.g.saves.saving.?.sram.?.seq);
     // Two frames after the reset, then unload.
     h.g.engine.apply(.step, h.g.clock().now());
     try h.tick();
@@ -1181,7 +936,7 @@ test "an unusable save directory turns saving off with a notice; the game runs" 
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const bad = try std.fmt.bufPrint(&pb, "{s}{c}file{c}saves", .{ h.dir, std.fs.path.sep, std.fs.path.sep });
     try h.start(.{ .dir = bad });
-    try testing.expect(h.g.saves == null);
+    try testing.expect(h.g.saves.saving == null);
     try h.tick();
     try testing.expectStringStartsWith(h.modes.view().notice.?, "Saving is off");
     try testing.expectEqual(@as(u32, 1), liveCounter());
@@ -1213,8 +968,8 @@ test "a core without SRAM writes nothing" {
     try h.init();
     defer h.deinit();
     try h.start(.{ .options = &.{.{ .key = "temui_test_sram", .value = "off" }} });
-    try testing.expect(h.g.saves.?.sram == null);
-    try testing.expectEqual(@as(?i96, null), h.g.saves.?.next_check);
+    try testing.expect(h.g.saves.saving.?.sram == null);
+    try testing.expectEqual(@as(?i96, null), h.g.saves.saving.?.next_check);
     h.stop();
     try testing.expectError(error.FileNotFound, h.tmp.dir.statFile(testing.io, "saves/other/testcore.srm", .{}));
 }
@@ -1225,17 +980,17 @@ test "a notice is shown after one already showing, and replaces our own" {
     defer h.deinit();
     try h.start(.{});
     h.modes.showNotice("config.lua: unknown key x", 0);
-    h.g.setNotice("first", .{});
+    h.g.notice.set("first", .{});
     try h.tick();
     try testing.expectEqualStrings("config.lua: unknown key x; first", h.modes.view().notice.?);
-    h.g.setNotice("second", .{});
+    h.g.notice.set("second", .{});
     try h.tick();
     try testing.expectEqualStrings("second", h.modes.view().notice.?);
 }
 
 /// Waits for the writer's results and ticks them into notices.
 fn settleSaves(h: *SaveHarness) !void {
-    h.g.saves.?.writer.drain();
+    h.g.saves.saving.?.writer.drain();
     try h.tick();
 }
 
@@ -1244,7 +999,7 @@ test "a state saved and loaded through the game, with its notices" {
     try h.init();
     defer h.deinit();
     try h.start(.{});
-    h.g.saveState(.{ .slot = 3 });
+    h.g.saves.save(.{ .slot = 3 });
     try settleSaves(&h);
     try testing.expectEqualStrings("Saved slot 3", h.modes.view().notice.?);
     const saved = liveCounter();
@@ -1264,7 +1019,7 @@ test "a load while paused shows the state and leaves it exact" {
     try h.init();
     defer h.deinit();
     try h.start(.{});
-    h.g.saveState(.quick);
+    h.g.saves.save(.quick);
     const saved = liveCounter();
     for (0..3) |_| {
         h.g.engine.apply(.step, h.g.clock().now());
@@ -1285,7 +1040,7 @@ test "a core without save states, and saving off, say so" {
     try h.init();
     defer h.deinit();
     try h.start(.{ .options = &.{.{ .key = "temui_test_serialize", .value = "off" }} });
-    h.g.saveState(.quick);
+    h.g.saves.save(.quick);
     try h.tick();
     try testing.expectEqualStrings("Can't save: this core doesn't support save states", h.modes.view().notice.?);
     h.g.loadState(.quick);
@@ -1299,7 +1054,7 @@ test "a core without save states, and saving off, say so" {
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     try h.start(.{ .dir = try std.fmt.bufPrint(&pb, "{s}{c}file", .{ h.dir, std.fs.path.sep }) });
-    h.g.saveState(.quick);
+    h.g.saves.save(.quick);
     try h.tick();
     try testing.expectStringEndsWith(h.modes.view().notice.?, "Can't save: saving is off (see the log)");
 }
@@ -1317,7 +1072,7 @@ test "Space s 3 then Space l 3 restores; the menus show the slot's time" {
     try h.start(.{});
     pressKey(&h, keys.Event.char(' '));
     pressKey(&h, keys.Event.char('s'));
-    try testing.expect(h.g.slot_times[2] == .empty);
+    try testing.expect(h.g.saves.slot_times[2] == .empty);
     pressKey(&h, keys.Event.char('3'));
     try testing.expect(h.modes.view().menu == null);
     try settleSaves(&h);
@@ -1328,7 +1083,7 @@ test "Space s 3 then Space l 3 restores; the menus show the slot's time" {
     try testing.expect(liveCounter() != saved);
     pressKey(&h, keys.Event.char(' '));
     pressKey(&h, keys.Event.char('l'));
-    try testing.expect(h.g.slot_times[2] == .saved and h.g.slot_times[3] == .empty);
+    try testing.expect(h.g.saves.slot_times[2] == .saved and h.g.saves.slot_times[3] == .empty);
     pressKey(&h, keys.Event.char('3'));
     try h.tick();
     try testing.expectEqualStrings("Loaded slot 3", h.modes.view().notice.?);
@@ -1415,8 +1170,8 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     try h.init();
     defer h.deinit();
     try h.start(.{ .paused = false });
-    h.g.saveState(.{ .named = "boss" });
-    h.g.saveState(.{ .named = "alpha" });
+    h.g.saves.save(.{ .named = "boss" });
+    h.g.saves.save(.{ .named = "alpha" });
     try settleSaves(&h);
     // The mode key: TUI mode, which pauses.
     pressKey(&h, .{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } });
@@ -1556,7 +1311,7 @@ test "--state loads in place of the resume state, which is left as it is" {
     try h.start(.{});
     try stepFrames(&h, 2);
     const saved = liveCounter();
-    h.g.saveState(.{ .slot = 3 });
+    h.g.saves.save(.{ .slot = 3 });
     try stepFrames(&h, 2);
     h.g.writeResume();
     h.stop();
