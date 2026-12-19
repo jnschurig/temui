@@ -1029,7 +1029,11 @@ fn named(n: keys.Named) keys.Event {
 }
 
 fn ctrl(c: u21) keys.Event {
-    return .{ .key = .{ .char = c }, .mods = .{ .ctrl = true } };
+    return ctrlAs(c, .press);
+}
+
+fn ctrlAs(c: u21, k: keys.Kind) keys.Event {
+    return .{ .key = .{ .char = c }, .mods = .{ .ctrl = true }, .kind = k };
 }
 
 const has = Effects.has;
@@ -1189,6 +1193,12 @@ test "mode key chord on every path; Enter and i return; Esc in TUI toggles only 
     }
 }
 
+/// Esc from game mode, at time 0.
+fn toTui(h: *Harness) void {
+    _ = h.key(named(.escape), 0);
+    std.debug.assert(h.m.view().mode == .tui);
+}
+
 test "Esc toggles on a press only, and backs out of the menu and a box first" {
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(named(.escape), 0);
@@ -1230,7 +1240,7 @@ test "+ (or =), - and 0 change the speed in game mode too, once per press" {
         try testing.expectEqual(0, h.key(kind('-', .release), 6).len);
         try testing.expect(!h.anyDown());
         // With Ctrl it isn't a speed key.
-        fx = h.key(.{ .key = .{ .char = '-' }, .mods = .{ .ctrl = true } }, 7);
+        fx = h.key(ctrl('-'), 7);
         try testing.expect(!has(fx, .{ .engine = .slower }));
     }
 }
@@ -1266,8 +1276,7 @@ test "a named mode key: Ctrl-Tab and Ctrl-Enter toggle, plain Tab and Enter don'
     }
     // Plain Tab in TUI mode doesn't enter game mode.
     var h: Harness = .init(.{ .path = .kitty, .keys = .{ .mode_key = .{ .ctrl_named = .tab } } });
-    _ = h.key(named(.escape), 0);
-    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    toTui(&h);
     _ = h.key(named(.tab), 1);
     try testing.expectEqual(Mode.tui, h.m.view().mode);
 }
@@ -1294,7 +1303,7 @@ test "legacy: starts in game mode with no box; Esc does nothing in game mode; ES
 
 test "TUI direct keys" {
     var h: Harness = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
+    toTui(&h);
     try testing.expect(h.paused);
     // `p` only holds the pause into game mode: the game is paused anyway.
     var fx = h.key(press('p'), 1);
@@ -1355,7 +1364,7 @@ test "leader menu: opens on Space, runs an entry and closes, ignores other keys"
 
 test "quit menu: leader q opens it; q quits, Esc and the leader close it, other keys do nothing" {
     var h: Harness = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
+    toTui(&h);
     _ = h.key(press(' '), 1);
     _ = h.key(press('q'), 2);
     var v = h.m.view();
@@ -1403,7 +1412,7 @@ test "quit_resumes: the quit menu still asks for q, and Ctrl-C still asks twice;
     try testing.expect(!hasQuit(h.key(ctrl('c'), 0)));
     try testing.expectEqualStrings(common.ctrl_c_text[0], h.m.view().box.?.lines[0]);
     h = .init(.{ .path = .kitty, .quit_resumes = true });
-    _ = h.key(named(.escape), 0);
+    toTui(&h);
     try testing.expect(!hasQuit(h.key(ctrl('c'), 1)));
     h = .init(.{ .path = .kitty, .quit_resumes = true });
     _ = h.key(press(' '), 0);
@@ -1440,7 +1449,7 @@ test "Ctrl-C: transient prompt, second press within 3 s quits, then it starts ov
     try testing.expect(h.down(.a));
     try testing.expectEqual(@as(?i96, 4000 * ms), h.m.nextDeadline());
     // Repeat and release of Ctrl-C don't count.
-    try testing.expect(!hasQuit(h.key(.{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true }, .kind = .release }, 1200)));
+    try testing.expect(!hasQuit(h.key(ctrlAs('c', .release), 1200)));
     try testing.expect(hasQuit(h.key(ctrl('c'), 3999)));
 
     // Outside the window: the prompt expires and the next one starts over.
@@ -1460,7 +1469,7 @@ test "Ctrl-C: transient prompt, second press within 3 s quits, then it starts ov
 
 test "Ctrl-C from the menu closes it; from TUI mode it works too" {
     var h: Harness = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
+    toTui(&h);
     _ = h.key(press(' '), 1);
     _ = h.key(ctrl('c'), 2);
     const v = h.m.view();
@@ -1691,7 +1700,7 @@ test "switchToDisabled while paused, from the menu; Ctrl-C replaces the box" {
     const lv = logs.quiet();
     defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
+    toTui(&h);
     _ = h.key(press('p'), 1);
     _ = h.key(press(' '), 2);
     try testing.expect(h.paused);
@@ -1714,7 +1723,7 @@ test "kitty: a release with a modifier held since the press still lets go" {
     _ = h.key(press('f'), 0);
     try testing.expect(h.down(.right));
     // Ctrl goes down, then f comes up with Ctrl reported.
-    _ = h.key(.{ .key = .{ .char = 'f' }, .mods = .{ .ctrl = true }, .kind = .release }, 1);
+    _ = h.key(ctrlAs('f', .release), 1);
     try testing.expect(!h.anyDown());
     // A press with Alt held still doesn't reach the game.
     _ = h.key(.{ .key = .{ .char = 'f' }, .mods = .{ .alt = true } }, 2);
@@ -1761,7 +1770,7 @@ test "every menu item has a distinct key; only the quit, audio, controls and sta
 
 test "audio menu: leader a opens it in place of the leader menu; m, k, j and the arrows act and leave it open" {
     var h: Harness = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
+    toTui(&h);
     // `a` isn't a direct key in TUI mode.
     try testing.expectEqual(0, h.key(press('a'), 1).len);
     try testing.expect(h.m.view().menu == null);
@@ -1802,7 +1811,7 @@ test "audio menu: leader a opens it in place of the leader menu; m, k, j and the
 
 test "audio menu: Ctrl-C closes it for the prompt; a modal box closes it" {
     var h: Harness = .init(.{ .path = .kitty });
-    _ = h.key(named(.escape), 0);
+    toTui(&h);
     _ = h.key(press(' '), 1);
     _ = h.key(press('a'), 2);
     _ = h.key(ctrl('c'), 3);
@@ -1812,7 +1821,7 @@ test "audio menu: Ctrl-C closes it for the prompt; a modal box closes it" {
     const lv = logs.quiet();
     defer logs.restore(lv);
     var d: Harness = .init(.{ .path = .kitty });
-    _ = d.key(named(.escape), 0);
+    toTui(&d);
     _ = d.key(press(' '), 1);
     _ = d.key(press('a'), 2);
     d.m.switchToDisabled(false, &d.out);
@@ -1842,11 +1851,6 @@ test "menu variants: e only under the browser, i only with game input" {
     }
     try testing.expect(menuHas(&menu_items, .game) and menuHas(&menu_items_browser, .game));
     try testing.expect(!menuHas(&menu_items_disabled, .game) and !menuHas(&menu_items_browser_disabled, .game));
-}
-
-fn toTui(h: *Harness) void {
-    _ = h.key(named(.escape), 0);
-    std.debug.assert(h.m.view().mode == .tui);
 }
 
 test "reset: r alone does nothing; Space r asks; Enter resets a running game" {
@@ -2100,7 +2104,7 @@ test "game mode menu, legacy: Esc then Space (Alt+Space) opens it; a named Esc c
 test "game mode: Space with Ctrl or (kitty) Alt doesn't open the menu" {
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(.{ .key = .{ .char = ' ' }, .mods = .{ .alt = true } }, 0);
-    _ = h.key(.{ .key = .{ .char = ' ' }, .mods = .{ .ctrl = true } }, 1);
+    _ = h.key(ctrl(' '), 1);
     try testing.expect(h.m.view().menu == null);
 }
 
@@ -2518,8 +2522,8 @@ test "quick keys: act at once in game and TUI mode, on presses only, and never r
         try testing.expectEqual(mode == .game, h.down(.up));
         fx = h.key(ctrl('l'), 20);
         try testing.expectEqual(StateCmd.quick_load, stateFx(fx).?);
-        try testing.expectEqual(0, h.key(.{ .key = .{ .char = 's' }, .mods = .{ .ctrl = true }, .kind = .repeat }, 30).len);
-        try testing.expectEqual(0, h.key(.{ .key = .{ .char = 's' }, .mods = .{ .ctrl = true }, .kind = .release }, 40).len);
+        try testing.expectEqual(0, h.key(ctrlAs('s', .repeat), 30).len);
+        try testing.expectEqual(0, h.key(ctrlAs('s', .release), 40).len);
         try testing.expectEqual(mode, h.m.view().mode);
     }
 }
