@@ -113,13 +113,7 @@ pub const Controller = struct {
     keys: std.EnumArray(Button, ?keys.Key) = .initFill(null),
 
     pub fn eql(a: *const Controller, b: *const Controller) bool {
-        for (std.enums.values(Button)) |btn| {
-            const x = a.keys.get(btn);
-            const y = b.keys.get(btn);
-            if ((x == null) != (y == null)) return false;
-            if (x != null and !x.?.eql(y.?)) return false;
-        }
-        return true;
+        return std.meta.eql(a.*, b.*);
     }
 
     pub fn bound(c: *const Controller) bool {
