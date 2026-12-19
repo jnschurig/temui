@@ -301,11 +301,7 @@ const Harness = struct {
     }
 };
 
-fn rep(comptime s: []const u8, comptime n: usize) []const u8 {
-    comptime var out: []const u8 = "";
-    inline for (0..n) |_| out = out ++ s;
-    return out;
-}
+const rep = @import("../testing/strings.zig").rep;
 
 fn timeOf(i: i64) []const u8 {
     const S = struct {

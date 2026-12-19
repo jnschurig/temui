@@ -270,12 +270,7 @@ pub const Root = struct {
 
 const testing = std.testing;
 
-/// `s` repeated `n` times (test data; Zig 0.17 has no `**`).
-fn rep(comptime s: []const u8, comptime n: usize) []const u8 {
-    comptime var out: []const u8 = "";
-    inline for (0..n) |_| out = out ++ s;
-    return out;
-}
+const rep = @import("../testing/strings.zig").rep;
 
 test "the system comes from --core, then the extension, else other" {
     try testing.expectEqual(System.snes, System.forRom("/r/Game.sfc", ""));
