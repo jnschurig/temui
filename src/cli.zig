@@ -1037,27 +1037,55 @@ test "error message" {
     );
 }
 
-test "usage mentions log and cores dirs" {
-    var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs/here", "/cores/here", "/cfg/config.lua");
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Logs: /logs/here\nCores: /cores/here\nConfig: /cfg/config.lua\n") != null);
-}
-
-fn expectRun(args: []const [:0]const u8) !Run {
+/// `args` parse as `cmd`; fails, printing the error, when they don't.
+fn expectCommand(args: []const [:0]const u8, cmd: Command) !Options {
     const r = parse(args);
     if (r == .err) {
         std.debug.print("unexpected error: {t} {s} {s}\n", .{ r.err.kind, r.err.arg, r.err.value });
         return error.TestUnexpectedResult;
     }
-    try testing.expectEqual(Command.run, r.ok.command);
-    return r.ok.run;
+    try testing.expectEqual(cmd, r.ok.command);
+    return r.ok;
+}
+
+/// `usage`, with dirs `/logs`, `/cores` and `/cfg`, written into `buf`.
+fn usageText(buf: *[16384]u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try usage(&w, "/logs", "/cores", "/cfg");
+    return w.buffered();
+}
+
+/// `usageText` has each of `wants`.
+fn expectUsageHas(wants: []const []const u8) !void {
+    var buf: [16384]u8 = undefined;
+    const text = try usageText(&buf);
+    for (wants) |want| if (std.mem.indexOf(u8, text, want) == null) {
+        std.debug.print("usage lacks '{s}'\n", .{want});
+        return error.TestUnexpectedResult;
+    };
+}
+
+/// An error and the first line of its message, `\n` included.
+const MessageCase = struct { Error, []const u8 };
+
+fn expectMessages(cases: []const MessageCase) !void {
+    for (cases) |c| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try c[0].write(&w);
+        const out = w.buffered();
+        try testing.expectEqualStrings(c[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
+    }
+}
+
+test "usage mentions log and cores dirs" {
+    try expectUsageHas(&.{"Logs: /logs\nCores: /cores\nConfig: /cfg\n"});
 }
 
 const base_run = [_][:0]const u8{ "run", "--headless", "--core", "c.so", "--rom", "g.sfc", "--frames", "60" };
 
 test "run: required options and defaults" {
-    const r = try expectRun(&base_run);
+    const r = (try expectCommand(&base_run, .run)).run;
     try testing.expectEqualStrings("c.so", r.core);
     try testing.expectEqualStrings("g.sfc", r.rom);
     try testing.expectEqual(60, r.frames);
@@ -1071,17 +1099,17 @@ test "run: required options and defaults" {
 test "--state: run and play take a slot, quick, a name or an absolute path" {
     var a = base_run ++ [_][:0]const u8{ "--state", "" };
     a[a.len - 1] = "3";
-    try testing.expect((try expectRun(&a)).state.?.which.eql(.{ .slot = 3 }));
+    try testing.expect(((try expectCommand(&a, .run)).run).state.?.which.eql(.{ .slot = 3 }));
     a[a.len - 1] = "boss fight";
-    try testing.expect((try expectRun(&a)).state.?.which.eql(.{ .named = "boss fight" }));
-    try testing.expectEqual(null, (try expectRun(&base_run)).state);
+    try testing.expect(((try expectCommand(&a, .run)).run).state.?.which.eql(.{ .named = "boss fight" }));
+    try testing.expectEqual(null, ((try expectCommand(&base_run, .run)).run).state);
 
-    const p = (try expectPlay(&.{ "play", "g.sfc", "--state=quick" })).play;
+    const p = (try expectCommand(&.{ "play", "g.sfc", "--state=quick" }, .play)).play;
     try testing.expect(p.state.?.which.eql(.quick));
     if (builtin.os.tag != .windows) {
-        const q = (try expectPlay(&.{ "play", "g.sfc", "--state", "/s/a.state" })).play;
+        const q = (try expectCommand(&.{ "play", "g.sfc", "--state", "/s/a.state" }, .play)).play;
         try testing.expectEqualStrings("/s/a.state", q.state.?.path);
-        try testing.expectEqualStrings("~/a.state", (try expectPlay(&.{ "play", "g.sfc", "--state", "~/a.state" })).play.state.?.path);
+        try testing.expectEqualStrings("~/a.state", (try expectCommand(&.{ "play", "g.sfc", "--state", "~/a.state" }, .play)).play.state.?.path);
     }
 }
 
@@ -1095,31 +1123,28 @@ test "--state: errors" {
     try expectErr(&.{ "--state", "3" }, .run_only, "--state");
     try expectErr(&.{ "detect", "--state", "3" }, .run_only, "--state");
 
-    var help_buf: [16384]u8 = undefined;
-    var hw: std.Io.Writer = .fixed(&help_buf);
-    try usage(&hw, "/l", "/c", "/f");
-    try testing.expect(std.mem.indexOf(u8, hw.buffered(), "      --state <state>     Start in this save state instead of the resume state") != null);
-    try testing.expect(std.mem.indexOf(u8, hw.buffered(), "      --state <state>     Load a save state before the first frame: 1-9 (a slot),") != null);
+    try expectUsageHas(&.{
+        "      --state <state>     Start in this save state instead of the resume state",
+        "      --state <state>     Load a save state before the first frame: 1-9 (a slot),",
+    });
 
-    var buf: [512]u8 = undefined;
-    for ([_]struct { Error, []const u8 }{
+    try expectMessages(&.{
         .{ .{ .kind = .relative_state, .arg = "--state", .value = "a/b.state" }, "temui: option '--state': 'a/b.state' is a relative path; use an absolute path or a state name\n" },
         .{ .{ .kind = .invalid_state, .arg = "--state", .value = ".x" }, "temui: option '--state': '.x' is not a state name: names can't start with '.'\n" },
-    }) |c| {
-        var w: std.Io.Writer = .fixed(&buf);
-        try c[0].write(&w);
-        try testing.expectEqualStrings(c[1], w.buffered()[0..c[1].len]);
-    }
+    });
 }
 
 test "run: every option, both value forms, any order" {
-    const r = try expectRun(&.{
-        "-v",             "--frames=10",      "run",              "--core=c.dylib",
-        "--headless",     "--rom",            "g.gb",             "--dump-ppm",
-        "out",            "--dump-every=5",   "--option",         "a=1",
-        "--option=b=x=y", "--option",         "c=",               "--system-dir",
-        "sys",            "--save-dir=saves", "--log-file=l.log",
-    });
+    const r = (try expectCommand(
+        &.{
+            "-v",             "--frames=10",      "run",              "--core=c.dylib",
+            "--headless",     "--rom",            "g.gb",             "--dump-ppm",
+            "out",            "--dump-every=5",   "--option",         "a=1",
+            "--option=b=x=y", "--option",         "c=",               "--system-dir",
+            "sys",            "--save-dir=saves", "--log-file=l.log",
+        },
+        .run,
+    )).run;
     try testing.expectEqualStrings("c.dylib", r.core);
     try testing.expectEqualStrings("g.gb", r.rom);
     try testing.expectEqual(10, r.frames);
@@ -1140,7 +1165,7 @@ test "run: every option, both value forms, any order" {
 test "run: usage errors" {
     try expectErr(&.{ "run", "--core", "c", "--rom", "g", "--frames", "1" }, .headless_required, "run");
     // Without --core, main picks the core from the ROM's extension.
-    try testing.expectEqualStrings("", (try expectRun(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).core);
+    try testing.expectEqualStrings("", ((try expectCommand(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }, .run)).run).core);
     try expectErr(&.{ "run", "--headless", "--core", "c", "--frames", "1" }, .missing_required, "--rom");
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g" }, .missing_required, "--frames");
     try expectErr(&.{ "run", "--headless", "--core" }, .missing_value, "--core");
@@ -1184,7 +1209,7 @@ test "run: malformed and too many --option" {
         many[9 + 2 * k] = "k=v";
     }
     // Exactly the maximum is fine; one more is an error.
-    try testing.expectEqual(max_core_options, (try expectRun(many[0 .. many.len - 2])).option_len);
+    try testing.expectEqual(max_core_options, ((try expectCommand(many[0 .. many.len - 2], .run)).run).option_len);
     try expectErr(&many, .too_many_options, "--option");
 }
 
@@ -1233,18 +1258,8 @@ test "detect: usage errors" {
     try expectErr(&.{ "detect", "detect" }, .unexpected_argument, "detect");
 }
 
-fn expectPlay(args: []const [:0]const u8) !Options {
-    const r = parse(args);
-    if (r == .err) {
-        std.debug.print("unexpected error: {t} {s} {s}\n", .{ r.err.kind, r.err.arg, r.err.value });
-        return error.TestUnexpectedResult;
-    }
-    try testing.expectEqual(Command.play, r.ok.command);
-    return r.ok;
-}
-
 test "play: required arguments and defaults" {
-    const o = try expectPlay(&.{ "play", "g.sfc", "--core", "c.so" });
+    const o = try expectCommand(&.{ "play", "g.sfc", "--core", "c.so" }, .play);
     const p = o.play;
     try testing.expectEqualStrings("c.so", p.core);
     try testing.expectEqualStrings("g.sfc", p.rom);
@@ -1260,18 +1275,21 @@ test "play: required arguments and defaults" {
     try testing.expectEqual(0, p.options().len);
     try testing.expectEqual(null, o.renderer);
     // The ROM may come anywhere after `play`.
-    const o2 = try expectPlay(&.{ "--core=c.so", "play", "--overlay", "g.sfc" });
+    const o2 = try expectCommand(&.{ "--core=c.so", "play", "--overlay", "g.sfc" }, .play);
     try testing.expectEqualStrings("g.sfc", o2.play.rom);
 }
 
 test "play: every option, both value forms" {
-    const o = try expectPlay(&.{
-        "play",         "--core",           "c.dylib",    "--speed",
-        "0.25",         "--present-fps=30", "--overlay",  "--paused",
-        "--duration",   "1.5",              "--option",   "a=1",
-        "--option=b=2", "--system-dir=sys", "--save-dir", "saves",
-        "--renderer",   "halfblock",        "-v",         "g.gb",
-    });
+    const o = try expectCommand(
+        &.{
+            "play",         "--core",           "c.dylib",    "--speed",
+            "0.25",         "--present-fps=30", "--overlay",  "--paused",
+            "--duration",   "1.5",              "--option",   "a=1",
+            "--option=b=2", "--system-dir=sys", "--save-dir", "saves",
+            "--renderer",   "halfblock",        "-v",         "g.gb",
+        },
+        .play,
+    );
     const p = o.play;
     try testing.expectEqualStrings("c.dylib", p.core);
     try testing.expectEqualStrings("g.gb", p.rom);
@@ -1289,7 +1307,7 @@ test "play: every option, both value forms" {
     try testing.expectEqual(@as(?Backend, .halfblock), o.renderer);
     try testing.expect(isVerbose(&o));
 
-    const o2 = try expectPlay(&.{ "play", "g", "--core", "c", "--speed=max", "--present-fps", "0.2", "--duration=300", "--renderer=auto" });
+    const o2 = try expectCommand(&.{ "play", "g", "--core", "c", "--speed=max", "--present-fps", "0.2", "--duration=300", "--renderer=auto" }, .play);
     try testing.expectEqualStrings("max", setText(&o2, "emulation.speed").?);
     try testing.expectEqualStrings("0.2", setText(&o2, "video.present_fps").?);
     try testing.expectEqual(300, o2.play.duration_s.?);
@@ -1308,31 +1326,31 @@ test "play: --duration validation" {
         try testing.expectEqualStrings(bad, r.err.value);
     }
     for ([_][:0]const u8{ ".5", "5.", "1000000", "0.001" }) |good| {
-        _ = try expectPlay(&.{ "play", "g", "--core", "c", "--duration", good });
+        _ = try expectCommand(&.{ "play", "g", "--core", "c", "--duration", good }, .play);
     }
     // The aliases' values are checked by their keys' parsers, in `main`.
-    try testing.expectEqualStrings("fast", setText(&try expectPlay(&.{ "play", "g", "--speed", "fast" }), "emulation.speed").?);
+    try testing.expectEqualStrings("fast", setText(&try expectCommand(&.{ "play", "g", "--speed", "fast" }, .play), "emulation.speed").?);
     try expectErr(&.{ "play", "g", "--core", "c", "--speed" }, .missing_value, "--speed");
 }
 
 test "play: --keyboard and --mode-key" {
     for ([_]struct { [:0]const u8, Keyboard }{ .{ "auto", .auto }, .{ "kitty", .kitty }, .{ "legacy", .legacy } }) |c| {
-        try testing.expectEqual(c[1], (try expectPlay(&.{ "play", "g", "--core", "c", "--keyboard", c[0] })).play.keyboard);
+        try testing.expectEqual(c[1], (try expectCommand(&.{ "play", "g", "--core", "c", "--keyboard", c[0] }, .play)).play.keyboard);
     }
-    try testing.expectEqual(Keyboard.legacy, (try expectPlay(&.{ "play", "g", "--core", "c", "--keyboard=legacy" })).play.keyboard);
+    try testing.expectEqual(Keyboard.legacy, (try expectCommand(&.{ "play", "g", "--core", "c", "--keyboard=legacy" }, .play)).play.keyboard);
     for ([_][:0]const u8{ "Kitty", "none", "" }) |bad| {
         const r = parse(&.{ "play", "g", "--core", "c", "--keyboard", bad });
         try testing.expect(r == .err);
         try testing.expectEqual(if (bad.len == 0) Error.Kind.missing_value else .invalid_keyboard, r.err.kind);
     }
-    try testing.expectEqualStrings("ctrl-k", setText(&try expectPlay(&.{ "play", "g", "--mode-key", "ctrl-k" }), "input.mode_key").?);
+    try testing.expectEqualStrings("ctrl-k", setText(&try expectCommand(&.{ "play", "g", "--mode-key", "ctrl-k" }, .play), "input.mode_key").?);
     try expectErr(&.{ "detect", "--keyboard", "kitty" }, .play_only, "--keyboard");
     try expectErr(&.{ "detect", "--mode-key=ctrl-a" }, .play_only, "--mode-key");
 }
 
 test "play: usage errors" {
     try expectErr(&.{ "play", "--core", "c" }, .missing_required, "<rom>");
-    try testing.expectEqualStrings("", (try expectPlay(&.{ "play", "g" })).play.core);
+    try testing.expectEqualStrings("", (try expectCommand(&.{ "play", "g" }, .play)).play.core);
     try expectErr(&.{"play"}, .missing_required, "<rom>");
     try expectErr(&.{ "play", "g", "h", "--core", "c" }, .unexpected_argument, "h");
     try expectErr(&.{ "play", "g", "--core", "c", "--rom", "x" }, .run_only, "--rom");
@@ -1356,17 +1374,17 @@ test "play: usage errors" {
 }
 
 test "--no-audio: play and the browser take it, run and detect refuse it" {
-    try testing.expect((try expectPlay(&.{ "play", "g" })).play.audio);
-    try testing.expect(!(try expectPlay(&.{ "play", "g", "--no-audio" })).play.audio);
-    try testing.expect(!(try expectPlay(&.{ "--no-audio", "play", "g" })).play.audio);
-    try testing.expect((try expectBrowse(&.{})).browse.audio);
-    try testing.expect(!(try expectBrowse(&.{"--no-audio"})).browse.audio);
+    try testing.expect((try expectCommand(&.{ "play", "g" }, .play)).play.audio);
+    try testing.expect(!(try expectCommand(&.{ "play", "g", "--no-audio" }, .play)).play.audio);
+    try testing.expect(!(try expectCommand(&.{ "--no-audio", "play", "g" }, .play)).play.audio);
+    try testing.expect((try expectCommand(&.{}, .browse)).browse.audio);
+    try testing.expect(!(try expectCommand(&.{"--no-audio"}, .browse)).browse.audio);
     try expectErr(&.{ "run", "--headless", "--core", "c", "--rom", "g", "--frames", "1", "--no-audio" }, .play_only, "--no-audio");
     try expectErr(&.{ "detect", "--no-audio" }, .play_only, "--no-audio");
 }
 
 test "play: error messages" {
-    const cases = [_]struct { Error, []const u8 }{
+    const cases = [_]MessageCase{
         .{ .{ .kind = .missing_required, .arg = "<rom>", .value = "play" }, "temui: play requires '<rom>'\n" },
         .{ .{ .kind = .missing_required, .arg = "--core", .value = "run" }, "temui: run requires '--core'\n" },
         .{ .{ .kind = .play_only, .arg = "--paused" }, "temui: option '--paused' is only valid with 'play'\n" },
@@ -1379,34 +1397,18 @@ test "play: error messages" {
         .{ .{ .kind = .invalid_positive, .arg = "--duration", .value = "x" }, "temui: option '--duration' needs a number from 0.001 to 1000000, got 'x'\n" },
         .{ .{ .kind = .invalid_keyboard, .arg = "--keyboard", .value = "x" }, "temui: option '--keyboard' needs one of auto, kitty, legacy; got 'x'\n" },
     };
-    for (cases) |c| {
-        var buf: [256]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        try c[0].write(&w);
-        const out = w.buffered();
-        try testing.expectEqualStrings(c[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
-    }
+    try expectMessages(&cases);
 }
 
 test "usage documents play" {
-    var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--no-audio", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" }) |want| {
-        if (std.mem.indexOf(u8, w.buffered(), want) == null) {
-            std.debug.print("usage lacks '{s}'\n", .{want});
-            return error.TestUnexpectedResult;
-        }
-    }
+    try expectUsageHas(&.{ "temui play <rom> [--core <name|path>]", "--speed <x>", "--present-fps <f>", "--overlay", "--no-audio", "--paused", "--duration <s>", "--keyboard <mode>", "--mode-key <chord>", "Play keys:", "Ctrl-C twice" });
 }
 
 test "usage's game keys are controls/map.zig's defaults" {
     var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores", "/cfg");
     // The two "Game:" lines: groups set apart by two or more spaces, keys
     // then their names ("e s d f  Up Left Down Right").
-    const out = w.buffered();
+    const out = try usageText(&buf);
     const start = std.mem.indexOf(u8, out, "  Game:").? + "  Game:".len;
     const first_end = std.mem.indexOfScalarPos(u8, out, start, '\n').?;
     const end = std.mem.indexOfScalarPos(u8, out, first_end + 1, '\n').?;
@@ -1443,25 +1445,15 @@ test "usage's game keys are controls/map.zig's defaults" {
     }
 }
 
-fn expectBrowse(args: []const [:0]const u8) !Options {
-    const r = parse(args);
-    if (r == .err) {
-        std.debug.print("unexpected error: {t} {s} {s}\n", .{ r.err.kind, r.err.arg, r.err.value });
-        return error.TestUnexpectedResult;
-    }
-    try testing.expectEqual(Command.browse, r.ok.command);
-    return r.ok;
-}
-
 test "browse: defaults and every allowed option" {
-    const d = try expectBrowse(&.{});
+    const d = try expectCommand(&.{}, .browse);
     try testing.expectEqualStrings("", d.browse.core);
     try testing.expect(!d.browse.overlay);
     try testing.expectEqual(Keyboard.auto, d.browse.keyboard);
     try testing.expect(d.browse.tuning.keys.mode_key.eql(.ctrl_bracket));
     try testing.expectEqual(null, d.renderer);
 
-    const o = try expectBrowse(&.{ "--renderer", "halfblock", "--keyboard=kitty", "--mode-key", "ctrl-g", "--overlay", "--core", "snes9x" });
+    const o = try expectCommand(&.{ "--renderer", "halfblock", "--keyboard=kitty", "--mode-key", "ctrl-g", "--overlay", "--core", "snes9x" }, .browse);
     try testing.expectEqual(@as(?Backend, .halfblock), o.renderer);
     try testing.expectEqual(Keyboard.kitty, o.browse.keyboard);
     try testing.expectEqualStrings("ctrl-g", setText(&o, "input.mode_key").?);
@@ -1472,15 +1464,15 @@ test "browse: defaults and every allowed option" {
     try testing.expect(!o.play.overlay);
 
     // One at a time, both value forms.
-    try testing.expectEqual(@as(?Backend, .kitty), (try expectBrowse(&.{"--renderer=kitty"})).renderer);
-    try testing.expectEqual(Keyboard.legacy, (try expectBrowse(&.{ "--keyboard", "legacy" })).browse.keyboard);
-    try testing.expectEqualStrings("ctrl-\\", setText(&try expectBrowse(&.{"--mode-key=ctrl-\\"}), "input.mode_key").?);
-    try testing.expectEqualStrings("2", setText(&try expectBrowse(&.{ "--speed", "2" }), "emulation.speed").?);
-    try testing.expectEqualStrings("30", setText(&try expectBrowse(&.{"--present-fps=30"}), "video.present_fps").?);
-    try testing.expect((try expectBrowse(&.{"--overlay"})).browse.overlay);
-    try testing.expectEqualStrings("/x/core.so", (try expectBrowse(&.{"--core=/x/core.so"})).browse.core);
+    try testing.expectEqual(@as(?Backend, .kitty), (try expectCommand(&.{"--renderer=kitty"}, .browse)).renderer);
+    try testing.expectEqual(Keyboard.legacy, (try expectCommand(&.{ "--keyboard", "legacy" }, .browse)).browse.keyboard);
+    try testing.expectEqualStrings("ctrl-\\", setText(&try expectCommand(&.{"--mode-key=ctrl-\\"}, .browse), "input.mode_key").?);
+    try testing.expectEqualStrings("2", setText(&try expectCommand(&.{ "--speed", "2" }, .browse), "emulation.speed").?);
+    try testing.expectEqualStrings("30", setText(&try expectCommand(&.{"--present-fps=30"}, .browse), "video.present_fps").?);
+    try testing.expect((try expectCommand(&.{"--overlay"}, .browse)).browse.overlay);
+    try testing.expectEqualStrings("/x/core.so", (try expectCommand(&.{"--core=/x/core.so"}, .browse)).browse.core);
 
-    const v = try expectBrowse(&.{ "-v", "--log-file", "t.log", "--overlay" });
+    const v = try expectCommand(&.{ "-v", "--log-file", "t.log", "--overlay" }, .browse);
     try testing.expect(isVerbose(&v));
     try testing.expectEqualStrings("t.log", v.log_file.?);
 }
@@ -1509,25 +1501,7 @@ test "browse: play-only and run-only options are refused, naming the command" {
 }
 
 test "usage documents the browser" {
-    var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else roms.dir, else the working directory", "Press ? for its keys" }) |want| {
-        if (std.mem.indexOf(u8, w.buffered(), want) == null) {
-            std.debug.print("usage lacks '{s}'\n", .{want});
-            return error.TestUnexpectedResult;
-        }
-    }
-}
-
-fn expectCore(args: []const [:0]const u8) !Core {
-    const r = parse(args);
-    if (r == .err) {
-        std.debug.print("unexpected error: {t} {s} {s}\n", .{ r.err.kind, r.err.arg, r.err.value });
-        return error.TestUnexpectedResult;
-    }
-    try testing.expectEqual(Command.core, r.ok.command);
-    return r.ok.core;
+    try expectUsageHas(&.{ "Usage: temui [--core <name|path>] [browser options]", "Browser (bare 'temui'", "last launched from, else roms.dir, else the working directory", "Press ? for its keys" });
 }
 
 fn expectNames(c: *const Core, want: []const []const u8) !void {
@@ -1538,29 +1512,29 @@ fn expectNames(c: *const Core, want: []const []const u8) !void {
 }
 
 test "core: subcommands and names" {
-    const l = try expectCore(&.{ "core", "list" });
+    const l = (try expectCommand(&.{ "core", "list" }, .core)).core;
     try testing.expectEqual(CoreSub.list, l.sub);
     try expectNames(&l, &.{});
 
-    const i = try expectCore(&.{ "core", "install", "snes", "gambatte", "nes" });
+    const i = (try expectCommand(&.{ "core", "install", "snes", "gambatte", "nes" }, .core)).core;
     try testing.expectEqual(CoreSub.install, i.sub);
     try testing.expect(!i.allow_unsigned);
     try expectNames(&i, &.{ "snes", "gambatte", "nes" });
 
     // Options anywhere, including between names; a separate --log-file
     // value isn't a name.
-    const ins2 = try expectCore(&.{ "-v", "core", "install", "snes", "--allow-unsigned", "--log-file", "x.log", "gb", "--log-file=y.log" });
+    const ins2 = (try expectCommand(&.{ "-v", "core", "install", "snes", "--allow-unsigned", "--log-file", "x.log", "gb", "--log-file=y.log" }, .core)).core;
     try testing.expect(ins2.allow_unsigned);
     try expectNames(&ins2, &.{ "snes", "gb" });
 
-    const u = try expectCore(&.{ "core", "update" });
+    const u = (try expectCommand(&.{ "core", "update" }, .core)).core;
     try testing.expectEqual(CoreSub.update, u.sub);
     try expectNames(&u, &.{});
-    const upd2 = try expectCore(&.{ "--check", "core", "update", "snes", "--allow-downgrade", "--allow-unsigned" });
+    const upd2 = (try expectCommand(&.{ "--check", "core", "update", "snes", "--allow-downgrade", "--allow-unsigned" }, .core)).core;
     try testing.expect(upd2.check and upd2.allow_downgrade and upd2.allow_unsigned);
     try expectNames(&upd2, &.{"snes"});
 
-    const rm = try expectCore(&.{ "core", "remove", "snes9x" });
+    const rm = (try expectCommand(&.{ "core", "remove", "snes9x" }, .core)).core;
     try testing.expectEqual(CoreSub.remove, rm.sub);
     try expectNames(&rm, &.{"snes9x"});
 
@@ -1569,7 +1543,7 @@ test "core: subcommands and names" {
     many[0] = "core";
     many[1] = "remove";
     for (many[2..]) |*a| a.* = "snes";
-    try testing.expectEqual(200, (try expectCore(&many)).name_count);
+    try testing.expectEqual(200, ((try expectCommand(&many, .core)).core).name_count);
 
     try expectOk(&.{ "core", "install", "--help" }, .{ .command = .help });
     try expectOk(&.{ "core", "--version" }, .{ .command = .version });
@@ -1596,40 +1570,26 @@ test "core: usage errors" {
     try expectErr(&.{ "core", "core" }, .invalid_subcommand, "core");
     try expectErr(&.{ "core", "play" }, .invalid_subcommand, "core");
     // After `play`, `core` is the ROM.
-    try testing.expectEqualStrings("core", (try expectPlay(&.{ "play", "core" })).play.rom);
+    try testing.expectEqualStrings("core", (try expectCommand(&.{ "play", "core" }, .play)).play.rom);
 }
 
 test "core: error messages" {
-    const cases = [_]struct { Error, []const u8 }{
+    const cases = [_]MessageCase{
         .{ .{ .kind = .invalid_subcommand, .arg = "core" }, "temui: core needs one of install, list, update or remove\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "core", .value = "x" }, "temui: unknown core command 'x'; expected install, list, update or remove\n" },
         .{ .{ .kind = .core_only, .arg = "--check" }, "temui: option '--check' is only valid with 'core update'\n" },
         .{ .{ .kind = .core_only, .arg = "--allow-unsigned" }, "temui: option '--allow-unsigned' is only valid with 'core install' or 'core update'\n" },
         .{ .{ .kind = .missing_required, .arg = "<system|core>", .value = "core install" }, "temui: core install requires '<system|core>'\n" },
     };
-    for (cases) |c| {
-        var buf: [256]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        try c[0].write(&w);
-        const out = w.buffered();
-        try testing.expectEqualStrings(c[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
-    }
+    try expectMessages(&cases);
 }
 
 test "usage documents core" {
-    var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "temui core install <system|core>...", "temui core list", "Core commands", "--allow-unsigned", "--allow-downgrade", "--check" }) |want| {
-        if (std.mem.indexOf(u8, w.buffered(), want) == null) {
-            std.debug.print("usage lacks '{s}'\n", .{want});
-            return error.TestUnexpectedResult;
-        }
-    }
+    try expectUsageHas(&.{ "temui core install <system|core>...", "temui core list", "Core commands", "--allow-unsigned", "--allow-downgrade", "--check" });
 }
 
 test "dotted config flags: both value forms, in order" {
-    const o = try expectPlay(&.{ "play", "g", "--emulation.speed", "2", "--audio.step=30", "--speed", "4", "--roms.open_last", "true", "--cores.buildbot_url=" });
+    const o = try expectCommand(&.{ "play", "g", "--emulation.speed", "2", "--audio.step=30", "--speed", "4", "--roms.open_last", "true", "--cores.buildbot_url=" }, .play);
     const s = o.sets();
     try testing.expectEqual(5, s.len);
     try testing.expectEqualStrings("--emulation.speed", s[0].flag);
@@ -1642,7 +1602,7 @@ test "dotted config flags: both value forms, in order" {
     // An empty value reaches the key's parser.
     try testing.expectEqualStrings("", setText(&o, "cores.buildbot_url").?);
     // Bare `temui` takes every key too.
-    try testing.expectEqualStrings("ascii", setText(&try expectBrowse(&.{ "--status_line.icons", "ascii" }), "status_line.icons").?);
+    try testing.expectEqualStrings("ascii", setText(&try expectCommand(&.{ "--status_line.icons", "ascii" }, .browse), "status_line.icons").?);
 }
 
 test "dotted config flags: unknown, table-valued and missing values" {
@@ -1682,13 +1642,13 @@ test "dotted config flags: each command takes only the keys it uses" {
     try expectErr(&.{ "detect", "--log.level=warn" }, .key_not_used, "--log.level");
     try expectErr(&.{ "config", "check", "--log.level=warn" }, .key_not_used, "--log.level");
     // A dotted flag's separate value isn't a core name.
-    try expectNames(&(try expectCore(&.{ "core", "install", "--log.level", "debug", "snes" })), &.{"snes"});
+    try expectNames(&((try expectCommand(&.{ "core", "install", "--log.level", "debug", "snes" }, .core)).core), &.{"snes"});
     // -v stays global.
     try expectOk(&.{ "detect", "-v" }, .{ .command = .detect, .verbose = true });
 }
 
 test "dotted config flag messages" {
-    const cases = [_]struct { Error, []const u8 }{
+    const cases = [_]MessageCase{
         .{ .{ .kind = .unknown_key, .arg = "--emulation.sped", .value = "emulation.speed" }, "temui: unknown option '--emulation.sped' (did you mean --emulation.speed?)\n" },
         .{ .{ .kind = .unknown_key, .arg = "--x.y" }, "temui: unknown option '--x.y': no such config key\n" },
         .{ .{ .kind = .table_key, .arg = "--status_line.game" }, "temui: option '--status_line.game': its value is a table; set it in config.lua\n" },
@@ -1699,21 +1659,15 @@ test "dotted config flag messages" {
         .{ .{ .kind = .invalid_subcommand, .arg = "config" }, "temui: config needs one of path, check or init\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "config", .value = "x" }, "temui: unknown config command 'x'; expected path, check or init\n" },
     };
-    for (cases) |c| {
-        var buf: [256]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        try c[0].write(&w);
-        const out = w.buffered();
-        try testing.expectEqualStrings(c[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
-    }
+    try expectMessages(&cases);
 }
 
 test "--config and --no-config" {
-    const o = try expectPlay(&.{ "play", "g", "--config", "~/c.lua" });
+    const o = try expectCommand(&.{ "play", "g", "--config", "~/c.lua" }, .play);
     try testing.expectEqualStrings("~/c.lua", o.config_path.?);
     try testing.expect(!o.no_config);
-    try testing.expect((try expectBrowse(&.{"--no-config"})).no_config);
-    try testing.expectEqualStrings("x.lua", (try expectBrowse(&.{"--config=x.lua"})).config_path.?);
+    try testing.expect((try expectCommand(&.{"--no-config"}, .browse)).no_config);
+    try testing.expectEqualStrings("x.lua", (try expectCommand(&.{"--config=x.lua"}, .browse)).config_path.?);
     try testing.expect(parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1", "--no-config" }) == .ok);
     try testing.expect(parse(&.{ "core", "list", "--config", "c.lua" }) == .ok);
     try expectErr(&.{ "detect", "--config", "c.lua" }, .config_only, "--config");
@@ -1749,7 +1703,7 @@ test "config: subcommands" {
     try (Error{ .kind = .config_only, .arg = "--force" }).write(&w);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "temui: option '--force' is only valid with 'config init' or 'saves import'\n"));
     // `config` is a ROM after `play`.
-    try testing.expectEqualStrings("config", (try expectPlay(&.{ "play", "config" })).play.rom);
+    try testing.expectEqualStrings("config", (try expectCommand(&.{ "play", "config" }, .play)).play.rom);
 }
 
 test "saves import: arguments, --force and the keys it takes" {
@@ -1784,19 +1738,12 @@ test "saves import: arguments, --force and the keys it takes" {
     try (Error{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "saves" }).write(&w);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "which takes only --log.level, --cores.buildbot_url and --saves.dir") != null);
     // `saves` is a ROM after `play`.
-    try testing.expectEqualStrings("saves", (try expectPlay(&.{ "play", "saves" })).play.rom);
+    try testing.expectEqualStrings("saves", (try expectCommand(&.{ "play", "saves" }, .play)).play.rom);
 }
 
 test "usage lists the config flags and commands" {
-    var buf: [16384]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try usage(&w, "/logs", "/cores", "/cfg");
-    for ([_][]const u8{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "'run' and\n'saves' take --log.level, --cores.buildbot_url and --saves.dir; 'core' takes --log.level and --cores.buildbot_url", "temui saves import <rom> [<srm>] [--force]", "  import <rom> [<srm>]    Copy an SRAM file", "      --saves.dir         Where saves", "      --input.quick_save  Writes the quick save state", "      --saves.autosave_interval Seconds" }) |want| {
-        if (std.mem.indexOf(u8, w.buffered(), want) == null) {
-            std.debug.print("usage lacks '{s}'\n", .{want});
-            return error.TestUnexpectedResult;
-        }
-    }
+    try expectUsageHas(&.{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "'run' and\n'saves' take --log.level, --cores.buildbot_url and --saves.dir; 'core' takes --log.level and --cores.buildbot_url", "temui saves import <rom> [<srm>] [--force]", "  import <rom> [<srm>]    Copy an SRAM file", "      --saves.dir         Where saves", "      --input.quick_save  Writes the quick save state", "      --saves.autosave_interval Seconds" });
     // Table-valued keys aren't flags.
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "--status_line.game") == null);
+    var buf: [16384]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try usageText(&buf), "--status_line.game") == null);
 }
