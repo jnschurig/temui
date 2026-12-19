@@ -34,6 +34,9 @@ pub const Deadline = struct {
             std.debug.print("timed out waiting for {s}\n", .{d.what});
             return error.TestTimeout;
         }
+        // The only error is cancelation, after which every sleep returns at
+        // once: the loop polls without sleeping, and still ends when the
+        // condition holds or the deadline passes.
         d.io.sleep(poll_interval, .awake) catch {};
     }
 

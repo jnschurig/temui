@@ -118,7 +118,7 @@ const Layer = struct {
     fn eql(a: ?Layer, b: ?Layer) bool {
         const x = a orelse return b == null;
         const y = b orelse return false;
-        return rectEql(x.rect, y.rect) and x.lines.len == y.lines.len and x.hash == y.hash and x.dim == y.dim;
+        return std.meta.eql(x.rect, y.rect) and x.lines.len == y.lines.len and x.hash == y.hash and x.dim == y.dim;
     }
 };
 
@@ -557,13 +557,9 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
 
 pub const alert_style = sgr.alert_style;
 
-fn rectEql(a: Rect, b: Rect) bool {
-    return a.col == b.col and a.row == b.row and a.cols == b.cols and a.rows == b.rows;
-}
-
 fn rectsEql(a: []const Rect, b: []const Rect) bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| if (!rectEql(x, y)) return false;
+    for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
     return true;
 }
 

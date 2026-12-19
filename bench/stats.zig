@@ -7,13 +7,13 @@ pub const target_fps = 60;
 const s_ns = std.time.ns_per_s;
 
 pub const Input = struct {
-    /// Monotonic ns when the cell's first frame was sent.
+    /// Monotonic ns when the run's first frame was sent.
     start_ns: u64,
-    /// Monotonic ns when the cell ended (wall time = end - start).
+    /// Monotonic ns when the run ended (wall time = end - start).
     end_ns: u64,
-    /// Ack (presentation) timestamps for this cell's frames, ascending.
+    /// Ack (presentation) timestamps for this run's frames, ascending.
     acks: []const u64,
-    /// Bytes written to stdout during the cell (frames, DSRs, status bar).
+    /// Bytes written to stdout during the run (frames, DSRs).
     bytes: u64,
     self_cpu_ns: u64,
     /// Null when the terminal's processes could not be sampled.
@@ -24,7 +24,7 @@ pub const Stats = struct {
     frames: u64,
     wall_s: f64,
     avg_fps: f64,
-    /// Over full 1-s windows from start; avg when the cell is under 1 s.
+    /// Over full 1-s windows from start; avg when the run is under 1 s.
     min_fps: f64,
     max_fps: f64,
     windows: u64,
@@ -167,7 +167,7 @@ test "p99 frame interval uses nearest rank" {
     }
 }
 
-test "no frames fails; short cells use avg for min/max" {
+test "no frames fails; short runs use avg for min/max" {
     var scratch: [1]u64 = undefined;
     const none = compute(.{ .start_ns = start, .end_ns = start + 2 * s_ns, .acks = &.{}, .bytes = 0, .self_cpu_ns = 0 }, &scratch);
     try testing.expect(!none.pass);

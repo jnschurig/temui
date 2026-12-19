@@ -60,10 +60,7 @@ pub const Key = union(enum) {
     named: Named,
 
     pub fn eql(a: Key, b: Key) bool {
-        return switch (a) {
-            .char => |c| b == .char and b.char == c,
-            .named => |n| b == .named and b.named == n,
-        };
+        return std.meta.eql(a, b);
     }
 };
 
@@ -81,7 +78,7 @@ pub const Mods = packed struct(u4) {
     }
 
     pub fn eql(a: Mods, b: Mods) bool {
-        return @as(u4, @bitCast(a)) == @as(u4, @bitCast(b));
+        return a == b;
     }
 };
 
@@ -149,7 +146,7 @@ pub const Event = struct {
     }
 
     pub fn eql(a: Event, b: Event) bool {
-        return a.key.eql(b.key) and a.shifted == b.shifted and a.mods.eql(b.mods) and a.kind == b.kind;
+        return std.meta.eql(a, b);
     }
 
     pub fn format(e: Event, w: *std.Io.Writer) std.Io.Writer.Error!void {

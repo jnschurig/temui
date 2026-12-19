@@ -1,3 +1,22 @@
+//! temui's build. Steps:
+//!
+//!   run                 build and run temui (pass its arguments after --)
+//!   test                the unit tests, after check-tests
+//!   test-bin            the test binary as zig-out/bin/temui-tests, for
+//!                       scripts/stress-tests.sh
+//!   check-tests         every file with tests is imported by its test root
+//!   cross               the six release targets, zig-out/<os>-<arch>/;
+//!                       cross-linux, cross-windows and cross-macos build two
+//!   bench               zig-out/bin/temui-bench (renderer benchmarks)
+//!   bench-wake          run temui-bench wake (pass options after --)
+//!   bench-test          temui-bench's unit tests, after check-tests
+//!
+//! Options beside the standard -Dtarget and -Doptimize:
+//!
+//!   -Dupdate-goldens    rewrite renderer golden files that differ
+//!   -Dtest-filter=...   run only the tests whose names contain this
+//!   -Dbench-optimize=.. temui-bench's optimize mode (default fast)
+
 const std = @import("std");
 const zon = @import("build.zig.zon");
 
@@ -259,8 +278,27 @@ const lua_sources = [_][]const u8{
     "lvm.c",     "lzio.c",
 };
 
-/// Lua libraries already made, keyed as `miniaudio_libs` is.
-var lua_libs: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
+/// Static libraries already made, by name, target triple, CPU model and
+/// optimize mode. The CPU model keeps a native (`-mcpu=native`) library out
+/// of a cross build with the same triple.
+var static_libs: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
+
+/// The library `make` builds, made once per target and optimize mode
+/// however many modules link it.
+fn cachedLib(
+    b: *std.Build,
+    name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    make: *const fn (*std.Build, std.Build.ResolvedTarget, std.builtin.OptimizeMode) *std.Build.Step.Compile,
+) *std.Build.Step.Compile {
+    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    const key = b.fmt("{s}/{s}/{s}/{s}", .{ name, triple, target.result.cpu.model.name, @tagName(optimize) });
+    if (static_libs.get(key)) |lib| return lib;
+    const lib = make(b, target, optimize);
+    static_libs.put(b.allocator, key, lib) catch @panic("OOM");
+    return lib;
+}
 
 /// Lua and its shim (src/config/lua_shim.c, see vendor/lua) as a static
 /// library, made once per target and optimize mode.
@@ -269,10 +307,14 @@ fn lua(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
-    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
-    const key = b.fmt("{s}/{s}/{s}", .{ triple, target.result.cpu.model.name, @tagName(optimize) });
-    if (lua_libs.get(key)) |lib| return lib;
+    return cachedLib(b, "lua", target, optimize, makeLua);
+}
 
+fn makeLua(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -287,15 +329,8 @@ fn lua(
     mod.addIncludePath(b.path("vendor/lua"));
     mod.addCSourceFiles(.{ .root = b.path("vendor/lua"), .files = &lua_sources, .flags = flags });
     mod.addCSourceFile(.{ .file = b.path("src/config/lua_shim.c"), .flags = flags });
-    const lib = b.addLibrary(.{ .name = "lua", .linkage = .static, .root_module = mod });
-    lua_libs.put(b.allocator, key, lib) catch @panic("OOM");
-    return lib;
+    return b.addLibrary(.{ .name = "lua", .linkage = .static, .root_module = mod });
 }
-
-/// miniaudio libraries already made, by target triple, CPU model and
-/// optimize mode. The CPU model keeps a native (`-mcpu=native`) library out
-/// of a cross build with the same triple.
-var miniaudio_libs: std.StringHashMapUnmanaged(*std.Build.Step.Compile) = .empty;
 
 /// miniaudio and its shim (src/audio/ma_shim.c, see vendor/miniaudio) as a
 /// static library, made once per target and optimize mode: the ~97k-line
@@ -305,10 +340,14 @@ fn miniaudio(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
-    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
-    const key = b.fmt("{s}/{s}/{s}", .{ triple, target.result.cpu.model.name, @tagName(optimize) });
-    if (miniaudio_libs.get(key)) |lib| return lib;
+    return cachedLib(b, "miniaudio", target, optimize, makeMiniaudio);
+}
 
+fn makeMiniaudio(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -320,7 +359,6 @@ fn miniaudio(
     mod.addCSourceFile(.{ .file = b.path("src/audio/ma_shim.c"), .flags = &.{"-std=c99"} });
     const lib = b.addLibrary(.{ .name = "miniaudio", .linkage = .static, .root_module = mod });
     if (target.result.os.tag == .macos) addMacSdk(b, lib, target);
-    miniaudio_libs.put(b.allocator, key, lib) catch @panic("OOM");
     return lib;
 }
 

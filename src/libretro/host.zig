@@ -127,7 +127,6 @@ const State = struct {
     av: c.struct_retro_system_av_info = .{},
     /// The libretro default until the core asks for another.
     format: pixels.Format = .rgb1555,
-    support_no_game: bool = false,
     rgb: std.ArrayList(u8) = .empty,
     frame_w: usize = 0,
     frame_h: usize = 0,
@@ -162,27 +161,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnosti
         return error.AlreadyLoaded;
     }
 
-    var reason_buf: [768]u8 = undefined;
-    var reason: std.Io.Writer = .fixed(&reason_buf);
-    var lib = DynLib.open(gpa, io, config.core_path, &reason) catch |err| switch (err) {
-        error.OpenFailed => {
-            diag.set("cannot load core {s}: {s}", .{ config.core_path, reason.buffered() });
-            return error.CoreOpenFailed;
-        },
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const core = try openCore(gpa, io, config.core_path, diag);
+    var lib = core.lib;
     errdefer lib.close();
-
-    var missing: []const u8 = "";
-    const sym = resolveSymbols(&lib, lookupLib, &missing) catch {
-        diag.set("{s} is not a libretro core: missing symbol {s}", .{ config.core_path, missing });
-        return error.MissingSymbol;
-    };
-    const api = sym.retro_api_version();
-    if (api != c.RETRO_API_VERSION) {
-        diag.set("{s}: libretro API version {d}, expected {d}", .{ config.core_path, api, c.RETRO_API_VERSION });
-        return error.ApiVersionMismatch;
-    }
+    const sym = core.sym;
 
     // Allowed before retro_init, and tells us how the core wants the content.
     var info: c.struct_retro_system_info = .{};
@@ -271,6 +253,25 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagno
         return error.AlreadyLoaded;
     }
 
+    var core = try openCore(gpa, io, path, diag);
+    defer core.lib.close();
+    const sym = core.sym;
+
+    var info: c.struct_retro_system_info = .{};
+    sym.retro_get_system_info(&info);
+    // Copied before the library closes: the strings live in its data.
+    const name = try gpa.dupe(u8, cstr(info.library_name));
+    errdefer gpa.free(name);
+    const version = try gpa.dupe(u8, cstr(info.library_version));
+    return .{ .library_name = name, .library_version = version };
+}
+
+const OpenCoreError = error{ CoreOpenFailed, MissingSymbol, ApiVersionMismatch, OutOfMemory };
+
+/// Opens the library at `path` and checks that it is a libretro core with
+/// the expected API version. On failure the library is closed again and
+/// `diag` holds a one-line reason; on success the caller closes it.
+fn openCore(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) OpenCoreError!struct { lib: DynLib, sym: Symbols } {
     var reason_buf: [768]u8 = undefined;
     var reason: std.Io.Writer = .fixed(&reason_buf);
     var lib = DynLib.open(gpa, io, path, &reason) catch |err| switch (err) {
@@ -280,7 +281,7 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagno
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
-    defer lib.close();
+    errdefer lib.close();
 
     var missing: []const u8 = "";
     const sym = resolveSymbols(&lib, lookupLib, &missing) catch {
@@ -292,14 +293,7 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagno
         diag.set("{s}: libretro API version {d}, expected {d}", .{ path, api, c.RETRO_API_VERSION });
         return error.ApiVersionMismatch;
     }
-
-    var info: c.struct_retro_system_info = .{};
-    sym.retro_get_system_info(&info);
-    // Copied before the library closes: the strings live in its data.
-    const name = try gpa.dupe(u8, cstr(info.library_name));
-    errdefer gpa.free(name);
-    const version = try gpa.dupe(u8, cstr(info.library_version));
-    return .{ .library_name = name, .library_version = version };
+    return .{ .lib = lib, .sym = sym };
 }
 
 /// Everything `State` owns, allocated with nothing left behind on failure.
@@ -558,8 +552,8 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
             return false;
         },
         c.RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME => {
-            const p: *const bool = @ptrCast(@alignCast(data orelse return false));
-            s.support_no_game = p.*;
+            // Acknowledged but unused: `load` always needs content.
+            _ = data orelse return false;
             return true;
         },
         else => {

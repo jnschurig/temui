@@ -109,8 +109,7 @@ pub const Ascii = struct {
     /// frame's own width / height). Cells of the box inside any `occlude`
     /// rect (at most `sgr.max_occlusions`) are left alone (a box is drawn
     /// there); cells covered last time and no longer are redrawn even if
-    /// unchanged. An empty frame or rect
-    /// draws nothing.
+    /// unchanged. An empty frame or rect draws nothing.
     pub fn present(a: *Ascii, w: *std.Io.Writer, frame: Frame, rect: Rect, aspect: ?f32, occlude: []const Rect) !void {
         if (frame.isEmpty() or rect.isEmpty()) return;
         const box = layout.fit(rect, a.cell_px, aspect orelse frame.aspect());

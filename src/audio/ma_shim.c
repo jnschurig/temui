@@ -173,11 +173,6 @@ int temui_audio_start(temui_audio *a)
    return ma_device_start(&a->device);
 }
 
-int temui_audio_stop(temui_audio *a)
-{
-   return ma_device_stop(&a->device);
-}
-
 /* Stops the device if it's running and frees everything. */
 void temui_audio_close(temui_audio *a)
 {
@@ -220,15 +215,6 @@ ma_resampler *temui_resampler_init(ma_uint32 rate_in, ma_uint32 rate_out, int *r
 int temui_resampler_process(ma_resampler *r, const float *in, ma_uint64 *in_frames, float *out, ma_uint64 *out_frames)
 {
    return ma_resampler_process_pcm_frames(r, in, in_frames, out, out_frames);
-}
-
-/* Output frames that `in_frames` more input will produce. */
-ma_uint64 temui_resampler_expected_output(const ma_resampler *r, ma_uint64 in_frames)
-{
-   ma_uint64 n = 0;
-   if (ma_resampler_get_expected_output_frame_count(r, in_frames, &n) != MA_SUCCESS)
-      return 0;
-   return n;
 }
 
 void temui_resampler_uninit(ma_resampler *r)

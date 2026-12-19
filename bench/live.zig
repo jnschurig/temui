@@ -110,8 +110,11 @@ const Reader = struct {
     acks: std.atomic.Value(u64) = .init(0),
     /// Total DA1 replies seen (resync sentinel).
     da1s: std.atomic.Value(u64) = .init(0),
-    /// Ctrl-C or `q` was pressed (or the terminal went away).
+    /// Ctrl-C or `q` was pressed, the terminal went away, or a read failed
+    /// (then `read_errno` is set first).
     quit: std.atomic.Value(bool) = .init(false),
+    /// The errno of a failed read, or 0. A failed run, not an interrupted one.
+    read_errno: std.atomic.Value(c_int) = .init(0),
     stray: std.atomic.Value(u64) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
     mutex: c.pthread_mutex_t = c.PTHREAD_MUTEX_INITIALIZER,
@@ -128,7 +131,9 @@ const Reader = struct {
     }
 
     fn start(r: *Reader) !void {
-        r.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, readLoop, .{r});
+        // The default stack: glibc refuses (EINVAL) one too small for the
+        // binary's static TLS, as 256 KiB was for the bench's test binary.
+        r.thread = try std.Thread.spawn(.{}, readLoop, .{r});
     }
 
     fn join(r: *Reader) void {
@@ -178,7 +183,15 @@ const Reader = struct {
                 r.quit.store(true, .release);
                 return;
             }
-            if (n < 0) continue;
+            if (n < 0) {
+                const e = c._errno().*;
+                if (e == @backingInt(c.E.INTR) or e == @backingInt(c.E.AGAIN)) continue;
+                // The fd failed (POLLERR, POLLNVAL): polling again would
+                // spin until the deadline.
+                r.read_errno.store(e, .release);
+                r.quit.store(true, .release);
+                return;
+            }
             const now = nowNs();
             var new_acks: u64 = 0;
             var new_da1s: u64 = 0;
@@ -265,7 +278,8 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
     // Resync: replies come in order, so once a fresh DA1 is answered no
     // stale reply can arrive later.
     try writeAll(1, "\x1b[c");
-    if (reader.waitDa1(1, nowNs() + drain_ns) < 1 and !reader.quit.load(.acquire)) return error.TerminalNotResponding;
+    if (reader.waitDa1(1, nowNs() + drain_ns) < 1 and (!reader.quit.load(.acquire) or reader.read_errno.load(.acquire) != 0))
+        return error.TerminalNotResponding;
 
     const dur_ns: u64 = @intFromFloat(cfg.duration_s * std.time.ns_per_s);
     const timeout_ns: u64 = @intFromFloat(cfg.ack_timeout_s * std.time.ns_per_s);
@@ -292,7 +306,13 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
         const now = nowNs();
         if (now >= deadline) break;
         if (reader.quit.load(.acquire)) {
-            status = .interrupted;
+            const e = reader.read_errno.load(.acquire);
+            if (e == 0) {
+                status = .interrupted;
+            } else {
+                status = .failed;
+                reason = try std.fmt.allocPrint(arena, "reading the terminal failed (errno {d})", .{e});
+            }
             break;
         }
         const acks = reader.acks.load(.acquire);
@@ -444,4 +464,22 @@ pub fn printSummary(w: *std.Io.Writer, res: Result) !void {
         if (res.reason != null) ": " else "",
         res.reason orelse "",
     });
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+test "the reader stops on a read error instead of spinning" {
+    // A directory polls readable but fails every read (EISDIR).
+    const fd = c.open(".", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    var r: Reader = try .init(testing.allocator, fd);
+    defer r.deinit(testing.allocator);
+    try r.start();
+    var d: temui.testing.wait.Deadline = .start(testing.io, "the reader to give up");
+    while (!r.quit.load(.acquire)) try d.tick();
+    // A failure, not the user stopping the run.
+    try testing.expect(r.read_errno.load(.acquire) != 0);
 }
