@@ -178,14 +178,13 @@ pub fn tick(gs: *GameSaves, now: i96) void {
     while (s.writer.poll()) |r| {
         if (s.sram) |*sr| sr.onResult(&r);
         // The writer logged failures.
-        switch (Sram.Tag.of(r.tag).kind) {
+        switch (r.tag.kind) {
             .state => if (s.states) |*st| {
                 var nb: States.Notice = undefined;
                 if (st.onResult(&r, &nb)) |n| gs.notice.set("{s}", .{n});
             },
             .sram => if (r.err) |err| gs.notice.set("Couldn't save SRAM ({t}); retrying", .{err}),
             .sram_bak => if (r.err) |err| gs.notice.set("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
-            _ => if (r.err) |err| gs.notice.set("Couldn't write {s} ({t})", .{ r.path(), err }),
         }
     }
     const due = s.next_check orelse return;

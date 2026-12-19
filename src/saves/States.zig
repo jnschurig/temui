@@ -14,7 +14,6 @@ const host = @import("../libretro/host.zig");
 const layout = @import("layout.zig");
 const names = @import("names.zig");
 const state_file = @import("state_file.zig");
-const Sram = @import("Sram.zig");
 const Writer = @import("Writer.zig");
 
 const log = std.log.scoped(.saves);
@@ -134,7 +133,7 @@ pub fn save(s: *States, which: layout.Which) SaveError!void {
     const dir = s.rom.stateDir(&db, which);
     const name = layout.stateName(&nb, which);
     owned = false;
-    try s.writer.submit(Sram.Tag.int(.{ .kind = .state, .seq = p.seq }), dir, name, bytes, true);
+    try s.writer.submit(.{ .kind = .state, .seq = p.seq }, dir, name, bytes, true);
     s.seq = p.seq;
     s.pending.appendAssumeCapacity(p);
     log.info("save {f}: queued {s}/{s} ({d} bytes)", .{ which, dir, name, bytes.len });
@@ -143,10 +142,9 @@ pub fn save(s: *States, which: layout.Which) SaveError!void {
 /// Takes in a writer result. When it is a state's, returns its notice in
 /// `out` (null for the resume state's success, which says nothing).
 pub fn onResult(s: *States, r: *const Writer.Result, out: *Notice) ?[]const u8 {
-    const tag: Sram.Tag = .of(r.tag);
-    if (tag.kind != .state) return null;
+    if (r.tag.kind != .state) return null;
     const i = for (s.pending.items, 0..) |p, i| {
-        if (p.seq == tag.seq) break i;
+        if (p.seq == r.tag.seq) break i;
     } else return null;
     const p = s.pending.orderedRemove(i);
     const which = p.which();

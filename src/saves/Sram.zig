@@ -108,22 +108,6 @@ pub fn changed(s: *const Sram) bool {
     return !std.mem.eql(u8, mem, s.pending orelse s.saved);
 }
 
-/// What a writer job's tag says it wrote.
-pub const Tag = packed struct(u32) {
-    kind: Kind,
-    seq: u24 = 0,
-
-    pub const Kind = enum(u8) { sram, sram_bak, state, _ };
-
-    pub fn of(t: u32) Tag {
-        return @bitCast(t);
-    }
-
-    pub fn int(t: Tag) u32 {
-        return @bitCast(t);
-    }
-};
-
 /// Queues a write of SRAM if it changed (the `.srm.bak` first, on the
 /// session's first write). Returns whether one was queued.
 pub fn writeIfChanged(s: *Sram, w: *Writer) error{OutOfMemory}!bool {
@@ -137,13 +121,13 @@ pub fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
     const mem = memory() orelse return;
     if (s.original) |orig| {
         s.original = null;
-        try w.submit(Tag.int(.{ .kind = .sram_bak }), s.dir(), s.bak_buf[0..s.bak_len], orig, false);
+        try w.submit(.{ .kind = .sram_bak }, s.dir(), s.bak_buf[0..s.bak_len], orig, false);
     }
     const copy = try s.gpa.dupe(u8, mem);
     errdefer s.gpa.free(copy);
     const out = try s.gpa.dupe(u8, mem);
     s.seq +%= 1;
-    try w.submit(Tag.int(.{ .kind = .sram, .seq = s.seq }), s.dir(), s.name(), out, false);
+    try w.submit(.{ .kind = .sram, .seq = s.seq }, s.dir(), s.name(), out, false);
     if (s.pending) |b| s.gpa.free(b);
     s.pending = copy;
     s.pending_seq = s.seq;
@@ -154,8 +138,7 @@ pub fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
 /// next check writes again. Results of earlier writes change nothing (a
 /// later one is pending).
 pub fn onResult(s: *Sram, r: *const Writer.Result) void {
-    const tag: Tag = .of(r.tag);
-    if (tag.kind != .sram or s.pending == null or tag.seq != s.pending_seq) return;
+    if (r.tag.kind != .sram or s.pending == null or r.tag.seq != s.pending_seq) return;
     const b = s.pending.?;
     s.pending = null;
     if (r.err == null) {
@@ -319,9 +302,4 @@ test "a failed write is retried at the next check; an earlier result changes not
     s.onResult(&second);
     try testing.expect(s.pending == null);
     try testing.expect(!s.changed());
-}
-
-test "tags round-trip" {
-    const t: Tag = .{ .kind = .sram, .seq = 12345 };
-    try testing.expectEqual(t, Tag.of(t.int()));
 }

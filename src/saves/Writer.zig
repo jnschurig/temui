@@ -19,9 +19,17 @@ const log = std.log.scoped(.saves);
 
 const Writer = @This();
 
+/// What a job writes, handed back in its result.
+pub const Tag = packed struct(u32) {
+    kind: Kind,
+    seq: u24 = 0,
+
+    pub const Kind = enum(u8) { sram, sram_bak, state };
+};
+
 pub const Job = struct {
     /// The caller's, handed back in the result.
-    tag: u32,
+    tag: Tag,
     /// Relative to the root, created if missing. Owned.
     dir: []u8,
     /// The final file name. Owned.
@@ -39,7 +47,7 @@ pub const Job = struct {
 };
 
 pub const Result = struct {
-    tag: u32,
+    tag: Tag,
     path_buf: layout.PathBuf = undefined,
     path_len: usize = 0,
     size: usize,
@@ -82,7 +90,7 @@ pub fn start(w: *Writer) !void {
 
 /// Queues a write of `bytes` to `dir/name`, taking ownership of all three
 /// (freed even on failure).
-pub fn submit(w: *Writer, tag: u32, dir: []const u8, name: []const u8, bytes: []u8, keep_bak: bool) error{OutOfMemory}!void {
+pub fn submit(w: *Writer, tag: Tag, dir: []const u8, name: []const u8, bytes: []u8, keep_bak: bool) error{OutOfMemory}!void {
     errdefer w.gpa.free(bytes);
     const d = try w.gpa.dupe(u8, dir);
     errdefer w.gpa.free(d);
@@ -235,6 +243,10 @@ fn dupe(s: []const u8) ![]u8 {
     return testing.allocator.dupe(u8, s);
 }
 
+fn testTag(seq: u24) Tag {
+    return .{ .kind = .state, .seq = seq };
+}
+
 fn expectFile(dir: Io.Dir, path: []const u8, want: []const u8) !void {
     const got = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(got);
@@ -253,13 +265,13 @@ test "jobs are written in order and reported" {
     var w: Writer = .init(testing.allocator, testing.io, tmp.dir);
     try w.start();
     defer w.deinit();
-    try w.submit(1, "states/snes/G", "slot1.state", try dupe("one"), true);
-    try w.submit(2, "states/snes/G", "slot1.state", try dupe("two"), true);
-    try w.submit(3, "saves/snes", "G.srm", try dupe("sram"), false);
+    try w.submit(testTag(1), "states/snes/G", "slot1.state", try dupe("one"), true);
+    try w.submit(testTag(2), "states/snes/G", "slot1.state", try dupe("two"), true);
+    try w.submit(testTag(3), "saves/snes", "G.srm", try dupe("sram"), false);
     var rs: [3]Result = undefined;
     try collect(&w, &rs);
-    for (rs, [_]u32{ 1, 2, 3 }) |r, tag| {
-        try testing.expectEqual(tag, r.tag);
+    for (rs, [_]u24{ 1, 2, 3 }) |r, seq| {
+        try testing.expectEqual(testTag(seq), r.tag);
         try testing.expectEqual(@as(?anyerror, null), r.err);
     }
     try testing.expectEqualStrings("states/snes/G/slot1.state", rs[0].path());
@@ -282,8 +294,8 @@ test "a failing job reports its error and the next one still runs" {
     var w: Writer = .init(testing.allocator, testing.io, tmp.dir);
     try w.start();
     defer w.deinit();
-    try w.submit(1, "blocked/sub", "a.state", try dupe("x"), false);
-    try w.submit(2, "ok", "b.state", try dupe("y"), false);
+    try w.submit(testTag(1), "blocked/sub", "a.state", try dupe("x"), false);
+    try w.submit(testTag(2), "ok", "b.state", try dupe("y"), false);
     var rs: [2]Result = undefined;
     try collect(&w, &rs);
     try testing.expect(rs[0].err != null);
@@ -298,7 +310,7 @@ test "deinit finishes pending jobs" {
     try w.start();
     for (0..20) |i| {
         var nb: [16]u8 = undefined;
-        try w.submit(@intCast(i), "s", try std.fmt.bufPrint(&nb, "f{d}", .{i}), try dupe("data"), false);
+        try w.submit(testTag(@intCast(i)), "s", try std.fmt.bufPrint(&nb, "f{d}", .{i}), try dupe("data"), false);
     }
     w.deinit();
     try expectFile(tmp.dir, "s/f0", "data");
@@ -313,12 +325,12 @@ test "drain waits for pending jobs" {
     defer w.deinit();
     const big = try testing.allocator.alloc(u8, 4 << 20);
     @memset(big, 'z');
-    try w.submit(7, "s", "big.state", big, true);
+    try w.submit(testTag(7), "s", "big.state", big, true);
     w.drain();
     try testing.expect(!w.busy());
     const st = try tmp.dir.statFile(testing.io, "s/big.state", .{});
     try testing.expectEqual(@as(u64, 4 << 20), st.size);
-    try testing.expectEqual(@as(u32, 7), w.poll().?.tag);
+    try testing.expectEqual(testTag(7), w.poll().?.tag);
 }
 
 test "without a thread, submit writes at once" {
@@ -326,15 +338,15 @@ test "without a thread, submit writes at once" {
     defer tmp.cleanup();
     var w: Writer = .init(testing.allocator, testing.io, tmp.dir);
     defer w.deinit();
-    try w.submit(5, "s", "a", try dupe("now"), false);
+    try w.submit(testTag(5), "s", "a", try dupe("now"), false);
     try expectFile(tmp.dir, "s/a", "now");
-    try testing.expectEqual(@as(u32, 5), w.poll().?.tag);
+    try testing.expectEqual(testTag(5), w.poll().?.tag);
 }
 
 fn submitWithoutThread(gpa: std.mem.Allocator, root: Io.Dir) !void {
     var w: Writer = .init(gpa, testing.io, root);
     defer w.deinit();
-    try w.submit(1, "s", "oom", try gpa.dupe(u8, "x"), false);
+    try w.submit(testTag(1), "s", "oom", try gpa.dupe(u8, "x"), false);
 }
 
 test "without a thread, running out of memory frees each buffer once" {
