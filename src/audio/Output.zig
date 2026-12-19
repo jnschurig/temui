@@ -592,20 +592,7 @@ test "open rejects an unusable sample rate before touching the device" {
     try testing.expectEqualStrings("no audio device", try std.fmt.bufPrint(&buf, "{f}", .{none}));
 }
 
-/// The test core's tone (testcore/main.zig): 440 Hz from a 256-entry table,
-/// amplitude 8192, continuing from `phase`. The right channel is inverted,
-/// as `renderFor` expects.
-fn toneFrame(out: []i16, phase: *u32, rate: f64) void {
-    const step: u32 = @intFromFloat(@round(440.0 * 4294967296.0 / rate));
-    var i: usize = 0;
-    while (i < out.len) : (i += 2) {
-        const x = @as(f64, @floatFromInt(phase.* >> 24)) * 2.0 * std.math.pi / 256.0;
-        const s: i16 = @intFromFloat(@round(@sin(x) * 8192.0));
-        out[i] = s;
-        out[i + 1] = -s;
-        phase.* +%= step;
-    }
-}
+const test_tone = @import("test_tone.zig");
 
 test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     const core_rate = 32040.5;
@@ -617,7 +604,7 @@ test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     // Prefill about 64 ms, then play a second: a frame pushed per 800
     // device frames (16.7 ms) rendered in two callbacks.
     for (0..4) |_| {
-        toneFrame(&frame, &phase, core_rate);
+        test_tone.fill(i16, &frame, &phase, core_rate, .inverted);
         o.push(&frame);
     }
     try testing.expect(o.fillNs() > 60 * std.time.ns_per_ms);
@@ -625,7 +612,7 @@ test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     const out = try testing.allocator.alloc(f32, 60 * 800);
     defer testing.allocator.free(out);
     for (0..60) |k| {
-        toneFrame(&frame, &phase, core_rate);
+        test_tone.fill(i16, &frame, &phase, core_rate, .inverted);
         o.push(&frame);
         const a = try renderFor(&o, 400);
         defer testing.allocator.free(a);
@@ -644,22 +631,8 @@ test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     var max_step: f32 = 0;
     for (241..out.len) |i| max_step = @max(max_step, @abs(out[i] - out[i - 1]));
     try testing.expect(max_step < 0.025);
-    // Rising zero crossings over the second after the fade-in.
-    var first: ?f64 = null;
-    var last: f64 = 0;
-    var n: usize = 0;
-    for (241..out.len) |i| {
-        const a = out[i - 1];
-        const b = out[i];
-        if (a < 0 and b >= 0) {
-            const t = @as(f64, @floatFromInt(i - 1)) + a / (a - b);
-            if (first == null) first = t;
-            last = t;
-            n += 1;
-        }
-    }
-    const hz = @as(f64, @floatFromInt(n - 1)) * rate_48k / (last - first.?);
-    try testing.expectApproxEqAbs(440.0, hz, 0.5);
+    // The pitch over the second after the fade-in.
+    try testing.expectApproxEqAbs(440.0, test_tone.measureHz(out, 1, rate_48k, 240), 0.5);
 
     // Stop: fades to silence within 5 ms and drops the rest.
     o.setPlaying(false);

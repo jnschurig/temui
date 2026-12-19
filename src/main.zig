@@ -393,6 +393,7 @@ test {
     _ = @import("audio/Gain.zig");
     _ = @import("audio/Output.zig");
     _ = @import("audio/pace.zig");
+    _ = @import("audio/test_tone.zig");
     _ = @import("libretro/pixels.zig");
     _ = @import("libretro/env.zig");
     _ = @import("libretro/host.zig");
