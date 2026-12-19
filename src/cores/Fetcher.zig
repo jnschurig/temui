@@ -583,7 +583,9 @@ test "a stalled body hits the stall timeout" {
     const start = Io.Timestamp.now(testing.io, .awake);
     try testing.expectError(error.StallTimeout, f.get(server.url(&buf, "/stall"), &out.writer, 1 << 20, null, &diag));
     const elapsed = start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
-    try testing.expect(elapsed >= 200 and elapsed < 3000);
+    // Not early. No upper bound: the route stalls for an hour, so without
+    // the timeout the test would hang until --test-timeout (D14).
+    try testing.expect(elapsed >= 200);
     try testing.expect(std.mem.indexOf(u8, diag.message(), "stall timeout") != null);
 }
 
@@ -666,11 +668,9 @@ test "counters advance, and cancel stops a stalled download" {
         }
     };
     const t = try std.Thread.spawn(.{}, Canceler.run, .{ &counters, &cancel });
-    const start = Io.Timestamp.now(testing.io, .awake);
     const got = f.get(server.url(&buf, "/c"), &sink.writer, 1 << 20, .{ .counters = &counters }, &diag);
     t.join();
     try testing.expectError(error.Canceled, got);
-    try testing.expect(start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds() < 5000);
     try testing.expectEqual(@as(u64, 3072), counters.received.load(.acquire));
     try testing.expectEqual(@as(u64, body.len), counters.total.load(.acquire));
 }
