@@ -54,7 +54,7 @@ typedef struct {
    const char *chunk_name;
    /* Named in the time-limit message only; `expired` is the real check. */
    int budget_ms;
-   /* Nonzero once the time budget is spent. Called every few thousand
+   /* Nonzero once the time budget is spent. Called every HOOK_COUNT (1000)
     * instructions. */
    int (*expired)(void *user);
    /* Text from print, io.write and warn. */
