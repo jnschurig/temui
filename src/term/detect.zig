@@ -580,7 +580,9 @@ const posix_tests = struct {
         defer p.deinit();
         var cs: Capabilities = .{ .is_tty = true };
         const t = try p.replyAfterQueries("\x1b_Gi=31;OK\x1b\\\x1b[?62c");
-        const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 100));
+        // Round 1's reply must land inside the timeout, so it is long enough
+        // for a feeder scheduled late; round 2 and the settle run it out.
+        const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 1000));
         t.join();
         try testing.expectEqual(Report{ .round1 = .answered, .round2 = .timed_out, .settle = .timed_out }, report);
         try testing.expect(cs.kitty_graphics);
@@ -600,19 +602,27 @@ const posix_tests = struct {
         // Kitty OK at once, then nothing: round 1 times out. Once round 2's
         // queries are out, XTVERSION and round 1's DA1 (late, in round 2),
         // which leaves round 2's DA1 outstanding: round 2 times out too.
-        // Its DA1 comes half a timeout later, in the settle. The timeout is
-        // long so that only the order matters: the feeder may run up to
-        // half a timeout late.
+        // Its DA1 comes once round 2 has ended (its probe file unlinked), in
+        // the settle. Only the order is choreographed; the timeout is long
+        // so that the settle's reply lands even from a feeder running late.
         const timeout_ms = 1000;
         const Feeder = struct {
-            fn run(pp: Pipes) void {
+            fn run(pp: Pipes, d: *TestDir) void {
                 pp.awaitQueries();
                 pp.reply("\x1b_Gi=31;OK\x1b\\") catch {};
                 awaitDa1s(pp, 2) catch return;
                 pp.reply("\x1bP>|slow 1\x1b\\\x1b[?62c") catch {};
-                var none: [0]c.pollfd = .{};
-                _ = c.poll(&none, 0, timeout_ms * 3 / 2);
+                awaitRound2End(d) catch return;
                 pp.reply("\x1b[?62c") catch {};
+            }
+
+            /// Waits until round 2 has unlinked its temp-file probe, which
+            /// it does as it ends.
+            fn awaitRound2End(d: *TestDir) !void {
+                var name: [64]u8 = undefined;
+                const file = try std.fmt.bufPrint(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()});
+                var dl: Deadline = .start(testing.io, "round 2's end");
+                while (d.exists(file)) try dl.tick();
             }
 
             /// Reads the queries until `n` DA1s have gone out.
@@ -627,7 +637,7 @@ const posix_tests = struct {
                 }
             }
         };
-        const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
+        const t = try std.Thread.spawn(.{}, Feeder.run, .{ p, &dir });
         const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), timeout_ms));
         t.join();
         try testing.expectEqual(Report{ .round1 = .timed_out, .round2 = .timed_out, .settle = .answered }, report);
