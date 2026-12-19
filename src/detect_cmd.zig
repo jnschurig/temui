@@ -139,7 +139,7 @@ pub fn writeText(w: *std.Io.Writer, r: Report) !void {
             try w.writeByte('\n');
             if (r.renderer.kitty_z) |z| try w.print("overlay z-index: {d}\n", .{z});
         },
-        .ascii => try w.print("ascii colour:    {t}\n", .{r.renderer.ascii_color}),
+        .ascii => try w.print("ascii color:     {t}\n", .{r.renderer.ascii_color}),
         .halfblock => {},
     }
 }
@@ -202,7 +202,7 @@ test "text report: not a tty, forced ASCII" {
         \\window:          unknown
         \\
         \\renderer:        ascii (--renderer)
-        \\ascii colour:    none
+        \\ascii color:     none
         \\
     , aw.written());
 }
