@@ -31,7 +31,7 @@ fn componentStart(text: []const u8, os: Os) usize {
     while (i > 0) : (i -= 1) {
         if (path.isSeparator(text[i - 1], os)) return i;
     }
-    if (os == .windows and text.len >= 2 and std.ascii.isAlphabetic(text[0]) and text[1] == ':') return 2;
+    if (os == .windows and path.isDrive(text)) return 2;
     return 0;
 }
 
