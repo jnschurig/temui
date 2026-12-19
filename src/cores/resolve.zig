@@ -177,8 +177,6 @@ fn fail(why: *Reason, comptime fmt: []const u8, args: anytype) error{Reported} {
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
-const pin_mod = @import("pin.zig");
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -205,15 +203,7 @@ const Fixture = struct {
 
     /// Installs `core` with library bytes `lib` and a matching pin.
     fn install(f: *Fixture, core: []const u8, lib: []const u8) !void {
-        const s = f.store();
-        var lbuf: catalog.LibNameBuf = undefined;
-        try s.writeAtomic(s.libName(&lbuf, core), lib);
-        var hash: [32]u8 = undefined;
-        Sha256.hash(lib, &hash, .{});
-        const hex = pin_mod.hexHash(hash);
-        var p = pin_mod.testPin(&hex);
-        p.core = core;
-        try s.writePin(testing.allocator, p);
+        try store_mod.installForTest(f.store(), testing.allocator, core, lib, null);
     }
 
     fn expectPath(f: *Fixture, want_core: []const u8, core_arg: []const u8, rom: []const u8) !void {

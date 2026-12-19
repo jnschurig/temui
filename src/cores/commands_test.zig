@@ -42,13 +42,13 @@ const Harness = struct {
     /// `h` must not move after `init`.
     fn init(h: *Harness, with_dir: bool) void {
         // The failure paths log warnings on purpose; keep the run quiet.
-        h.log_level = logs.quiet();
-        h.tmp = testing.tmpDir(.{ .iterate = true });
-        h.out = .init(testing.allocator);
-        h.err = .init(testing.allocator);
-        h.cores_path = null;
-        h.serving = false;
-        h.extra_len = 0;
+        h.* = .{
+            .log_level = logs.quiet(),
+            .tmp = testing.tmpDir(.{ .iterate = true }),
+            .out = .init(testing.allocator),
+            .err = .init(testing.allocator),
+            .ctx = undefined,
+        };
         h.keys = .{sig.testKey()};
         h.ctx = .{
             .gpa = testing.allocator,
@@ -79,16 +79,7 @@ const Harness = struct {
 
     /// Installs `core` with library bytes `lib` and a matching pin.
     fn install(h: *Harness, core: []const u8, lib: []const u8, version: []const u8) !void {
-        const s = h.ctx.store().?;
-        var lbuf: catalog.LibNameBuf = undefined;
-        try s.writeAtomic(s.libName(&lbuf, core), lib);
-        var hash: [32]u8 = undefined;
-        Sha256.hash(lib, &hash, .{});
-        const hex = pin_mod.hexHash(hash);
-        var p = pin_mod.testPin(&hex);
-        p.core = core;
-        p.library_version = version;
-        try s.writePin(testing.allocator, p);
+        try store_mod.installForTest(h.ctx.store().?, testing.allocator, core, lib, version);
     }
 
     /// Starts the loopback server for `platform`, serving the test core
@@ -117,25 +108,9 @@ const Harness = struct {
         h.err.clearRetainingCapacity();
     }
 
-    /// The files in the cores dir, sorted. Caller frees with `Store.freeList`.
-    fn files(h: *Harness) ![][]u8 {
-        const gpa = testing.allocator;
-        var out: std.ArrayList([]u8) = .empty;
-        errdefer store_mod.Store.freeList(gpa, out.items);
-        defer out.deinit(gpa);
-        var it = h.tmp.dir.iterate();
-        while (try it.next(testing.io)) |e| try out.append(gpa, try gpa.dupe(u8, e.name));
-        std.mem.sort([]u8, out.items, {}, struct {
-            fn lt(_: void, a: []u8, b: []u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.lt);
-        return out.toOwnedSlice(gpa);
-    }
-
     /// Only the given files are in the cores dir (no temporary files).
     fn expectFiles(h: *Harness, want: []const []const u8) !void {
-        const got = try h.files();
+        const got = try store_mod.fileNamesForTest(h.ctx.store().?, testing.allocator);
         defer store_mod.Store.freeList(testing.allocator, got);
         try testing.expectEqual(want.len, got.len);
         for (want, got) |w, g| try testing.expectEqualStrings(w, g);
@@ -211,7 +186,7 @@ test "list: every status, aligned, version sanitized" {
     try expectContains(row, " 1.63 abc123 ");
     try expectContains(row, " 2026-11-18 ");
     try expectContains(row, " signed ");
-    try expectContains(row, &@import("text.zig").hexPrefix(want_hash));
+    try expectContains(row, &text.hexPrefix(want_hash));
     try expectContains(lines.items[2], " gb,gbc ");
     try expectContains(lines.items[1], " nes ");
 
