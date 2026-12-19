@@ -63,15 +63,12 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     var r = try runPlay(gpa, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", testcore.marker_key ++ "=on" }, &.{});
     defer r.deinit(gpa);
     const out = r.out.items;
-    if (r.exitCode() != 0) {
-        r.dump();
-        return error.TestUnexpectedResult;
-    }
+    try r.expectExit(0);
 
     // Alternate screen entered and left, the kitty flags pushed and popped,
     // focus reporting on and off; the core's stdout never shown.
     const enter = std.mem.indexOf(u8, out, "\x1b[?1049h") orelse return error.NoAltScreenEnter;
-    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    const leave = try r.leaveAt();
     try testing.expect(enter < leave);
     try expectBetween(out, enter, leave, "\x1b[>15u");
     try expectBetween(out, enter, leave, "\x1b[?1004h");
@@ -103,11 +100,8 @@ test "play with audio exits cleanly, with or without a device, and says which" {
     // pacing and device path, without the tone on every test run.
     var r = try runPlayWith(gpa, true, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", testcore.tone_key ++ "=off" }, &.{});
     defer r.deinit(gpa);
-    if (r.exitCode() != 0) {
-        r.dump();
-        return error.TestUnexpectedResult;
-    }
-    const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    try r.expectExit(0);
+    const leave = try r.leaveAt();
     _ = try summaryFrames(r.out.items, leave);
     // CI runners usually have no device; a desktop does.
     const opened = std.mem.indexOf(u8, r.log_text, "info(audio): opened ") != null;
@@ -125,13 +119,10 @@ test "play --no-audio opens no device and says so" {
     const gpa = testing.allocator;
     var r = try runPlay(gpa, &.{ "--duration", "0.5" }, &.{});
     defer r.deinit(gpa);
-    if (r.exitCode() != 0) {
-        r.dump();
-        return error.TestUnexpectedResult;
-    }
+    try r.expectExit(0);
     try expectContains(r.log_text, "info(play): audio: off (--no-audio)");
     if (std.mem.indexOf(u8, r.log_text, "(audio):") != null) return error.DeviceOpened;
-    const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    const leave = try r.leaveAt();
     try expectBetween(r.out.items, leave, r.out.items.len, "audio: none (turned off with --no-audio)");
 }
 
@@ -146,11 +137,8 @@ test "play: the quit menu's q quits normally" {
         .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
-    if (r.exitCode() != 0) {
-        r.dump();
-        return error.TestUnexpectedResult;
-    }
-    const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    try r.expectExit(0);
+    const leave = try r.leaveAt();
     _ = try summaryFrames(r.out.items, leave);
     try expectContains(r.log_text, "info(play): keyboard: disabled (no kitty keyboard protocol detected)");
     // The flag, white on red.
@@ -177,12 +165,9 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
         .{ .bytes = "\x1b[113u", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
-    if (r.exitCode() != 0) {
-        r.dump();
-        return error.TestUnexpectedResult;
-    }
+    try r.expectExit(0);
     const out = r.out.items;
-    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    const leave = try r.leaveAt();
     // The first recheck pushes, the second sets; the pop comes before
     // leaving the alternate screen.
     const push = std.mem.indexOf(u8, out, "\x1b[>15u\x1b[?u\x1b[c") orelse return error.NoPush;
@@ -208,13 +193,10 @@ test "play: a bracketed paste is discarded; the keys after it act" {
         .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer r.deinit(gpa);
-    if (r.exitCode() != 0) {
-        r.dump();
-        return error.TestUnexpectedResult;
-    }
+    try r.expectExit(0);
     const out = r.out.items;
     const enter = std.mem.indexOf(u8, out, "\x1b[?1049h") orelse return error.NoAltScreenEnter;
-    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    const leave = try r.leaveAt();
     try expectBetween(out, enter, leave, "\x1b[?2004h");
     try expectBetween(out, enter, leave + 8, "\x1b[?2004l");
     try expectContains(r.log_text, "debug(input): paste: 6 bytes discarded");
@@ -231,17 +213,14 @@ test "play: a core stuck in retro_run quits on two Ctrl-Cs via the watchdog" {
         .{ .bytes = "\x03\x03", .log = "temui test core: hanging after 30 frames" },
     });
     defer r.deinit(gpa);
-    if (r.exitCode() != 130) {
-        r.dump();
-        return error.TestUnexpectedResult;
-    }
+    try r.expectExit(130);
     const out = r.out.items;
     const not_responding = std.mem.indexOf(u8, out, "temui: not responding; quit") orelse {
         r.dump();
         return error.NoMessage;
     };
     // The terminal restored, before the message; no summary.
-    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    const leave = try r.leaveAt();
     try testing.expect(leave < not_responding);
     try testing.expect(std.mem.indexOf(u8, out, " frames in ") == null);
 }
@@ -271,10 +250,7 @@ test "play reads a config file, a dotted flag beats it, and a broken one stops b
     {
         var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", good }, &.{});
         defer r.deinit(gpa);
-        if (r.exitCode() != 0) {
-            r.dump();
-            return error.TestUnexpectedResult;
-        }
+        try r.expectExit(0);
         try expectContains(r.log_text, "info(config): emulation.speed = 2 (config)");
         try expectContains(r.log_text, "info(config): output: from config");
         try expectContains(r.log_text, ", speed 2x, ");
@@ -282,20 +258,14 @@ test "play reads a config file, a dotted flag beats it, and a broken one stops b
     {
         var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", good, "--emulation.speed", "4" }, &.{});
         defer r.deinit(gpa);
-        if (r.exitCode() != 0) {
-            r.dump();
-            return error.TestUnexpectedResult;
-        }
+        try r.expectExit(0);
         try expectContains(r.log_text, "info(config): emulation.speed = 4 (flag)");
         try expectContains(r.log_text, ", speed 4x, ");
     }
     {
         var r = try runPlay(gpa, &.{ "--duration", "0.5", "--config", bad }, &.{});
         defer r.deinit(gpa);
-        if (r.exitCode() != 2) {
-            r.dump();
-            return error.TestUnexpectedResult;
-        }
+        try r.expectExit(2);
         try expectContains(r.out.items, "bad.lua:2: broken on purpose");
         // The terminal was never touched: no escape sequence at all.
         try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
@@ -331,10 +301,7 @@ test "play: a key bound in the controls screen presses its button, persists in c
             .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
-        if (r.exitCode() != 0) {
-            r.dump();
-            return error.TestUnexpectedResult;
-        }
+        try r.expectExit(0);
         try expectContains(r.log_text, "info(controls): saved the controls to ");
     }
     const saved = try tmp.dir.readFileAlloc(testing.io, "controls.lua", gpa, .limited(1 << 16));
@@ -360,10 +327,7 @@ test "play: a key bound in the controls screen presses its button, persists in c
             .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
-        if (r.exitCode() != 0) {
-            r.dump();
-            return error.TestUnexpectedResult;
-        }
+        try r.expectExit(0);
         try expectContains(r.log_text, "a = \"m\", b = \"k\", x = \"i\", y = \"j\", l = \"a\", r = \";\", start = \"h\", select = \"g\" } } } (controls.lua)");
     }
 }
@@ -381,10 +345,7 @@ test "play: a configured leader opens the menu and names itself; one that shadow
             .{ .bytes = "q", .log = "info(input): quit menu opened" },
         });
         defer r.deinit(gpa);
-        if (r.exitCode() != 0) {
-            r.dump();
-            return error.TestUnexpectedResult;
-        }
+        try r.expectExit(0);
         // Space opened nothing: the only menu is the leader's.
         const first = std.mem.indexOf(u8, r.log_text, "info(input): menu opened").?;
         try testing.expect(std.mem.indexOfPos(u8, r.log_text, first + 1, "info(input): menu opened") == null);
@@ -394,10 +355,7 @@ test "play: a configured leader opens the menu and names itself; one that shadow
     {
         var r = try runPlay(gpa, &.{ "--duration", "0.5", "--input.leader", "k" }, &.{});
         defer r.deinit(gpa);
-        if (r.exitCode() != 0) {
-            r.dump();
-            return error.TestUnexpectedResult;
-        }
+        try r.expectExit(0);
         try expectContains(r.log_text, "warning(config): input.leader k shadows b (game)");
         try expectContains(r.out.items, "Leader k shadows");
     }
@@ -454,7 +412,7 @@ test "play: SIGTERM writes the resume state and SRAM, prints the summary, then e
     try testing.expect(sd.exists(resume_file));
     // The terminal restored, then the summary.
     const out = r.out.items;
-    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    const leave = try r.leaveAt();
     _ = try summaryFrames(out, leave);
 }
 
@@ -485,7 +443,7 @@ test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" 
     const out = r.out.items;
     // The terminal restored; no summary, and no resume state (the loop
     // never got to serialize).
-    const leave = std.mem.indexOf(u8, out, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+    const leave = try r.leaveAt();
     try testing.expectError(error.NoSummary, summaryFrames(out, leave));
     try testing.expect(!sd.exists(resume_file));
 }
@@ -498,12 +456,6 @@ fn sramFrames(sd: *SavesDir) !u32 {
     return testcore.sramFrames(got);
 }
 
-fn expectExit0(r: *const Run) !void {
-    if (r.exitCode() == 0) return;
-    r.dump();
-    return error.TestUnexpectedResult;
-}
-
 test "play: SRAM persists across runs, and the game's frame counter continues from it" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -513,14 +465,14 @@ test "play: SRAM persists across runs, and the game's frame counter continues fr
     const args: []const [:0]const u8 = &.{ "--saves.dir", sd.path, "--saves.resume", "false", "--duration", "0.5" };
     var first = try runPlay(gpa, args, &.{});
     defer first.deinit(gpa);
-    try expectExit0(&first);
+    try first.expectExit(0);
     const f1 = try summaryFrames(first.out.items, 0);
     try testing.expectEqual(f1, try sramFrames(&sd));
     try expectContains(first.log_text, "info(saves): no saves/other/testcore.srm yet");
 
     var second = try runPlay(gpa, args, &.{});
     defer second.deinit(gpa);
-    try expectExit0(&second);
+    try second.expectExit(0);
     const f2 = try summaryFrames(second.out.items, 0);
     try expectContains(second.log_text, std.fmt.comptimePrint("info(saves): loaded saves/other/testcore.srm ({d} bytes)", .{testcore.sram_size}));
     try testing.expectEqual(f1 + f2, try sramFrames(&sd));
@@ -554,7 +506,7 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
         .{ .bytes = "\x03", .log = "info(input): Ctrl-C: press it again to quit" },
     });
     defer first.deinit(gpa);
-    try expectExit0(&first);
+    try first.expectExit(0);
     try expectContains(first.log_text, "info(input): quit confirmed (second Ctrl-C)");
     try expectContains(first.log_text, wrote ++ "resume.state (");
     try expectContains(first.log_text, "info(saves): wrote " ++ sram_file ++ " (");
@@ -582,7 +534,7 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
         .{ .bytes = "q", .log = "info(input): quit menu opened" },
     });
     defer second.deinit(gpa);
-    try expectExit0(&second);
+    try second.expectExit(0);
     try expectContains(second.log_text, "info(input): quit (the game resumes next time)");
     // The resume state stayed until this quit replaced it, keeping the
     // old one.
@@ -610,13 +562,6 @@ fn runRun(gpa: std.mem.Allocator, sd: *const SavesDir, extra: []const [:0]const 
     return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, &.{});
 }
 
-fn expectExit(r: *const Run, code: u8) !void {
-    if (r.exitCode() == code) return;
-    std.debug.print("expected exit {d}\n", .{code});
-    r.dump();
-    return error.TestUnexpectedResult;
-}
-
 test "--state: a bad value exits 2, a missing state 1, before the terminal; a refused one 1, after restoring it" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -636,7 +581,7 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
     }) |case| {
         var r = try runRun(gpa, &sd, case[0]);
         defer r.deinit(gpa);
-        try expectExit(&r, case[1]);
+        try r.expectExit(case[1]);
         try expectContains(r.out.items, case[2]);
     }
     {
@@ -649,7 +594,7 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
     {
         var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", "quick" }, &.{});
         defer r.deinit(gpa);
-        try expectExit(&r, 1);
+        try r.expectExit(1);
         try expectContains(r.out.items, "temui: no quick save (no ");
         try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
     }
@@ -658,8 +603,8 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
     {
         var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", bad }, &.{});
         defer r.deinit(gpa);
-        try expectExit(&r, 1);
-        const leave = std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse return error.NoAltScreenLeave;
+        try r.expectExit(1);
+        const leave = try r.leaveAt();
         try expectContains(r.out.items[leave..], "bad.state: not a temui save state");
         try testing.expect(!sd.exists(resume_file));
     }

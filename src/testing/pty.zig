@@ -58,6 +58,19 @@ pub const Run = struct {
     pub fn dump(r: *const Run) void {
         std.debug.print("status {d}; pty output:\n{f}\nlog:\n{s}\n", .{ r.status, std.ascii.hexEscape(r.out.items, .lower), r.log_text });
     }
+
+    /// Fails, dumping the run, unless the child exited with `code`.
+    pub fn expectExit(r: *const Run, code: u8) !void {
+        if (r.exitCode() == code) return;
+        std.debug.print("expected exit {d}\n", .{code});
+        r.dump();
+        return error.TestUnexpectedResult;
+    }
+
+    /// Where the child left the alternate screen.
+    pub fn leaveAt(r: *const Run) error{NoAltScreenLeave}!usize {
+        return std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse error.NoAltScreenLeave;
+    }
 };
 
 pub const Spawn = struct {
@@ -221,6 +234,14 @@ pub fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8
     const end = @min(to, out.len);
     if (std.mem.indexOf(u8, out[from..end], needle) != null) return;
     std.debug.print("pty output lacks {f} in [{d}, {d}):\n{f}\n", .{ std.ascii.hexEscape(needle, .lower), from, end, std.ascii.hexEscape(out, .lower) });
+    return error.TestUnexpectedResult;
+}
+
+/// `needle` occurs exactly `n` times in `log_text`.
+pub fn expectCount(log_text: []const u8, needle: []const u8, n: usize) !void {
+    const got = std.mem.count(u8, log_text, needle);
+    if (got == n) return;
+    std.debug.print("log has \"{s}\" {d} times, not {d}:\n{s}\n", .{ needle, got, n, log_text });
     return error.TestUnexpectedResult;
 }
 
