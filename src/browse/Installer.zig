@@ -1,6 +1,6 @@
 //! Installs a missing core off the main loop (install on launch), so the
 //! TUI keeps redrawing and answering keys during a download. The main loop
-//! alone calls an `Installer`; the install runs 07's code
+//! alone calls an `Installer`; the install runs `temui core install`'s code
 //! (`commands.installForLaunch`) on one `std.Thread` and hands its result
 //! back through an atomic flag, which `poll` checks.
 //!
@@ -58,7 +58,7 @@ const Job = struct {
     finished: std.atomic.Value(bool) = .init(false),
     /// Set before `finished`; read after it.
     result: Result = .failed,
-    /// `temui: ` lines from 07's code.
+    /// `temui: ` lines from `cores/commands`.
     err: Writer.Allocating,
 
     fn run(job: *Job) void {
@@ -166,7 +166,7 @@ pub const Poll = union(enum) {
     },
     /// Installed and pinned.
     done,
-    /// 07's reason, without the `temui: ` prefix. Valid until the next
+    /// `cores/commands`' reason, without the `temui: ` prefix. Valid until the next
     /// `start`.
     failed: []const u8,
     canceled,
@@ -336,7 +336,7 @@ test "an install pins the core, and the thread is joined" {
     try testing.expect(c.pin.?.value.verification == .signed);
 }
 
-test "a 404 fails with 07's message" {
+test "a 404 fails with cores/commands' message" {
     var h: Harness = undefined;
     try h.init(test_platform);
     defer h.deinit();
@@ -395,7 +395,7 @@ test "a cancelled install that ended but wasn't polled doesn't block the next st
     try testing.expectEqual(Poll.done, try h.wait());
 }
 
-test "windows-aarch64 is refused with 07's message, with no network access" {
+test "windows-aarch64 is refused with cores/commands' message, with no network access" {
     var h: Harness = undefined;
     try h.init(.windows_aarch64);
     defer h.deinit();
