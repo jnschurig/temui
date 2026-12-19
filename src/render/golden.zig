@@ -66,29 +66,70 @@ pub const Scan = struct {
     only_col: ?u32 = null,
 };
 
+/// One step through a cell backend's output: a printed glyph, a CUP move,
+/// or another escape sequence (which prints nothing).
+const Item = union(enum) { glyph, cup: struct { row: u32, col: u32 }, other };
+
+/// Walks `out` one glyph or escape sequence at a time.
+const Walker = struct {
+    out: []const u8,
+    i: usize = 0,
+
+    fn next(w: *Walker) !?Item {
+        if (w.i >= w.out.len) return null;
+        if (w.out[w.i] != 0x1b) {
+            w.i += try std.unicode.utf8ByteSequenceLength(w.out[w.i]);
+            return .glyph;
+        }
+        const start = w.i + 2;
+        var end = start;
+        while (w.out[end] < 0x40 or w.out[end] > 0x7e) end += 1;
+        w.i = end + 1;
+        if (w.out[end] != 'H') return .other;
+        const params = w.out[start..end];
+        const semi = std.mem.indexOfScalar(u8, params, ';') orelse return error.BadCup;
+        return .{ .cup = .{
+            .row = try std.fmt.parseInt(u32, params[0..semi], 10),
+            .col = try std.fmt.parseInt(u32, params[semi + 1 ..], 10),
+        } };
+    }
+};
+
 /// Counts glyphs and cursor moves in a cell backend's output.
 pub fn scan(out: []const u8) !Scan {
     var s: Scan = .{};
     var mixed = false;
-    var i: usize = 0;
-    while (i < out.len) {
-        if (out[i] == 0x1b) {
-            const start = i + 2;
-            i = start;
-            while (out[i] < 0x40 or out[i] > 0x7e) i += 1;
-            if (out[i] == 'H') {
-                s.cups += 1;
-                const params = out[start..i];
-                const semi = std.mem.indexOfScalar(u8, params, ';') orelse return error.BadCup;
-                const col = try std.fmt.parseInt(u32, params[semi + 1 ..], 10);
-                if (s.cups == 1) s.only_col = col else if (s.only_col != col) mixed = true;
-            }
-            i += 1;
-            continue;
-        }
-        i += try std.unicode.utf8ByteSequenceLength(out[i]);
-        s.glyphs += 1;
-    }
+    var w: Walker = .{ .out = out };
+    while (try w.next()) |item| switch (item) {
+        .glyph => s.glyphs += 1,
+        .cup => |at| {
+            s.cups += 1;
+            if (s.cups == 1) s.only_col = at.col else if (s.only_col != at.col) mixed = true;
+        },
+        .other => {},
+    };
     if (mixed) s.only_col = null;
     return s;
+}
+
+/// The cells of an 80×24 screen that `out` printed a glyph into (CUP moves,
+/// each glyph advances one column; other escapes, including ECH, print
+/// nothing).
+pub fn cells(out: []const u8) ![24][80]bool {
+    var set: [24][80]bool = @splat(@splat(false));
+    var row: u32 = 1;
+    var col: u32 = 1;
+    var w: Walker = .{ .out = out };
+    while (try w.next()) |item| switch (item) {
+        .glyph => {
+            set[row - 1][col - 1] = true;
+            col += 1;
+        },
+        .cup => |at| {
+            row = at.row;
+            col = at.col;
+        },
+        .other => {},
+    };
+    return set;
 }
