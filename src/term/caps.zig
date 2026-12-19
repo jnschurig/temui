@@ -1,7 +1,9 @@
 //! Terminal capabilities and backend selection (D7). `Capabilities` is a
-//! plain value filled by detection (`detect.zig`) and, later, overridable per
-//! terminal by config (item 10). `select` is pure: the same capabilities,
-//! override and OS always give the same `Choice`.
+//! plain value filled by detection (`detect.zig`). Config can force the
+//! backend for every terminal or per terminal name (`video.renderer`,
+//! `config/schema.zig`); the caller resolves that to the `override` it
+//! passes to `select`. `select` is pure: the same capabilities, override and
+//! OS always give the same `Choice`.
 
 const std = @import("std");
 const replies = @import("replies.zig");

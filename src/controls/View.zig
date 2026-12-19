@@ -14,10 +14,11 @@
 //! The systems are a pane on the left under a `System` header that lines
 //! up with the tabs, the selected one highlighted, and a divider. In the
 //! system list the pane to its right is empty; opening a system fills it
-//! with the system's controllers, and going back to the list empties it. "config.lua overrides controls.lua" shows under the warning
-//! when it is true of the selected system. The binding prompt,
-//! confirmations, errors and help are boxes over it; a box with no room
-//! puts its text on the status line.
+//! with the system's controllers, and going back to the list empties it.
+//! "config.lua overrides controls.lua" shows under the warning when it is
+//! true of the selected system. The binding prompt, confirmations, errors
+//! and help are boxes over it; a box with no room puts its text on the
+//! status line.
 //!
 //! Key labels go through `text.writeEscaped` (a config can name any
 //! character). Pure output: it writes bytes for the caller to send in one

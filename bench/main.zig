@@ -98,7 +98,7 @@ fn parseDims(s: []const u8) ?[2]u32 {
 
 /// Returns the options, or a message for the user.
 fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, err: []const u8, help } {
-    if (args.len == 0) return .{ .err = "missing mode (encode or live)" };
+    if (args.len == 0) return .{ .err = "missing mode (encode, live or wake)" };
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .help;
     var o: Options = .{ .mode = std.meta.stringToEnum(Mode, args[0]) orelse
         return .{ .err = std.fmt.bufPrint(err_buf, "unknown mode '{s}'", .{args[0]}) catch "unknown mode" } };

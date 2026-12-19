@@ -1,3 +1,22 @@
+//! temui's build. Steps:
+//!
+//!   run                 build and run temui (pass its arguments after --)
+//!   test                the unit tests, after check-tests
+//!   test-bin            the test binary as zig-out/bin/temui-tests, for
+//!                       scripts/stress-tests.sh
+//!   check-tests         every file with tests is imported by its test root
+//!   cross               the six release targets, zig-out/<os>-<arch>/;
+//!                       cross-linux, cross-windows and cross-macos build two
+//!   bench               zig-out/bin/temui-bench (renderer benchmarks)
+//!   bench-wake          run temui-bench wake (pass options after --)
+//!   bench-test          temui-bench's unit tests, after check-tests
+//!
+//! Options beside the standard -Dtarget and -Doptimize:
+//!
+//!   -Dupdate-goldens    rewrite renderer golden files that differ
+//!   -Dtest-filter=...   run only the tests whose names contain this
+//!   -Dbench-optimize=.. temui-bench's optimize mode (default fast)
+
 const std = @import("std");
 const zon = @import("build.zig.zon");
 

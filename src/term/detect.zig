@@ -15,8 +15,9 @@
 //!
 //! The read loop works on plain fds and doesn't touch terminal modes, so
 //! tests drive it over pipes; `run` adds the tty check, raw mode and restore.
-//! Bytes that aren't replies (typed keys) are logged and dropped: input
-//! handling is item 06. Ctrl-C aborts detection with `error.Interrupted`.
+//! Bytes that aren't replies (typed keys) are logged and dropped, since
+//! detection runs before the input path exists. Ctrl-C aborts detection
+//! with `error.Interrupted`.
 //!
 //! Windows: no queries; capabilities come from the environment only.
 
