@@ -178,7 +178,14 @@ const Reader = struct {
                 r.quit.store(true, .release);
                 return;
             }
-            if (n < 0) continue;
+            if (n < 0) {
+                const e = c._errno().*;
+                if (e == @backingInt(c.E.INTR) or e == @backingInt(c.E.AGAIN)) continue;
+                // The fd failed (POLLERR, POLLNVAL): polling again would
+                // spin until the deadline.
+                r.quit.store(true, .release);
+                return;
+            }
             const now = nowNs();
             var new_acks: u64 = 0;
             var new_da1s: u64 = 0;
@@ -444,4 +451,20 @@ pub fn printSummary(w: *std.Io.Writer, res: Result) !void {
         if (res.reason != null) ": " else "",
         res.reason orelse "",
     });
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+test "the reader stops on a read error instead of spinning" {
+    // A directory polls readable but fails every read (EISDIR).
+    const fd = c.open(".", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    defer _ = c.close(fd);
+    var r: Reader = try .init(testing.allocator, fd);
+    defer r.deinit(testing.allocator);
+    try r.start();
+    var d: temui.testing.wait.Deadline = .start(testing.io, "the reader to give up");
+    while (!r.quit.load(.acquire)) try d.tick();
 }

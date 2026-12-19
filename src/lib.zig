@@ -22,6 +22,10 @@ pub const play = struct {
 
 pub const host = @import("libretro/host.zig");
 pub const log = @import("log.zig");
+/// Test helpers, for the bench's own tests.
+pub const testing = struct {
+    pub const wait = @import("testing/wait.zig");
+};
 pub const fs = struct {
     pub const dirs = @import("fs/dirs.zig");
 };
