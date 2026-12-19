@@ -127,7 +127,6 @@ const State = struct {
     av: c.struct_retro_system_av_info = .{},
     /// The libretro default until the core asks for another.
     format: pixels.Format = .rgb1555,
-    support_no_game: bool = false,
     rgb: std.ArrayList(u8) = .empty,
     frame_w: usize = 0,
     frame_h: usize = 0,
@@ -553,8 +552,8 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
             return false;
         },
         c.RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME => {
-            const p: *const bool = @ptrCast(@alignCast(data orelse return false));
-            s.support_no_game = p.*;
+            // Acknowledged but unused: `load` always needs content.
+            _ = data orelse return false;
             return true;
         },
         else => {
