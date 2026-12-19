@@ -14,11 +14,9 @@ const catalog = @import("../cores/catalog.zig");
 const log_mod = @import("../log.zig");
 const fs_reason = @import("../fs/reason.zig");
 const atomic = @import("../fs/atomic.zig");
+const Sram = @import("Sram.zig");
 
 const log = std.log.scoped(.saves);
-
-/// SRAM is kilobytes; anything past this isn't one.
-pub const max_srm_size = 16 * 1024 * 1024;
 
 /// The question asked before replacing a save: true replaces it. Null: no
 /// terminal to ask on, so an existing save is replaced only with `--force`.
@@ -49,9 +47,9 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
     var nb: layout.PathBuf = undefined;
     const srm_name = r.sramName(&nb);
     const src = c.srm orelse try std.fs.path.join(arena, &.{ std.fs.path.dirname(rom) orelse ".", srm_name });
-    const bytes = cwd.readFileAlloc(io, src, arena, .limited(max_srm_size)) catch |e| switch (e) {
+    const bytes = cwd.readFileAlloc(io, src, arena, .limited(Sram.max_file)) catch |e| switch (e) {
         error.FileNotFound => return log_mod.report(.saves, err, "no SRAM file at {s}{s}", .{ src, if (c.srm == null) " (name one: temui saves import <rom> <srm>)" else "" }),
-        error.StreamTooLong => return log_mod.report(.saves, err, "{s} is over {d} MiB: not an SRAM file", .{ src, max_srm_size >> 20 }),
+        error.StreamTooLong => return log_mod.report(.saves, err, "{s} is over {d} MiB: not an SRAM file", .{ src, Sram.max_file >> 20 }),
         else => return log_mod.report(.saves, err, "cannot read {s}: {s}", .{ src, why(e) }),
     };
 

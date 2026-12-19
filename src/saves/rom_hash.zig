@@ -4,9 +4,7 @@
 
 const std = @import("std");
 const Io = std.Io;
-
-/// The same limit the host reads ROMs with.
-pub const max_rom_bytes = 1 << 30;
+const host = @import("../libretro/host.zig");
 
 pub fn ofBytes(bytes: []const u8) u64 {
     return std.hash.XxHash3.hash(0, bytes);
@@ -27,7 +25,7 @@ pub fn ofFile(io: Io, path: []const u8) !u64 {
             error.ReadFailed => return r.err.?,
         };
         total += chunk.len;
-        if (total > max_rom_bytes) return error.FileTooBig;
+        if (total > host.max_rom_bytes) return error.FileTooBig;
         h.update(chunk);
         r.interface.toss(chunk.len);
     }
