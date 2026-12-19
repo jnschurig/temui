@@ -75,6 +75,8 @@ pub fn fromProcess(
     err: *Writer,
 ) FromProcessError!Context {
     const base_url = try chooseBaseUrl(environ_map.get(base_url_env), configured);
+    // Before the dir is opened, so a failure here can't leak it.
+    const stderr_tty = try Io.File.stderr().isTty(io);
     const cwd = Io.Dir.cwd();
     const dir: ?Io.Dir = if (create)
         try cwd.createDirPathOpen(io, cores_path, .{ .open_options = .{ .iterate = true } })
@@ -94,7 +96,7 @@ pub fn fromProcess(
         .fetch = .{ .proxy_env = environ_map },
         .out = out,
         .err = err,
-        .stderr_tty = try Io.File.stderr().isTty(io),
+        .stderr_tty = stderr_tty,
     };
 }
 
