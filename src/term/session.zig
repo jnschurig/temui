@@ -280,17 +280,7 @@ extern "c" fn fflush(stream: ?*anyopaque) c_int;
 pub fn restore() void {
     if (!active.swap(false, .acq_rel)) return;
     _ = writeAll(out_fd, cleanupNow());
-    if (!is_windows and contained) {
-        contained = false;
-        _ = c.dup2(out_fd, 1);
-        _ = c.dup2(saved_err, 2);
-        // Known gap: the private `out_fd` and `saved_err` duplicates stay
-        // open, and `stdio_read` still names the pipe (which `play` closes),
-        // so `stdioPipe()` goes stale. Harmless while a process enters one
-        // contained session (`play`). Before a second one (the attach/detach
-        // viewer, item 13), close them and reset the fds in a teardown
-        // outside this signal path.
-    }
+    if (!is_windows) uncontain();
     if (saved) |*s| {
         if (is_windows) {
             _ = SetConsoleMode(in_fd, s.in_mode);
@@ -316,15 +306,26 @@ pub fn restoreBestEffort() void {
     var fds = [_]c.pollfd{.{ .fd = out_fd, .events = c.POLL.OUT, .revents = 0 }};
     // The cleanup is shorter than PIPE_BUF, so a writable fd takes it whole.
     if (c.poll(&fds, 1, 200) == 1 and fds[0].revents & c.POLL.OUT != 0) _ = writeAll(out_fd, cleanupNow());
-    if (contained) {
-        contained = false;
-        _ = c.dup2(out_fd, 1);
-        _ = c.dup2(saved_err, 2);
-    }
+    uncontain();
     if (saved) |*s| {
         _ = c.tcsetattr(in_fd, .NOW, &s.t);
         _ = tcflush(in_fd, TCIFLUSH);
     }
+}
+
+/// Puts fds 1 and 2 back on the terminal if `enter` contained them. POSIX;
+/// async-signal-safe (only `dup2`), for `restore` and `restoreBestEffort`.
+fn uncontain() void {
+    if (!contained) return;
+    contained = false;
+    _ = c.dup2(out_fd, 1);
+    _ = c.dup2(saved_err, 2);
+    // Known gap: the private `out_fd` and `saved_err` duplicates stay open,
+    // and `stdio_read` still names the pipe (which `play` closes), so
+    // `stdioPipe()` goes stale. Harmless while a process enters one
+    // contained session (`play`). Before a second one (the attach/detach
+    // viewer, item 13), close them and reset the fds in a teardown outside
+    // this signal path.
 }
 
 extern "c" fn tcflush(fd: c.fd_t, queue: c_int) c_int;
