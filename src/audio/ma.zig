@@ -74,7 +74,6 @@ const Handle = opaque {};
 
 extern fn temui_audio_open(config: *const CConfig, info: *Info, out: *?*Handle) callconv(.c) c_int;
 extern fn temui_audio_start(h: *Handle) callconv(.c) c_int;
-extern fn temui_audio_stop(h: *Handle) callconv(.c) c_int;
 extern fn temui_audio_close(h: *Handle) callconv(.c) void;
 
 /// The system's default playback device: interleaved stereo `f32` at its
@@ -119,21 +118,10 @@ pub const Device = struct {
         }
     }
 
-    pub fn stop(d: *Device) error{AudioDevice}!void {
-        try check(temui_audio_stop(d.handle));
-    }
-
     /// Stops the device if it's running and frees it.
     pub fn close(d: *Device) void {
         temui_audio_close(d.handle);
         d.* = undefined;
-    }
-
-    fn check(r: c_int) error{AudioDevice}!void {
-        if (r != 0) {
-            log.err("device: {s}", .{(Failure{ .code = r }).description()});
-            return error.AudioDevice;
-        }
     }
 };
 
@@ -151,7 +139,6 @@ const CResampler = opaque {};
 
 extern fn temui_resampler_init(rate_in: u32, rate_out: u32, result: *c_int) callconv(.c) ?*CResampler;
 extern fn temui_resampler_process(r: *CResampler, in: [*]const f32, in_frames: *u64, out: [*]f32, out_frames: *u64) callconv(.c) c_int;
-extern fn temui_resampler_expected_output(r: *const CResampler, in_frames: u64) callconv(.c) u64;
 extern fn temui_resampler_uninit(r: *CResampler) callconv(.c) void;
 
 /// miniaudio's linear resampler with its low-pass filter, interleaved stereo
@@ -196,11 +183,6 @@ pub const Resampler = struct {
         const r = temui_resampler_process(rs.r, in.ptr, &in_frames, out.ptr, &out_frames);
         std.debug.assert(r == 0);
         return .{ .in = @intCast(in_frames), .out = @intCast(out_frames) };
-    }
-
-    /// Output frames that `in_frames` more input frames will produce.
-    pub fn expectedOutput(rs: *const Resampler, in_frames: usize) usize {
-        return @intCast(temui_resampler_expected_output(rs.r, in_frames));
     }
 };
 
