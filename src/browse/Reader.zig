@@ -61,7 +61,6 @@ const Job = struct {
     readFn: ReadFn,
     path: []u8,
     opts: Listing.Options,
-    started: Io.Timestamp,
     progress: std.atomic.Value(u32) = .init(0),
     cancel: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(State) = .init(.running),
@@ -108,7 +107,7 @@ pub const Start = enum {
 };
 
 /// Starts reading `path` (absolute) with `opts`.
-pub fn start(r: *Reader, path: []const u8, opts: Listing.Options, now: Io.Timestamp) (Allocator.Error || std.Thread.SpawnError)!Start {
+pub fn start(r: *Reader, path: []const u8, opts: Listing.Options) (Allocator.Error || std.Thread.SpawnError)!Start {
     if (r.current != null) return .busy;
     if (r.abandoned) |a| {
         if (a.matches(path, opts)) {
@@ -119,16 +118,16 @@ pub fn start(r: *Reader, path: []const u8, opts: Listing.Options, now: Io.Timest
         }
         if (orphans_alive.load(.acquire) > 0) return .busy;
     }
-    r.current = try r.spawn(path, opts, now);
+    r.current = try r.spawn(path, opts);
     return .started;
 }
 
-fn spawn(r: *Reader, path: []const u8, opts: Listing.Options, now: Io.Timestamp) !*Job {
+fn spawn(r: *Reader, path: []const u8, opts: Listing.Options) !*Job {
     const job = try r.gpa.create(Job);
     errdefer r.gpa.destroy(job);
     const owned = try r.gpa.dupe(u8, path);
     errdefer r.gpa.free(owned);
-    job.* = .{ .gpa = r.gpa, .io = r.io, .readFn = r.readFn, .path = owned, .opts = opts, .started = now };
+    job.* = .{ .gpa = r.gpa, .io = r.io, .readFn = r.readFn, .path = owned, .opts = opts };
     const t = try std.Thread.spawn(.{}, Job.run, .{job});
     t.detach();
     return job;
@@ -136,29 +135,21 @@ fn spawn(r: *Reader, path: []const u8, opts: Listing.Options, now: Io.Timestamp)
 
 pub const Poll = union(enum) {
     idle,
-    reading: struct {
-        /// Valid until the next call on the `Reader`.
-        path: []const u8,
-        entries: u32,
-        elapsed: Io.Duration,
-    },
+    /// The entries read so far.
+    reading: u32,
     /// The caller owns the listing.
     done: Listing,
     failed: anyerror,
 };
 
 /// Checks on the current read, and frees the abandoned one if it ended.
-pub fn poll(r: *Reader, now: Io.Timestamp) Poll {
+pub fn poll(r: *Reader) Poll {
     if (r.abandoned) |a| if (a.isFinished()) {
         a.destroy();
         r.abandoned = null;
     };
     const job = r.current orelse return .idle;
-    if (!job.isFinished()) return .{ .reading = .{
-        .path = job.path,
-        .entries = job.progress.load(.monotonic),
-        .elapsed = job.started.durationTo(now),
-    } };
+    if (!job.isFinished()) return .{ .reading = job.progress.load(.monotonic) };
     const outcome = job.outcome;
     job.outcome = .canceled; // moved out
     switch (outcome) {
@@ -173,12 +164,11 @@ pub fn poll(r: *Reader, now: Io.Timestamp) Poll {
         },
         .canceled => {
             // Re-adopted after it saw the cancel flag: read again.
-            const started = job.started;
             r.current = null;
-            const again = r.spawn(job.path, job.opts, started);
+            const again = r.spawn(job.path, job.opts);
             job.destroy();
             r.current = again catch |err| return .{ .failed = err };
-            return r.poll(now);
+            return r.poll();
         },
     }
 }
@@ -261,15 +251,11 @@ fn testReader() Reader {
     return r;
 }
 
-fn tnow() Io.Timestamp {
-    return Io.Timestamp.now(testing.io, .awake);
-}
-
 /// Polls until the read ends.
 fn waitResult(r: *Reader) !Poll {
     const d: Deadline = .start(testing.io, "the read to end");
     while (true) {
-        const p = r.poll(tnow());
+        const p = r.poll();
         if (p != .reading) return p;
         try d.tick();
     }
@@ -279,7 +265,7 @@ fn waitResult(r: *Reader) !Poll {
 fn waitQuiet(r: *Reader) !void {
     const d: Deadline = .start(testing.io, "every read to end");
     while (true) {
-        _ = r.poll(tnow());
+        _ = r.poll();
         if (!r.pending() and r.abandoned == null) return;
         try d.tick();
     }
@@ -303,30 +289,25 @@ fn expectDone(p: Poll, name: []const u8) !void {
 test "done and failed results" {
     var r = testReader();
     defer r.deinit();
-    try testing.expect(r.poll(tnow()) == .idle);
-    try testing.expectEqual(Start.started, try r.start("/0", .{}, tnow()));
+    try testing.expect(r.poll() == .idle);
+    try testing.expectEqual(Start.started, try r.start("/0", .{}));
     try testing.expect(r.pending());
     Fake.release(0);
     try expectDone(try waitResult(&r), "/0");
     try testing.expect(!r.pending());
 
-    try testing.expectEqual(Start.started, try r.start("/1x", .{}, tnow()));
+    try testing.expectEqual(Start.started, try r.start("/1x", .{}));
     Fake.release(1);
     try testing.expectEqual(error.FileNotFound, (try waitResult(&r)).failed);
 }
 
-test "reading reports the path, progress and elapsed time" {
+test "reading reports the entries so far" {
     var r = testReader();
     defer r.deinit();
-    const t0 = tnow();
-    _ = try r.start("/0", .{}, t0);
+    _ = try r.start("/0", .{});
     const d: Deadline = .start(testing.io, "the read to count 3 entries");
-    while (r.poll(tnow()).reading.entries != 3) try d.tick();
-    const p = r.poll(t0.addDuration(.fromMilliseconds(300))).reading;
-    try testing.expectEqualStrings("/0", p.path);
-    try testing.expectEqual(@as(u32, 3), p.entries);
-    try testing.expectEqual(@as(i64, 300), p.elapsed.toMilliseconds());
-    try testing.expectEqual(Start.busy, try r.start("/1", .{}, tnow()));
+    while (r.poll().reading != 3) try d.tick();
+    try testing.expectEqual(Start.busy, try r.start("/1", .{}));
     Fake.release(0);
     try expectDone(try waitResult(&r), "/0");
 }
@@ -334,26 +315,26 @@ test "reading reports the path, progress and elapsed time" {
 test "an abandoned read doesn't block a read of another path" {
     var r = testReader();
     defer r.deinit();
-    _ = try r.start("/0", .{}, tnow());
+    _ = try r.start("/0", .{});
     r.abandon();
-    try testing.expect(r.poll(tnow()) == .idle);
+    try testing.expect(r.poll() == .idle);
     try testing.expect(r.pending());
-    try testing.expectEqual(Start.started, try r.start("/1", .{}, tnow()));
+    try testing.expectEqual(Start.started, try r.start("/1", .{}));
     Fake.release(1);
     try expectDone(try waitResult(&r), "/1");
     // The abandoned read is still stuck, then ends and is discarded.
     try testing.expect(r.pending());
     Fake.release(0);
     try waitQuiet(&r);
-    try testing.expect(r.poll(tnow()) == .idle);
+    try testing.expect(r.poll() == .idle);
 }
 
 test "reading the abandoned path again re-adopts it" {
     var r = testReader();
     defer r.deinit();
-    _ = try r.start("/0", .{}, tnow());
+    _ = try r.start("/0", .{});
     r.abandon();
-    try testing.expectEqual(Start.readopted, try r.start("/0", .{}, tnow()));
+    try testing.expectEqual(Start.readopted, try r.start("/0", .{}));
     try testing.expectEqual(@as(?*Job, null), r.abandoned);
     Fake.release(0);
     try expectDone(try waitResult(&r), "/0");
@@ -362,9 +343,9 @@ test "reading the abandoned path again re-adopts it" {
 test "options are part of the path: a completion read doesn't re-adopt" {
     var r = testReader();
     defer r.deinit();
-    _ = try r.start("/0", .{}, tnow());
+    _ = try r.start("/0", .{});
     r.abandon();
-    try testing.expectEqual(Start.started, try r.start("/0", .{ .include_hidden = true }, tnow()));
+    try testing.expectEqual(Start.started, try r.start("/0", .{ .include_hidden = true }));
     Fake.release(0);
     try expectDone(try waitResult(&r), "/0");
     try waitQuiet(&r);
@@ -373,18 +354,18 @@ test "options are part of the path: a completion read doesn't re-adopt" {
 test "two stuck reads make the reader busy until one ends" {
     var r = testReader();
     defer r.deinit();
-    _ = try r.start("/0", .{}, tnow());
+    _ = try r.start("/0", .{});
     r.abandon();
-    _ = try r.start("/1", .{}, tnow());
+    _ = try r.start("/1", .{});
     r.abandon(); // orphaned
-    try testing.expectEqual(Start.busy, try r.start("/2", .{}, tnow()));
+    try testing.expectEqual(Start.busy, try r.start("/2", .{}));
     // Re-adopting the abandoned one is still allowed.
-    try testing.expectEqual(Start.readopted, try r.start("/0", .{}, tnow()));
+    try testing.expectEqual(Start.readopted, try r.start("/0", .{}));
     r.abandon();
     // The orphan ends and frees itself.
     Fake.release(1);
     try waitNoOrphans();
-    try testing.expectEqual(Start.started, try r.start("/2", .{}, tnow()));
+    try testing.expectEqual(Start.started, try r.start("/2", .{}));
     Fake.release(2);
     try expectDone(try waitResult(&r), "/2");
     Fake.release(0);
@@ -394,22 +375,22 @@ test "two stuck reads make the reader busy until one ends" {
 test "a read re-adopted after it saw the cancel flag is read again" {
     var r = testReader();
     defer r.deinit();
-    _ = try r.start("/0", .{}, tnow());
+    _ = try r.start("/0", .{});
     r.abandon();
     Fake.release(0);
     // Let the read end as canceled while abandoned...
     const d: Deadline = .start(testing.io, "the abandoned read to end");
     while (!r.abandoned.?.isFinished()) try d.tick();
     // ...then re-adopt it before a poll discards it.
-    try testing.expectEqual(Start.readopted, try r.start("/0", .{}, tnow()));
+    try testing.expectEqual(Start.readopted, try r.start("/0", .{}));
     try expectDone(try waitResult(&r), "/0");
 }
 
 test "deinit with reads running leaves them to free themselves" {
     var r = testReader();
-    _ = try r.start("/0", .{}, tnow());
+    _ = try r.start("/0", .{});
     r.abandon();
-    _ = try r.start("/1", .{}, tnow());
+    _ = try r.start("/1", .{});
     r.deinit();
     try testing.expect(orphans_alive.load(.acquire) == 2);
     Fake.release(0);

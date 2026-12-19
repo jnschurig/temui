@@ -826,7 +826,7 @@ const App = struct {
     // ---- Reading -----------------------------------------------------------
 
     fn startRead(a: *App, p: []const u8, opts: Listing.Options, t: i96) !void {
-        const started = a.reader.start(p, opts, .{ .nanoseconds = t }) catch |err| switch (err) {
+        const started = a.reader.start(p, opts) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 log.err("cannot start a reader thread for {f}: {t}", .{ text.escaped(p), err });
@@ -841,9 +841,9 @@ const App = struct {
     }
 
     fn pollReader(a: *App, t: i96) !void {
-        switch (a.reader.poll(.{ .nanoseconds = t })) {
+        switch (a.reader.poll()) {
             .idle => {},
-            .reading => |r| a.browser.readProgress(r.entries, t, &a.fx),
+            .reading => |entries| a.browser.readProgress(entries, t, &a.fx),
             .done => |listing| {
                 const dir = a.browser.pending.?.path;
                 log.info("read {f}: {d} entries{s} in {d} ms", .{
