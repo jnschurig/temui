@@ -200,6 +200,7 @@ const Run = struct {
         }
         const s = ctx.store() orelse {
             try ctx.err.writeAll("temui: no cores directory\n");
+            log.warn("no cores directory", .{});
             return null;
         };
         if (s.sweepTemps(ctx.now(), store_mod.default_temp_max_age)) |n| {
