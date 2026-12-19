@@ -7,6 +7,7 @@ const Writer = Io.Writer;
 const catalog = @import("catalog.zig");
 const sig = @import("sig.zig");
 const Fetcher = @import("Fetcher.zig");
+const text = @import("text.zig");
 const Store = @import("store.zig").Store;
 
 const Context = @This();
@@ -61,9 +62,10 @@ pub const FromProcessError = error{
 } || Io.Dir.OpenError || Io.Dir.CreateDirPathOpenError || Io.Cancelable;
 
 /// The real process: the base URL (`chooseBaseUrl`, with `configured` the
-/// config's `cores.buildbot_url`), the native platform, libretro's keys and the environment's proxies. With `create`,
-/// the cores dir is created if missing (install, update); otherwise a
-/// missing one is `cores_dir = null`. Call `deinit`.
+/// config's `cores.buildbot_url`), the native platform, libretro's keys and
+/// the environment's proxies. With `create`, the cores dir is created if
+/// missing (install, update); otherwise a missing one is `cores_dir = null`.
+/// Call `deinit`.
 pub fn fromProcess(
     gpa: std.mem.Allocator,
     io: Io,
@@ -134,7 +136,7 @@ pub const BadBaseUrl = struct {
     env_value: []const u8,
 
     pub fn format(b: BadBaseUrl, w: *Writer) Writer.Error!void {
-        try w.print("{s}={f} is not allowed: {s}", .{ base_url_env, @import("text.zig").redacted(b.env_value), Fetcher.url_rule });
+        try w.print("{s}={f} is not allowed: {s}", .{ base_url_env, text.redacted(b.env_value), Fetcher.url_rule });
     }
 };
 
