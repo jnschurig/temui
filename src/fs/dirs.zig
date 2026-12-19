@@ -1,5 +1,6 @@
-//! Default log, cores, state, data and config directories per OS. Pure: the environment is passed
-//! in, so every OS branch is testable on any host.
+//! Default log, cores, state, data and config directories per OS. Pure:
+//! the environment is passed in, so every OS branch is testable on any
+//! host.
 
 const std = @import("std");
 
@@ -133,8 +134,8 @@ pub fn homeDir(os: std.Target.Os.Tag, env: Env) ?[]const u8 {
     return nonEmpty(if (os == .windows) env.user_profile else env.home);
 }
 
-/// Reads the variables the functions here need from the process environment.
-/// This is the only place that touches the real environment.
+/// Reads the variables the functions here need from the process
+/// environment.
 pub fn envFromProcess(map: *const std.process.Environ.Map) Env {
     return .{
         .xdg_state_home = map.get("XDG_STATE_HOME"),

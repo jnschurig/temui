@@ -272,7 +272,8 @@ fn exists(dir: Io.Dir, name: []const u8) bool {
     return true;
 }
 
-/// Names for `n` files of one process, oldest first: base, .1, .2, ...
+/// The name of file `seq` of one process: 0 is the base name, then .1,
+/// .2, ...
 fn seqName(buf: *[Name.max_len]u8, seq: u32) []const u8 {
     return (Name{ .start = t0, .pid = 42, .seq = seq }).format(buf);
 }

@@ -1,11 +1,7 @@
-//! `temui play <rom> --core <path>`: run a game in the terminal (item 05).
+//! `temui play <rom> --core <path>`: run a game in the terminal.
 //!
-//! One thread, one loop (D8), over one `Game` (`play/Game.zig`). Each
-//! iteration runs the frames the engine has
-//! due, drains the core's contained stdio into the log, lets the viewer
-//! present and redraw the boxes and status line, then waits for the earliest of the next
-//! frame, the next present, the status-line check, the per-second stats log,
-//! the `--duration` end, a key or a resize.
+//! One thread, one loop (D8, `Loop.run`), over one `Game` (`play/Game.zig`)
+//! through the `Session` it shares with the browser (`play/Session.zig`).
 //!
 //! Leader `c` opens the controls screen (`controls/Host.zig`) over the
 //! paused game: until it closes, keys go to it and it does the drawing, and

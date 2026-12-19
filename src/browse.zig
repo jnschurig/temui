@@ -914,9 +914,9 @@ const App = struct {
     }
 };
 
-/// The startup policy (pure): read the first choice (the saved directory,
-/// else `roms.dir`), else the working directory, each within
-/// `startup_timeout_ns`.
+/// The startup policy (pure): read the first choice (`StartDir`: the last
+/// ROM's directory, else the saved directory, else `roms.dir`), else the
+/// working directory, each within `startup_timeout_ns`.
 pub const Startup = struct {
     stage: Stage,
     /// When the current stage's read is given up.

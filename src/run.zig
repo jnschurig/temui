@@ -52,7 +52,7 @@ pub fn run(
     var i: u64 = 1;
     while (i <= opts.frames) : (i += 1) {
         try host.runFrame();
-        // Not played until item 09; draining keeps memory flat.
+        // Headless: the audio is drained, not played, so memory stays flat.
         _ = host.drainAudio();
         if (dump_dir) |d| {
             if (i % opts.dump_every == 0 or i == opts.frames) try dumpFrame(io, d, opts.dump_ppm.?, i, diag);
