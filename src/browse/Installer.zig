@@ -33,13 +33,8 @@ pub const Config = struct {
     gpa: Allocator,
     /// Created if missing.
     cores_path: []const u8,
-    platform: catalog.Platform,
-    /// The buildbot's nightly root, without a trailing `/`.
-    base_url: []const u8,
-    keys: []const sig.Key,
-    /// Proxies and timeouts. `cancel` is the Installer's own.
-    fetch: Fetcher.Options,
-    limits: Context.Limits = .{},
+    /// `source.fetch.cancel` is the Installer's own.
+    source: Context.Source,
 };
 
 cfg: Config,
@@ -79,18 +74,14 @@ const Job = struct {
         defer dir.close(io);
         var out: Writer.Allocating = .init(job.cfg.gpa);
         defer out.deinit();
-        var fetch_opts = job.cfg.fetch;
-        fetch_opts.cancel = &job.cancel;
+        var source = job.cfg.source;
+        source.fetch.cancel = &job.cancel;
         const ctx: Context = .{
             .gpa = job.cfg.gpa,
             .io = io,
             .cores_dir = dir,
             .cores_path = job.cfg.cores_path,
-            .platform = job.cfg.platform,
-            .base_url = job.cfg.base_url,
-            .keys = job.cfg.keys,
-            .fetch = fetch_opts,
-            .limits = job.cfg.limits,
+            .source = source,
             .out = &out.writer,
             .err = &job.err.writer,
             .stderr_tty = false,
@@ -134,7 +125,7 @@ pub const Start = union(enum) {
 
 /// Starts installing `core` for `system`.
 pub fn start(i: *Installer, core: []const u8, system: ?catalog.System) (Allocator.Error || std.Thread.SpawnError)!Start {
-    if (i.cfg.platform.buildbotDir() == null) {
+    if (i.cfg.source.platform.buildbotDir() == null) {
         log.info("install {s}: {s}", .{ core, commands.windows_aarch64_msg });
         return .{ .refused = commands.windows_aarch64_msg };
     }
@@ -278,10 +269,12 @@ const Harness = struct {
             .io = testing.io,
             .gpa = gpa,
             .cores_path = h.cores_path,
-            .platform = platform,
-            .base_url = h.server.url(&h.base_buf, ""),
-            .keys = &h.keys,
-            .fetch = .{ .connect_timeout = .fromSeconds(5), .stall_timeout = .fromSeconds(30) },
+            .source = .{
+                .platform = platform,
+                .base_url = h.server.url(&h.base_buf, ""),
+                .keys = &h.keys,
+                .fetch = .{ .connect_timeout = .fromSeconds(5), .stall_timeout = .fromSeconds(30) },
+            },
         });
     }
 

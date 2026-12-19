@@ -64,7 +64,6 @@ const resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
 const commands = @import("cores/commands.zig");
-const sig = @import("cores/sig.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;
@@ -739,20 +738,11 @@ const App = struct {
             why.set("no cores directory (home directory not set)", .{});
             return null;
         };
-        const env_url = a.env.get(CoreContext.base_url_env);
-        const base_url = CoreContext.chooseBaseUrl(env_url, a.opts.buildbot_url) catch {
-            why.set("{f}", .{CoreContext.badBaseUrl(env_url.?)});
+        const source = CoreContext.Source.fromProcess(a.env, a.opts.buildbot_url) catch {
+            why.set("{f}", .{CoreContext.badBaseUrl(a.env.get(CoreContext.base_url_env).?)});
             return null;
         };
-        a.installer = .init(.{
-            .io = a.io,
-            .gpa = a.gpa,
-            .cores_path = cores_path,
-            .platform = .native(),
-            .base_url = base_url,
-            .keys = &sig.libretro_keys,
-            .fetch = .{ .proxy_env = a.env },
-        });
+        a.installer = .init(.{ .io = a.io, .gpa = a.gpa, .cores_path = cores_path, .source = source });
         return &a.installer.?;
     }
 
