@@ -131,7 +131,9 @@ const Reader = struct {
     }
 
     fn start(r: *Reader) !void {
-        r.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, readLoop, .{r});
+        // The default stack: glibc refuses (EINVAL) one too small for the
+        // binary's static TLS, as 256 KiB was for the bench's test binary.
+        r.thread = try std.Thread.spawn(.{}, readLoop, .{r});
     }
 
     fn join(r: *Reader) void {
