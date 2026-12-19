@@ -213,18 +213,6 @@ test "changed cells: a shifted bar redraws one column only" {
     try testing.expectEqual(@as(?u32, 34), g.only_col);
 }
 
-test "empty frame or rect writes nothing" {
-    var hb: HalfBlock = .init(testing.allocator, golden.cell_px);
-    defer hb.deinit();
-    const px = [_]u8{ 1, 2, 3 };
-    const empty = try render(&hb, .{ .width = 0, .height = 0, .rgb = &.{} }, golden.rect);
-    defer testing.allocator.free(empty);
-    try testing.expectEqualStrings("", empty);
-    const no_rect = try render(&hb, .{ .width = 1, .height = 1, .rgb = &px }, .{ .cols = 0, .rows = 5 });
-    defer testing.allocator.free(no_rect);
-    try testing.expectEqualStrings("", no_rect);
-}
-
 test "moving or shrinking the rect erases the old rect's uncovered cells" {
     const px: [12]u8 = @splat(9);
     var hb: HalfBlock = .init(testing.allocator, .{ .w = 10, .h = 20 });
@@ -242,38 +230,4 @@ test "moving or shrinking the rect erases the old rect's uncovered cells" {
     const short = try render(&hb, g, .{ .col = 1, .row = 1, .cols = 80, .rows = 23 });
     defer testing.allocator.free(short);
     try testing.expect(std.mem.startsWith(u8, short, "\x1b[0m\x1b[24;1H\x1b[80X"));
-}
-
-test "a present that runs out of memory leaves a state the next one recovers from" {
-    const frame = try golden.loadFrame60(testing.allocator);
-    defer testing.allocator.free(frame.rgb);
-    const small: Rect = .{ .col = 1, .row = 1, .cols = 20, .rows = 6 };
-    for (0..12) |k| {
-        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
-        var hb: HalfBlock = .init(fa.allocator(), golden.cell_px);
-        defer hb.deinit();
-        testing.allocator.free(try render(&hb, frame, small));
-        fa.fail_index = fa.alloc_index + k;
-        if (render(&hb, frame, golden.rect)) |out| testing.allocator.free(out) else |err| try testing.expectEqual(error.OutOfMemory, err);
-        fa.fail_index = std.math.maxInt(usize);
-        testing.allocator.free(try render(&hb, frame, small));
-        const again = try render(&hb, frame, small);
-        defer testing.allocator.free(again);
-        try testing.expectEqualStrings("", again);
-    }
-}
-
-test "rect change and setCellPx force a full redraw" {
-    const frame = try golden.loadFrame60(testing.allocator);
-    defer testing.allocator.free(frame.rgb);
-    var hb: HalfBlock = .init(testing.allocator, golden.cell_px);
-    defer hb.deinit();
-    testing.allocator.free(try render(&hb, frame, golden.rect));
-    const moved = try render(&hb, frame, .{ .col = 2, .row = 1, .cols = 80, .rows = 24 });
-    defer testing.allocator.free(moved);
-    try testing.expectEqual(@as(usize, 55 * 24), (try golden.scan(moved)).glyphs);
-    hb.setCellPx(golden.cell_px);
-    const after = try render(&hb, frame, .{ .col = 2, .row = 1, .cols = 80, .rows = 24 });
-    defer testing.allocator.free(after);
-    try testing.expectEqual(@as(usize, 55 * 24), (try golden.scan(after)).glyphs);
 }

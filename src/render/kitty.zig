@@ -469,18 +469,6 @@ test "instances get disjoint id pairs" {
     try testing.expect(a.ids[0] != a.ids[1] and b.ids[0] != b.ids[1]);
 }
 
-test "empty frame or rect writes nothing" {
-    var k: Kitty = try .init(testing.allocator, testing.io, golden.cell_px, zlib_only, .{});
-    defer k.deinit();
-    const px = [_]u8{ 1, 2, 3 };
-    const empty = try render(&k, .{ .width = 0, .height = 0, .rgb = &.{} }, golden.rect);
-    defer testing.allocator.free(empty);
-    try testing.expectEqualStrings("", empty);
-    const no_rect = try render(&k, .{ .width = 1, .height = 1, .rgb = &px }, .{ .cols = 0, .rows = 5 });
-    defer testing.allocator.free(no_rect);
-    try testing.expectEqualStrings("", no_rect);
-}
-
 const two_px = [_]u8{ 9, 8, 7, 1, 2, 3 };
 const two_px_rgba = [_]u8{ 9, 8, 7, 255, 1, 2, 3, 255 };
 

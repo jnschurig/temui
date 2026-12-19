@@ -288,6 +288,25 @@ test "empty frame or rect writes nothing through the interface" {
     }
 }
 
+test "a cell backend's present that runs out of memory leaves a state the next one recovers from" {
+    const frame = try golden.loadFrame60(testing.allocator);
+    defer testing.allocator.free(frame.rgb);
+    const small: Rect = .{ .col = 1, .row = 1, .cols = 20, .rows = 6 };
+    for ([_]Backend{ .halfblock, .ascii }) |b| for (0..12) |k| {
+        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var r: Renderer = try .init(fa.allocator(), testing.io, testChoice(b), .{});
+        defer r.deinit();
+        testing.allocator.free(try draw(&r, frame, small));
+        fa.fail_index = fa.alloc_index + k;
+        if (draw(&r, frame, golden.rect)) |out| testing.allocator.free(out) else |err| try testing.expectEqual(error.OutOfMemory, err);
+        fa.fail_index = std.math.maxInt(usize);
+        testing.allocator.free(try draw(&r, frame, small));
+        const again = try draw(&r, frame, small);
+        defer testing.allocator.free(again);
+        try testing.expectEqualStrings("", again);
+    };
+}
+
 /// The cells of an 80×24 screen that `out` printed a glyph into (CUP moves,
 /// each glyph advances one column; other escapes, including ECH, print
 /// nothing).
