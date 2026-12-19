@@ -85,9 +85,9 @@ pub const Conflicts = struct {
 };
 
 /// The bindings `k` shadows: game mode's speed keys and every system's game
-/// bindings (`mappings`), TUI mode's keys, the leader, audio, state and quit menus, the
-/// browser's keys and menu, and, for a leader that isn't printable, the
-/// browser's text prompts (a printable one is typed there).
+/// bindings (`mappings`), TUI mode's keys, the leader, audio, state and
+/// quit menus, the browser's keys and menu, and, for a leader that isn't
+/// printable, the browser's text prompts (a printable one is typed there).
 pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
     var out: Conflicts = .{};
     const e = leader.event(k);

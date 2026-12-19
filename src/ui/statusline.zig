@@ -1,6 +1,5 @@
 //! The status line on the window's bottom row (D13), lualine-style: a left,
-//! a center and a right segment, each built from a list of components so
-//! item 10's config can rearrange them.
+//! a center and a right segment, each built from a list of components.
 //!
 //!   ` TUI  LEGACY  Space: menu    Super Metroid · Snes9x 1.63    vol 80%  60.0 fps · 1× `
 //!   ` BROWSE  ?: help  Space: menu        Super Metroid · paused         12/40 `
