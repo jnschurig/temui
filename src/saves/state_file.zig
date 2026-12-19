@@ -154,12 +154,7 @@ pub fn check(h: Header, e: Expected) Check {
 
 const testing = std.testing;
 
-/// `s` repeated `n` times (test data; Zig 0.17 has no `**`).
-fn rep(comptime s: []const u8, comptime n: usize) []const u8 {
-    comptime var out: []const u8 = "";
-    inline for (0..n) |_| out = out ++ s;
-    return out;
-}
+const rep = @import("../testing/strings.zig").rep;
 
 const sample: Header = .{ .time = 1_765_375_320, .rom_hash = 0x0123_4567_89ab_cdef, .payload_len = 0, .core_name = "snes9x", .core_version = "1.63 abc" };
 

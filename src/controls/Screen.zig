@@ -648,7 +648,8 @@ fn quoted(k: keys.Key) std.fmt.Alt(keys.Key, writeKeyQuoted) {
 const testing = std.testing;
 const ConfigFile = @import("../config/Config.zig");
 
-const Harness = struct {
+/// Test-only: a screen over an empty, required store. `View`'s tests embed it.
+pub const Harness = struct {
     cfg: ConfigFile = .{},
     store: Store = undefined,
     screen: Screen = undefined,
@@ -657,32 +658,37 @@ const Harness = struct {
     /// Heap-allocated: the screen points into it.
     fn create(config: Config) !*Harness {
         const h = try testing.allocator.create(Harness);
+        h.init(config);
+        return h;
+    }
+
+    /// Sets up `h` in place, where it will stay: the screen points into it.
+    pub fn init(h: *Harness, config: Config) void {
         h.* = .{};
         h.store = .init(&h.cfg, "/nonexistent/controls.lua");
         h.store.required = true;
         h.screen = .init(config, &h.store);
-        return h;
     }
 
     fn destroy(h: *Harness) void {
         testing.allocator.destroy(h);
     }
 
-    fn press(h: *Harness, e: keys.Event) []const Effect {
+    pub fn press(h: *Harness, e: keys.Event) []const Effect {
         h.out.clear();
         h.screen.handle(.{ .key = e }, &h.out);
         return h.out.slice();
     }
 
-    fn char(h: *Harness, c: u21) []const Effect {
+    pub fn char(h: *Harness, c: u21) []const Effect {
         return h.press(.typed(c));
     }
 
-    fn named(h: *Harness, n: keys.Named) []const Effect {
+    pub fn named(h: *Harness, n: keys.Named) []const Effect {
         return h.press(keys.Event.named(n));
     }
 
-    fn openAt(h: *Harness, at: ?map.System) void {
+    pub fn openAt(h: *Harness, at: ?map.System) void {
         h.out.clear();
         h.screen.open(at, &h.out);
     }

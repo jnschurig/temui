@@ -333,13 +333,7 @@ pub fn write(io: Io, gpa: Allocator, dir: Io.Dir, st: State) !void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
-
-/// These tests feed broken input on purpose, and their warnings are expected.
-fn quiet() std.log.Level {
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    return prev;
-}
+const logs = @import("testing/logs.zig");
 
 fn writeFile(dir: Io.Dir, name: []const u8, data: []const u8) !void {
     try dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
@@ -402,8 +396,8 @@ test "play's launch keeps the browser's directory" {
 }
 
 test "a missing file loads nothing; garbage loads nothing" {
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "", "not json {", "[]", "{}", "{\"version\":2,\"dir\":" ++ js(abs) ++ "}", "{\"version\":true}" }) |data| {
@@ -414,8 +408,8 @@ test "a missing file loads nothing; garbage loads nothing" {
 }
 
 test "an unusable field is dropped alone" {
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cases = [_][]const u8{
@@ -466,8 +460,8 @@ test "browser-state.json gives the directory when state.json has none, and isn't
 }
 
 test "a path that isn't absolute or valid UTF-8 isn't remembered; the rest is" {
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var s: Store = .init(testing.allocator, testing.io, tmp.dir);

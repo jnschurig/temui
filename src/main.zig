@@ -376,6 +376,9 @@ test {
     _ = log;
     _ = @import("log_files.zig");
     _ = @import("testing/wait.zig");
+    _ = @import("testing/tmp.zig");
+    _ = @import("testing/strings.zig");
+    _ = @import("testing/logs.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
     _ = @import("config/lua.zig");
@@ -390,6 +393,7 @@ test {
     _ = @import("audio/Gain.zig");
     _ = @import("audio/Output.zig");
     _ = @import("audio/pace.zig");
+    _ = @import("audio/test_tone.zig");
     _ = @import("libretro/pixels.zig");
     _ = @import("libretro/env.zig");
     _ = @import("libretro/host.zig");

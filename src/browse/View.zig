@@ -288,6 +288,7 @@ fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const keys = @import("../term/keys.zig");
 const TestScreen = @import("../testing/TestScreen.zig");
 
@@ -485,10 +486,9 @@ test "list states: reading, cannot read, empty, no matches" {
 
     // Cannot read.
     try h.key(.char('l'));
-    const prev = testing.log_level;
-    testing.log_level = .err; // the warning is expected
+    const lv = logs.quiet(); // the warning is expected
     try h.b.readFailed(error.AccessDenied, &h.out);
-    testing.log_level = prev;
+    logs.restore(lv);
     try h.render();
     try testing.expectEqualStrings(" /r/Hacks", h.trimmed(1));
     try testing.expect(std.mem.startsWith(u8, h.trimmed(2), " cannot read /r/Hacks: "));

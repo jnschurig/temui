@@ -228,6 +228,32 @@ fn lessThan(_: void, a: []u8, b: []u8) bool {
 
 const testing = std.testing;
 
+/// Test-only: installs `core` into `s` with library bytes `lib` and a
+/// matching pin (`pin.testPin`'s, with `version` when given).
+pub fn installForTest(s: Store, gpa: std.mem.Allocator, core: []const u8, lib: []const u8, version: ?[]const u8) !void {
+    var lbuf: catalog.LibNameBuf = undefined;
+    try s.writeAtomic(s.libName(&lbuf, core), lib);
+    var h: [32]u8 = undefined;
+    Sha256.hash(lib, &h, .{});
+    const hex = pin_mod.hexHash(h);
+    var p = pin_mod.testPin(&hex);
+    p.core = core;
+    if (version) |v| p.library_version = v;
+    try s.writePin(gpa, p);
+}
+
+/// Test-only: the names of the files in `s`'s dir (opened with `.iterate`),
+/// sorted. Caller frees with `Store.freeList`.
+pub fn fileNamesForTest(s: Store, gpa: std.mem.Allocator) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer Store.freeList(gpa, out.items);
+    defer out.deinit(gpa);
+    var it = s.dir.iterate();
+    while (try it.next(s.io)) |e| try out.append(gpa, try gpa.dupe(u8, e.name));
+    std.mem.sort([]u8, out.items, {}, lessThan);
+    return out.toOwnedSlice(gpa);
+}
+
 const TestStore = struct {
     tmp: testing.TmpDir,
     store: Store,
@@ -240,28 +266,6 @@ const TestStore = struct {
     fn deinit(t: *TestStore) void {
         t.tmp.cleanup();
     }
-
-    fn names(t: *TestStore, gpa: std.mem.Allocator) ![][]u8 {
-        var out: std.ArrayList([]u8) = .empty;
-        errdefer Store.freeList(gpa, out.items);
-        defer out.deinit(gpa);
-        var it = t.tmp.dir.iterate();
-        while (try it.next(testing.io)) |e| try out.append(gpa, try gpa.dupe(u8, e.name));
-        std.mem.sort([]u8, out.items, {}, lessThan);
-        return out.toOwnedSlice(gpa);
-    }
-
-    /// Installs `core` with library bytes `lib` and a matching pin.
-    fn install(t: *TestStore, gpa: std.mem.Allocator, core: []const u8, lib: []const u8) !void {
-        var lbuf: catalog.LibNameBuf = undefined;
-        try t.store.writeAtomic(t.store.libName(&lbuf, core), lib);
-        var h: [32]u8 = undefined;
-        Sha256.hash(lib, &h, .{});
-        const hex = pin_mod.hexHash(h);
-        var p = pin_mod.testPin(&hex);
-        p.core = core;
-        try t.store.writePin(gpa, p);
-    }
 };
 
 test "atomic write leaves only the final file" {
@@ -273,7 +277,7 @@ test "atomic write leaves only the final file" {
     const got = try t.tmp.dir.readFileAlloc(testing.io, "a.json", gpa, .limited(16));
     defer gpa.free(got);
     try testing.expectEqualStrings("two", got);
-    const names = try t.names(gpa);
+    const names = try fileNamesForTest(t.store, gpa);
     defer Store.freeList(gpa, names);
     try testing.expectEqual(@as(usize, 1), names.len);
 }
@@ -284,7 +288,7 @@ test "discard deletes the temp file" {
     defer t.deinit();
     var tf = try t.store.createTemp("a.json");
     tf.discard();
-    const names = try t.names(gpa);
+    const names = try fileNamesForTest(t.store, gpa);
     defer Store.freeList(gpa, names);
     try testing.expectEqual(@as(usize, 0), names.len);
 }
@@ -295,7 +299,7 @@ test "status of each kind" {
     defer t.deinit();
     try testing.expectError(error.NotInstalled, t.store.status(gpa, "snes9x"));
 
-    try t.install(gpa, "snes9x", "library");
+    try installForTest(t.store, gpa, "snes9x", "library", null);
     try testing.expectEqual(Status.ok, try t.store.status(gpa, "snes9x"));
     {
         const p = try t.store.readPin(gpa, "snes9x");
@@ -314,7 +318,7 @@ test "status of each kind" {
     try testing.expectError(error.BrokenRecord, t.store.readPin(gpa, "snes9x"));
 
     // A record whose core name disagrees with its file name.
-    try t.install(gpa, "gambatte", "gb");
+    try installForTest(t.store, gpa, "gambatte", "gb", null);
     const json = try t.tmp.dir.readFileAlloc(testing.io, "gambatte.json", gpa, .limited(max_pin_bytes));
     defer gpa.free(json);
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "snes9x.json", .data = json });
@@ -336,7 +340,7 @@ test "readPin leaks nothing" {
     const gpa = testing.allocator;
     var t = TestStore.init();
     defer t.deinit();
-    try t.install(gpa, "snes9x", "library");
+    try installForTest(t.store, gpa, "snes9x", "library", null);
     const p = try t.store.readPin(gpa, "snes9x");
     p.deinit();
     const c = try t.store.check(gpa, "snes9x");
@@ -347,8 +351,8 @@ test "list ignores temp files and foreign names" {
     const gpa = testing.allocator;
     var t = TestStore.init();
     defer t.deinit();
-    try t.install(gpa, "snes9x", "a");
-    try t.install(gpa, "fceumm", "b");
+    try installForTest(t.store, gpa, "snes9x", "a", null);
+    try installForTest(t.store, gpa, "fceumm", "b", null);
     var tf = try t.store.createTemp("gambatte.json");
     try tf.close();
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "Not-A-Core.json", .data = "{}" });
@@ -365,15 +369,15 @@ test "remove" {
     var t = TestStore.init();
     defer t.deinit();
     try testing.expectError(error.NotInstalled, t.store.remove("snes9x"));
-    try t.install(gpa, "snes9x", "a");
+    try installForTest(t.store, gpa, "snes9x", "a", null);
     try t.store.remove("snes9x");
     try testing.expectError(error.NotInstalled, t.store.status(gpa, "snes9x"));
-    const names = try t.names(gpa);
+    const names = try fileNamesForTest(t.store, gpa);
     defer Store.freeList(gpa, names);
     try testing.expectEqual(@as(usize, 0), names.len);
 
     // A record without a library still removes.
-    try t.install(gpa, "snes9x", "a");
+    try installForTest(t.store, gpa, "snes9x", "a", null);
     try t.tmp.dir.deleteFile(testing.io, "snes9x_libretro.so");
     try t.store.remove("snes9x");
     try testing.expectError(error.NotInstalled, t.store.remove("snes9x"));
@@ -383,7 +387,7 @@ test "sweepTemps deletes only old temp files" {
     const gpa = testing.allocator;
     var t = TestStore.init();
     defer t.deinit();
-    try t.install(gpa, "snes9x", "a");
+    try installForTest(t.store, gpa, "snes9x", "a", null);
     var old = try t.store.createTemp("snes9x_libretro.so");
     try old.close();
     var fresh = try t.store.createTemp("snes9x.json");
@@ -400,7 +404,7 @@ test "sweepTemps deletes only old temp files" {
     }
 
     try testing.expectEqual(@as(u32, 1), try t.store.sweepTemps(now, default_temp_max_age));
-    const names = try t.names(gpa);
+    const names = try fileNamesForTest(t.store, gpa);
     defer Store.freeList(gpa, names);
     try testing.expectEqual(@as(usize, 4), names.len);
     for (names) |n| try testing.expect(!std.mem.eql(u8, n, old.name()));

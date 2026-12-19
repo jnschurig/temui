@@ -616,12 +616,8 @@ fn inputState(port: c_uint, device: c_uint, index: c_uint, id: c_uint) callconv(
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
-const testcore = struct {
-    const width = 256;
-    const height = 224;
-    const audio_frames = 800;
-    const tone_key = "temui_test_tone";
-};
+const logs = @import("../testing/logs.zig");
+const testcore = @import("testcore_spec");
 
 fn testConfig(options: []const env.Override) Config {
     const opts = @import("test_options");
@@ -635,7 +631,9 @@ fn testConfig(options: []const env.Override) Config {
     };
 }
 
-fn loadTestCore(options: []const env.Override) !void {
+/// Test-only: loads the test core (testdata/testcore.rom) with `options`,
+/// the ROM's directory as its system and save directory.
+pub fn loadTestCore(options: []const env.Override) !void {
     var diag: Diagnostic = .{};
     load(testing.allocator, testing.io, testConfig(options), &diag) catch |err| {
         std.debug.print("load failed: {s}\n", .{diag.message()});
@@ -787,15 +785,15 @@ test "held button lights its box and appears in SRAM" {
     try testing.expectEqual([3]u8{ 48, 48, 48 }, pixel(f, (a + 1) * 16 + 5, box_y));
 
     const sram = memory(c.RETRO_MEMORY_SAVE_RAM).?;
-    try testing.expectEqual(8192, sram.len);
-    try testing.expectEqual(1, std.mem.readInt(u32, sram[0..4], .little));
-    try testing.expectEqual(@as(u16, 1) << @intCast(a), std.mem.readInt(u16, sram[4..6], .little));
+    try testing.expectEqual(testcore.sram_size, sram.len);
+    try testing.expectEqual(1, testcore.sramFrames(sram));
+    try testing.expectEqual(@as(u16, 1) << @intCast(a), testcore.sramButtons(sram, 0));
     try testing.expectEqual(null, memory(c.RETRO_MEMORY_SYSTEM_RAM));
 
     setInput(0, @splat(false));
     try runFrame();
     try testing.expectEqual([3]u8{ 48, 48, 48 }, pixel(frame(), a * 16 + 5, box_y));
-    try testing.expectEqual(0, std.mem.readInt(u16, sram[4..6], .little));
+    try testing.expectEqual(0, testcore.sramButtons(sram, 0));
 }
 
 test "input: each port answers from its own state; past max_ports, nothing" {
@@ -820,7 +818,7 @@ test "pixel formats via the option, including the 0RGB1555 default" {
         .{ .value = "0rgb1555", .format = .rgb1555, .grey128 = .{ 132, 132, 132 } },
     };
     for (cases) |case| {
-        try loadTestCore(&.{.{ .key = "temui_test_pixel_format", .value = case.value }});
+        try loadTestCore(&.{.{ .key = testcore.pixel_format_key, .value = case.value }});
         defer unload();
         try testing.expectEqual(case.format, pixelFormat());
         try runFrame();
@@ -833,7 +831,7 @@ test "pixel formats via the option, including the 0RGB1555 default" {
 
 test "option warnings are collected at load" {
     try loadTestCore(&.{
-        .{ .key = "temui_test_pixel_format", .value = "cmyk" },
+        .{ .key = testcore.pixel_format_key, .value = "cmyk" },
         .{ .key = "temui_test_nope", .value = "1" },
     });
     defer unload();
@@ -867,9 +865,8 @@ test "core log lines reach the sink with their level" {
 test "unknown environment command: false, logged once; SET_HW_RENDER refused" {
     try loadTestCore(&.{});
     defer unload();
-    const prev_level = testing.log_level;
-    testing.log_level = .err; // the warnings below are expected
-    defer testing.log_level = prev_level;
+    const lv = logs.quiet(); // the warnings below are expected
+    defer logs.restore(lv);
 
     const s = &state.?;
     const before = s.seen.len;

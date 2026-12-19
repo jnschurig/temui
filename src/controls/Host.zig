@@ -190,6 +190,7 @@ fn close(h: *Host, t: i96) Origin {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const builtin = @import("builtin");
 const ConfigFile = @import("../config/Config.zig");
 const Modes = @import("../play/Modes.zig");
@@ -253,7 +254,7 @@ const Fixture = struct {
 };
 
 test "a rebind reaches the running core on the next frame, and is saved" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f = try Fixture.create();
     defer f.destroy();
@@ -292,7 +293,7 @@ test "a rebind reaches the running core on the next frame, and is saved" {
 }
 
 test "close resumes only a game that was running; from the browser it opens at the list" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f = try Fixture.create();
     defer f.destroy();
@@ -319,7 +320,7 @@ test "close resumes only a game that was running; from the browser it opens at t
 }
 
 test "opening lets go of every port; Ctrl-C closes, resumes and is handed on" {
-    try Engine.loadTestCore();
+    try host.loadTestCore(&.{});
     defer host.unload();
     var f = try Fixture.create();
     defer f.destroy();
@@ -349,9 +350,8 @@ test "a failed save keeps the change and shows a box" {
     defer testing.allocator.free(bad);
     f.h.store.path = bad;
     // The failure is logged as a warning, which this test expects.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
 
     _ = f.h.open(.browser, null, 0);
     _ = f.named(.enter); // SNES, the first system

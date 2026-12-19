@@ -373,6 +373,7 @@ pub fn render(o: *Output, out: []f32) void {
 // ---- Tests -----------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const rate_48k = 48000;
 
 /// No device, at 48 kHz, for a core at `core_rate`.
@@ -552,30 +553,36 @@ test "mute and volume change the gain, not how fast the ring drains" {
     try testing.expectEqual(0, o.underruns.load(.monotonic));
 }
 
-test "the volume keys unmute, stepping from the volume kept while muted" {
+// The step's arithmetic (clamping, off-grid levels) is `Gain.volumeAfter`'s
+// test; this is what `Output` adds to it.
+test "the volume keys step by volume_step and unmute; mute toggles; setVolume clamps" {
     var o = try testOutput(48000);
     defer o.deinit(testing.allocator);
-    const Case = struct { pct: u8, up: bool, want: u8 };
-    for ([_]Case{
-        .{ .pct = 60, .up = true, .want = 80 },
-        .{ .pct = 60, .up = false, .want = 40 },
-        .{ .pct = 100, .up = true, .want = 100 },
-        .{ .pct = 0, .up = false, .want = 0 },
-    }) |c| {
-        o.setVolume(c.pct);
-        o.muted.store(true, .monotonic);
-        const unmuted = if (c.up) o.volumeUp() else o.volumeDown();
-        try testing.expect(unmuted);
-        try testing.expect(!o.isMuted());
-        try testing.expectEqual(c.want, o.volumePercent());
-    }
-    // Unmuted, a step only changes the volume.
+    try testing.expectEqual(100, o.volumePercent());
+    try testing.expect(o.toggleMute());
+    try testing.expect(o.isMuted());
+    try testing.expect(!o.toggleMute());
+    try testing.expect(!o.isMuted());
+
+    // Muted, a step unmutes, stepping from the volume kept while muted.
     o.setVolume(60);
-    try testing.expect(!o.volumeUp());
+    _ = o.toggleMute();
+    try testing.expect(o.volumeUp());
     try testing.expect(!o.isMuted());
     try testing.expectEqual(80, o.volumePercent());
-    try testing.expect(!o.volumeDown());
+    _ = o.toggleMute();
+    try testing.expect(o.volumeDown());
+    try testing.expect(!o.isMuted());
     try testing.expectEqual(60, o.volumePercent());
+
+    // Unmuted, a step only changes the volume, by `volume_step`.
+    o.volume_step = 30;
+    try testing.expect(!o.volumeDown());
+    try testing.expect(!o.isMuted());
+    try testing.expectEqual(30, o.volumePercent());
+
+    o.setVolume(250);
+    try testing.expectEqual(100, o.volumePercent());
 }
 
 test "open rejects an unusable sample rate before touching the device" {
@@ -591,20 +598,7 @@ test "open rejects an unusable sample rate before touching the device" {
     try testing.expectEqualStrings("no audio device", try std.fmt.bufPrint(&buf, "{f}", .{none}));
 }
 
-/// The test core's tone (testcore/main.zig): 440 Hz from a 256-entry table,
-/// amplitude 8192, continuing from `phase`. The right channel is inverted,
-/// as `renderFor` expects.
-fn toneFrame(out: []i16, phase: *u32, rate: f64) void {
-    const step: u32 = @intFromFloat(@round(440.0 * 4294967296.0 / rate));
-    var i: usize = 0;
-    while (i < out.len) : (i += 2) {
-        const x = @as(f64, @floatFromInt(phase.* >> 24)) * 2.0 * std.math.pi / 256.0;
-        const s: i16 = @intFromFloat(@round(@sin(x) * 8192.0));
-        out[i] = s;
-        out[i + 1] = -s;
-        phase.* +%= step;
-    }
-}
+const test_tone = @import("test_tone.zig");
 
 test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     const core_rate = 32040.5;
@@ -616,7 +610,7 @@ test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     // Prefill about 64 ms, then play a second: a frame pushed per 800
     // device frames (16.7 ms) rendered in two callbacks.
     for (0..4) |_| {
-        toneFrame(&frame, &phase, core_rate);
+        test_tone.fill(i16, &frame, &phase, core_rate, .inverted);
         o.push(&frame);
     }
     try testing.expect(o.fillNs() > 60 * std.time.ns_per_ms);
@@ -624,7 +618,7 @@ test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     const out = try testing.allocator.alloc(f32, 60 * 800);
     defer testing.allocator.free(out);
     for (0..60) |k| {
-        toneFrame(&frame, &phase, core_rate);
+        test_tone.fill(i16, &frame, &phase, core_rate, .inverted);
         o.push(&frame);
         const a = try renderFor(&o, 400);
         defer testing.allocator.free(a);
@@ -643,22 +637,8 @@ test "push: a SNES-rate tone plays continuously, at its pitch, and fades out" {
     var max_step: f32 = 0;
     for (241..out.len) |i| max_step = @max(max_step, @abs(out[i] - out[i - 1]));
     try testing.expect(max_step < 0.025);
-    // Rising zero crossings over the second after the fade-in.
-    var first: ?f64 = null;
-    var last: f64 = 0;
-    var n: usize = 0;
-    for (241..out.len) |i| {
-        const a = out[i - 1];
-        const b = out[i];
-        if (a < 0 and b >= 0) {
-            const t = @as(f64, @floatFromInt(i - 1)) + a / (a - b);
-            if (first == null) first = t;
-            last = t;
-            n += 1;
-        }
-    }
-    const hz = @as(f64, @floatFromInt(n - 1)) * rate_48k / (last - first.?);
-    try testing.expectApproxEqAbs(440.0, hz, 0.5);
+    // The pitch over the second after the fade-in.
+    try testing.expectApproxEqAbs(440.0, test_tone.measureHz(out, 1, rate_48k, 240), 0.5);
 
     // Stop: fades to silence within 5 ms and drops the rest.
     o.setPlaying(false);
@@ -699,9 +679,8 @@ test "push counts an overrun when the ring is full" {
 
 test "a stop temui asked for isn't a failure; one it didn't is" {
     // `failed` logs a warning on purpose.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var o = try testOutput(48000);
     defer o.deinit(testing.allocator);
     onEvent(&o, .rerouted);
@@ -713,43 +692,4 @@ test "a stop temui asked for isn't a failure; one it didn't is" {
     onEvent(&o, .stopped);
     try testing.expect(o.failed());
     try testing.expect(o.failed()); // logged once, still failed
-}
-
-test "mute toggles; volume steps by 20 % and clamps" {
-    var o = try testOutput(48000);
-    defer o.deinit(testing.allocator);
-    try testing.expectEqual(100, o.volumePercent());
-    _ = o.volumeUp();
-    try testing.expectEqual(100, o.volumePercent());
-    for (0..6) |_| _ = o.volumeDown();
-    try testing.expectEqual(0, o.volumePercent());
-    _ = o.volumeUp();
-    try testing.expectEqual(20, o.volumePercent());
-    try testing.expect(o.toggleMute());
-    try testing.expect(o.isMuted());
-    try testing.expect(!o.toggleMute());
-}
-
-test "the volume keys step by audio.step from any start level" {
-    var o = try testOutput(48000);
-    defer o.deinit(testing.allocator);
-    o.volume_step = 30;
-    for ([_]u8{ 70, 40, 10, 0, 0 }) |want| {
-        _ = o.volumeDown();
-        try testing.expectEqual(want, o.volumePercent());
-    }
-    for ([_]u8{ 30, 60, 90, 100, 100 }) |want| {
-        _ = o.volumeUp();
-        try testing.expectEqual(want, o.volumePercent());
-    }
-    // A start level off the step's grid moves by one step.
-    o.volume_step = 20;
-    o.setVolume(45);
-    _ = o.volumeUp();
-    try testing.expectEqual(65, o.volumePercent());
-    _ = o.volumeDown();
-    _ = o.volumeDown();
-    try testing.expectEqual(25, o.volumePercent());
-    o.setVolume(250);
-    try testing.expectEqual(100, o.volumePercent());
 }

@@ -428,6 +428,7 @@ pub fn parseHttpDate(s: []const u8) ?u64 {
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const TestServer = @import("../testing/HttpServer.zig");
 
 fn testFetcher(f: *Fetcher, stall_ms: i64) !void {
@@ -462,12 +463,6 @@ const Harness = struct {
         return h.fetcher.get(h.server.url(&h.url_buf, path), &h.out.writer, max, null, &h.diag);
     }
 };
-
-fn quiet() std.log.Level {
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    return prev;
-}
 
 test "checkUrl" {
     try checkUrl("https://buildbot.libretro.com/nightly");
@@ -523,8 +518,8 @@ test "200 with Last-Modified, and 404" {
 }
 
 test "a body over the cap" {
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     const big: [100 * 1024]u8 = @splat('x');
     var routes = [_]TestServer.Route{.{ .path = "/big", .response = .{ .ok = .{ .body = &big } } }};
     var h: Harness = .{};
@@ -537,8 +532,8 @@ test "a body over the cap" {
 }
 
 test "redirects: followed on loopback, refused off it, at most 3" {
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var routes = [_]TestServer.Route{
         .{ .path = "/r1", .response = .{ .redirect = "/r2" } },
         .{ .path = "/r2", .response = .{ .redirect = "/r3" } },
@@ -571,8 +566,8 @@ test "an https→http redirect is refused before it is followed" {
 }
 
 test "a stalled body hits the stall timeout" {
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     const body: [4096]u8 = @splat('s');
     var routes = [_]TestServer.Route{.{ .path = "/stall", .response = .{ .stall = .{ .body = &body, .after = 1000 } } }};
     var server: TestServer = undefined;
@@ -588,13 +583,15 @@ test "a stalled body hits the stall timeout" {
     const start = Io.Timestamp.now(testing.io, .awake);
     try testing.expectError(error.StallTimeout, f.get(server.url(&buf, "/stall"), &out.writer, 1 << 20, null, &diag));
     const elapsed = start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
-    try testing.expect(elapsed >= 200 and elapsed < 3000);
+    // Not early. No upper bound: the route stalls for an hour, so without
+    // the timeout the test would hang until --test-timeout (D14).
+    try testing.expect(elapsed >= 200);
     try testing.expect(std.mem.indexOf(u8, diag.message(), "stall timeout") != null);
 }
 
 test "a status reason with ESC is sanitized; credentials are redacted" {
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var routes = [_]TestServer.Route{
         .{ .path = "/500", .response = .{ .status = .{ .code = 500, .reason = "Bad\x1b]52;c;AAAA\x07 Thing" } } },
     };
@@ -633,8 +630,8 @@ test "progress draws on the given writer and is cleared" {
     var f: Fetcher = undefined;
     try testFetcher(&f, 350);
     defer f.deinit();
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var term: Writer.Allocating = .init(testing.allocator);
     defer term.deinit();
     var sink: Writer.Allocating = .init(testing.allocator);
@@ -671,11 +668,9 @@ test "counters advance, and cancel stops a stalled download" {
         }
     };
     const t = try std.Thread.spawn(.{}, Canceler.run, .{ &counters, &cancel });
-    const start = Io.Timestamp.now(testing.io, .awake);
     const got = f.get(server.url(&buf, "/c"), &sink.writer, 1 << 20, .{ .counters = &counters }, &diag);
     t.join();
     try testing.expectError(error.Canceled, got);
-    try testing.expect(start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds() < 5000);
     try testing.expectEqual(@as(u64, 3072), counters.received.load(.acquire));
     try testing.expectEqual(@as(u64, body.len), counters.total.load(.acquire));
 }

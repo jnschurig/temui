@@ -197,48 +197,15 @@ test "Failure.description" {
     try std.testing.expectEqualStrings("Invalid argument", (Failure{ .code = -2 }).description());
 }
 
-/// The test core's tone (testcore/main.zig): a 440 Hz sine from a 256-entry
-/// table, amplitude 8192, as stereo `f32` at `rate`.
-fn tone(gpa: std.mem.Allocator, rate: f64, frames: usize) ![]f32 {
-    const step: u32 = @intFromFloat(@round(440.0 * 4294967296.0 / rate));
-    var phase: u32 = 0;
-    const out = try gpa.alloc(f32, frames * 2);
-    for (0..frames) |i| {
-        const x = @as(f64, @floatFromInt(phase >> 24)) * 2.0 * std.math.pi / 256.0;
-        const s: f32 = @floatCast(@round(@sin(x) * 8192.0) / 32768.0);
-        out[2 * i] = s;
-        out[2 * i + 1] = s;
-        phase +%= step;
-    }
-    return out;
-}
-
-/// The tone's frequency from rising zero crossings of the left channel,
-/// interpolated between samples, skipping the first 10 ms (filter warm-up).
-fn measureHz(samples: []const f32, rate: f64) f64 {
-    const frames = samples.len / 2;
-    const skip: usize = @intFromFloat(rate / 100.0);
-    var first: ?f64 = null;
-    var last: f64 = 0;
-    var n: usize = 0;
-    for (skip + 1..frames) |i| {
-        const a = samples[2 * (i - 1)];
-        const b = samples[2 * i];
-        if (a < 0 and b >= 0) {
-            const t = @as(f64, @floatFromInt(i - 1)) + a / (a - b);
-            if (first == null) first = t;
-            last = t;
-            n += 1;
-        }
-    }
-    return @as(f64, @floatFromInt(n - 1)) * rate / (last - first.?);
-}
+const test_tone = @import("test_tone.zig");
 
 fn expectResampled(rate_in: f64, rate_out: u32) !void {
     const gpa = std.testing.allocator;
     const in_frames: usize = @intFromFloat(@floor(rate_in)); // 1 s
-    const in = try tone(gpa, rate_in, in_frames);
+    const in = try gpa.alloc(f32, in_frames * 2);
     defer gpa.free(in);
+    var phase: u32 = 0;
+    test_tone.fill(f32, in, &phase, rate_in, .same);
     const out = try gpa.alloc(f32, (rate_out + 16) * 2);
     defer gpa.free(out);
 
@@ -262,7 +229,8 @@ fn expectResampled(rate_in: f64, rate_out: u32) !void {
         std.debug.print("{d} → {d}: {d} frames out, want {d:.2}\n", .{ rate_in, rate_out, out_pos, want });
         return error.TestUnexpectedResult;
     }
-    const hz = measureHz(out[0 .. 2 * out_pos], @floatFromInt(rate_out));
+    // Skipping the first 10 ms: the filter's warm-up.
+    const hz = test_tone.measureHz(out[0 .. 2 * out_pos], 2, @floatFromInt(rate_out), rate_out / 100);
     if (@abs(hz - 440.0) > 0.5) {
         std.debug.print("{d} → {d}: {d:.3} Hz\n", .{ rate_in, rate_out, hz });
         return error.TestUnexpectedResult;
@@ -273,11 +241,4 @@ test "Resampler: the test core's tone keeps its length and pitch" {
     // The test core on a 44.1 kHz device, and a SNES core on a 48 kHz one.
     try expectResampled(48000, 44100);
     try expectResampled(32040.5, 48000);
-}
-
-test "Resampler: the tone's own measurement" {
-    const gpa = std.testing.allocator;
-    const t = try tone(gpa, 48000, 48000);
-    defer gpa.free(t);
-    try std.testing.expectApproxEqAbs(440.0, measureHz(t, 48000), 0.5);
 }

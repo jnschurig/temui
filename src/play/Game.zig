@@ -779,6 +779,8 @@ test "engine budget: up to the next present, never less than the last present to
 
 const lr = @import("libretro");
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
+const testcore = @import("testcore_spec");
 
 /// A `Game` on the test core with saving in a temporary directory, drawing
 /// nowhere and silent.
@@ -855,9 +857,9 @@ const SaveHarness = struct {
         return h.tmp.dir.readFileAlloc(testing.io, layout.join(&pb, "saves/other", name), testing.allocator, .limited(1 << 20));
     }
 
-    fn writeSramFile(h: *SaveHarness, counter: u32) ![8192]u8 {
-        var bytes: [8192]u8 = @splat(0);
-        std.mem.writeInt(u32, bytes[0..4], counter, .little);
+    fn writeSramFile(h: *SaveHarness, counter: u32) ![testcore.sram_size]u8 {
+        var bytes: [testcore.sram_size]u8 = @splat(0);
+        testcore.setSramFrames(&bytes, counter);
         try h.tmp.dir.createDirPath(testing.io, "saves/other");
         try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/other/testcore.srm", .data = &bytes });
         return bytes;
@@ -866,12 +868,8 @@ const SaveHarness = struct {
     fn discard(_: ?*anyopaque, _: []const u8) error{WriteFailed}!void {}
 };
 
-fn counterOf(bytes: []const u8) u32 {
-    return std.mem.readInt(u32, bytes[0..4], .little);
-}
-
 fn liveCounter() u32 {
-    return counterOf(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+    return testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
 }
 
 test "SRAM is loaded before the first frame, --paused's included" {
@@ -896,7 +894,7 @@ test "autosave writes once per change, never without one, and keeps the old file
     try testing.expectEqual(@as(u24, 0), try h.autosave());
     const got = try h.sram("testcore.srm");
     defer testing.allocator.free(got);
-    try testing.expectEqual(@as(u32, 501), counterOf(got));
+    try testing.expectEqual(@as(u32, 501), testcore.sramFrames(got));
     const bak = try h.sram("testcore.srm.bak");
     defer testing.allocator.free(bak);
     try testing.expectEqualSlices(u8, &before, bak);
@@ -922,16 +920,15 @@ test "reset and stop write SRAM; stop waits for the write" {
     h.stop();
     const got = try h.sram("testcore.srm");
     defer testing.allocator.free(got);
-    try testing.expectEqual(live, counterOf(got));
+    try testing.expectEqual(live, testcore.sramFrames(got));
 }
 
 test "an unusable save directory turns saving off with a notice; the game runs" {
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err; // the warning is expected
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the warning is expected
+    defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const bad = try std.fmt.bufPrint(&pb, "{s}{c}file{c}saves", .{ h.dir, std.fs.path.sep, std.fs.path.sep });
@@ -946,9 +943,8 @@ test "a failed SRAM write shows a notice and is retried at the next check" {
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try h.start(.{});
     // A file where the directory was: the write fails.
     try h.tmp.dir.deleteTree(testing.io, "saves/other");
@@ -960,14 +956,14 @@ test "a failed SRAM write shows a notice and is retried at the next check" {
     try testing.expectEqual(@as(u24, 1), try h.autosave());
     const got = try h.sram("testcore.srm");
     defer testing.allocator.free(got);
-    try testing.expectEqual(@as(u32, 1), counterOf(got));
+    try testing.expectEqual(@as(u32, 1), testcore.sramFrames(got));
 }
 
 test "a core without SRAM writes nothing" {
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    try h.start(.{ .options = &.{.{ .key = "temui_test_sram", .value = "off" }} });
+    try h.start(.{ .options = &.{.{ .key = testcore.sram_key, .value = "off" }} });
     try testing.expect(h.g.saves.saving.?.sram == null);
     try testing.expectEqual(@as(?i96, null), h.g.saves.saving.?.next_check);
     h.stop();
@@ -1039,7 +1035,7 @@ test "a core without save states, and saving off, say so" {
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    try h.start(.{ .options = &.{.{ .key = "temui_test_serialize", .value = "off" }} });
+    try h.start(.{ .options = &.{.{ .key = testcore.serialize_key, .value = "off" }} });
     h.g.saves.save(.quick);
     try h.tick();
     try testing.expectEqualStrings("Can't save: this core doesn't support save states", h.modes.view().notice.?);
@@ -1048,9 +1044,9 @@ test "a core without save states, and saving off, say so" {
     try testing.expectEqualStrings("Can't load: this core doesn't support save states", h.modes.view().notice.?);
     h.stop();
 
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+
+    defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     try h.start(.{ .dir = try std.fmt.bufPrint(&pb, "{s}{c}file", .{ h.dir, std.fs.path.sep }) });
@@ -1222,7 +1218,7 @@ test "a core without save states opens no explorer" {
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    try h.start(.{ .options = &.{.{ .key = "temui_test_serialize", .value = "off" }} });
+    try h.start(.{ .options = &.{.{ .key = testcore.serialize_key, .value = "off" }} });
     typeKeys(&h, " se");
     try testing.expect(!h.g.explorerOpen());
     try h.tick();
@@ -1272,9 +1268,8 @@ test "a resume state that fails its checks is left as it is; the game starts fre
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err; // the refusal is logged as a warning
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the refusal is logged as a warning
+    defer logs.restore(lv);
     try h.tmp.dir.createDirPath(testing.io, "states/other/testcore");
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = resume_path, .data = "not a state" });
     try h.start(.{});
@@ -1295,7 +1290,7 @@ test "saves.resume off, or a core without save states: no resume state, and quit
     h.stop();
     try testing.expectError(error.FileNotFound, h.tmp.dir.statFile(testing.io, resume_path, .{}));
 
-    try h.start(.{ .options = &.{.{ .key = "temui_test_serialize", .value = "off" }} });
+    try h.start(.{ .options = &.{.{ .key = testcore.serialize_key, .value = "off" }} });
     try testing.expect(!h.g.quitResumes());
     h.g.writeResume();
     h.stop();
@@ -1338,9 +1333,8 @@ test "a --state that fails its checks fails the start, and nothing stays loaded"
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err; // the refusal is logged as a warning
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the refusal is logged as a warning
+    defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "not a state" });
     const file = try std.fs.path.join(testing.allocator, &.{ h.dir, "bad.state" });
     defer testing.allocator.free(file);

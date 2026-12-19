@@ -276,6 +276,7 @@ extern "kernel32" fn GetCurrentProcess() callconv(.winapi) win.HANDLE;
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const test_wait = @import("../testing/wait.zig");
 
 test "isStale: never in the wait, not before the threshold" {
@@ -306,9 +307,8 @@ test "CtrlCScanner: legacy and kitty forms, split, mixed, release-only" {
 
 test "CtrlCScanner: a pasted Ctrl-C doesn't count; a paste with no end marker times out" {
     if (is_windows) return error.SkipZigTest;
-    const lv = testing.log_level;
-    testing.log_level = .err; // the paste timeout's warning
-    defer testing.log_level = lv;
+    const lv = logs.quiet(); // the paste timeout's warning
+    defer logs.restore(lv);
     var s: CtrlCScanner = .{};
     try testing.expectEqual(@as(usize, 0), s.feed("\x1b[200~\x03\x03\x1b[201~", 0));
     try testing.expectEqual(@as(usize, 1), s.feed("\x03", 10 * ms));

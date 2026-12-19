@@ -108,22 +108,10 @@ fn writePpm(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
 }
 
 const testing = std.testing;
-
-/// A temp dir under the working directory, addressable by path.
-const TmpPath = struct {
-    tmp: std.testing.TmpDir,
-    buf: [128]u8 = undefined,
-    path: []const u8 = "",
-
-    fn init() TmpPath {
-        return .{ .tmp = std.testing.tmpDir(.{}) };
-    }
-
-    fn join(t: *TmpPath, sub: []const u8) []const u8 {
-        t.path = std.fmt.bufPrint(&t.buf, ".zig-cache/tmp/{s}/{s}", .{ t.tmp.sub_path, sub }) catch unreachable;
-        return t.path;
-    }
-};
+const logs = @import("testing/logs.zig");
+const testcore = @import("testcore_spec");
+const tmpPath = @import("testing/tmp.zig").tmpPath;
+const PathBuf = @import("testing/tmp.zig").PathBuf;
 
 fn testRun(frames: u64) cli.Run {
     const o = @import("test_options");
@@ -131,9 +119,10 @@ fn testRun(frames: u64) cli.Run {
 }
 
 test "run dumps every K-th frame and the last, and prints a summary" {
-    var t: TmpPath = .init();
-    defer t.tmp.cleanup();
-    const out_dir = t.join("dumps/nested");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: PathBuf = undefined;
+    const out_dir = tmpPath(&pb, &tmp, "dumps/nested");
 
     var opts = testRun(5);
     opts.dump_ppm = out_dir;
@@ -149,7 +138,7 @@ test "run dumps every K-th frame and the last, and prints a summary" {
     try testing.expectEqualStrings("temui test core 1: 5 frames, 256x224, XRGB8888\n", out.buffered());
     try testing.expectEqualStrings("", err.buffered());
 
-    var dir = try t.tmp.dir.openDir(testing.io, "dumps/nested", .{ .iterate = true });
+    var dir = try tmp.dir.openDir(testing.io, "dumps/nested", .{ .iterate = true });
     defer dir.close(testing.io);
     var names: [8][]const u8 = undefined;
     var n: usize = 0;
@@ -172,8 +161,8 @@ test "run dumps every K-th frame and the last, and prints a summary" {
 
     const data = try dir.readFileAlloc(testing.io, "frame-000005.ppm", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(data);
-    const header = ppm.header(256, 224);
-    try testing.expectEqual(header.len + 256 * 224 * 3, data.len);
+    const header = ppm.header(testcore.width, testcore.height);
+    try testing.expectEqual(header.len + testcore.width * testcore.height * 3, data.len);
     try testing.expectEqualStrings(header, data[0..header.len]);
 }
 
@@ -184,9 +173,9 @@ test "run reports option warnings on stderr and fails cleanly on a bad core" {
     var err: std.Io.Writer = .fixed(&err_buf);
     var diag: host.Diagnostic = .{};
 
-    const prev_level = testing.log_level;
-    testing.log_level = .err; // the option warning is expected
-    defer testing.log_level = prev_level;
+    const lv = logs.quiet(); // the option warning is expected
+
+    defer logs.restore(lv);
     var opts = testRun(1);
     opts.option_buf[0] = .{ .key = "temui_test_nope", .value = "1" };
     opts.option_len = 1;
@@ -206,12 +195,13 @@ test "run reports option warnings on stderr and fails cleanly on a bad core" {
 test "frame 60 matches the committed golden for each pixel format" {
     inline for (.{ "xrgb8888", "rgb565", "0rgb1555" }) |format| {
         const golden_path = @field(@import("test_options"), "golden_" ++ format);
-        var t: TmpPath = .init();
-        defer t.tmp.cleanup();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pb: PathBuf = undefined;
         var opts = testRun(60);
-        opts.dump_ppm = t.join("out");
+        opts.dump_ppm = tmpPath(&pb, &tmp, "out");
         opts.dump_every = 60;
-        opts.option_buf[0] = .{ .key = "temui_test_pixel_format", .value = format };
+        opts.option_buf[0] = .{ .key = testcore.pixel_format_key, .value = format };
         opts.option_len = 1;
 
         var out_buf: [256]u8 = undefined;
@@ -221,7 +211,7 @@ test "frame 60 matches the committed golden for each pixel format" {
         var diag: host.Diagnostic = .{};
         try run(testing.allocator, testing.io, &opts, &out, &err, &diag);
 
-        const got = try t.tmp.dir.readFileAlloc(testing.io, "out/frame-000060.ppm", testing.allocator, .limited(1 << 20));
+        const got = try tmp.dir.readFileAlloc(testing.io, "out/frame-000060.ppm", testing.allocator, .limited(1 << 20));
         defer testing.allocator.free(got);
         const want = try std.Io.Dir.cwd().readFileAlloc(testing.io, golden_path, testing.allocator, .limited(1 << 20));
         defer testing.allocator.free(want);
@@ -235,10 +225,7 @@ test "frame 60 matches the committed golden for each pixel format" {
 /// Writes a state of the test core after `frames` frames to `sub` in
 /// `dir`, with the ROM hash changed by `hash_delta`.
 fn writeTestState(dir: std.Io.Dir, sub: []const u8, frames: u64, hash_delta: u64) !void {
-    const o = @import("test_options");
-    const rom_dir = std.fs.path.dirname(o.testcore_rom) orelse ".";
-    var diag: host.Diagnostic = .{};
-    try host.load(testing.allocator, testing.io, .{ .core_path = o.test_core_path, .rom_path = o.testcore_rom, .system_dir = rom_dir, .save_dir = rom_dir }, &diag);
+    try host.loadTestCore(&.{});
     defer host.unload();
     for (0..frames) |_| try host.runFrame();
     const payload = try testing.allocator.alloc(u8, host.serializeSize());
@@ -256,9 +243,10 @@ fn writeTestState(dir: std.Io.Dir, sub: []const u8, frames: u64, hash_delta: u64
     try dir.writeFile(testing.io, .{ .sub_path = sub, .data = bytes });
 }
 
-/// Runs `opts`, dumping only the last frame into `t`'s `sub`; returns it.
-fn lastFrame(t: *TmpPath, opts: *cli.Run, sub: []const u8) ![]u8 {
-    opts.dump_ppm = t.join(sub);
+/// Runs `opts`, dumping only the last frame into `tmp`'s `sub`; returns it.
+fn lastFrame(tmp: *const testing.TmpDir, opts: *cli.Run, sub: []const u8) ![]u8 {
+    var dump: PathBuf = undefined;
+    opts.dump_ppm = tmpPath(&dump, tmp, sub);
     opts.dump_every = opts.frames;
     var out_buf: [256]u8 = undefined;
     var out: std.Io.Writer = .fixed(&out_buf);
@@ -268,31 +256,31 @@ fn lastFrame(t: *TmpPath, opts: *cli.Run, sub: []const u8) ![]u8 {
     try run(testing.allocator, testing.io, opts, &out, &err, &diag);
     var pb: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&pb, "{s}/frame-{d:0>6}.ppm", .{ sub, opts.frames });
-    return t.tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .limited(1 << 20));
+    return tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .limited(1 << 20));
 }
 
 test "run --state starts from the state: its frames follow the saved one" {
-    var t: TmpPath = .init();
-    defer t.tmp.cleanup();
-    try writeTestState(t.tmp.dir, "at10.state", 10, 0);
-    const file = try t.tmp.dir.realPathFileAlloc(testing.io, "at10.state", testing.allocator);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestState(tmp.dir, "at10.state", 10, 0);
+    const file = try tmp.dir.realPathFileAlloc(testing.io, "at10.state", testing.allocator);
     defer testing.allocator.free(file);
 
     var with = testRun(5);
     with.state_file = file;
-    const got = try lastFrame(&t, &with, "with");
+    const got = try lastFrame(&tmp, &with, "with");
     defer testing.allocator.free(got);
     var straight = testRun(15);
-    const want = try lastFrame(&t, &straight, "straight");
+    const want = try lastFrame(&tmp, &straight, "straight");
     defer testing.allocator.free(want);
     try testing.expectEqualSlices(u8, want, got);
     // Not where a fresh run of 5 frames ends.
     var fresh = testRun(5);
-    const other = try lastFrame(&t, &fresh, "fresh");
+    const other = try lastFrame(&tmp, &fresh, "fresh");
     defer testing.allocator.free(other);
     try testing.expect(!std.mem.eql(u8, want, other));
     // Nothing was written beside the state.
-    var dir = try t.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    var dir = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
     defer dir.close(testing.io);
     var it = dir.iterate();
     var files: usize = 0;
@@ -303,13 +291,12 @@ test "run --state starts from the state: its frames follow the saved one" {
 }
 
 test "run --state: a missing or refused state fails with the reason" {
-    const prev = testing.log_level;
-    testing.log_level = .err; // refusals are logged as warnings
-    defer testing.log_level = prev;
-    var t: TmpPath = .init();
-    defer t.tmp.cleanup();
-    try writeTestState(t.tmp.dir, "other.state", 3, 1);
-    const dir = try t.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    const lv = logs.quiet(); // refusals are logged as warnings
+    defer logs.restore(lv);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestState(tmp.dir, "other.state", 3, 1);
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir);
     var out_buf: [256]u8 = undefined;
     var out: std.Io.Writer = .fixed(&out_buf);

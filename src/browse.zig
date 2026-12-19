@@ -999,6 +999,7 @@ pub const Startup = struct {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("testing/logs.zig");
 const s_ns = std.time.ns_per_s;
 
 test "startup: the saved directory read in time is used" {
@@ -1052,9 +1053,8 @@ test "startup: Esc falls back from the saved directory; the path prompt takes ov
 
 test "openLast: nothing played; the ROM or its core missing; --core skips the core check" {
     if (is_windows) return error.SkipZigTest;
-    const prev = testing.log_level;
-    testing.log_level = .err; // the warnings are expected
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the warnings are expected
+    defer logs.restore(lv);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

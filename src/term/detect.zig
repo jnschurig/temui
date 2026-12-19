@@ -96,7 +96,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map
         const entered = !session.isActive();
         if (entered) try session.enter(.{ .alt_screen = false });
         defer if (entered) session.restore();
-        try query(arena, io, &cs, 0, 1, opts);
+        _ = try query(arena, io, &cs, 0, 1, opts);
     }
     logCaps(cs);
     return cs;
@@ -142,10 +142,33 @@ extern "kernel32" fn GetConsoleScreenBufferInfo(
     lpConsoleScreenBufferInfo: *ConsoleScreenBufferInfo,
 ) callconv(.winapi) std.os.windows.BOOL;
 
+/// How each step of `query` ended.
+pub const Report = struct {
+    round1: End,
+    /// Null when round 2 didn't run (no kitty graphics).
+    round2: ?End = null,
+    /// Null when there was nothing to wait for: no DA1 outstanding, or a
+    /// terminal that never answered.
+    settle: ?End = null,
+
+    pub const End = enum {
+        answered,
+        timed_out,
+
+        fn of(done: bool) End {
+            return if (done) .answered else .timed_out;
+        }
+
+        fn word(e: End) []const u8 {
+            return if (e == .answered) "answered" else "timed out";
+        }
+    };
+};
+
 /// Runs both rounds: writes queries to `out_fd`, reads replies from
 /// `in_fd`, and folds them into `cs`. The terminal must already be in raw
 /// mode (or the fds are pipes, in tests).
-pub fn query(arena: std.mem.Allocator, io: Io, cs: *Capabilities, in_fd: c.fd_t, out_fd: c.fd_t, opts: Options) !void {
+pub fn query(arena: std.mem.Allocator, io: Io, cs: *Capabilities, in_fd: c.fd_t, out_fd: c.fd_t, opts: Options) !Report {
     if (comptime is_windows) @compileError("detection queries are POSIX-only");
     var r: Reader = .{ .io = io, .fd = in_fd };
     r.drain();
@@ -153,14 +176,15 @@ pub fn query(arena: std.mem.Allocator, io: Io, cs: *Capabilities, in_fd: c.fd_t,
 
     const t0 = now(io);
     try session.writeFd(out_fd, round1_queries);
-    const done1 = try r.round(out_fd, opts.timeout_ms, h);
-    log.debug("detect: round 1 {s} after {d} ms", .{ if (done1) "answered" else "timed out", msSince(io, t0) });
-    if (cs.kitty_graphics) try probeTransports(arena, io, &r, out_fd, opts, h);
-    try r.settle(opts.timeout_ms, h);
+    var report: Report = .{ .round1 = .of(try r.round(out_fd, opts.timeout_ms, h)) };
+    log.debug("detect: round 1 {s} after {d} ms", .{ report.round1.word(), msSince(io, t0) });
+    if (cs.kitty_graphics) report.round2 = try probeTransports(arena, io, &r, out_fd, opts, h);
+    report.settle = try r.settle(opts.timeout_ms, h);
+    return report;
 }
 
 /// Round 2: one test transmission per transport.
-fn probeTransports(arena: std.mem.Allocator, io: Io, r: *Reader, out_fd: c.fd_t, opts: Options, h: Handler) !void {
+fn probeTransports(arena: std.mem.Allocator, io: Io, r: *Reader, out_fd: c.fd_t, opts: Options, h: Handler) !Report.End {
     var probes: Probes = try .init(arena, opts);
     defer probes.unlink();
     var cmds: Io.Writer.Allocating = .init(arena);
@@ -169,8 +193,9 @@ fn probeTransports(arena: std.mem.Allocator, io: Io, r: *Reader, out_fd: c.fd_t,
     };
     const t1 = now(io);
     try session.writeFd(out_fd, cmds.written());
-    const done2 = try r.round(out_fd, opts.timeout_ms, h);
-    log.debug("detect: round 2 {s} after {d} ms", .{ if (done2) "answered" else "timed out", msSince(io, t1) });
+    const end: Report.End = .of(try r.round(out_fd, opts.timeout_ms, h));
+    log.debug("detect: round 2 {s} after {d} ms", .{ end.word(), msSince(io, t1) });
+    return end;
 }
 
 /// Folds replies into the capabilities in every round, so a round-1 reply
@@ -239,10 +264,12 @@ const Reader = struct {
     /// once raw mode is off and land in the shell. If the terminal has
     /// answered anything at all, wait up to `timeout_ms` more for every
     /// outstanding DA1, recording what comes before it. A terminal that
-    /// never answered costs nothing extra.
-    fn settle(r: *Reader, timeout_ms: u32, handler: Handler) !void {
-        if (r.pending_da1 == 0 or !r.heard) return;
-        if (!try r.awaitDa1(timeout_ms, handler)) log.info("detect: {d} DA1 replies still outstanding", .{r.pending_da1});
+    /// never answered costs nothing extra (null).
+    fn settle(r: *Reader, timeout_ms: u32, handler: Handler) !?Report.End {
+        if (r.pending_da1 == 0 or !r.heard) return null;
+        const done = try r.awaitDa1(timeout_ms, handler);
+        if (!done) log.info("detect: {d} DA1 replies still outstanding", .{r.pending_da1});
+        return .of(done);
     }
 
     /// Handles events until every DA1 sent is answered (true) or the
@@ -375,6 +402,8 @@ pub fn logCaps(cs: Capabilities) void {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const tmp_path = @import("../testing/tmp.zig");
+const Deadline = @import("../testing/wait.zig").Deadline;
 
 test "zlib probe payload inflates to one black pixel" {
     var r: Io.Reader = .fixed(&zlib_black_pixel);
@@ -416,20 +445,41 @@ const posix_tests = struct {
         fn reply(p: Pipes, bytes: []const u8) !void {
             try session.writeFd(p.in[1], bytes);
         }
+
+        /// Replies `bytes` from a thread once the first queries are out:
+        /// `query` drains earlier input, so replies sent up front would be
+        /// lost. Join the thread after `query`.
+        fn replyAfterQueries(p: Pipes, bytes: []const u8) !std.Thread {
+            return std.Thread.spawn(.{}, replyThread, .{ p, bytes });
+        }
+
+        fn replyThread(p: Pipes, bytes: []const u8) void {
+            p.awaitQueries();
+            p.reply(bytes) catch {};
+        }
+
+        /// Blocks until queries are waiting in the out pipe, without
+        /// reading them (2 s at most).
+        fn awaitQueries(p: Pipes) void {
+            var fds = [_]c.pollfd{.{ .fd = p.out[0], .events = c.POLL.IN, .revents = 0 }};
+            _ = c.poll(&fds, 1, 2000);
+        }
     };
 
     const TestDir = struct {
         tmp: testing.TmpDir,
-        path: []u8,
+        buf: tmp_path.PathBuf = undefined,
 
-        fn init() !TestDir {
-            const tmp = testing.tmpDir(.{});
-            return .{ .tmp = tmp, .path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
+        fn init() TestDir {
+            return .{ .tmp = testing.tmpDir(.{}) };
         }
 
         fn deinit(d: *TestDir) void {
-            testing.allocator.free(d.path);
             d.tmp.cleanup();
+        }
+
+        fn path(d: *TestDir) []const u8 {
+            return tmp_path.tmpPath(&d.buf, &d.tmp, "");
         }
 
         fn exists(d: *TestDir, name: []const u8) bool {
@@ -445,7 +495,7 @@ const posix_tests = struct {
     test "both rounds: replies, stray bytes, a failed probe, objects unlinked" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
@@ -457,18 +507,10 @@ const posix_tests = struct {
         // must carry over to round 2. A stray key in the middle is dropped.
         const r1 = "\x1b_Gi=31;OK\x1b\\\x1b[?0u\x1bP1$r0;48:2::1:2:3m\x1b\\x\x1b[4;1972;3375t\x1b[6;29;15t\x1bP>|rex 0.1.0\x1b\\\x1b[?62;22c";
         const r2 = "\x1b_Gi=32;OK\x1b\\\x1b_Gi=33;EBADF:bad file\x1b\\\x1b_Gi=34;OK\x1b\\\x1b[?62;22c";
-        // `drain` runs first and would eat the replies, so feed them from a
-        // thread once the queries have gone out.
-        const Feeder = struct {
-            fn run(pp: Pipes) void {
-                var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
-                _ = c.poll(&fds, 1, 2000);
-                session.writeFd(pp.in[1], r1 ++ r2) catch {};
-            }
-        };
-        const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 2000));
+        const t = try p.replyAfterQueries(r1 ++ r2);
+        const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 2000));
         t.join();
+        try testing.expectEqual(Report{ .round1 = .answered, .round2 = .answered }, report);
 
         try testing.expect(cs.da1 and cs.kitty_graphics and cs.truecolor_decrqss);
         try testing.expectEqualStrings("rex 0.1.0", cs.xtversion.?);
@@ -496,24 +538,16 @@ const posix_tests = struct {
     test "DA1 ends round 1 early; no kitty reply, no round 2" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
         var cs: Capabilities = .{ .is_tty = true };
 
-        const Feeder = struct {
-            fn run(pp: Pipes) void {
-                var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
-                _ = c.poll(&fds, 1, 2000);
-                session.writeFd(pp.in[1], "\x1bP>|tmux 3.5a\x1b\\\x1b[?1;2;4c") catch {};
-            }
-        };
-        const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        const t0 = now(testing.io);
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 5000));
+        const t = try p.replyAfterQueries("\x1bP>|tmux 3.5a\x1b\\\x1b[?1;2;4c");
+        const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 5000));
         t.join();
-        try testing.expect(msSince(testing.io, t0) < 2500);
+        try testing.expectEqual(Report{ .round1 = .answered }, report);
         try testing.expect(cs.da1 and !cs.kitty_graphics);
         try testing.expectEqualStrings("tmux 3.5a", cs.xtversion.?);
 
@@ -524,35 +558,33 @@ const posix_tests = struct {
     test "silent terminal: round 1 times out, nothing recorded" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
         var cs: Capabilities = .{ .is_tty = true };
         const t0 = now(testing.io);
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 50));
+        const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 50));
+        // Not before the timeout; a terminal that never answered gets no settle.
         try testing.expect(msSince(testing.io, t0) >= 50);
+        try testing.expectEqual(Report{ .round1 = .timed_out }, report);
         try testing.expect(!cs.da1 and !cs.kitty_graphics and cs.xtversion == null);
     }
 
     test "round 2 timeout: probes unanswered, objects still unlinked" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
         var cs: Capabilities = .{ .is_tty = true };
-        const Feeder = struct {
-            fn run(pp: Pipes) void {
-                var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
-                _ = c.poll(&fds, 1, 2000);
-                session.writeFd(pp.in[1], "\x1b_Gi=31;OK\x1b\\\x1b[?62c") catch {};
-            }
-        };
-        const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 100));
+        const t = try p.replyAfterQueries("\x1b_Gi=31;OK\x1b\\\x1b[?62c");
+        // Round 1's reply must land inside the timeout, so it is long enough
+        // for a feeder scheduled late; round 2 and the settle run it out.
+        const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 1000));
         t.join();
+        try testing.expectEqual(Report{ .round1 = .answered, .round2 = .timed_out, .settle = .timed_out }, report);
         try testing.expect(cs.kitty_graphics);
         try testing.expectEqual(@as(usize, 0), cs.transports_ok.count());
         var name: [64]u8 = undefined;
@@ -562,29 +594,53 @@ const posix_tests = struct {
     test "slow terminal: late round-1 replies are recorded and its last DA1 drained" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
         var cs: Capabilities = .{ .is_tty = true };
-        // Timeout 300 ms. Kitty OK at once; round 1 times out at 300, round 2
-        // runs to 600. XTVERSION and round 1's DA1 come at 450 (in round 2),
-        // round 2's DA1 at 650 (in the settle, which runs to 900).
+        // Kitty OK at once, then nothing: round 1 times out. Once round 2's
+        // queries are out, XTVERSION and round 1's DA1 (late, in round 2),
+        // which leaves round 2's DA1 outstanding: round 2 times out too.
+        // Its DA1 comes once round 2 has ended (its probe file unlinked), in
+        // the settle. Only the order is choreographed; the timeout is long
+        // so that the settle's reply lands even from a feeder running late.
+        const timeout_ms = 1000;
         const Feeder = struct {
-            fn run(pp: Pipes) void {
-                var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
-                _ = c.poll(&fds, 1, 2000);
-                session.writeFd(pp.in[1], "\x1b_Gi=31;OK\x1b\\") catch {};
-                var none: [0]c.pollfd = .{};
-                _ = c.poll(&none, 0, 450);
-                session.writeFd(pp.in[1], "\x1bP>|slow 1\x1b\\\x1b[?62c") catch {};
-                _ = c.poll(&none, 0, 200);
-                session.writeFd(pp.in[1], "\x1b[?62c") catch {};
+            fn run(pp: Pipes, d: *TestDir) void {
+                pp.awaitQueries();
+                pp.reply("\x1b_Gi=31;OK\x1b\\") catch {};
+                awaitDa1s(pp, 2) catch return;
+                pp.reply("\x1bP>|slow 1\x1b\\\x1b[?62c") catch {};
+                awaitRound2End(d) catch return;
+                pp.reply("\x1b[?62c") catch {};
+            }
+
+            /// Waits until round 2 has unlinked its temp-file probe, which
+            /// it does as it ends.
+            fn awaitRound2End(d: *TestDir) !void {
+                var name: [64]u8 = undefined;
+                const file = try std.fmt.bufPrint(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()});
+                var dl: Deadline = .start(testing.io, "round 2's end");
+                while (d.exists(file)) try dl.tick();
+            }
+
+            /// Reads the queries until `n` DA1s have gone out.
+            fn awaitDa1s(pp: Pipes, n: usize) !void {
+                var seen: std.ArrayList(u8) = .empty;
+                defer seen.deinit(testing.allocator);
+                var d: Deadline = .start(testing.io, "the DA1 queries");
+                while (std.mem.count(u8, seen.items, da1) < n) {
+                    var buf: [1024]u8 = undefined;
+                    try seen.appendSlice(testing.allocator, try session.readAvailable(pp.out[0], &buf));
+                    try d.tick();
+                }
             }
         };
-        const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 300));
+        const t = try std.Thread.spawn(.{}, Feeder.run, .{ p, &dir });
+        const report = try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), timeout_ms));
         t.join();
+        try testing.expectEqual(Report{ .round1 = .timed_out, .round2 = .timed_out, .settle = .answered }, report);
         try testing.expect(cs.kitty_graphics and cs.da1);
         try testing.expectEqualStrings("slow 1", cs.xtversion.?);
         // Nothing left over for the shell.
@@ -595,20 +651,13 @@ const posix_tests = struct {
     test "Ctrl-C aborts detection" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
         var cs: Capabilities = .{ .is_tty = true };
-        const Feeder = struct {
-            fn run(pp: Pipes) void {
-                var fds = [_]c.pollfd{.{ .fd = pp.out[0], .events = c.POLL.IN, .revents = 0 }};
-                _ = c.poll(&fds, 1, 2000);
-                session.writeFd(pp.in[1], "\x03") catch {};
-            }
-        };
-        const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try testing.expectError(error.Interrupted, query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 2000)));
+        const t = try p.replyAfterQueries("\x03");
+        try testing.expectError(error.Interrupted, query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 2000)));
         t.join();
     }
 };

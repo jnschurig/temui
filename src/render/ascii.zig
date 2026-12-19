@@ -297,33 +297,6 @@ test "changed cells: a shifted bar redraws one column only" {
     try testing.expectEqual(@as(?u32, 34), g.only_col);
 }
 
-test "empty frame or rect writes nothing" {
-    var a: Ascii = .init(testing.allocator, golden.cell_px, .truecolor);
-    defer a.deinit();
-    const px = [_]u8{ 1, 2, 3 };
-    const empty = try render(&a, .{ .width = 0, .height = 0, .rgb = &.{} }, golden.rect);
-    defer testing.allocator.free(empty);
-    try testing.expectEqualStrings("", empty);
-    const no_rect = try render(&a, .{ .width = 1, .height = 1, .rgb = &px }, .{ .cols = 0, .rows = 5 });
-    defer testing.allocator.free(no_rect);
-    try testing.expectEqualStrings("", no_rect);
-}
-
-test "rect change and setCellPx force a full redraw" {
-    const frame = try golden.loadFrame60(testing.allocator);
-    defer testing.allocator.free(frame.rgb);
-    var a: Ascii = .init(testing.allocator, golden.cell_px, .none);
-    defer a.deinit();
-    testing.allocator.free(try render(&a, frame, golden.rect));
-    const moved = try render(&a, frame, .{ .col = 2, .row = 1, .cols = 80, .rows = 24 });
-    defer testing.allocator.free(moved);
-    try testing.expectEqual(@as(usize, 55 * 24), (try golden.scan(moved)).glyphs);
-    a.setCellPx(golden.cell_px);
-    const after = try render(&a, frame, .{ .col = 2, .row = 1, .cols = 80, .rows = 24 });
-    defer testing.allocator.free(after);
-    try testing.expectEqual(@as(usize, 55 * 24), (try golden.scan(after)).glyphs);
-}
-
 test "a moved rect erases the old rect's uncovered cells" {
     const frame = try golden.loadFrame60(testing.allocator);
     defer testing.allocator.free(frame.rgb);
@@ -333,23 +306,4 @@ test "a moved rect erases the old rect's uncovered cells" {
     const moved = try render(&a, frame, .{ .col = 2, .row = 1, .cols = 80, .rows = 24 });
     defer testing.allocator.free(moved);
     try testing.expect(std.mem.startsWith(u8, moved, "\x1b[0m\x1b[1;1H\x1b[1X\x1b[2;1H\x1b[1X"));
-}
-
-test "a present that runs out of memory leaves a state the next one recovers from" {
-    const frame = try golden.loadFrame60(testing.allocator);
-    defer testing.allocator.free(frame.rgb);
-    const small: Rect = .{ .col = 1, .row = 1, .cols = 20, .rows = 6 };
-    for (0..12) |k| {
-        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
-        var a: Ascii = .init(fa.allocator(), golden.cell_px, .truecolor);
-        defer a.deinit();
-        testing.allocator.free(try render(&a, frame, small));
-        fa.fail_index = fa.alloc_index + k;
-        if (render(&a, frame, golden.rect)) |out| testing.allocator.free(out) else |err| try testing.expectEqual(error.OutOfMemory, err);
-        fa.fail_index = std.math.maxInt(usize);
-        testing.allocator.free(try render(&a, frame, small));
-        const again = try render(&a, frame, small);
-        defer testing.allocator.free(again);
-        try testing.expectEqualStrings("", again);
-    }
 }

@@ -288,33 +288,23 @@ test "empty frame or rect writes nothing through the interface" {
     }
 }
 
-/// The cells of an 80×24 screen that `out` printed a glyph into (CUP moves,
-/// each glyph advances one column; other escapes, including ECH, print
-/// nothing).
-fn glyphCells(out: []const u8) ![24][80]bool {
-    var cells: [24][80]bool = @splat(@splat(false));
-    var row: u32 = 1;
-    var col: u32 = 1;
-    var i: usize = 0;
-    while (i < out.len) {
-        if (out[i] == 0x1b) {
-            const start = i + 2;
-            i = start;
-            while (out[i] < 0x40 or out[i] > 0x7e) i += 1;
-            if (out[i] == 'H') {
-                const params = out[start..i];
-                const semi = std.mem.indexOfScalar(u8, params, ';') orelse return error.BadCup;
-                row = try std.fmt.parseInt(u32, params[0..semi], 10);
-                col = try std.fmt.parseInt(u32, params[semi + 1 ..], 10);
-            }
-            i += 1;
-            continue;
-        }
-        i += try std.unicode.utf8ByteSequenceLength(out[i]);
-        cells[row - 1][col - 1] = true;
-        col += 1;
-    }
-    return cells;
+test "a cell backend's present that runs out of memory leaves a state the next one recovers from" {
+    const frame = try golden.loadFrame60(testing.allocator);
+    defer testing.allocator.free(frame.rgb);
+    const small: Rect = .{ .col = 1, .row = 1, .cols = 20, .rows = 6 };
+    for ([_]Backend{ .halfblock, .ascii }) |b| for (0..12) |k| {
+        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var r: Renderer = try .init(fa.allocator(), testing.io, testChoice(b), .{});
+        defer r.deinit();
+        testing.allocator.free(try draw(&r, frame, small));
+        fa.fail_index = fa.alloc_index + k;
+        if (draw(&r, frame, golden.rect)) |out| testing.allocator.free(out) else |err| try testing.expectEqual(error.OutOfMemory, err);
+        fa.fail_index = std.math.maxInt(usize);
+        testing.allocator.free(try draw(&r, frame, small));
+        const again = try draw(&r, frame, small);
+        defer testing.allocator.free(again);
+        try testing.expectEqualStrings("", again);
+    };
 }
 
 fn countCells(cells: [24][80]bool, in: ?Rect) usize {
@@ -331,7 +321,7 @@ fn drawWith(r: *Renderer, frame: Frame, rect: Rect, occlude: []const Rect) ![24]
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     defer aw.deinit();
     try r.present(&aw.writer, frame, rect, .{ .occlude = occlude });
-    return glyphCells(aw.written());
+    return golden.cells(aw.written());
 }
 
 test "fitted is the box present draws into" {

@@ -98,6 +98,7 @@ fn why(e: anyerror) []const u8 {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -109,16 +110,14 @@ const Fixture = struct {
 
     fn init() !Fixture {
         // Refusals log warnings on purpose.
-        const level = testing.log_level;
-        testing.log_level = .err;
-        var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .base = undefined, .out = .init(testing.allocator), .err = .init(testing.allocator), .log_level = level };
+        var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .base = undefined, .out = .init(testing.allocator), .err = .init(testing.allocator), .log_level = logs.quiet() };
         f.base = try f.tmp.dir.realPathFileAlloc(testing.io, ".", f.arena.allocator());
         try f.tmp.dir.createDirPath(testing.io, "roms");
         return f;
     }
 
     fn deinit(f: *Fixture) void {
-        testing.log_level = f.log_level;
+        logs.restore(f.log_level);
         f.out.deinit();
         f.err.deinit();
         f.arena.deinit();

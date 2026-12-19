@@ -534,6 +534,7 @@ fn parseNum(s: []const u8) ?u32 {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 
 /// Feeds `input` in chunks of `chunk` bytes (all at time 0) and collects
 /// the inputs.
@@ -933,9 +934,8 @@ test "kitty: a sequence split across slow reads is a false alarm" {
 
 test "a query unanswered for query_timeout_ns is answered inactive" {
     // The warning is expected.
-    const lv = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var d: Decoder = .init(.legacy);
     d.querySent(0);
     try testing.expectEqual(@as(?i96, query_timeout_ns), d.deadline());
@@ -983,9 +983,8 @@ test "paste: discarded in both modes, split at any boundary; a key after it is d
 
 test "paste: a start marker with no end is ended after 500 ms without a byte" {
     // The warning is expected.
-    const lv = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     const ms = std.time.ns_per_ms;
     var d: Decoder = .init(.kitty);
     d.query = null;

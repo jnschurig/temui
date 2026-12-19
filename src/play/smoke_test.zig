@@ -15,9 +15,8 @@ const runTemui = pty.runTemui;
 const expectBetween = pty.expectBetween;
 const expectContains = pty.expectContains;
 
-/// Printed by the test core on load with `temui_test_stdout_marker=on`
-/// (testcore/main.zig `stdout_marker`).
-const marker = "temui test core: stdout marker";
+const testcore = @import("testcore_spec");
+const marker = testcore.stdout_marker;
 
 /// Runs `temui play --no-audio` on the test core on a pty, with `extra`
 /// arguments, writing `script` once the alternate screen is entered.
@@ -61,7 +60,7 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     const gpa = testing.allocator;
     // `--keyboard kitty`, for the push, pop and focus bytes: nothing
     // answers detection, so `auto` would disable game input.
-    var r = try runPlay(gpa, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", "temui_test_stdout_marker=on" }, &.{});
+    var r = try runPlay(gpa, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", testcore.marker_key ++ "=on" }, &.{});
     defer r.deinit(gpa);
     const out = r.out.items;
     if (r.exitCode() != 0) {
@@ -102,7 +101,7 @@ test "play with audio exits cleanly, with or without a device, and says which" {
     const gpa = testing.allocator;
     // A real device where there is one, but silent samples: the same
     // pacing and device path, without the tone on every test run.
-    var r = try runPlayWith(gpa, true, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", "temui_test_tone=off" }, &.{});
+    var r = try runPlayWith(gpa, true, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", testcore.tone_key ++ "=off" }, &.{});
     defer r.deinit(gpa);
     if (r.exitCode() != 0) {
         r.dump();
@@ -228,7 +227,7 @@ test "play: a core stuck in retro_run quits on two Ctrl-Cs via the watchdog" {
     const gpa = testing.allocator;
     // Sent once the core hangs, so the loop never reads them; the watchdog
     // does, once the loop has been stuck for a second.
-    var r = try runPlay(gpa, &.{ "--duration", "15", "--option", "temui_test_hang_after=30" }, &.{
+    var r = try runPlay(gpa, &.{ "--duration", "15", "--option", testcore.hang_key ++ "=30" }, &.{
         .{ .bytes = "\x03\x03", .log = "temui test core: hanging after 30 frames" },
     });
     defer r.deinit(gpa);
@@ -478,7 +477,7 @@ test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" 
     const gpa = testing.allocator;
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
-    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", "temui_test_hang_after=30" }, &.{
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", testcore.hang_key ++ "=30" }, &.{
         .{ .bytes = "", .log = "temui test core: hanging after 30 frames", .signal = .TERM },
     });
     defer r.deinit(gpa);
@@ -496,7 +495,7 @@ fn sramFrames(sd: *SavesDir) !u32 {
     var buf: [16]u8 = undefined;
     const got = try sd.tmp.dir.readFile(testing.io, sram_file, &buf);
     if (got.len < 4) return error.ShortSram;
-    return std.mem.readInt(u32, got[0..4], .little);
+    return testcore.sramFrames(got);
 }
 
 fn expectExit0(r: *const Run) !void {
@@ -523,7 +522,7 @@ test "play: SRAM persists across runs, and the game's frame counter continues fr
     defer second.deinit(gpa);
     try expectExit0(&second);
     const f2 = try summaryFrames(second.out.items, 0);
-    try expectContains(second.log_text, "info(saves): loaded saves/other/testcore.srm (8192 bytes)");
+    try expectContains(second.log_text, std.fmt.comptimePrint("info(saves): loaded saves/other/testcore.srm ({d} bytes)", .{testcore.sram_size}));
     try testing.expectEqual(f1 + f2, try sramFrames(&sd));
     // The first write of the session kept what was on disk.
     try testing.expect(sd.exists("saves/other/testcore.srm.bak"));

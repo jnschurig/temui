@@ -487,24 +487,10 @@ pub fn deleteNamed(s: *States, name: []const u8) !void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const lr = @import("libretro");
 const env = @import("../libretro/env.zig");
-
-fn loadTestCoreWith(options: []const env.Override) !void {
-    const o = @import("test_options");
-    const dir = std.fs.path.dirname(o.testcore_rom) orelse ".";
-    var diag: host.Diagnostic = .{};
-    host.load(testing.allocator, testing.io, .{
-        .core_path = o.test_core_path,
-        .rom_path = o.testcore_rom,
-        .system_dir = dir,
-        .save_dir = dir,
-        .options = options,
-    }, &diag) catch |err| {
-        std.debug.print("load failed: {s}\n", .{diag.message()});
-        return err;
-    };
-}
+const testcore = @import("testcore_spec");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -516,7 +502,7 @@ const Fixture = struct {
 
     /// Loads the test core first.
     fn init(f: *Fixture, options: []const env.Override) !void {
-        try loadTestCoreWith(options);
+        try host.loadTestCore(options);
         errdefer host.unload();
         f.tmp = testing.tmpDir(.{});
         f.root = .{ .io = testing.io, .dir = f.tmp.dir };
@@ -573,13 +559,7 @@ const Fixture = struct {
 };
 
 fn counter() u32 {
-    return std.mem.readInt(u32, host.memory(lr.RETRO_MEMORY_SAVE_RAM).?[0..4], .little);
-}
-
-fn quiet() std.log.Level {
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    return prev;
+    return testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
 }
 
 test "save and load in every slot, quick, resume and named" {
@@ -637,8 +617,8 @@ test "a failed write's notice names the state" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     // A file where the states directory goes.
     try f.tmp.dir.createDirPath(testing.io, "states/other");
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "states/other/Game", .data = "" });
@@ -666,8 +646,8 @@ test "refused loads leave the game untouched" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try f.run(2);
     const good = try f.stateBytes(.{});
     defer testing.allocator.free(good);
@@ -705,8 +685,8 @@ test "a state from another core version loads, flagged" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try f.run(2);
     const at = counter();
     const bytes = try f.stateBytes(.{ .core_version = "0.9" });
@@ -721,7 +701,7 @@ test "a state from another core version loads, flagged" {
 
 test "a core without save states says so" {
     var f: Fixture = undefined;
-    try f.init(&.{.{ .key = "temui_test_serialize", .value = "off" }});
+    try f.init(&.{.{ .key = testcore.serialize_key, .value = "off" }});
     defer f.deinit();
     try testing.expect(!supported());
     try testing.expectError(error.Unsupported, f.s.save(.quick));

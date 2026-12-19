@@ -121,6 +121,7 @@ fn write(s: *const Store, io: Io, gpa: Allocator, p: []const u8) !void {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const builtin = @import("builtin");
 const lua = @import("../config/lua.zig");
 const load = @import("../config/load.zig");
@@ -293,9 +294,8 @@ test "a failed save keeps the session's change and the old file" {
     try ro.setPermissions(testing.io, .fromMode(0o555));
     defer ro.setPermissions(testing.io, .fromMode(0o755)) catch {};
     // The failure is logged as a warning, which this test expects.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     if (s.save(testing.io, testing.allocator)) |_| {
         // Running as root: permissions don't stop the write.
         return error.SkipZigTest;

@@ -81,12 +81,7 @@ pub fn startsWithIgnoreCase(name: []const u8, prefix: []const u8) bool {
 
 const testing = std.testing;
 
-/// `s` repeated `n` times (test data; Zig 0.17 has no `**`).
-fn rep(comptime s: []const u8, comptime n: usize) []const u8 {
-    comptime var out: []const u8 = "";
-    inline for (0..n) |_| out = out ++ s;
-    return out;
-}
+const rep = @import("../testing/strings.zig").rep;
 
 test "valid names" {
     for ([_][]const u8{ "boss", "Boss fight 2", "état", "ボス", "a", comptime rep("x", max_chars), "a.b", "-", "[x] (y)" }) |n| {
