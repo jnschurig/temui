@@ -408,6 +408,9 @@ fn fetchSig(r: *Run, core: []const u8, lib_name: []const u8, buf: *[max_sig_byte
 }
 
 pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 {
+    // `install`, `update` and `installLaunchInner` each set up the run by
+    // hand: a `Fetcher` must not move, so no shared constructor can return
+    // one.
     const s = try Run.begin(ctx) orelse return 1;
     var fetcher: Fetcher = undefined;
     try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
@@ -430,6 +433,7 @@ pub fn installForLaunch(ctx: *const Context, core: []const u8, system: ?catalog.
 }
 
 fn installLaunchInner(ctx: *const Context, core: []const u8, system: ?catalog.System) anyerror!void {
+    // Set up by hand, as in `install`.
     const s = try Run.begin(ctx) orelse return error.Reported;
     var fetcher: Fetcher = undefined;
     try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
@@ -554,6 +558,7 @@ pub fn update(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 
         try ctx.out.writeAll("No cores installed. To install one: temui core install snes\n");
         return 0;
     }
+    // Set up by hand, as in `install`, after the targets are listed.
     var fetcher: Fetcher = undefined;
     try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
     defer fetcher.deinit();
