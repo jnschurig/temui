@@ -220,9 +220,8 @@ const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 const builtin = @import("builtin");
 const TestServer = @import("../testing/HttpServer.zig");
-const zip_writer = @import("../testing/zip_writer.zig");
+const ServedCore = @import("../testing/ServedCore.zig");
 const Store = @import("../cores/store.zig").Store;
-const Sha256 = std.crypto.hash.sha2.Sha256;
 const test_wait = @import("../testing/wait.zig");
 const Deadline = test_wait.Deadline;
 
@@ -231,17 +230,17 @@ const Deadline = test_wait.Deadline;
 const test_platform: catalog.Platform = if (builtin.os.tag == .windows) .windows_x86_64 else .linux_x86_64;
 const test_core = "temui_test";
 
+/// The build time the served `.sig` carries (2026-11-27).
+const build_time: u64 = 1795737600;
+
 const Harness = struct {
     tmp: testing.TmpDir,
     cores_path: [:0]u8,
     keys: [1]sig.Key,
-    lib: []u8,
-    zip: []u8,
-    sig_ok: []u8,
-    sig_bad: []u8,
-    routes: [2]TestServer.Route,
-    server: TestServer = undefined,
-    base_buf: [64]u8 = undefined,
+    /// The test core as `temui_test` on a loopback buildbot.
+    served: ServedCore,
+    /// The served zip's bytes.
+    zip: []const u8,
     installer: Installer = undefined,
     log_level: std.log.Level = undefined,
 
@@ -252,28 +251,17 @@ const Harness = struct {
         h.tmp = testing.tmpDir(.{ .iterate = true });
         h.cores_path = try h.tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
         h.keys = .{sig.testKey()};
-        h.lib = try Io.Dir.cwd().readFileAlloc(testing.io, @import("test_options").test_core_path, gpa, .limited(64 << 20));
-        var lbuf: catalog.LibNameBuf = undefined;
-        const lib_name = catalog.libFileName(&lbuf, test_core, test_platform);
-        h.zip = try zip_writer.build(gpa, &.{.{ .name = lib_name, .data = h.lib }});
-        var hash: [32]u8 = undefined;
-        Sha256.hash(h.lib, &hash, .{});
-        h.sig_ok = try sig.sign(gpa, lib_name, hash, 1795737600, sig.testKeyPair());
-        Sha256.hash("other bytes", &hash, .{});
-        h.sig_bad = try sig.sign(gpa, lib_name, hash, 1795737600, sig.testKeyPair());
-        const dir = test_platform.buildbotDir().?;
-        h.routes = .{
-            .{ .path = try std.fmt.allocPrint(gpa, "/{s}/latest/{s}.zip", .{ dir, lib_name }), .response = .{ .ok = .{ .body = h.zip } } },
-            .{ .path = try std.fmt.allocPrint(gpa, "/{s}/latest/{s}.sig", .{ dir, lib_name }), .response = .{ .ok = .{ .body = h.sig_ok } } },
-        };
-        try h.server.start(testing.io, &h.routes);
+        h.served = try .init(gpa, test_platform);
+        try h.served.addCore(test_core, build_time);
+        try h.served.start();
+        h.zip = h.served.route(test_core, "zip").response.ok.body;
         h.installer = .init(.{
             .io = testing.io,
             .gpa = gpa,
             .cores_path = h.cores_path,
             .source = .{
                 .platform = platform,
-                .base_url = h.server.url(&h.base_buf, ""),
+                .base_url = h.served.url(),
                 .keys = &h.keys,
                 .fetch = .{ .connect_timeout = .fromSeconds(5), .stall_timeout = .fromSeconds(30) },
             },
@@ -281,12 +269,9 @@ const Harness = struct {
     }
 
     fn deinit(h: *Harness) void {
-        const gpa = testing.allocator;
         h.installer.join();
-        h.server.deinit();
-        for (h.routes) |r| gpa.free(r.path);
-        for ([_][]u8{ h.lib, h.zip, h.sig_ok, h.sig_bad }) |b| gpa.free(b);
-        gpa.free(h.cores_path);
+        h.served.deinit();
+        testing.allocator.free(h.cores_path);
         h.tmp.cleanup();
         logs.restore(h.log_level);
     }
@@ -311,8 +296,8 @@ const Harness = struct {
         return n;
     }
 
-    fn hits(h: *Harness) u32 {
-        return h.routes[0].hits.load(.acquire) + h.routes[1].hits.load(.acquire);
+    fn zipRoute(h: *Harness) *TestServer.Route {
+        return h.served.route(test_core, "zip");
     }
 };
 
@@ -345,7 +330,9 @@ test "a bad .sig fails and leaves no files" {
     var h: Harness = undefined;
     try h.init(test_platform);
     defer h.deinit();
-    h.routes[1].response = .{ .ok = .{ .body = h.sig_bad } };
+    var lbuf: catalog.LibNameBuf = undefined;
+    const bad = try h.served.signed(h.served.libName(&lbuf, test_core), "other bytes", build_time);
+    h.served.route(test_core, "sig").response = .{ .ok = .{ .body = bad } };
     _ = try h.installer.start(test_core, null);
     const p = try h.wait();
     try testing.expect(std.mem.startsWith(u8, p.failed, test_core ++ ": "));
@@ -358,7 +345,7 @@ test "counters advance, and cancel mid-download leaves no files" {
     try h.init(test_platform);
     defer h.deinit();
     const after = h.zip.len / 2;
-    h.routes[0].response = .{ .stall = .{ .body = h.zip, .after = after } };
+    h.zipRoute().response = .{ .stall = .{ .body = h.zip, .after = after } };
     _ = try h.installer.start(test_core, null);
     // Wait for the first half to show in the counters.
     const d: Deadline = .start(testing.io, "the first half of the download");
@@ -381,11 +368,11 @@ test "a cancelled install that ended but wasn't polled doesn't block the next st
     var h: Harness = undefined;
     try h.init(test_platform);
     defer h.deinit();
-    h.routes[0].response = .{ .stall = .{ .body = h.zip, .after = h.zip.len / 2 } };
+    h.zipRoute().response = .{ .stall = .{ .body = h.zip, .after = h.zip.len / 2 } };
     _ = try h.installer.start(test_core, null);
     h.installer.cancel();
     try test_wait.untilSet(testing.io, "the canceled install to end", &h.installer.job.?.finished);
-    h.routes[0].response = .{ .ok = .{ .body = h.zip } };
+    h.zipRoute().response = .{ .ok = .{ .body = h.zip } };
     try testing.expectEqual(Start.started, try h.installer.start(test_core, null));
     try testing.expectEqual(Poll.done, try h.wait());
 }
@@ -397,7 +384,7 @@ test "windows-aarch64 is refused with cores/commands' message, with no network a
     const s = try h.installer.start(test_core, null);
     try testing.expectEqualStrings(commands.windows_aarch64_msg, s.refused);
     try testing.expectEqual(Poll.idle, h.installer.poll());
-    try testing.expectEqual(0, h.hits());
+    try testing.expectEqual(0, h.served.totalHits());
 }
 
 test "keepMessage takes the last error line, not a note" {

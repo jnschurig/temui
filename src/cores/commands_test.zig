@@ -12,8 +12,7 @@ const pin_mod = @import("pin.zig");
 const sig = @import("sig.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const builtin = @import("builtin");
-const TestServer = @import("../testing/HttpServer.zig");
-const zip_writer = @import("../testing/zip_writer.zig");
+const ServedCore = @import("../testing/ServedCore.zig");
 const store_mod = @import("store.zig");
 const text = @import("text.zig");
 
@@ -24,7 +23,6 @@ const signed_platform: catalog.Platform = if (builtin.os.tag == .windows) .windo
 const build_time: u64 = 1795737600;
 /// The test core, served under this core name.
 const test_core = "temui_test";
-const max_routes = 16;
 
 const Harness = struct {
     tmp: testing.TmpDir,
@@ -33,14 +31,9 @@ const Harness = struct {
     ctx: Context,
     cores_path: ?[:0]u8 = null,
     keys: [1]sig.Key = undefined,
-    server: TestServer = undefined,
+    /// The loopback buildbot, once `serve` runs.
+    served: ServedCore = undefined,
     serving: bool = false,
-    routes: [max_routes]TestServer.Route = undefined,
-    route_len: usize = 0,
-    base_buf: [64]u8 = undefined,
-    /// Test-core bytes and the zips and `.sig`s built from them.
-    lib_bytes: ?[]u8 = null,
-    owned: std.ArrayList([]u8) = .empty,
     /// Extra core names `serve` also serves the test core as.
     extra: [2][]const u8 = undefined,
     extra_len: usize = 0,
@@ -55,9 +48,6 @@ const Harness = struct {
         h.err = .init(testing.allocator);
         h.cores_path = null;
         h.serving = false;
-        h.route_len = 0;
-        h.lib_bytes = null;
-        h.owned = .empty;
         h.extra_len = 0;
         h.keys = .{sig.testKey()};
         h.ctx = .{
@@ -80,10 +70,7 @@ const Harness = struct {
 
     fn deinit(h: *Harness) void {
         logs.restore(h.log_level);
-        if (h.serving) h.server.deinit();
-        for (h.owned.items) |b| testing.allocator.free(b);
-        h.owned.deinit(testing.allocator);
-        if (h.lib_bytes) |b| testing.allocator.free(b);
+        if (h.serving) h.served.deinit();
         if (h.cores_path) |cp| testing.allocator.free(cp);
         h.out.deinit();
         h.err.deinit();
@@ -111,89 +98,18 @@ const Harness = struct {
         h.ctx.source.platform = platform;
         h.cores_path = try h.tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
         h.ctx.cores_path = h.cores_path.?;
-        h.lib_bytes = try Io.Dir.cwd().readFileAlloc(testing.io, @import("test_options").test_core_path, gpa, .limited(64 << 20));
-        try h.addCore(test_core);
-        for (h.extra[0..h.extra_len]) |c| try h.addCore(c);
-        try h.server.start(testing.io, h.routes[0..h.route_len]);
+        h.served = try .init(gpa, platform);
         h.serving = true;
-        h.ctx.source.base_url = h.server.url(&h.base_buf, "");
+        try h.served.addCore(test_core, build_time);
+        for (h.extra[0..h.extra_len]) |c| try h.served.addCore(c, build_time);
+        try h.served.start();
+        h.ctx.source.base_url = h.served.url();
     }
 
     /// Also serve the test core as `core` once `serve` runs.
     fn addCoreLater(h: *Harness, core: []const u8) !void {
         h.extra[h.extra_len] = core;
         h.extra_len += 1;
-    }
-
-    fn own(h: *Harness, b: []u8) ![]u8 {
-        errdefer testing.allocator.free(b);
-        try h.owned.append(testing.allocator, b);
-        return b;
-    }
-
-    fn libName(h: *Harness, buf: *catalog.LibNameBuf, core: []const u8) []const u8 {
-        return catalog.libFileName(buf, core, h.ctx.source.platform);
-    }
-
-    /// A zip holding `data` as `entry`.
-    fn zip(h: *Harness, entry: []const u8, data: []const u8) ![]u8 {
-        return h.own(try zip_writer.build(testing.allocator, &.{.{ .name = entry, .data = data }}));
-    }
-
-    /// A `.sig` naming `name` and signing `data`'s hash with the test key.
-    fn signed(h: *Harness, name: []const u8, data: []const u8, time: u64) ![]u8 {
-        var hash: [32]u8 = undefined;
-        Sha256.hash(data, &hash, .{});
-        return h.own(try sig.sign(testing.allocator, name, hash, time, sig.testKeyPair()));
-    }
-
-    /// Adds routes for the test core served as `core`: its zip and `.sig`.
-    /// Call before `serve` starts the server (or from `serve`).
-    fn addCore(h: *Harness, core: []const u8) !void {
-        var lbuf: catalog.LibNameBuf = undefined;
-        const lib = h.libName(&lbuf, core);
-        const z = try h.zip(lib, h.lib_bytes.?);
-        const sg = try h.signed(lib, h.lib_bytes.?, build_time);
-        h.routes[h.route_len] = .{ .path = try h.urlPath(core, "zip"), .response = .{ .ok = .{ .body = z } } };
-        h.routes[h.route_len + 1] = .{ .path = try h.urlPath(core, "sig"), .response = .{ .ok = .{ .body = sg } } };
-        h.route_len += 2;
-    }
-
-    /// `/{dir}/latest/{core}_libretro.{ext}.{suffix}`.
-    fn urlPath(h: *Harness, core: []const u8, suffix: []const u8) ![]u8 {
-        var lbuf: catalog.LibNameBuf = undefined;
-        return h.own(try std.fmt.allocPrint(testing.allocator, "/{s}/latest/{s}.{s}", .{ h.ctx.source.platform.buildbotDir() orelse "none", h.libName(&lbuf, core), suffix }));
-    }
-
-    /// Serves `lib` as `core`'s new upstream build, signed with build time `time`.
-    fn setUpstream(h: *Harness, core: []const u8, lib: []const u8, time: u64) !void {
-        var lbuf: catalog.LibNameBuf = undefined;
-        const name = h.libName(&lbuf, core);
-        h.route(core, "zip").response = .{ .ok = .{ .body = try h.zip(name, lib) } };
-        h.route(core, "sig").response = .{ .ok = .{ .body = try h.signed(name, lib, time) } };
-    }
-
-    /// The test core with bytes appended: a different hash, still loadable.
-    fn variant(h: *Harness, tag: []const u8) ![]u8 {
-        return h.own(try std.mem.concat(testing.allocator, u8, &.{ h.lib_bytes.?, tag }));
-    }
-
-    fn route(h: *Harness, core: []const u8, suffix: []const u8) *TestServer.Route {
-        var pbuf: [256]u8 = undefined;
-        var lbuf: catalog.LibNameBuf = undefined;
-        const path = std.fmt.bufPrint(&pbuf, "/{s}/latest/{s}.{s}", .{ h.ctx.source.platform.buildbotDir() orelse "none", h.libName(&lbuf, core), suffix }) catch unreachable;
-        for (h.routes[0..h.route_len]) |*r| if (std.mem.eql(u8, r.path, path)) return r;
-        unreachable;
-    }
-
-    fn hits(h: *Harness, core: []const u8, suffix: []const u8) u32 {
-        return h.route(core, suffix).hits.load(.acquire);
-    }
-
-    fn totalHits(h: *Harness) u32 {
-        var n: u32 = 0;
-        for (h.routes[0..h.route_len]) |*r| n += r.hits.load(.acquire);
-        return n;
     }
 
     fn reset(h: *Harness) void {
@@ -355,7 +271,7 @@ test "remove: no cores dir" {
 // ---- install -----------------------------------------------------------
 
 fn libFile(h: *Harness, buf: *catalog.LibNameBuf) []const u8 {
-    return h.libName(buf, test_core);
+    return h.served.libName(buf, test_core);
 }
 
 fn testKeyHex() [16]u8 {
@@ -371,14 +287,14 @@ test "install: first install, then a no-op, even after upstream changes" {
 
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{}));
     var lib_hash: [32]u8 = undefined;
-    Sha256.hash(h.lib_bytes.?, &lib_hash, .{});
+    Sha256.hash(h.served.lib, &lib_hash, .{});
     const key_hex = testKeyHex();
     const want = try std.fmt.allocPrint(gpa, "installed temui_test: temui test core 1, built 2026-11-27, signed (key {s}\u{2026}), sha256 {s}\n", .{ key_hex[0..8], &text.hexPrefix(lib_hash) });
     defer gpa.free(want);
     try testing.expectEqualStrings(want, h.out.written());
     try testing.expectEqualStrings("", h.err.written());
-    try testing.expectEqual(1, h.hits(test_core, "zip"));
-    try testing.expectEqual(1, h.hits(test_core, "sig"));
+    try testing.expectEqual(1, h.served.hits(test_core, "zip"));
+    try testing.expectEqual(1, h.served.hits(test_core, "sig"));
 
     // The pin record.
     {
@@ -391,7 +307,7 @@ test "install: first install, then a no-op, even after upstream changes" {
         try testing.expectEqualStrings("temui test core", v.library_name);
         try testing.expectEqualStrings("1", v.library_version);
         try testing.expectEqual(@as(u64, 1_795_000_200), v.downloaded_at);
-        try testing.expect(std.mem.endsWith(u8, v.source_url, h.route(test_core, "zip").path));
+        try testing.expect(std.mem.endsWith(u8, v.source_url, h.served.route(test_core, "zip").path));
     }
     var lbuf: catalog.LibNameBuf = undefined;
     try h.expectFiles(&.{ "temui_test.json", libFile(&h, &lbuf) });
@@ -401,13 +317,13 @@ test "install: first install, then a no-op, even after upstream changes" {
     h.reset();
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{}));
     try testing.expectEqualStrings("temui_test is already installed (built 2026-11-27, signed)\n", h.out.written());
-    try testing.expectEqual(2, h.totalHits());
+    try testing.expectEqual(2, h.served.totalHits());
 
     // Upstream changes are ignored until `update`.
-    h.route(test_core, "zip").response = .{ .ok = .{ .body = try h.zip(libFile(&h, &lbuf), "new bytes") } };
+    h.served.route(test_core, "zip").response = .{ .ok = .{ .body = try h.served.zip(libFile(&h, &lbuf), "new bytes") } };
     h.reset();
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{}));
-    try testing.expectEqual(2, h.totalHits());
+    try testing.expectEqual(2, h.served.totalHits());
     try testing.expectEqual(lib_hash, try h.ctx.store().?.hashFile(libFile(&h, &lbuf)));
 }
 
@@ -427,7 +343,7 @@ test "install: a tampered library is detected and refused" {
     h.reset();
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
     try testing.expectEqualStrings("temui: temui_test was modified since it was pinned (its sha256 no longer matches); run: temui core update temui_test\n", h.err.written());
-    try testing.expectEqual(2, h.totalHits());
+    try testing.expectEqual(2, h.served.totalHits());
 }
 
 test "install: a missing .sig, with and without --allow-unsigned" {
@@ -435,7 +351,7 @@ test "install: a missing .sig, with and without --allow-unsigned" {
     h.init(true);
     defer h.deinit();
     try h.serve(signed_platform);
-    h.route(test_core, "sig").response = .not_found;
+    h.served.route(test_core, "sig").response = .not_found;
 
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
     try expectContains(h.err.written(), "temui: temui_test: the buildbot publishes no signature for ");
@@ -456,7 +372,7 @@ test "install: the zip's Last-Modified is the build time when unsigned" {
     h.init(true);
     defer h.deinit();
     try h.serve(.macos_aarch64);
-    h.route(test_core, "zip").response.ok.last_modified = "Fri, 27 Nov 2026 03:00:00 GMT";
+    h.served.route(test_core, "zip").response.ok.last_modified = "Fri, 27 Nov 2026 03:00:00 GMT";
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{}));
     try expectContains(h.out.written(), ", built 2026-11-27, unsigned, ");
 }
@@ -468,24 +384,24 @@ test "install: signature failures are fatal, even with --allow-unsigned" {
     try h.serve(signed_platform);
     var lbuf: catalog.LibNameBuf = undefined;
     const lib = libFile(&h, &lbuf);
-    const good = h.route(test_core, "sig").response.ok.body;
+    const good = h.served.route(test_core, "sig").response.ok.body;
 
-    const flipped = try h.own(try testing.allocator.dupe(u8, good));
+    const flipped = try h.served.own(try testing.allocator.dupe(u8, good));
     flipped[flipped.len - 1] ^= 1;
     const other_kp = try std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair.generateDeterministic(@splat(7));
     var lib_hash: [32]u8 = undefined;
-    Sha256.hash(h.lib_bytes.?, &lib_hash, .{});
-    const unknown = try h.own(try sig.sign(testing.allocator, lib, lib_hash, build_time, other_kp));
+    Sha256.hash(h.served.lib, &lib_hash, .{});
+    const unknown = try h.served.own(try sig.sign(testing.allocator, lib, lib_hash, build_time, other_kp));
 
     const cases = [_]struct { []const u8, []const u8 }{
         .{ flipped, "does not verify (bad signature); refusing\n" },
-        .{ try h.signed("other_libretro.so", h.lib_bytes.?, build_time), ".sig signs other_libretro.so, not " },
-        .{ try h.signed(lib, "some other library", build_time), " does not match its signature (sha256 " },
+        .{ try h.served.signed("other_libretro.so", h.served.lib, build_time), ".sig signs other_libretro.so, not " },
+        .{ try h.served.signed(lib, "some other library", build_time), " does not match its signature (sha256 " },
         .{ unknown, ".sig is signed with an unknown key " },
         .{ good[0 .. good.len - 1], ".sig is malformed; refusing\n" },
     };
     for (cases) |c| {
-        h.route(test_core, "sig").response = .{ .ok = .{ .body = c[0] } };
+        h.served.route(test_core, "sig").response = .{ .ok = .{ .body = c[0] } };
         for ([_]bool{ false, true }) |allow| {
             h.reset();
             try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{ .allow_unsigned = allow }));
@@ -516,10 +432,10 @@ test "install: a zip without the library, and an oversized library" {
     h.init(true);
     defer h.deinit();
     try h.serve(signed_platform);
-    const z = h.route(test_core, "zip");
+    const z = h.served.route(test_core, "zip");
     const good = z.response.ok.body;
 
-    z.response = .{ .ok = .{ .body = try h.zip("x/temui_test_libretro.so", h.lib_bytes.?) } };
+    z.response = .{ .ok = .{ .body = try h.served.zip("x/temui_test_libretro.so", h.served.lib) } };
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
     try expectContains(h.err.written(), " has no temui_test_libretro.");
     try h.expectFiles(&.{});
@@ -531,7 +447,7 @@ test "install: a zip without the library, and an oversized library" {
     try expectContains(h.err.written(), " is larger than 1024 bytes; refusing\n");
     try h.expectFiles(&.{});
     // The signature is never fetched for a library that failed to extract.
-    try testing.expectEqual(0, h.hits(test_core, "sig"));
+    try testing.expectEqual(0, h.served.hits(test_core, "sig"));
 }
 
 test "install: unsigned macOS, with its note once per run" {
@@ -546,7 +462,7 @@ test "install: unsigned macOS, with its note once per run" {
     try expectContains(h.out.written(), "installed temui_test: ");
     try expectContains(h.out.written(), "installed temui_test2: ");
     try expectContains(h.out.written(), ", unsigned, sha256 ");
-    try testing.expectEqual(0, h.hits(test_core, "sig"));
+    try testing.expectEqual(0, h.served.hits(test_core, "sig"));
 }
 
 test "install: windows-aarch64 fails with no network access" {
@@ -556,7 +472,7 @@ test "install: windows-aarch64 fails with no network access" {
     try h.serve(.windows_aarch64);
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{ "snes", test_core }, .{}));
     try testing.expectEqualStrings("temui: " ++ commands.windows_aarch64_msg ++ "\n", h.err.written());
-    try testing.expectEqual(0, h.totalHits());
+    try testing.expectEqual(0, h.served.totalHits());
 }
 
 test "install: stale temporary files are swept, fresh ones kept" {
@@ -624,12 +540,12 @@ test "update: replaces the library and rewrites the pin" {
     defer h.deinit();
     try h.serve(signed_platform);
     try installed(&h);
-    const v2 = try h.variant("v2");
-    try h.setUpstream(test_core, v2, build_time + day);
+    const v2 = try h.served.variant("v2");
+    try h.served.setUpstream(test_core, v2, build_time + day);
 
     try expectCode(&h, 0, try commands.update(&h.ctx, &.{test_core}, .{}));
     const want = try std.fmt.allocPrint(testing.allocator, "updated temui_test: 2026-11-27 {s} \u{2192} 2026-11-28 {s}\n", .{
-        &text.hexPrefix(hashOf(h.lib_bytes.?)), &text.hexPrefix(hashOf(v2)),
+        &text.hexPrefix(hashOf(h.served.lib)), &text.hexPrefix(hashOf(v2)),
     });
     defer testing.allocator.free(want);
     try testing.expectEqualStrings(want, h.out.written());
@@ -648,20 +564,20 @@ test "update --check: only the .sig is fetched, and nothing changes" {
     defer h.deinit();
     try h.serve(signed_platform);
     try installed(&h);
-    const zip_hits = h.hits(test_core, "zip");
+    const zip_hits = h.served.hits(test_core, "zip");
 
     try expectCode(&h, 0, try commands.update(&h.ctx, &.{}, .{ .check = true }));
     try testing.expectEqualStrings("temui_test is up to date (built 2026-11-27)\n", h.out.written());
 
-    const v2 = try h.variant("v2");
-    try h.setUpstream(test_core, v2, build_time + day);
+    const v2 = try h.served.variant("v2");
+    try h.served.setUpstream(test_core, v2, build_time + day);
     h.reset();
     try expectCode(&h, 10, try commands.update(&h.ctx, &.{}, .{ .check = true }));
     try expectContains(h.out.written(), "temui_test: update available: 2026-11-27 ");
     try expectContains(h.out.written(), " \u{2192} 2026-11-28 ");
-    try testing.expectEqual(zip_hits, h.hits(test_core, "zip"));
-    try testing.expectEqual(3, h.hits(test_core, "sig"));
-    try testing.expectEqual(hashOf(h.lib_bytes.?), try libHash(&h));
+    try testing.expectEqual(zip_hits, h.served.hits(test_core, "zip"));
+    try testing.expectEqual(3, h.served.hits(test_core, "sig"));
+    try testing.expectEqual(hashOf(h.served.lib), try libHash(&h));
 }
 
 test "update --check on an unsigned pin downloads but doesn't replace" {
@@ -669,17 +585,17 @@ test "update --check on an unsigned pin downloads but doesn't replace" {
     h.init(true);
     defer h.deinit();
     try h.serve(signed_platform);
-    const good_sig = h.route(test_core, "sig").response;
-    h.route(test_core, "sig").response = .not_found;
+    const good_sig = h.served.route(test_core, "sig").response;
+    h.served.route(test_core, "sig").response = .not_found;
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{ .allow_unsigned = true }));
-    h.route(test_core, "sig").response = good_sig;
-    try h.setUpstream(test_core, try h.variant("v2"), build_time + day);
+    h.served.route(test_core, "sig").response = good_sig;
+    try h.served.setUpstream(test_core, try h.served.variant("v2"), build_time + day);
     h.reset();
 
     try expectCode(&h, 10, try commands.update(&h.ctx, &.{test_core}, .{ .check = true }));
     try expectContains(h.out.written(), "temui_test: update available: unknown ");
-    try testing.expectEqual(2, h.hits(test_core, "zip"));
-    try testing.expectEqual(hashOf(h.lib_bytes.?), try libHash(&h));
+    try testing.expectEqual(2, h.served.hits(test_core, "zip"));
+    try testing.expectEqual(hashOf(h.served.lib), try libHash(&h));
     var lbuf: catalog.LibNameBuf = undefined;
     try h.expectFiles(&.{ "temui_test.json", libFile(&h, &lbuf) });
 }
@@ -691,9 +607,9 @@ test "update: an error and an update together exit 1" {
     try h.addCoreLater("temui_test2");
     try h.serve(signed_platform);
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{ test_core, "temui_test2" }, .{}));
-    const v2 = try h.variant("v2");
-    try h.setUpstream(test_core, v2, build_time + day);
-    h.route("temui_test2", "zip").response = .not_found;
+    const v2 = try h.served.variant("v2");
+    try h.served.setUpstream(test_core, v2, build_time + day);
+    h.served.route("temui_test2", "zip").response = .not_found;
     h.reset();
 
     try expectCode(&h, 1, try commands.update(&h.ctx, &.{}, .{}));
@@ -703,8 +619,8 @@ test "update: an error and an update together exit 1" {
 
     // --check too: the error wins over the available update. (It reads
     // only the `.sig`, so that is what fails.)
-    try h.setUpstream(test_core, try h.variant("v3"), build_time + 2 * day);
-    h.route("temui_test2", "sig").response = .not_found;
+    try h.served.setUpstream(test_core, try h.served.variant("v3"), build_time + 2 * day);
+    h.served.route("temui_test2", "sig").response = .not_found;
     h.reset();
     try expectCode(&h, 1, try commands.update(&h.ctx, &.{}, .{ .check = true }));
 }
@@ -715,15 +631,15 @@ test "update: a downgrade is refused, then allowed" {
     defer h.deinit();
     try h.serve(signed_platform);
     try installed(&h);
-    const old = try h.variant("old");
-    try h.setUpstream(test_core, old, build_time - 7 * day);
+    const old = try h.served.variant("old");
+    try h.served.setUpstream(test_core, old, build_time - 7 * day);
 
     for ([_]bool{ false, true }) |check| {
         h.reset();
         try expectCode(&h, 1, try commands.update(&h.ctx, &.{test_core}, .{ .check = check }));
         try testing.expectEqualStrings("temui: temui_test: buildbot offers 2026-11-20, older than pinned 2026-11-27; refusing (use --allow-downgrade)\n", h.err.written());
     }
-    try testing.expectEqual(hashOf(h.lib_bytes.?), try libHash(&h));
+    try testing.expectEqual(hashOf(h.served.lib), try libHash(&h));
 
     h.reset();
     try expectCode(&h, 0, try commands.update(&h.ctx, &.{test_core}, .{ .allow_downgrade = true }));
@@ -776,7 +692,7 @@ test "update: a name that isn't installed, nothing installed, windows-aarch64" {
     h.reset();
     try expectCode(&h, 1, try commands.update(&h.ctx, &.{"nes"}, .{}));
     try testing.expectEqualStrings("temui: fceumm is not installed; run: temui core install fceumm\n", h.err.written());
-    try testing.expectEqual(0, h.totalHits());
+    try testing.expectEqual(0, h.served.totalHits());
 
     h.ctx.source.platform = .windows_aarch64;
     h.reset();
