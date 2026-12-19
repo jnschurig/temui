@@ -33,7 +33,6 @@ const common = @import("../ui/common.zig");
 const panel = @import("../ui/panel.zig");
 const Geom = panel.Geom;
 const Line = panel.Line;
-const ConfigFile = @import("../config/Config.zig");
 const map = @import("map.zig");
 const Screen = @import("Screen.zig");
 
@@ -294,15 +293,12 @@ fn drawStatus(v: *View, w: *Writer, s: *const Screen, overflow: []const []const 
 
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
-const Store = @import("Store.zig");
 const TestScreen = @import("../testing/TestScreen.zig");
 
 const Harness = struct {
-    cfg: ConfigFile = .{},
-    store: Store = undefined,
-    screen: Screen = undefined,
+    /// The screen, its store and its effects.
+    ctl: Screen.Harness = .{},
     view: View = undefined,
-    out: Screen.Effects = .{},
     term: TestScreen = undefined,
     bytes: std.Io.Writer.Allocating = undefined,
     line_buf: [1024]u8 = undefined,
@@ -311,9 +307,7 @@ const Harness = struct {
     fn create(cols: u32, rows: u32) !*Harness {
         const h = try testing.allocator.create(Harness);
         h.* = .{};
-        h.store = .init(&h.cfg, "/nonexistent/controls.lua");
-        h.store.required = true;
-        h.screen = .init(.{}, &h.store);
+        h.ctl.init(.{});
         h.view = .init(.{ .cols = cols, .rows = rows });
         h.term = .init(cols, rows);
         h.bytes = .init(testing.allocator);
@@ -326,26 +320,24 @@ const Harness = struct {
     }
 
     fn press(h: *Harness, e: keys.Event) void {
-        h.out.clear();
-        h.screen.handle(.{ .key = e }, &h.out);
+        _ = h.ctl.press(e);
     }
 
     fn char(h: *Harness, c: u21) void {
-        h.press(.typed(c));
+        _ = h.ctl.char(c);
     }
 
     fn named(h: *Harness, n: keys.Named) void {
-        h.press(keys.Event.named(n));
+        _ = h.ctl.named(n);
     }
 
     fn openAt(h: *Harness, at: ?map.System) void {
-        h.out.clear();
-        h.screen.open(at, &h.out);
+        h.ctl.openAt(at);
     }
 
     fn render(h: *Harness) !void {
         h.bytes.clearRetainingCapacity();
-        try h.view.draw(&h.bytes.writer, &h.screen);
+        try h.view.draw(&h.bytes.writer, &h.ctl.screen);
         try h.term.feed(h.bytes.written());
     }
 
@@ -413,7 +405,7 @@ test "system list: a pane of system names, the selection; the status line" {
     try testing.expect(!h.rowSelected(4, 1, 10));
 
     // config.lua overriding controls.lua is noted for the selected system.
-    const gb = h.store.systems.getPtr(.gb);
+    const gb = h.ctl.store.systems.getPtr(.gb);
     gb.source = .config;
     gb.config_sets = true;
     gb.saved = map.System.gb.defaults();
@@ -531,8 +523,8 @@ test "confirmation, error and help boxes; a message on the status line" {
     try h.render();
     try testing.expect(h.lineHas(14, "SNES: back to the built-in controls"));
 
-    h.out.clear();
-    h.screen.showError(&.{ "could not save controls.lua: AccessDenied", "kept until temui quits" }, &h.out);
+    h.ctl.out.clear();
+    h.ctl.screen.showError(&.{ "could not save controls.lua: AccessDenied", "kept until temui quits" }, &h.ctl.out);
     try h.render();
     const e = h.rowOf("could not save controls.lua: AccessDenied").?;
     try testing.expect(h.lineHas(e + 1, "kept until temui quits"));
@@ -555,19 +547,19 @@ test "confirmation, error and help boxes; a message on the status line" {
 test "warnings: not saved, not required, and the override note in the view" {
     var h = try Harness.create(100, 18);
     defer h.destroy();
-    h.store.path = null;
+    h.ctl.store.path = null;
     h.openAt(null);
     try h.render();
     try testing.expectEqualStrings(" " ++ Screen.not_saved_text, h.trimmed(2));
     try testing.expectEqualStrings(" System   │", h.trimmed(3));
 
-    h.store.path = "/x/controls.lua";
-    h.store.required = false;
+    h.ctl.store.path = "/x/controls.lua";
+    h.ctl.store.required = false;
     try h.render();
     try testing.expectEqualStrings(" " ++ Screen.not_required_text, h.trimmed(2));
 
-    h.store.required = true;
-    const s = h.store.systems.getPtr(.snes);
+    h.ctl.store.required = true;
+    const s = h.ctl.store.systems.getPtr(.snes);
     s.config_sets = true;
     s.saved = map.System.snes.defaults();
     h.named(.enter);
