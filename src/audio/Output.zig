@@ -553,30 +553,36 @@ test "mute and volume change the gain, not how fast the ring drains" {
     try testing.expectEqual(0, o.underruns.load(.monotonic));
 }
 
-test "the volume keys unmute, stepping from the volume kept while muted" {
+// The step's arithmetic (clamping, off-grid levels) is `Gain.volumeAfter`'s
+// test; this is what `Output` adds to it.
+test "the volume keys step by volume_step and unmute; mute toggles; setVolume clamps" {
     var o = try testOutput(48000);
     defer o.deinit(testing.allocator);
-    const Case = struct { pct: u8, up: bool, want: u8 };
-    for ([_]Case{
-        .{ .pct = 60, .up = true, .want = 80 },
-        .{ .pct = 60, .up = false, .want = 40 },
-        .{ .pct = 100, .up = true, .want = 100 },
-        .{ .pct = 0, .up = false, .want = 0 },
-    }) |c| {
-        o.setVolume(c.pct);
-        o.muted.store(true, .monotonic);
-        const unmuted = if (c.up) o.volumeUp() else o.volumeDown();
-        try testing.expect(unmuted);
-        try testing.expect(!o.isMuted());
-        try testing.expectEqual(c.want, o.volumePercent());
-    }
-    // Unmuted, a step only changes the volume.
+    try testing.expectEqual(100, o.volumePercent());
+    try testing.expect(o.toggleMute());
+    try testing.expect(o.isMuted());
+    try testing.expect(!o.toggleMute());
+    try testing.expect(!o.isMuted());
+
+    // Muted, a step unmutes, stepping from the volume kept while muted.
     o.setVolume(60);
-    try testing.expect(!o.volumeUp());
+    _ = o.toggleMute();
+    try testing.expect(o.volumeUp());
     try testing.expect(!o.isMuted());
     try testing.expectEqual(80, o.volumePercent());
-    try testing.expect(!o.volumeDown());
+    _ = o.toggleMute();
+    try testing.expect(o.volumeDown());
+    try testing.expect(!o.isMuted());
     try testing.expectEqual(60, o.volumePercent());
+
+    // Unmuted, a step only changes the volume, by `volume_step`.
+    o.volume_step = 30;
+    try testing.expect(!o.volumeDown());
+    try testing.expect(!o.isMuted());
+    try testing.expectEqual(30, o.volumePercent());
+
+    o.setVolume(250);
+    try testing.expectEqual(100, o.volumePercent());
 }
 
 test "open rejects an unusable sample rate before touching the device" {
@@ -686,43 +692,4 @@ test "a stop temui asked for isn't a failure; one it didn't is" {
     onEvent(&o, .stopped);
     try testing.expect(o.failed());
     try testing.expect(o.failed()); // logged once, still failed
-}
-
-test "mute toggles; volume steps by 20 % and clamps" {
-    var o = try testOutput(48000);
-    defer o.deinit(testing.allocator);
-    try testing.expectEqual(100, o.volumePercent());
-    _ = o.volumeUp();
-    try testing.expectEqual(100, o.volumePercent());
-    for (0..6) |_| _ = o.volumeDown();
-    try testing.expectEqual(0, o.volumePercent());
-    _ = o.volumeUp();
-    try testing.expectEqual(20, o.volumePercent());
-    try testing.expect(o.toggleMute());
-    try testing.expect(o.isMuted());
-    try testing.expect(!o.toggleMute());
-}
-
-test "the volume keys step by audio.step from any start level" {
-    var o = try testOutput(48000);
-    defer o.deinit(testing.allocator);
-    o.volume_step = 30;
-    for ([_]u8{ 70, 40, 10, 0, 0 }) |want| {
-        _ = o.volumeDown();
-        try testing.expectEqual(want, o.volumePercent());
-    }
-    for ([_]u8{ 30, 60, 90, 100, 100 }) |want| {
-        _ = o.volumeUp();
-        try testing.expectEqual(want, o.volumePercent());
-    }
-    // A start level off the step's grid moves by one step.
-    o.volume_step = 20;
-    o.setVolume(45);
-    _ = o.volumeUp();
-    try testing.expectEqual(65, o.volumePercent());
-    _ = o.volumeDown();
-    _ = o.volumeDown();
-    try testing.expectEqual(25, o.volumePercent());
-    o.setVolume(250);
-    try testing.expectEqual(100, o.volumePercent());
 }
