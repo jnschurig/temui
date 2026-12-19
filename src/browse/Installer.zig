@@ -71,6 +71,8 @@ const Job = struct {
         const dir = Io.Dir.cwd().createDirPathOpen(io, job.cfg.cores_path, .{ .open_options = .{ .iterate = true } }) catch |err| {
             var why: resolve.Reason = .{};
             resolve.cannotOpenCores(&why, job.cfg.cores_path, err);
+            // Only OOM: `poll` then says "the install failed", and
+            // `cannotOpenCores` logged the cause.
             job.err.writer.print("temui: {s}\n", .{why.message()}) catch {};
             return .failed;
         };
@@ -98,6 +100,8 @@ const Job = struct {
             error.Canceled => return .canceled,
             error.Reported => return .failed,
             error.OutOfMemory, error.WriteFailed => {
+                // Only OOM: `poll` then says "the install failed", and the
+                // cause is logged on the next line.
                 job.err.writer.print("temui: {s}: {t}\n", .{ job.core, err }) catch {};
                 log.warn("install {s}: {t}", .{ job.core, err });
                 return .failed;
