@@ -13,6 +13,7 @@ const Io = std.Io;
 const host = @import("../libretro/host.zig");
 const layout = @import("layout.zig");
 const names = @import("names.zig");
+const rom_hash_mod = @import("rom_hash.zig");
 const state_file = @import("state_file.zig");
 const Writer = @import("Writer.zig");
 
@@ -56,8 +57,6 @@ const Pending = struct {
 
 const Kind = std.meta.Tag(layout.Which);
 
-/// The ROM hash comes from the ROM's bytes as the host loaded them, else
-/// from its file.
 pub fn init(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout.Rom, writer: *Writer) !States {
     // Temporaries a killed run left behind (the writer doesn't sweep).
     var db: layout.PathBuf = undefined;
@@ -69,8 +68,7 @@ pub fn init(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout
 /// The loaded ROM's hash, as states record it: of its bytes as the host
 /// loaded them, else of its file.
 pub fn romHash(io: Io) !u64 {
-    const rh = @import("rom_hash.zig");
-    return if (host.romData()) |d| rh.ofBytes(d) else rh.ofFile(io, host.romPath());
+    return if (host.romData()) |d| rom_hash_mod.ofBytes(d) else rom_hash_mod.ofFile(io, host.romPath());
 }
 
 pub fn deinit(s: *States) void {
