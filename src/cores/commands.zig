@@ -503,14 +503,25 @@ fn commit(r: *Run, core: []const u8, f: *Fetched) !void {
     log.info("{s}: pinned sha256 {s}", .{ core, &hash_hex });
 }
 
+/// `built 2026-11-27`, or `build date unknown`.
+const BuiltOnly = struct {
+    t: ?u64,
+    pub fn format(b: BuiltOnly, w: *Writer) Writer.Error!void {
+        if (b.t) |t| try w.print("built {s}", .{&text.dateOf(t)}) else try w.writeAll("build date unknown");
+    }
+};
+
+fn builtOnly(t: ?u64) BuiltOnly {
+    return .{ .t = t };
+}
+
 /// `built 2026-11-27, signed`, or `build date unknown, unsigned`.
 const BuiltSummary = struct {
     build_time: ?u64,
     signed: bool,
 
     pub fn format(b: BuiltSummary, w: *Writer) Writer.Error!void {
-        if (b.build_time) |t| try w.print("built {s}", .{&text.dateOf(t)}) else try w.writeAll("build date unknown");
-        try w.writeAll(if (b.signed) ", signed" else ", unsigned");
+        try w.print("{f}{s}", .{ builtOnly(b.build_time), if (b.signed) ", signed" else ", unsigned" });
     }
 };
 
@@ -521,8 +532,7 @@ fn builtSummary(build_time: ?u64, signed: bool) BuiltSummary {
 /// `installed snes9x: Snes9x 1.63, built 2026-11-27, signed (key d28989b6…), sha256 3fa1c2d4e5f6`.
 /// The core's strings are sanitized.
 pub fn printInstalled(w: *Writer, verb: []const u8, core: []const u8, info: host.ProbeInfo, build_time: ?u64, key_id: ?[8]u8, hash: [32]u8) !void {
-    try w.print("{s} {s}: {f} {f}, ", .{ verb, core, text.sanitized(info.library_name), text.sanitized(info.library_version) });
-    if (build_time) |t| try w.print("built {s}, ", .{&text.dateOf(t)}) else try w.writeAll("build date unknown, ");
+    try w.print("{s} {s}: {f} {f}, {f}, ", .{ verb, core, text.sanitized(info.library_name), text.sanitized(info.library_version), builtOnly(build_time) });
     if (key_id) |k| {
         try w.print("signed (key {s}…)", .{std.fmt.bytesToHex(k, .lower)[0..8]});
     } else try w.writeAll("unsigned");
@@ -629,18 +639,6 @@ fn refuseDowngrade(r: *Run, core: []const u8, old: pin_mod.Pin, new_time: ?u64) 
     return log_mod.report(.cores, r.ctx.err, "{s}: buildbot offers {s}, older than pinned {s}; refusing (use --allow-downgrade)", .{
         core, &text.dateOf(offered), &text.dateOf(pinned),
     });
-}
-
-/// `built 2026-11-27`, or `build date unknown`.
-const BuiltOnly = struct {
-    t: ?u64,
-    pub fn format(b: BuiltOnly, w: *Writer) Writer.Error!void {
-        if (b.t) |t| try w.print("built {s}", .{&text.dateOf(t)}) else try w.writeAll("build date unknown");
-    }
-};
-
-fn builtOnly(t: ?u64) BuiltOnly {
-    return .{ .t = t };
 }
 
 /// `2026-11-20 3fa1c2d4e5f6 → 2026-11-27 8bb521a0b1c2`, naming a repair.
