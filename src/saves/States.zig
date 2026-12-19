@@ -487,6 +487,22 @@ pub fn deleteNamed(s: *States, name: []const u8) !void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+
+/// Test-only: a state file of the loaded core's current state. The core's
+/// name and version are its own unless given. Caller frees.
+pub fn stateBytesForTest(fields: struct { rom_hash: u64, core_name: ?[]const u8 = null, core_version: ?[]const u8 = null, time: i64 = 1 }) ![]u8 {
+    const payload = try testing.allocator.alloc(u8, host.serializeSize());
+    defer testing.allocator.free(payload);
+    try host.serialize(payload);
+    const si = host.systemInfo();
+    return state_file.encodeAlloc(testing.allocator, .{
+        .time = fields.time,
+        .rom_hash = fields.rom_hash,
+        .payload_len = payload.len,
+        .core_name = fields.core_name orelse si.name,
+        .core_version = fields.core_version orelse si.version,
+    }, payload);
+}
 const logs = @import("../testing/logs.zig");
 const lr = @import("libretro");
 const env = @import("../libretro/env.zig");
@@ -542,19 +558,14 @@ const Fixture = struct {
         try f.tmp.dir.writeFile(testing.io, .{ .sub_path = layout.join(&pb, dir, layout.stateName(&nb, which)), .data = bytes });
     }
 
-    /// A state for the loaded game, with `h`'s fields changed.
+    /// A state for the loaded game, with these fields changed.
     fn stateBytes(f: *Fixture, change: struct { rom_hash: ?u64 = null, core_name: ?[]const u8 = null, core_version: ?[]const u8 = null, time: i64 = 1 }) ![]u8 {
-        const payload = try testing.allocator.alloc(u8, host.serializeSize());
-        defer testing.allocator.free(payload);
-        try host.serialize(payload);
-        const si = host.systemInfo();
-        return state_file.encodeAlloc(testing.allocator, .{
-            .time = change.time,
+        return stateBytesForTest(.{
             .rom_hash = change.rom_hash orelse f.s.rom_hash,
-            .payload_len = payload.len,
-            .core_name = change.core_name orelse si.name,
-            .core_version = change.core_version orelse si.version,
-        }, payload);
+            .core_name = change.core_name,
+            .core_version = change.core_version,
+            .time = change.time,
+        });
     }
 };
 
