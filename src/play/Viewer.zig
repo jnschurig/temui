@@ -677,10 +677,7 @@ const Harness = struct {
 
     /// Screen row `r` as text, the window's width of it.
     fn row(h: *const Harness, buf: []u8, r: u32) []const u8 {
-        const line = h.screen.line(buf, r);
-        var it: std.unicode.Utf8Iterator = .{ .bytes = line, .i = 0 };
-        for (0..h.cols) |_| _ = it.nextCodepointSlice();
-        return line[0..it.i];
+        return h.screen.span(buf, r, 1, h.cols);
     }
 
     fn deinit(h: *Harness) void {
@@ -715,18 +712,6 @@ fn viewSource(seq: u64, view: Modes.View) Source {
 
 fn contains(hay: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, hay, needle) != null;
-}
-
-/// The two screens agree on every cell of the top `cols`×`rows`.
-fn expectSameScreen(want: *const TestScreen, got: *const TestScreen, cols: u32, rows: u32) !void {
-    for (1..rows + 1) |r| for (1..cols + 1) |c| {
-        const a = want.at(@intCast(r), @intCast(c));
-        const b = got.at(@intCast(r), @intCast(c));
-        if (a.cp != b.cp or a.bg != b.bg) {
-            std.debug.print("cell {d},{d}: want '{u}' bg {any}, got '{u}' bg {any}\n", .{ r, c, a.cp, a.bg, b.cp, b.bg });
-            return error.TestUnexpectedResult;
-        }
-    };
 }
 
 test "the first update presents; an unchanged frame is not re-sent" {
@@ -930,7 +915,7 @@ test "the menu is drawn, then closed with its cells repainted" {
 
     try v.update(viewSource(1, tui_view), &h.stats, 2);
     try testing.expectEqual(null, v.drawn.?.menu);
-    try expectSameScreen(&ref.screen, &h.screen, 40, menu_rows);
+    try TestScreen.expectSame(&ref.screen, &h.screen, 40, menu_rows);
 }
 
 test "the menu draws the items the view gives: no way back to the game when disabled" {
@@ -1022,7 +1007,7 @@ test "a centered box over the menu; new frames keep clear of both" {
 
     // Both close: no stale cells.
     try v.update(viewSource(2, tui_view), &h.stats, 19 * ms);
-    try expectSameScreen(&ref.screen, &h.screen, 40, menu_rows);
+    try TestScreen.expectSame(&ref.screen, &h.screen, 40, menu_rows);
 }
 
 test "resize re-centers and redraws an open box" {
