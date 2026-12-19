@@ -185,13 +185,7 @@ pub fn inUse(comptime E: type, err: E) (E || error{InUse}) {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
-
-fn countEntries(dir: Io.Dir) !usize {
-    var n: usize = 0;
-    var it = dir.iterate();
-    while (try it.next(testing.io)) |_| n += 1;
-    return n;
-}
+const tmp_mod = @import("../testing/tmp.zig");
 
 test "temp names keep the extension last" {
     var buf: TempNameBuf = undefined;
@@ -212,7 +206,7 @@ test "atomic write leaves only the final file" {
     const got = try tmp.dir.readFileAlloc(testing.io, "a.json", gpa, .limited(16));
     defer gpa.free(got);
     try testing.expectEqualStrings("two", got);
-    try testing.expectEqual(@as(usize, 1), try countEntries(tmp.dir));
+    try testing.expectEqual(@as(usize, 1), try tmp_mod.countEntries(tmp.dir));
 }
 
 test "keep_bak keeps the replaced file, and only when there is one" {
@@ -250,7 +244,7 @@ test "discard deletes the temp file" {
     defer tmp.cleanup();
     var tf = try createTemp(testing.io, tmp.dir, "a.json");
     tf.discard();
-    try testing.expectEqual(@as(usize, 0), try countEntries(tmp.dir));
+    try testing.expectEqual(@as(usize, 0), try tmp_mod.countEntries(tmp.dir));
 }
 
 test "sweepTemps deletes only old temp files" {
@@ -271,6 +265,6 @@ test "sweepTemps deletes only old temp files" {
     }
 
     try testing.expectEqual(@as(u32, 1), try sweepTemps(testing.io, tmp.dir, now, default_temp_max_age));
-    try testing.expectEqual(@as(usize, 2), try countEntries(tmp.dir));
+    try testing.expectEqual(@as(usize, 2), try tmp_mod.countEntries(tmp.dir));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, old.name(), .{}));
 }
