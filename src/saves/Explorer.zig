@@ -47,7 +47,6 @@ const log = std.log.scoped(.saves);
 
 const Explorer = @This();
 
-const KeySpec = keytable.KeySpec;
 /// One named state: its name (owned by the listing) and save time.
 pub const Entry = States.Named;
 

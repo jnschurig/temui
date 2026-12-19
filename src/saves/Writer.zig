@@ -129,13 +129,6 @@ pub fn poll(w: *Writer) ?Result {
     return w.results.orderedRemove(0);
 }
 
-/// Whether jobs are queued or being written.
-pub fn busy(w: *Writer) bool {
-    w.mutex.lockUncancelable(w.io);
-    defer w.mutex.unlock(w.io);
-    return w.jobs.items.len > 0;
-}
-
 /// Whether jobs are queued or being written, or results wait for `poll`.
 pub fn pending(w: *Writer) bool {
     w.mutex.lockUncancelable(w.io);
@@ -189,7 +182,7 @@ fn perform(w: *Writer, job: Job) Result {
     const t0 = Io.Clock.awake.now(w.io);
     var r: Result = .{ .tag = job.tag, .size = job.bytes.len, .duration_ns = 0, .err = null };
     r.path_len = layout.join(&r.path_buf, job.dir, job.name).len;
-    if (writeJob(w.io, w.root, job)) {
+    if (atomic.writeAtomicIn(w.io, w.root, job.dir, job.name, job.bytes, .{ .keep_bak = job.keep_bak })) {
         r.duration_ns = elapsed(w.io, t0);
         log.info("wrote {s} ({d} bytes) in {d:.1} ms", .{ r.path(), r.size, @as(f64, @floatFromInt(r.duration_ns)) / std.time.ns_per_ms });
     } else |err| {
@@ -202,10 +195,6 @@ fn perform(w: *Writer, job: Job) Result {
 
 fn elapsed(io: Io, t0: Io.Timestamp) u64 {
     return @intCast(@max(0, t0.durationTo(Io.Clock.awake.now(io)).nanoseconds));
-}
-
-fn writeJob(io: Io, root: Io.Dir, job: Job) !void {
-    return atomic.writeAtomicIn(io, root, job.dir, job.name, job.bytes, .{ .keep_bak = job.keep_bak });
 }
 
 // ---- Thread priority -----------------------------------------------------
@@ -327,7 +316,6 @@ test "drain waits for pending jobs" {
     @memset(big, 'z');
     try w.submit(testTag(7), "s", "big.state", big, true);
     w.drain();
-    try testing.expect(!w.busy());
     const st = try tmp.dir.statFile(testing.io, "s/big.state", .{});
     try testing.expectEqual(@as(u64, 4 << 20), st.size);
     try testing.expectEqual(testTag(7), w.poll().?.tag);
