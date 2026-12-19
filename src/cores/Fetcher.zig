@@ -158,8 +158,9 @@ pub fn deinit(f: *Fetcher) void {
 
 /// GETs `url` into `sink`, failing past `max_bytes`. A 404 is a result, not
 /// an error; any other non-2xx status is `HttpStatus`. On error `diag` holds
-/// the reason. `sink` is written from another task, so the caller must not
-/// touch it until this returns.
+/// the reason, for the caller to report and log (it isn't logged here).
+/// `sink` is written from another task, so the caller must not touch it
+/// until this returns.
 pub fn get(
     f: *Fetcher,
     url: []const u8,
@@ -222,11 +223,9 @@ pub fn get(
                     const ms = limit.toMilliseconds();
                     if (connected) {
                         diag.set("{f}: no data for {d} ms (stall timeout)", .{ text.redacted(url), ms });
-                        log.warn("{s}", .{diag.message()});
                         return error.StallTimeout;
                     }
                     diag.set("{f}: no connection after {d} ms (connect timeout)", .{ text.redacted(url), ms });
-                    log.warn("{s}", .{diag.message()});
                     return error.ConnectTimeout;
                 }
                 if (progress) |p| if (connected) switch (p) {
@@ -280,7 +279,6 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
         var req = f.client.request(.GET, uri, .{ .redirect_behavior = .unhandled }) catch |err| switch (err) {
             error.CertificateBundleLoadFailure => {
                 diag.set("{f}: cannot load the system certificate store", .{text.redacted(current)});
-                log.warn("{s}", .{diag.message()});
                 return error.CertificateBundleLoadFailure;
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -317,7 +315,6 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
             };
             if (!checkHop(url, next)) {
                 diag.set("refused redirect from {f} to {f}", .{ text.redacted(current), text.redacted(next) });
-                log.warn("{s}", .{diag.message()});
                 return error.RedirectRefused;
             }
             log.info("redirect {d} to {f}", .{ @backingInt(head.status), text.redacted(next) });
@@ -332,7 +329,6 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
         }
         if (head.status.class() != .success) {
             diag.set("{f}: HTTP {d} {f}", .{ text.redacted(current), @backingInt(head.status), text.sanitized(head.reason) });
-            log.warn("{s}", .{diag.message()});
             return error.HttpStatus;
         }
 
@@ -373,18 +369,15 @@ fn failed(diag: *Diagnostic, url: []const u8, err: anyerror) GetError {
     if (err == error.Canceled) return error.Canceled;
     if (err == error.OutOfMemory) return error.OutOfMemory;
     diag.set("{f}: {t}", .{ text.redacted(url), err });
-    log.warn("{s}", .{diag.message()});
     return error.RequestFailed;
 }
 
 fn sinkFailed(diag: *Diagnostic, url: []const u8, capped: *const Capped, max_bytes: u64) GetError {
     if (capped.exceeded) {
         diag.set("{f}: larger than {d} bytes", .{ text.redacted(url), max_bytes });
-        log.warn("{s}", .{diag.message()});
         return error.TooLarge;
     }
     diag.set("{f}: cannot write the download", .{text.redacted(url)});
-    log.warn("{s}", .{diag.message()});
     return error.SinkFailed;
 }
 

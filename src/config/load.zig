@@ -54,9 +54,9 @@ pub const Loaded = union(enum) {
     defaults: Why,
     /// The file (or the built-in config) ran and returned `value`.
     loaded: Ran,
-    /// The file couldn't be read or run, or `controls.lua` couldn't. `message` is `file:line: message`
-    /// for Lua errors (`file` relative to the config's directory), or what
-    /// went wrong reading it.
+    /// The file couldn't be read or run, or `controls.lua` couldn't.
+    /// `message` is `file:line: message` for Lua errors (`file` relative to
+    /// the config's directory), or what went wrong reading it.
     failed: struct { path: []const u8, output: []const u8, message: []const u8 },
 
     pub const Why = union(enum) {

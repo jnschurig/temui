@@ -193,13 +193,14 @@ const Run = struct {
     /// Starts a run: refuses windows-aarch64 before any network access, and
     /// sweeps temporary files left by a killed run.
     fn begin(ctx: *const Context) !?Store {
-        if (ctx.platform.buildbotDir() == null) {
+        if (ctx.source.platform.buildbotDir() == null) {
             try ctx.err.print("temui: {s}\n", .{windows_aarch64_msg});
             log.warn("{s}", .{windows_aarch64_msg});
             return null;
         }
         const s = ctx.store() orelse {
             try ctx.err.writeAll("temui: no cores directory\n");
+            log.warn("no cores directory", .{});
             return null;
         };
         if (s.sweepTemps(ctx.now(), store_mod.default_temp_max_age)) |n| {
@@ -259,8 +260,8 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     const gpa = ctx.gpa;
     var lbuf: catalog.LibNameBuf = undefined;
     const lib_name = r.store.libName(&lbuf, core);
-    const dir = ctx.platform.buildbotDir().?;
-    const zip_url = try std.fmt.allocPrint(gpa, "{s}/{s}/latest/{s}.zip", .{ ctx.base_url, dir, lib_name });
+    const dir = ctx.source.platform.buildbotDir().?;
+    const zip_url = try std.fmt.allocPrint(gpa, "{s}/{s}/latest/{s}.zip", .{ ctx.source.base_url, dir, lib_name });
     errdefer gpa.free(zip_url);
 
     // 1. The zip, to a temporary file that is always deleted.
@@ -279,7 +280,7 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
             .{ .line = .{ .out = ctx.err, .label = zip_name } }
         else
             null;
-        const res = r.fetcher.get(zip_url, &fw.interface, ctx.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
+        const res = r.fetcher.get(zip_url, &fw.interface, ctx.source.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             error.SinkFailed => return fw.err orelse err,
             else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
@@ -287,8 +288,8 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         if (res.status == .not_found) {
             const alt: ?[]const u8 = if (system) |sys| sys.alternative() else null;
             if (alt != null and !std.mem.eql(u8, alt.?, core))
-                return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.platform.name(), alt.? });
-            return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot", .{ core, ctx.platform.name() });
+                return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.source.platform.name(), alt.? });
+            return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot", .{ core, ctx.source.platform.name() });
         }
         fw.interface.flush() catch return fw.err.?;
         break :blk res.last_modified;
@@ -306,11 +307,11 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
         var zr = zip_file.reader(ctx.io, &rbuf);
         var wbuf: [64 * 1024]u8 = undefined;
         var lw = lib_tmp.file.writer(ctx.io, &wbuf);
-        break :blk extract.extractEntry(&zr, lib_name, &lw.interface, ctx.limits.lib_bytes) catch |err| switch (err) {
+        break :blk extract.extractEntry(&zr, lib_name, &lw.interface, ctx.source.limits.lib_bytes) catch |err| switch (err) {
             error.Canceled => return err,
             error.WriteFailed => return lw.err orelse err,
             error.EntryMissing => return log_mod.report(.cores, ctx.err, "{s}: {f} has no {s}", .{ core, text.redacted(zip_url), lib_name }),
-            error.TooLarge => return log_mod.report(.cores, ctx.err, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.limits.lib_bytes }),
+            error.TooLarge => return log_mod.report(.cores, ctx.err, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.source.limits.lib_bytes }),
             else => return log_mod.report(.cores, ctx.err, "{s}: {f} is not a usable zip archive ({t})", .{ core, text.redacted(zip_url), err }),
         };
     };
@@ -321,7 +322,7 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     // 3. The signature, where the buildbot signs.
     var build_time = last_modified;
     var key_id: ?[8]u8 = null;
-    if (ctx.platform.signed()) {
+    if (ctx.source.platform.signed()) {
         var sig_buf: [max_sig_bytes]u8 = undefined;
         if (try fetchSig(r, core, lib_name, &sig_buf)) |v| {
             try verifySig(ctx, core, lib_name, v, ex.sha256);
@@ -356,10 +357,10 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     };
 }
 
-/// `Canceled` once `ctx.fetch.cancel` is set (install on launch), between
+/// `Canceled` once `ctx.source.fetch.cancel` is set (install on launch), between
 /// the stages a download already checks within.
 fn checkCanceled(ctx: *const Context) error{Canceled}!void {
-    const c = ctx.fetch.cancel orelse return;
+    const c = ctx.source.fetch.cancel orelse return;
     if (c.load(.acquire)) {
         log.info("install canceled", .{});
         return error.Canceled;
@@ -368,7 +369,7 @@ fn checkCanceled(ctx: *const Context) error{Canceled}!void {
 
 /// Verifies `v` against the library's hash, reporting each failure kind.
 fn verifySig(ctx: *const Context, core: []const u8, lib_name: []const u8, v: sig.Sig, lib_hash: [32]u8) !void {
-    sig.verify(v, lib_name, lib_hash, ctx.keys) catch |err| return switch (err) {
+    sig.verify(v, lib_name, lib_hash, ctx.source.keys) catch |err| return switch (err) {
         error.Malformed => unreachable, // parse checked it
         error.UnknownKey => log_mod.report(.cores, ctx.err, "{s}: {s}.sig is signed with an unknown key {s}; refusing", .{ core, lib_name, &std.fmt.bytesToHex(v.key_id, .lower) }),
         error.BadSignature => log_mod.report(.cores, ctx.err, "{s}: {s}.sig does not verify (bad signature); refusing", .{ core, lib_name }),
@@ -388,11 +389,11 @@ const max_sig_bytes = 4096;
 /// without the flag, a network error or a malformed file is reported.
 fn fetchSig(r: *Run, core: []const u8, lib_name: []const u8, buf: *[max_sig_bytes]u8) !?sig.Sig {
     const ctx = r.ctx;
-    const url = try std.fmt.allocPrint(ctx.gpa, "{s}/{s}/latest/{s}.sig", .{ ctx.base_url, ctx.platform.buildbotDir().?, lib_name });
+    const url = try std.fmt.allocPrint(ctx.gpa, "{s}/{s}/latest/{s}.sig", .{ ctx.source.base_url, ctx.source.platform.buildbotDir().?, lib_name });
     defer ctx.gpa.free(url);
     var out: Writer = .fixed(buf);
     var diag: Fetcher.Diagnostic = .{};
-    const res = r.fetcher.get(url, &out, @min(ctx.limits.sig_bytes, buf.len), null, &diag) catch |err| switch (err) {
+    const res = r.fetcher.get(url, &out, @min(ctx.source.limits.sig_bytes, buf.len), null, &diag) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => return err,
         else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
     };
@@ -407,9 +408,12 @@ fn fetchSig(r: *Run, core: []const u8, lib_name: []const u8, buf: *[max_sig_byte
 }
 
 pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 {
+    // `install`, `update` and `installLaunchInner` each set up the run by
+    // hand: a `Fetcher` must not move, so no shared constructor can return
+    // one.
     const s = try Run.begin(ctx) orelse return 1;
     var fetcher: Fetcher = undefined;
-    try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
+    try fetcher.init(ctx.gpa, ctx.io, ctx.source.fetch);
     defer fetcher.deinit();
     var r: Run = .{ .ctx = ctx, .store = s, .fetcher = &fetcher, .flags = flags };
     return r.each(names, installOne);
@@ -417,7 +421,7 @@ pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8
 
 /// Install on launch (the TUI): installs `core`, which `resolve` found
 /// missing, for `system`. One core, never `--allow-unsigned`. Set
-/// `ctx.fetch.cancel` to stop it between reads and stages (`Canceled`,
+/// `ctx.source.fetch.cancel` to stop it between reads and stages (`Canceled`,
 /// leaving no files) and `ctx.counters` to follow the download. Every other
 /// failure is printed to `ctx.err` as a `temui: ` line, logged, and
 /// returned as `Reported`; the result line goes to `ctx.out`.
@@ -429,9 +433,10 @@ pub fn installForLaunch(ctx: *const Context, core: []const u8, system: ?catalog.
 }
 
 fn installLaunchInner(ctx: *const Context, core: []const u8, system: ?catalog.System) anyerror!void {
+    // Set up by hand, as in `install`.
     const s = try Run.begin(ctx) orelse return error.Reported;
     var fetcher: Fetcher = undefined;
-    try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
+    try fetcher.init(ctx.gpa, ctx.io, ctx.source.fetch);
     defer fetcher.deinit();
     var r: Run = .{ .ctx = ctx, .store = s, .fetcher = &fetcher, .flags = .{} };
     var f = try fetchCore(&r, core, system);
@@ -503,14 +508,25 @@ fn commit(r: *Run, core: []const u8, f: *Fetched) !void {
     log.info("{s}: pinned sha256 {s}", .{ core, &hash_hex });
 }
 
+/// `built 2026-11-27`, or `build date unknown`.
+const BuiltOnly = struct {
+    t: ?u64,
+    pub fn format(b: BuiltOnly, w: *Writer) Writer.Error!void {
+        if (b.t) |t| try w.print("built {s}", .{&text.dateOf(t)}) else try w.writeAll("build date unknown");
+    }
+};
+
+fn builtOnly(t: ?u64) BuiltOnly {
+    return .{ .t = t };
+}
+
 /// `built 2026-11-27, signed`, or `build date unknown, unsigned`.
 const BuiltSummary = struct {
     build_time: ?u64,
     signed: bool,
 
     pub fn format(b: BuiltSummary, w: *Writer) Writer.Error!void {
-        if (b.build_time) |t| try w.print("built {s}", .{&text.dateOf(t)}) else try w.writeAll("build date unknown");
-        try w.writeAll(if (b.signed) ", signed" else ", unsigned");
+        try w.print("{f}{s}", .{ builtOnly(b.build_time), if (b.signed) ", signed" else ", unsigned" });
     }
 };
 
@@ -521,8 +537,7 @@ fn builtSummary(build_time: ?u64, signed: bool) BuiltSummary {
 /// `installed snes9x: Snes9x 1.63, built 2026-11-27, signed (key d28989b6…), sha256 3fa1c2d4e5f6`.
 /// The core's strings are sanitized.
 pub fn printInstalled(w: *Writer, verb: []const u8, core: []const u8, info: host.ProbeInfo, build_time: ?u64, key_id: ?[8]u8, hash: [32]u8) !void {
-    try w.print("{s} {s}: {f} {f}, ", .{ verb, core, text.sanitized(info.library_name), text.sanitized(info.library_version) });
-    if (build_time) |t| try w.print("built {s}, ", .{&text.dateOf(t)}) else try w.writeAll("build date unknown, ");
+    try w.print("{s} {s}: {f} {f}, {f}, ", .{ verb, core, text.sanitized(info.library_name), text.sanitized(info.library_version), builtOnly(build_time) });
     if (key_id) |k| {
         try w.print("signed (key {s}…)", .{std.fmt.bytesToHex(k, .lower)[0..8]});
     } else try w.writeAll("unsigned");
@@ -543,8 +558,9 @@ pub fn update(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 
         try ctx.out.writeAll("No cores installed. To install one: temui core install snes\n");
         return 0;
     }
+    // Set up by hand, as in `install`, after the targets are listed.
     var fetcher: Fetcher = undefined;
-    try fetcher.init(ctx.gpa, ctx.io, ctx.fetch);
+    try fetcher.init(ctx.gpa, ctx.io, ctx.source.fetch);
     defer fetcher.deinit();
     var r: Run = .{ .ctx = ctx, .store = s, .fetcher = &fetcher, .flags = flags };
     const code = try r.each(targets, updateOne);
@@ -572,7 +588,7 @@ fn updateOne(r: *Run, name: []const u8) anyerror!void {
         }
         // Where the pin was signed, the `.sig` alone says whether there is
         // something new.
-        if (ctx.platform.signed() and old.?.verification == .signed) {
+        if (ctx.source.platform.signed() and old.?.verification == .signed) {
             if (try checkBySig(r, core, old.?)) return;
         }
     }
@@ -629,18 +645,6 @@ fn refuseDowngrade(r: *Run, core: []const u8, old: pin_mod.Pin, new_time: ?u64) 
     return log_mod.report(.cores, r.ctx.err, "{s}: buildbot offers {s}, older than pinned {s}; refusing (use --allow-downgrade)", .{
         core, &text.dateOf(offered), &text.dateOf(pinned),
     });
-}
-
-/// `built 2026-11-27`, or `build date unknown`.
-const BuiltOnly = struct {
-    t: ?u64,
-    pub fn format(b: BuiltOnly, w: *Writer) Writer.Error!void {
-        if (b.t) |t| try w.print("built {s}", .{&text.dateOf(t)}) else try w.writeAll("build date unknown");
-    }
-};
-
-fn builtOnly(t: ?u64) BuiltOnly {
-    return .{ .t = t };
 }
 
 /// `2026-11-20 3fa1c2d4e5f6 → 2026-11-27 8bb521a0b1c2`, naming a repair.

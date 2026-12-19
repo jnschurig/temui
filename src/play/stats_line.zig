@@ -52,8 +52,7 @@ fn write(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
 }
 
 /// `pres 60.0 · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · audio 64 ms ·
-/// 0 underruns · 0 overruns · lag 2`, at most
-/// `max_len` bytes.
+/// 0 underruns · 0 overruns · lag 2`, at most `max_len` bytes.
 pub fn writeDetailed(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     try w.print("pres {d:.1}" ++ sep, .{clampRate(st.rates.presented_fps)});
     try writeRest(w, st);

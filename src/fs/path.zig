@@ -21,7 +21,8 @@ pub fn isSeparator(c: u8, os: Os) bool {
     return c == '/' or (os == .windows and c == '\\');
 }
 
-fn isDrive(p: []const u8) bool {
+/// `C:` and the like: a letter and a colon.
+pub fn isDrive(p: []const u8) bool {
     return p.len >= 2 and std.ascii.isAlphabetic(p[0]) and p[1] == ':';
 }
 

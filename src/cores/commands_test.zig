@@ -63,10 +63,12 @@ const Harness = struct {
             .io = testing.io,
             .cores_dir = if (with_dir) h.tmp.dir else null,
             .cores_path = "cores",
-            .platform = .linux_x86_64,
-            .base_url = "http://127.0.0.1:1",
-            .keys = &h.keys,
-            .fetch = .{},
+            .source = .{
+                .platform = .linux_x86_64,
+                .base_url = "http://127.0.0.1:1",
+                .keys = &h.keys,
+                .fetch = .{},
+            },
             .fixed_now = .fromNanoseconds(1_795_000_200 * std.time.ns_per_s),
             .out = &h.out.writer,
             .err = &h.err.writer,
@@ -104,7 +106,7 @@ const Harness = struct {
     /// (zipped and signed with the test key) as `temui_test`.
     fn serve(h: *Harness, platform: catalog.Platform) !void {
         const gpa = testing.allocator;
-        h.ctx.platform = platform;
+        h.ctx.source.platform = platform;
         h.cores_path = try h.tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
         h.ctx.cores_path = h.cores_path.?;
         h.lib_bytes = try Io.Dir.cwd().readFileAlloc(testing.io, @import("test_options").test_core_path, gpa, .limited(64 << 20));
@@ -112,7 +114,7 @@ const Harness = struct {
         for (h.extra[0..h.extra_len]) |c| try h.addCore(c);
         try h.server.start(testing.io, h.routes[0..h.route_len]);
         h.serving = true;
-        h.ctx.base_url = h.server.url(&h.base_buf, "");
+        h.ctx.source.base_url = h.server.url(&h.base_buf, "");
     }
 
     /// Also serve the test core as `core` once `serve` runs.
@@ -128,7 +130,7 @@ const Harness = struct {
     }
 
     fn libName(h: *Harness, buf: *catalog.LibNameBuf, core: []const u8) []const u8 {
-        return catalog.libFileName(buf, core, h.ctx.platform);
+        return catalog.libFileName(buf, core, h.ctx.source.platform);
     }
 
     /// A zip holding `data` as `entry`.
@@ -158,7 +160,7 @@ const Harness = struct {
     /// `/{dir}/latest/{core}_libretro.{ext}.{suffix}`.
     fn urlPath(h: *Harness, core: []const u8, suffix: []const u8) ![]u8 {
         var lbuf: catalog.LibNameBuf = undefined;
-        return h.own(try std.fmt.allocPrint(testing.allocator, "/{s}/latest/{s}.{s}", .{ h.ctx.platform.buildbotDir() orelse "none", h.libName(&lbuf, core), suffix }));
+        return h.own(try std.fmt.allocPrint(testing.allocator, "/{s}/latest/{s}.{s}", .{ h.ctx.source.platform.buildbotDir() orelse "none", h.libName(&lbuf, core), suffix }));
     }
 
     /// Serves `lib` as `core`'s new upstream build, signed with build time `time`.
@@ -177,7 +179,7 @@ const Harness = struct {
     fn route(h: *Harness, core: []const u8, suffix: []const u8) *TestServer.Route {
         var pbuf: [256]u8 = undefined;
         var lbuf: catalog.LibNameBuf = undefined;
-        const path = std.fmt.bufPrint(&pbuf, "/{s}/latest/{s}.{s}", .{ h.ctx.platform.buildbotDir() orelse "none", h.libName(&lbuf, core), suffix }) catch unreachable;
+        const path = std.fmt.bufPrint(&pbuf, "/{s}/latest/{s}.{s}", .{ h.ctx.source.platform.buildbotDir() orelse "none", h.libName(&lbuf, core), suffix }) catch unreachable;
         for (h.routes[0..h.route_len]) |*r| if (std.mem.eql(u8, r.path, path)) return r;
         unreachable;
     }
@@ -501,7 +503,7 @@ test "install: a core the buildbot doesn't build, with the system's alternative"
         \\temui: gambatte is not available for {0s} on the buildbot; try: temui core install sameboy
         \\temui: nestopia is not available for {0s} on the buildbot
         \\
-    , .{h.ctx.platform.name()});
+    , .{h.ctx.source.platform.name()});
     defer testing.allocator.free(want);
     try testing.expectEqualStrings(want, h.err.written());
     try h.expectFiles(&.{});
@@ -521,7 +523,7 @@ test "install: a zip without the library, and an oversized library" {
     try h.expectFiles(&.{});
 
     z.response = .{ .ok = .{ .body = good } };
-    h.ctx.limits.lib_bytes = 1024;
+    h.ctx.source.limits.lib_bytes = 1024;
     h.reset();
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
     try expectContains(h.err.written(), " is larger than 1024 bytes; refusing\n");
@@ -534,7 +536,7 @@ test "install: unsigned macOS, with its note once per run" {
     var h: Harness = undefined;
     h.init(true);
     defer h.deinit();
-    h.ctx.platform = .macos_aarch64;
+    h.ctx.source.platform = .macos_aarch64;
     try h.addCoreLater("temui_test2");
     try h.serve(.macos_aarch64);
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{ test_core, "temui_test2" }, .{}));
@@ -774,7 +776,7 @@ test "update: a name that isn't installed, nothing installed, windows-aarch64" {
     try testing.expectEqualStrings("temui: fceumm is not installed; run: temui core install fceumm\n", h.err.written());
     try testing.expectEqual(0, h.totalHits());
 
-    h.ctx.platform = .windows_aarch64;
+    h.ctx.source.platform = .windows_aarch64;
     h.reset();
     try expectCode(&h, 1, try commands.update(&h.ctx, &.{}, .{}));
     try testing.expectEqualStrings("temui: " ++ commands.windows_aarch64_msg ++ "\n", h.err.written());

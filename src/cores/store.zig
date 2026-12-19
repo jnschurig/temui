@@ -49,8 +49,6 @@ pub const Check = struct {
     status: Status,
     /// Null when the record is broken.
     pin: ?std.json.Parsed(Pin),
-    /// The library's current hash, when it exists.
-    lib_hash: ?[32]u8,
 
     pub fn deinit(c: Check) void {
         if (c.pin) |p| p.deinit();
@@ -142,23 +140,23 @@ pub const Store = struct {
         return parsed;
     }
 
-    /// Reads `core`'s record and hashes its library. `NotInstalled` if there
-    /// is no record. Call `deinit` on the result.
+    /// Reads `core`'s record, then hashes its library against it.
+    /// `NotInstalled` if there is no record; a missing or broken record is
+    /// known before the library is read. Call `deinit` on the result.
     pub fn check(s: Store, gpa: std.mem.Allocator, core: []const u8) !Check {
-        var lbuf: catalog.LibNameBuf = undefined;
-        const lib_hash: ?[32]u8 = s.hashFile(s.libName(&lbuf, core)) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
         const p = s.readPin(gpa, core) catch |err| switch (err) {
-            error.BrokenRecord => return .{ .status = .broken, .pin = null, .lib_hash = lib_hash },
+            error.BrokenRecord => return .{ .status = .broken, .pin = null },
             else => return err,
         };
-        const st: Status = if (lib_hash) |h|
+        errdefer p.deinit();
+        var lbuf: catalog.LibNameBuf = undefined;
+        const st: Status = if (s.hashFile(s.libName(&lbuf, core))) |h|
             (if (std.mem.eql(u8, &h, &p.value.hash())) .ok else .modified)
-        else
-            .missing;
-        return .{ .status = st, .pin = p, .lib_hash = lib_hash };
+        else |err| switch (err) {
+            error.FileNotFound => .missing,
+            else => return err,
+        };
+        return .{ .status = st, .pin = p };
     }
 
     pub fn status(s: Store, gpa: std.mem.Allocator, core: []const u8) !Status {
@@ -321,6 +319,17 @@ test "status of each kind" {
     defer gpa.free(json);
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "snes9x.json", .data = json });
     try testing.expectError(error.BrokenRecord, t.store.readPin(gpa, "snes9x"));
+}
+
+test "check reads the record before the library" {
+    const gpa = testing.allocator;
+    var t = TestStore.init();
+    defer t.deinit();
+    // A library that can't be read: a directory under its name.
+    try t.tmp.dir.createDir(testing.io, "snes9x_libretro.so", .default_dir);
+    try testing.expectError(error.NotInstalled, t.store.status(gpa, "snes9x"));
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "snes9x.json", .data = "{" });
+    try testing.expectEqual(Status.broken, try t.store.status(gpa, "snes9x"));
 }
 
 test "readPin leaks nothing" {

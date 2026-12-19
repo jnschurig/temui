@@ -1871,7 +1871,7 @@ test "a truncated listing shows a notice" {
     try testing.expectEqualStrings(truncated_text, h.b.noticeText().?);
 }
 
-// ---- Step 7b: prompts, overlays, key tables and help -------------------
+// ---- Prompts, overlays, key tables and help ----------------------------
 
 fn typeStr(h: *Harness, s: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(s)).iterator();

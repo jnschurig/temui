@@ -1,8 +1,8 @@
 //! Atomic file writes in one directory. Every write goes to a dot-prefixed
 //! temporary file created exclusively next to its final name, and is renamed
 //! into place, so an interrupted write never leaves a partial file under the
-//! final name. Used by the cores directory (07), the browser state file,
-//! `controls.lua` and every save file (with `keep_bak`).
+//! final name. Used by the cores directory, `state.json`, `controls.lua`
+//! and every save file (with `keep_bak`).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -96,7 +96,7 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
         log.info("keyboard: console input{s}", .{if (opts.keyboard != .auto) " (--keyboard is ignored on Windows)" else ""});
     } else {
         switch (t.path) {
-            .kitty => log.info("keyboard: kitty ({s}), pushing flags 15", .{if (opts.keyboard == .auto) "detected" else "--keyboard"}),
+            .kitty => log.info("keyboard: kitty ({s}), pushing flags {d}", .{ if (opts.keyboard == .auto) "detected" else "--keyboard", kitty_flags }),
             .legacy => log.info("keyboard: legacy (--keyboard, fixed 100 ms hold)", .{}),
             .disabled => log.info("keyboard: disabled (no kitty keyboard protocol detected)", .{}),
             .console => unreachable,
@@ -236,9 +236,6 @@ fn keyboardAnswer(answer: key_decoder.Answer, decoder: *key_decoder.Decoder, mod
     }
 }
 
-/// The input path: Windows console input always; otherwise `--keyboard`,
-/// with `auto` following detection. Without the kitty protocol, `auto`
-/// disables game input (D9); only `--keyboard legacy` gives the fixed hold.
 /// `status_line.icons` for this terminal, logged with why.
 fn resolveIcons(setting: Config.Icons, xtversion: ?[]const u8, term_program: ?[]const u8) statusline.Icons {
     switch (setting) {
@@ -284,6 +281,9 @@ fn kittyHasNerdFont(version: []const u8) bool {
     return major > 0 or minor >= 36;
 }
 
+/// The input path: Windows console input always; otherwise `--keyboard`,
+/// with `auto` following detection. Without the kitty protocol, `auto`
+/// disables game input (D9); only `--keyboard legacy` gives the fixed hold.
 fn inputPath(k: cli.Keyboard, detected: bool, windows: bool) Modes.Path {
     if (windows) return .console;
     return switch (k) {

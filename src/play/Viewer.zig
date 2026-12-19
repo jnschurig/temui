@@ -4,8 +4,8 @@
 //! image it draws the layers `Modes` asks for: the leader menu (anchored at
 //! the bottom of the image box) and then the centered box. In TUI mode the
 //! picture is drawn dimmed, so it reads as not being controlled; in game
-//! mode at full brightness. It knows nothing
-//! of the libretro host: the loop hands it a `Source` each iteration.
+//! mode at full brightness. It knows nothing of the libretro host: the loop
+//! hands it a `Source` each iteration.
 //!
 //! Everything for one update goes into one buffer and reaches the terminal
 //! in one write, which is timed and counted in `Stats` (bytes and write

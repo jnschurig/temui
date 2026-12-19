@@ -7,6 +7,7 @@ const Writer = Io.Writer;
 const catalog = @import("catalog.zig");
 const sig = @import("sig.zig");
 const Fetcher = @import("Fetcher.zig");
+const text = @import("text.zig");
 const Store = @import("store.zig").Store;
 
 const Context = @This();
@@ -17,13 +18,7 @@ io: Io,
 /// (`list` and `remove` treat that as nothing installed).
 cores_dir: ?Io.Dir,
 cores_path: []const u8,
-platform: catalog.Platform,
-/// The buildbot's nightly root, without a trailing `/`.
-base_url: []const u8,
-keys: []const sig.Key,
-fetch: Fetcher.Options,
-/// Size caps, counted as bytes stream; tests lower them.
-limits: Limits = .{},
+source: Source,
 /// A fixed clock for tests; null is the real clock.
 fixed_now: ?Io.Timestamp = null,
 /// Results.
@@ -35,6 +30,31 @@ stderr_tty: bool,
 /// Download progress for another thread to read (install on launch). When
 /// set, no progress line is drawn on `err`.
 counters: ?*Fetcher.Counters = null,
+
+/// Where cores come from and how they are checked: the same for
+/// `temui core` and the browser's install on launch (`Source.fromProcess`).
+pub const Source = struct {
+    platform: catalog.Platform,
+    /// The buildbot's nightly root, without a trailing `/`.
+    base_url: []const u8,
+    keys: []const sig.Key,
+    fetch: Fetcher.Options,
+    /// Size caps, counted as bytes stream; tests lower them.
+    limits: Limits = .{},
+
+    /// The real process: the base URL (`chooseBaseUrl`, with `configured`
+    /// the config's `cores.buildbot_url`), the native platform, libretro's
+    /// keys and the environment's proxies. `InvalidBaseUrl`: `badBaseUrl`
+    /// explains.
+    pub fn fromProcess(environ_map: *const std.process.Environ.Map, configured: ?[]const u8) error{InvalidBaseUrl}!Source {
+        return .{
+            .platform = .native(),
+            .base_url = try chooseBaseUrl(environ_map.get(base_url_env), configured),
+            .keys = &sig.libretro_keys,
+            .fetch = .{ .proxy_env = environ_map },
+        };
+    }
+};
 
 pub const Limits = struct {
     zip_bytes: u64 = 256 * 1024 * 1024,
@@ -52,7 +72,7 @@ pub fn now(c: *const Context) Io.Timestamp {
 /// The store over `cores_dir`, or null when there is no cores dir.
 pub fn store(c: *const Context) ?Store {
     const dir = c.cores_dir orelse return null;
-    return .{ .io = c.io, .dir = dir, .path = c.cores_path, .platform = c.platform };
+    return .{ .io = c.io, .dir = dir, .path = c.cores_path, .platform = c.source.platform };
 }
 
 pub const FromProcessError = error{
@@ -60,10 +80,9 @@ pub const FromProcessError = error{
     InvalidBaseUrl,
 } || Io.Dir.OpenError || Io.Dir.CreateDirPathOpenError || Io.Cancelable;
 
-/// The real process: the base URL (`chooseBaseUrl`, with `configured` the
-/// config's `cores.buildbot_url`), the native platform, libretro's keys and the environment's proxies. With `create`,
-/// the cores dir is created if missing (install, update); otherwise a
-/// missing one is `cores_dir = null`. Call `deinit`.
+/// The real process: `Source.fromProcess`. With `create`, the cores dir is
+/// created if missing (install, update); otherwise a missing one is
+/// `cores_dir = null`. Call `deinit`.
 pub fn fromProcess(
     gpa: std.mem.Allocator,
     io: Io,
@@ -74,7 +93,9 @@ pub fn fromProcess(
     out: *Writer,
     err: *Writer,
 ) FromProcessError!Context {
-    const base_url = try chooseBaseUrl(environ_map.get(base_url_env), configured);
+    const source = try Source.fromProcess(environ_map, configured);
+    // Before the dir is opened, so a failure here can't leak it.
+    const stderr_tty = try Io.File.stderr().isTty(io);
     const cwd = Io.Dir.cwd();
     const dir: ?Io.Dir = if (create)
         try cwd.createDirPathOpen(io, cores_path, .{ .open_options = .{ .iterate = true } })
@@ -88,13 +109,10 @@ pub fn fromProcess(
         .io = io,
         .cores_dir = dir,
         .cores_path = cores_path,
-        .platform = .native(),
-        .base_url = base_url,
-        .keys = &sig.libretro_keys,
-        .fetch = .{ .proxy_env = environ_map },
+        .source = source,
         .out = out,
         .err = err,
-        .stderr_tty = try Io.File.stderr().isTty(io),
+        .stderr_tty = stderr_tty,
     };
 }
 
@@ -132,7 +150,7 @@ pub const BadBaseUrl = struct {
     env_value: []const u8,
 
     pub fn format(b: BadBaseUrl, w: *Writer) Writer.Error!void {
-        try w.print("{s}={f} is not allowed: {s}", .{ base_url_env, @import("text.zig").redacted(b.env_value), Fetcher.url_rule });
+        try w.print("{s}={f} is not allowed: {s}", .{ base_url_env, text.redacted(b.env_value), Fetcher.url_rule });
     }
 };
 

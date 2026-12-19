@@ -64,7 +64,6 @@ const resolve = @import("cores/resolve.zig");
 const catalog = @import("cores/catalog.zig");
 const CoreContext = @import("cores/Context.zig");
 const commands = @import("cores/commands.zig");
-const sig = @import("cores/sig.zig");
 
 const log = std.log.scoped(.app);
 const os = builtin.os.tag;
@@ -739,20 +738,11 @@ const App = struct {
             why.set("no cores directory (home directory not set)", .{});
             return null;
         };
-        const env_url = a.env.get(CoreContext.base_url_env);
-        const base_url = CoreContext.chooseBaseUrl(env_url, a.opts.buildbot_url) catch {
-            why.set("{f}", .{CoreContext.badBaseUrl(env_url.?)});
+        const source = CoreContext.Source.fromProcess(a.env, a.opts.buildbot_url) catch {
+            why.set("{f}", .{CoreContext.badBaseUrl(a.env.get(CoreContext.base_url_env).?)});
             return null;
         };
-        a.installer = .init(.{
-            .io = a.io,
-            .gpa = a.gpa,
-            .cores_path = cores_path,
-            .platform = .native(),
-            .base_url = base_url,
-            .keys = &sig.libretro_keys,
-            .fetch = .{ .proxy_env = a.env },
-        });
+        a.installer = .init(.{ .io = a.io, .gpa = a.gpa, .cores_path = cores_path, .source = source });
         return &a.installer.?;
     }
 
@@ -826,7 +816,7 @@ const App = struct {
     // ---- Reading -----------------------------------------------------------
 
     fn startRead(a: *App, p: []const u8, opts: Listing.Options, t: i96) !void {
-        const started = a.reader.start(p, opts, .{ .nanoseconds = t }) catch |err| switch (err) {
+        const started = a.reader.start(p, opts) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 log.err("cannot start a reader thread for {f}: {t}", .{ text.escaped(p), err });
@@ -841,9 +831,9 @@ const App = struct {
     }
 
     fn pollReader(a: *App, t: i96) !void {
-        switch (a.reader.poll(.{ .nanoseconds = t })) {
+        switch (a.reader.poll()) {
             .idle => {},
-            .reading => |r| a.browser.readProgress(r.entries, t, &a.fx),
+            .reading => |entries| a.browser.readProgress(entries, t, &a.fx),
             .done => |listing| {
                 const dir = a.browser.pending.?.path;
                 log.info("read {f}: {d} entries{s} in {d} ms", .{
@@ -924,9 +914,9 @@ const App = struct {
     }
 };
 
-/// The startup policy (pure): read the first choice (the saved directory,
-/// else `roms.dir`), else the working directory, each within
-/// `startup_timeout_ns`.
+/// The startup policy (pure): read the first choice (`StartDir`: the last
+/// ROM's directory, else the saved directory, else `roms.dir`), else the
+/// working directory, each within `startup_timeout_ns`.
 pub const Startup = struct {
     stage: Stage,
     /// When the current stage's read is given up.

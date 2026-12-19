@@ -53,9 +53,11 @@ pub const Key = struct {
     /// Settable as `--<path>`: false for keys whose value is a table.
     flag: bool = true,
     text: Text = .string,
-    /// Used by `run` and `core` too; else only by `play` and bare `temui`.
+    /// Used by `run`, `saves` and `core` too; else only by `play` and bare
+    /// `temui`.
     all_commands: bool = false,
-    /// Used by `run` too (not `core`): `saves.dir`, to resolve `--state`.
+    /// Used by `run` and `saves` too (not `core`): `saves.dir`, to find a
+    /// state by name.
     run_too: bool = false,
     /// Sets the key in `ctx.cfg` from `v`, or returns `error.Invalid`
     /// (with `ctx.detail` set for a problem inside a table).
@@ -394,7 +396,7 @@ pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, f
 }
 
 /// Resets every key that isn't `all_commands` or `run_too` to its
-/// default: what `run` keeps of a config file.
+/// default: what `run` and `saves` keep of a config file.
 pub fn keepRunKeys(cfg: *Config) void {
     const defaults: Config = .{};
     inline for (keys, 0..) |k, i| if (!k.all_commands and !k.run_too) {
@@ -407,9 +409,9 @@ pub fn keepRunKeys(cfg: *Config) void {
 /// Checks across keys, once every key is applied: the messages, empty when
 /// there are none. The leader, the mode key and the quick save and load
 /// keys must all differ, and no game binding the config wrote may be a
-/// reserved key (one of those, a speed key, Esc); the built-in bindings a leader shadows are only
-/// a notice (`conflicts.find`), and controls.lua's are warnings
-/// (`shadowedInControlsLua`).
+/// reserved key (one of those, a speed key, Esc). The built-in bindings a
+/// leader shadows are only a notice (`conflicts.find`), and controls.lua's
+/// are warnings (`shadowedInControlsLua`).
 pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     // The first is named first in the message.
@@ -591,7 +593,7 @@ fn get(comptime p: []const u8, c: *const Config) FieldType(p) {
 
 /// `-?digits(.digits?)?` or `-?.digits`: an integer when it has no '.' and
 /// fits, else a float. No signs other than '-', no exponents, `inf` or
-/// `nan` (as `cli`'s numbers).
+/// `nan` (as a flag's number: `positiveText`).
 fn numeric(s: []const u8) ?Value {
     const body = if (s.len > 0 and s[0] == '-') s[1..] else s;
     var dots: usize = 0;

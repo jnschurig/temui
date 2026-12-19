@@ -1,6 +1,9 @@
-//! Terminal-safe text for the status line and boxes: cell widths, and
-//! writing text with control characters and bad UTF-8 replaced by `?` so a
-//! ROM file name can't inject escape sequences.
+//! Terminal-safe text, in two forms: for the status line and boxes, cell
+//! widths and a writer that replaces control characters and bad UTF-8 with
+//! `?`; for file names, paths and log lines, a writer that escapes them
+//! visibly (`writeEscaped`, `escaped`). Either way a ROM file name can't
+//! inject escape sequences. Also small text helpers: search matching,
+//! cutting at a UTF-8 boundary, fixed-size messages and comptime lists.
 
 const std = @import("std");
 const builtin = @import("builtin");

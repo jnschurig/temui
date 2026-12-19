@@ -139,10 +139,6 @@ pub const Check = enum {
     core_version_differs,
     other_rom,
     other_core,
-
-    pub fn loads(c: Check) bool {
-        return c == .ok or c == .core_version_differs;
-    }
 };
 
 /// Compares a decoded header with the loaded game. The ROM is checked
@@ -235,11 +231,9 @@ test "check compares ROM, core and version" {
     var other = e;
     other.core_version = "1.64";
     try testing.expectEqual(Check.core_version_differs, check(sample, other));
-    try testing.expect(Check.core_version_differs.loads());
     other = e;
     other.core_name = "bsnes";
     try testing.expectEqual(Check.other_core, check(sample, other));
-    try testing.expect(!Check.other_core.loads());
     other.rom_hash = 1;
     try testing.expectEqual(Check.other_rom, check(sample, other));
 }

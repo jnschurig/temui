@@ -10,7 +10,7 @@
 //!   ` BROWSE  ?: help  Space: menu      Zelda · paused          12/40 `
 //!
 //! Names and paths go through `text.writeEscaped`, so nothing read from the
-//! filesystem reaches the terminal raw (§4). Boxes (the leader menu, the
+//! filesystem reaches the terminal raw. Boxes (the leader menu, the
 //! confirmations, help) are drawn over the rows with `boxes`; a box with no
 //! room puts its text on the status line, as over a game.
 //!

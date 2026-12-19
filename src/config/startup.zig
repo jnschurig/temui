@@ -4,9 +4,9 @@
 //! a problem is printed to stderr on a normal screen; `logStartup` records
 //! the outcome once logging is up.
 //!
-//! `run` (headless, for scripts) reads the file but keeps only the keys
-//! every command uses (`log.level`, `cores.buildbot_url`) and `saves.dir`
-//! (to find a `--state` by name), so a user's config can't change a
+//! `run` (headless, for scripts) and `saves` read the file but keep only
+//! the keys every command uses (`log.level`, `cores.buildbot_url`) and
+//! `saves.dir` (to find a state by name), so a user's config can't change a
 //! scripted run's behavior.
 
 const std = @import("std");
@@ -35,7 +35,8 @@ pub const Startup = struct {
     file: File,
     /// What config code printed (`print`, `io.write`).
     output: []const u8 = "",
-    /// Unknown keys in the file.
+    /// Warnings to show: unknown keys in the file, `controls.lua`'s, and the
+    /// game bindings in `controls.lua` that a reserved key shadows.
     warnings: []const []const u8 = &.{},
     /// `controls.lua` beside the config in use, where the controls screen
     /// saves (whether or not it exists yet); null when nothing would load

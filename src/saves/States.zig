@@ -13,8 +13,8 @@ const Io = std.Io;
 const host = @import("../libretro/host.zig");
 const layout = @import("layout.zig");
 const names = @import("names.zig");
+const rom_hash_mod = @import("rom_hash.zig");
 const state_file = @import("state_file.zig");
-const Sram = @import("Sram.zig");
 const Writer = @import("Writer.zig");
 
 const log = std.log.scoped(.saves);
@@ -57,8 +57,6 @@ const Pending = struct {
 
 const Kind = std.meta.Tag(layout.Which);
 
-/// The ROM hash comes from the ROM's bytes as the host loaded them, else
-/// from its file.
 pub fn init(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout.Rom, writer: *Writer) !States {
     // Temporaries a killed run left behind (the writer doesn't sweep).
     var db: layout.PathBuf = undefined;
@@ -70,8 +68,7 @@ pub fn init(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout
 /// The loaded ROM's hash, as states record it: of its bytes as the host
 /// loaded them, else of its file.
 pub fn romHash(io: Io) !u64 {
-    const rh = @import("rom_hash.zig");
-    return if (host.romData()) |d| rh.ofBytes(d) else rh.ofFile(io, host.romPath());
+    return if (host.romData()) |d| rom_hash_mod.ofBytes(d) else rom_hash_mod.ofFile(io, host.romPath());
 }
 
 pub fn deinit(s: *States) void {
@@ -134,7 +131,7 @@ pub fn save(s: *States, which: layout.Which) SaveError!void {
     const dir = s.rom.stateDir(&db, which);
     const name = layout.stateName(&nb, which);
     owned = false;
-    try s.writer.submit(Sram.Tag.int(.{ .kind = .state, .seq = p.seq }), dir, name, bytes, true);
+    try s.writer.submit(.{ .kind = .state, .seq = p.seq }, dir, name, bytes, true);
     s.seq = p.seq;
     s.pending.appendAssumeCapacity(p);
     log.info("save {f}: queued {s}/{s} ({d} bytes)", .{ which, dir, name, bytes.len });
@@ -143,10 +140,9 @@ pub fn save(s: *States, which: layout.Which) SaveError!void {
 /// Takes in a writer result. When it is a state's, returns its notice in
 /// `out` (null for the resume state's success, which says nothing).
 pub fn onResult(s: *States, r: *const Writer.Result, out: *Notice) ?[]const u8 {
-    const tag: Sram.Tag = .of(r.tag);
-    if (tag.kind != .state) return null;
+    if (r.tag.kind != .state) return null;
     const i = for (s.pending.items, 0..) |p, i| {
-        if (p.seq == tag.seq) break i;
+        if (p.seq == r.tag.seq) break i;
     } else return null;
     const p = s.pending.orderedRemove(i);
     const which = p.which();
@@ -216,7 +212,7 @@ pub const Loaded = struct {
 pub fn load(s: *States, which: layout.Which) LoadError!Loaded {
     var lb: [names.max_bytes + 16]u8 = undefined;
     const label = std.fmt.bufPrint(&lb, "{f}", .{which}) catch unreachable;
-    if (!supported()) return loadFile(s.gpa, s.root.io, s.root.dir, "", s.rom_hash, label);
+    if (!supported()) return refuseUnsupported(label);
     s.writer.drain();
     var db: layout.PathBuf = undefined;
     var nb: layout.PathBuf = undefined;
@@ -229,10 +225,7 @@ pub fn load(s: *States, which: layout.Which) LoadError!Loaded {
 /// against the loaded game (`rom_hash`, and the core) and unserializes it.
 /// Every refusal leaves the core as it was. `label` names it in the log.
 pub fn loadFile(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, p: []const u8, rom_hash: u64, label: []const u8) LoadError!Loaded {
-    if (!supported()) {
-        log.info("load {s}: the core doesn't support save states", .{label});
-        return error.Unsupported;
-    }
+    if (!supported()) return refuseUnsupported(label);
     const buf = dir.readFileAlloc(io, p, gpa, .limited(max_file)) catch |err| switch (err) {
         error.FileNotFound => {
             log.info("load {s}: no {s}", .{ label, p });
@@ -271,6 +264,11 @@ pub fn loadFile(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, p: []const u8, rom_
     };
     log.info("load {s}: loaded {s} ({d} bytes)", .{ label, p, buf.len });
     return .{ .gpa = gpa, .buf = buf, .payload = payload, .version_differs = c == .core_version_differs };
+}
+
+fn refuseUnsupported(label: []const u8) LoadError {
+    log.info("load {s}: the core doesn't support save states", .{label});
+    return error.Unsupported;
 }
 
 fn refuse(label: []const u8, p: []const u8, err: LoadError) LoadError {

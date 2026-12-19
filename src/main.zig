@@ -1,3 +1,8 @@
+//! The `temui` executable: parses the arguments, builds the config
+//! (`config/startup.zig`), starts logging (to a file, D13) and dispatches
+//! to the command: bare `temui` (the browser), `play`, `run`, `detect`,
+//! `core`, `config` or `saves`. Its exit status is the command's.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");

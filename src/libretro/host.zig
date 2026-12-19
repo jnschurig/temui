@@ -37,7 +37,7 @@ pub const LoadError = error{
 };
 
 /// Content larger than this is refused when the core wants it in memory.
-const max_rom_bytes = 1 << 30;
+pub const max_rom_bytes = 1 << 30;
 
 /// RetroPad buttons, indexed by `RETRO_DEVICE_ID_JOYPAD_*`.
 pub const Buttons = [16]bool;

@@ -9,10 +9,11 @@ const States = @import("saves/States.zig");
 
 const log = std.log.scoped(.run);
 
-pub const Error = host.LoadError || error{ DumpFailed, StateLoadFailed, OutOfMemory };
+pub const Error = host.LoadError || std.Io.Writer.Error || error{ DumpFailed, StateLoadFailed, OutOfMemory };
 
 /// Runs `opts`. On error, `diag` holds a one-line reason for the user.
-/// stdout gets only the summary line; warnings go to `stderr` and the log.
+/// stdout gets only the summary line (`WriteFailed` if it can't be
+/// written); warnings go to `stderr`, best effort, and the log.
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -31,6 +32,7 @@ pub fn run(
     }, diag);
     defer host.unload();
 
+    // The stderr warnings are best effort: each is in the log too.
     for (host.optionWarnings()) |w| {
         log.warn("{s}", .{w});
         stderr.print("temui: warning: {s}\n", .{w}) catch {};
@@ -50,7 +52,7 @@ pub fn run(
     var i: u64 = 1;
     while (i <= opts.frames) : (i += 1) {
         try host.runFrame();
-        // Not played until item 09; draining keeps memory flat.
+        // Headless: the audio is drained, not played, so memory stays flat.
         _ = host.drainAudio();
         if (dump_dir) |d| {
             if (i % opts.dump_every == 0 or i == opts.frames) try dumpFrame(io, d, opts.dump_ppm.?, i, diag);
@@ -60,9 +62,9 @@ pub fn run(
     const info = host.systemInfo();
     const f = host.frame();
     log.info("ran {d} frames", .{opts.frames});
-    stdout.print("{s} {s}: {d} frames, {d}x{d}, {s}\n", .{
+    try stdout.print("{s} {s}: {d} frames, {d}x{d}, {s}\n", .{
         info.name, info.version, opts.frames, f.width, f.height, host.pixelFormat().name(),
-    }) catch {};
+    });
 }
 
 /// `--state`: loads the state file `p` (absolute) before frame 1. Nothing
@@ -77,6 +79,7 @@ fn loadState(gpa: std.mem.Allocator, io: std.Io, p: []const u8, stderr: *std.Io.
         return error.StateLoadFailed;
     };
     defer l.deinit();
+    // Best effort, as `run`'s warnings: the log has it too.
     if (l.version_differs) stderr.print("temui: warning: {s} was saved by another version of the core; loaded anyway\n", .{p}) catch {};
 }
 
@@ -169,7 +172,7 @@ test "run dumps every K-th frame and the last, and prints a summary" {
 
     const data = try dir.readFileAlloc(testing.io, "frame-000005.ppm", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(data);
-    const header = "P6\n256 224\n255\n";
+    const header = ppm.header(256, 224);
     try testing.expectEqual(header.len + 256 * 224 * 3, data.len);
     try testing.expectEqualStrings(header, data[0..header.len]);
 }

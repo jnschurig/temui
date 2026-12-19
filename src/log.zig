@@ -115,6 +115,7 @@ pub const Logger = struct {
 
     fn closeFile(self: *Logger) void {
         const file = self.file orelse return;
+        // Logging is stopping: there is nowhere left to report a failure.
         self.writer.interface.flush() catch {};
         file.close(self.io);
         self.file = null;

@@ -2,9 +2,9 @@
 //! character (`,`, `q`, `Q`), `f1`–`f12`, `ctrl-<key>` or `ctrl-<name>`
 //! (`ctrl-tab`, `ctrl-enter`, `ctrl-backspace`, `ctrl-esc`). Used by
 //! `input.leader`, `input.mode_key`, `input.quick_save` and
-//! `input.quick_load`. Words are case-insensitive
-//! (`Space`, `F1`, `Ctrl-G`, `CTRL+TAB`); a single character is taken as
-//! is. `ctrl+` reads as `ctrl-`.
+//! `input.quick_load`. Words are case-insensitive (`Space`, `F1`, `Ctrl-G`,
+//! `CTRL+TAB`); a single character is taken as is. `ctrl+` reads as
+//! `ctrl-`.
 
 const std = @import("std");
 const keys = @import("../term/keys.zig");

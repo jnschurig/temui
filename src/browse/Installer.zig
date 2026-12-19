@@ -1,6 +1,6 @@
 //! Installs a missing core off the main loop (install on launch), so the
 //! TUI keeps redrawing and answering keys during a download. The main loop
-//! alone calls an `Installer`; the install runs 07's code
+//! alone calls an `Installer`; the install runs `temui core install`'s code
 //! (`commands.installForLaunch`) on one `std.Thread` and hands its result
 //! back through an atomic flag, which `poll` checks.
 //!
@@ -33,13 +33,8 @@ pub const Config = struct {
     gpa: Allocator,
     /// Created if missing.
     cores_path: []const u8,
-    platform: catalog.Platform,
-    /// The buildbot's nightly root, without a trailing `/`.
-    base_url: []const u8,
-    keys: []const sig.Key,
-    /// Proxies and timeouts. `cancel` is the Installer's own.
-    fetch: Fetcher.Options,
-    limits: Context.Limits = .{},
+    /// `source.fetch.cancel` is the Installer's own.
+    source: Context.Source,
 };
 
 cfg: Config,
@@ -58,7 +53,7 @@ const Job = struct {
     finished: std.atomic.Value(bool) = .init(false),
     /// Set before `finished`; read after it.
     result: Result = .failed,
-    /// `temui: ` lines from 07's code.
+    /// `temui: ` lines from `cores/commands`.
     err: Writer.Allocating,
 
     fn run(job: *Job) void {
@@ -71,24 +66,22 @@ const Job = struct {
         const dir = Io.Dir.cwd().createDirPathOpen(io, job.cfg.cores_path, .{ .open_options = .{ .iterate = true } }) catch |err| {
             var why: resolve.Reason = .{};
             resolve.cannotOpenCores(&why, job.cfg.cores_path, err);
+            // Only OOM: `poll` then says "the install failed", and
+            // `cannotOpenCores` logged the cause.
             job.err.writer.print("temui: {s}\n", .{why.message()}) catch {};
             return .failed;
         };
         defer dir.close(io);
         var out: Writer.Allocating = .init(job.cfg.gpa);
         defer out.deinit();
-        var fetch_opts = job.cfg.fetch;
-        fetch_opts.cancel = &job.cancel;
+        var source = job.cfg.source;
+        source.fetch.cancel = &job.cancel;
         const ctx: Context = .{
             .gpa = job.cfg.gpa,
             .io = io,
             .cores_dir = dir,
             .cores_path = job.cfg.cores_path,
-            .platform = job.cfg.platform,
-            .base_url = job.cfg.base_url,
-            .keys = job.cfg.keys,
-            .fetch = fetch_opts,
-            .limits = job.cfg.limits,
+            .source = source,
             .out = &out.writer,
             .err = &job.err.writer,
             .stderr_tty = false,
@@ -98,6 +91,8 @@ const Job = struct {
             error.Canceled => return .canceled,
             error.Reported => return .failed,
             error.OutOfMemory, error.WriteFailed => {
+                // Only OOM: `poll` then says "the install failed", and the
+                // cause is logged on the next line.
                 job.err.writer.print("temui: {s}: {t}\n", .{ job.core, err }) catch {};
                 log.warn("install {s}: {t}", .{ job.core, err });
                 return .failed;
@@ -130,7 +125,7 @@ pub const Start = union(enum) {
 
 /// Starts installing `core` for `system`.
 pub fn start(i: *Installer, core: []const u8, system: ?catalog.System) (Allocator.Error || std.Thread.SpawnError)!Start {
-    if (i.cfg.platform.buildbotDir() == null) {
+    if (i.cfg.source.platform.buildbotDir() == null) {
         log.info("install {s}: {s}", .{ core, commands.windows_aarch64_msg });
         return .{ .refused = commands.windows_aarch64_msg };
     }
@@ -162,7 +157,7 @@ pub const Poll = union(enum) {
     },
     /// Installed and pinned.
     done,
-    /// 07's reason, without the `temui: ` prefix. Valid until the next
+    /// `cores/commands`' reason, without the `temui: ` prefix. Valid until the next
     /// `start`.
     failed: []const u8,
     canceled,
@@ -274,10 +269,12 @@ const Harness = struct {
             .io = testing.io,
             .gpa = gpa,
             .cores_path = h.cores_path,
-            .platform = platform,
-            .base_url = h.server.url(&h.base_buf, ""),
-            .keys = &h.keys,
-            .fetch = .{ .connect_timeout = .fromSeconds(5), .stall_timeout = .fromSeconds(30) },
+            .source = .{
+                .platform = platform,
+                .base_url = h.server.url(&h.base_buf, ""),
+                .keys = &h.keys,
+                .fetch = .{ .connect_timeout = .fromSeconds(5), .stall_timeout = .fromSeconds(30) },
+            },
         });
     }
 
@@ -332,7 +329,7 @@ test "an install pins the core, and the thread is joined" {
     try testing.expect(c.pin.?.value.verification == .signed);
 }
 
-test "a 404 fails with 07's message" {
+test "a 404 fails with cores/commands' message" {
     var h: Harness = undefined;
     try h.init(test_platform);
     defer h.deinit();
@@ -391,7 +388,7 @@ test "a cancelled install that ended but wasn't polled doesn't block the next st
     try testing.expectEqual(Poll.done, try h.wait());
 }
 
-test "windows-aarch64 is refused with 07's message, with no network access" {
+test "windows-aarch64 is refused with cores/commands' message, with no network access" {
     var h: Harness = undefined;
     try h.init(.windows_aarch64);
     defer h.deinit();

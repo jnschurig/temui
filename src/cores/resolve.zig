@@ -97,7 +97,7 @@ pub const NotInstalled = struct {
 pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, why: *Reason) ![]u8 {
     return switch (try resolveOutcome(gpa, cores, core_arg, rom, why)) {
         .path => |p| p,
-        .not_installed => notInstalled(why, if (core_arg.len > 0) core_arg else @tagName(catalog.systemForRom(rom).?)),
+        .not_installed => |n| notInstalled(why, if (core_arg.len > 0) core_arg else @tagName(n.system.?)),
     };
 }
 

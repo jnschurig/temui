@@ -287,7 +287,7 @@ pub const Error = struct {
         /// `run` shares with `play`, without either).
         run_only,
         /// `arg` is a detect option given without `detect` (or, for
-        /// `--renderer`, without `detect` or `play`).
+        /// `--renderer`, without `detect`, `play` or bare `temui`).
         detect_only,
         /// `arg` is a play option given without `play`.
         play_only,
@@ -754,7 +754,8 @@ fn addSet(opts: *Options, key: usize, text: []const u8, flag: []const u8) ?Error
 }
 
 /// Whether `cmd` uses config key `key`: `play` and bare `temui` use every
-/// key; `run` and `core` only those marked `all_commands`.
+/// key; `run` and `saves` those marked `all_commands` or `run_too`; `core`
+/// only those marked `all_commands`.
 fn keyUsedBy(cmd: Command, key: usize) bool {
     return switch (cmd) {
         .none, .play => true,
