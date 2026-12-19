@@ -375,6 +375,7 @@ pub fn logCaps(cs: Capabilities) void {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const tmp_path = @import("../testing/tmp.zig");
 
 test "zlib probe payload inflates to one black pixel" {
     var r: Io.Reader = .fixed(&zlib_black_pixel);
@@ -420,16 +421,18 @@ const posix_tests = struct {
 
     const TestDir = struct {
         tmp: testing.TmpDir,
-        path: []u8,
+        buf: tmp_path.PathBuf = undefined,
 
-        fn init() !TestDir {
-            const tmp = testing.tmpDir(.{});
-            return .{ .tmp = tmp, .path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
+        fn init() TestDir {
+            return .{ .tmp = testing.tmpDir(.{}) };
         }
 
         fn deinit(d: *TestDir) void {
-            testing.allocator.free(d.path);
             d.tmp.cleanup();
+        }
+
+        fn path(d: *TestDir) []const u8 {
+            return tmp_path.tmpPath(&d.buf, &d.tmp, "");
         }
 
         fn exists(d: *TestDir, name: []const u8) bool {
@@ -445,7 +448,7 @@ const posix_tests = struct {
     test "both rounds: replies, stray bytes, a failed probe, objects unlinked" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
@@ -467,7 +470,7 @@ const posix_tests = struct {
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 2000));
+        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 2000));
         t.join();
 
         try testing.expect(cs.da1 and cs.kitty_graphics and cs.truecolor_decrqss);
@@ -496,7 +499,7 @@ const posix_tests = struct {
     test "DA1 ends round 1 early; no kitty reply, no round 2" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
@@ -511,7 +514,7 @@ const posix_tests = struct {
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
         const t0 = now(testing.io);
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 5000));
+        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 5000));
         t.join();
         try testing.expect(msSince(testing.io, t0) < 2500);
         try testing.expect(cs.da1 and !cs.kitty_graphics);
@@ -524,13 +527,13 @@ const posix_tests = struct {
     test "silent terminal: round 1 times out, nothing recorded" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
         var cs: Capabilities = .{ .is_tty = true };
         const t0 = now(testing.io);
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 50));
+        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 50));
         try testing.expect(msSince(testing.io, t0) >= 50);
         try testing.expect(!cs.da1 and !cs.kitty_graphics and cs.xtversion == null);
     }
@@ -538,7 +541,7 @@ const posix_tests = struct {
     test "round 2 timeout: probes unanswered, objects still unlinked" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
@@ -551,7 +554,7 @@ const posix_tests = struct {
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 100));
+        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 100));
         t.join();
         try testing.expect(cs.kitty_graphics);
         try testing.expectEqual(@as(usize, 0), cs.transports_ok.count());
@@ -562,7 +565,7 @@ const posix_tests = struct {
     test "slow terminal: late round-1 replies are recorded and its last DA1 drained" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
@@ -583,7 +586,7 @@ const posix_tests = struct {
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 300));
+        try query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 300));
         t.join();
         try testing.expect(cs.kitty_graphics and cs.da1);
         try testing.expectEqualStrings("slow 1", cs.xtversion.?);
@@ -595,7 +598,7 @@ const posix_tests = struct {
     test "Ctrl-C aborts detection" {
         var a = std.heap.ArenaAllocator.init(testing.allocator);
         defer a.deinit();
-        var dir: TestDir = try .init();
+        var dir: TestDir = .init();
         defer dir.deinit();
         const p: Pipes = try .init();
         defer p.deinit();
@@ -608,7 +611,7 @@ const posix_tests = struct {
             }
         };
         const t = try std.Thread.spawn(.{}, Feeder.run, .{p});
-        try testing.expectError(error.Interrupted, query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path, 2000)));
+        try testing.expectError(error.Interrupted, query(a.allocator(), testing.io, &cs, p.in[0], p.out[1], testOpts(dir.path(), 2000)));
         t.join();
     }
 };

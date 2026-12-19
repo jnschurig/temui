@@ -324,6 +324,7 @@ fn writeChunked(w: *Io.Writer, raw: []const u8) !void {
 
 const testing = std.testing;
 const golden = @import("golden.zig");
+const tmp_path = @import("../testing/tmp.zig");
 
 const zlib_only: caps.Order = .init(&.{.zlib});
 
@@ -479,31 +480,17 @@ test "empty frame or rect writes nothing" {
     try testing.expectEqualStrings("", no_rect);
 }
 
-/// A scratch directory for file-transport tests, as a path libc can open.
-const TestDir = struct {
-    tmp: testing.TmpDir,
-    path: []u8,
-
-    fn init() !TestDir {
-        const tmp = testing.tmpDir(.{});
-        return .{ .tmp = tmp, .path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
-    }
-
-    fn deinit(d: *TestDir) void {
-        testing.allocator.free(d.path);
-        d.tmp.cleanup();
-    }
-};
-
 const two_px = [_]u8{ 9, 8, 7, 1, 2, 3 };
 const two_px_rgba = [_]u8{ 9, 8, 7, 255, 1, 2, 3, 255 };
 
 test "file transport: escape, file contents, reap and deinit unlink" {
     if (comptime !posix) return error.SkipZigTest;
     const gpa = testing.allocator;
-    var dir: TestDir = try .init();
-    defer dir.deinit();
-    var k: Kitty = try .init(gpa, testing.io, golden.cell_px, .init(&.{ .file, .zlib }), .{ .tmp_dir = dir.path, .prefix = "t", .pair = 3 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: tmp_path.PathBuf = undefined;
+    const dir = tmp_path.tmpPath(&pb, &tmp, "");
+    var k: Kitty = try .init(gpa, testing.io, golden.cell_px, .init(&.{ .file, .zlib }), .{ .tmp_dir = dir, .prefix = "t", .pair = 3 });
     defer k.deinit();
     const frame: Frame = .{ .width = 2, .height = 1, .rgb = &two_px };
 
@@ -515,7 +502,7 @@ test "file transport: escape, file contents, reap and deinit unlink" {
     try testing.expectEqualStrings("a=T,i=7,p=1,q=2,C=1,c=2,r=1,f=32,s=2,v=1,t=t", cs[0].keys);
     const path = try payloadOf(gpa, cs);
     defer gpa.free(path);
-    const want_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-0.rgba", .{ dir.path, k.pid });
+    const want_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-0.rgba", .{ dir, k.pid });
     defer gpa.free(want_path);
     try testing.expectEqualStrings(want_path, path);
     const got = try Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(64));
@@ -534,7 +521,7 @@ test "file transport: escape, file contents, reap and deinit unlink" {
 
     // deinit unlinks whatever is left.
     gpa.free(try render(&k, frame, .{ .cols = 2, .rows = 1 }));
-    const last_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-2.rgba", .{ dir.path, k.pid });
+    const last_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-2.rgba", .{ dir, k.pid });
     defer gpa.free(last_path);
     try Io.Dir.cwd().access(testing.io, last_path, .{});
     k.deinit();
