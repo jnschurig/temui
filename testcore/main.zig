@@ -94,24 +94,24 @@ var cb: struct {
 } = .{};
 
 const Game = struct {
-    loaded: bool,
-    format: Format,
-    seed: u32,
-    frame: u32,
+    loaded: bool = false,
+    format: Format = .xrgb8888,
+    seed: u32 = 0,
+    frame: u32 = 0,
     /// 0: never hang.
-    hang_after: u32,
+    hang_after: u32 = 0,
     /// `temui_test_tone=off`: zero samples.
-    silent: bool,
+    silent: bool = false,
     /// `temui_test_sram=off`: no SRAM.
-    no_sram: bool,
+    no_sram: bool = false,
     /// `temui_test_serialize=off`: no save states.
-    no_serialize: bool,
+    no_serialize: bool = false,
     /// No frame has run since the load: the next one reads SRAM's counter.
-    fresh: bool,
-    phase: u32,
+    fresh: bool = false,
+    phase: u32 = 0,
     /// Each port's buttons on the last frame, to log changes.
-    ports: [2]u16,
-    sram: [sram_size]u8,
+    ports: [2]u16 = @splat(0),
+    sram: [sram_size]u8 = @splat(0),
 };
 
 var game: Game = undefined;
@@ -120,10 +120,6 @@ var audio_buf: [audio_frames * 2]i16 = undefined;
 
 const save_version: u8 = 1;
 const save_size = 1 + 4 + 4 + 4 + sram_size;
-
-fn resetGame() void {
-    game = .{ .loaded = false, .format = .xrgb8888, .seed = 0, .frame = 0, .hang_after = 0, .silent = false, .no_sram = false, .no_serialize = false, .fresh = false, .phase = 0, .ports = @splat(0), .sram = @splat(0) };
-}
 
 fn env(cmd: c_int, data: ?*anyopaque) bool {
     const f = cb.env orelse return false;
@@ -175,11 +171,11 @@ export fn retro_set_input_state(f: c.retro_input_state_t) void {
 }
 
 export fn retro_init() void {
-    resetGame();
+    game = .{};
 }
 
 export fn retro_deinit() void {
-    resetGame();
+    game = .{};
 }
 
 export fn retro_get_system_info(info: ?*c.struct_retro_system_info) void {
@@ -218,7 +214,7 @@ export fn retro_reset() void {
 }
 
 export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
-    resetGame();
+    game = .{};
     const gi = info orelse {
         log(c.RETRO_LOG_ERROR, "temui test core: content is required\n", .{});
         return false;
