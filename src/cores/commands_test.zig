@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const Io = std.Io;
 const Context = @import("Context.zig");
 const commands = @import("commands.zig");
@@ -43,11 +44,12 @@ const Harness = struct {
     /// Extra core names `serve` also serves the test core as.
     extra: [2][]const u8 = undefined,
     extra_len: usize = 0,
+    log_level: std.log.Level = undefined,
 
     /// `h` must not move after `init`.
     fn init(h: *Harness, with_dir: bool) void {
         // The failure paths log warnings on purpose; keep the run quiet.
-        testing.log_level = .err;
+        h.log_level = logs.quiet();
         h.tmp = testing.tmpDir(.{ .iterate = true });
         h.out = .init(testing.allocator);
         h.err = .init(testing.allocator);
@@ -77,7 +79,7 @@ const Harness = struct {
     }
 
     fn deinit(h: *Harness) void {
-        testing.log_level = .warn;
+        logs.restore(h.log_level);
         if (h.serving) h.server.deinit();
         for (h.owned.items) |b| testing.allocator.free(b);
         h.owned.deinit(testing.allocator);

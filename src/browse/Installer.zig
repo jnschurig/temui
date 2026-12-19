@@ -217,6 +217,7 @@ pub fn join(i: *Installer) void {
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const builtin = @import("builtin");
 const TestServer = @import("../testing/HttpServer.zig");
 const zip_writer = @import("../testing/zip_writer.zig");
@@ -242,11 +243,12 @@ const Harness = struct {
     server: TestServer = undefined,
     base_buf: [64]u8 = undefined,
     installer: Installer = undefined,
+    log_level: std.log.Level = undefined,
 
     /// `h` must not move after `init`.
     fn init(h: *Harness, platform: catalog.Platform) !void {
         const gpa = testing.allocator;
-        testing.log_level = .err;
+        h.log_level = logs.quiet();
         h.tmp = testing.tmpDir(.{ .iterate = true });
         h.cores_path = try h.tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
         h.keys = .{sig.testKey()};
@@ -286,7 +288,7 @@ const Harness = struct {
         for ([_][]u8{ h.lib, h.zip, h.sig_ok, h.sig_bad }) |b| gpa.free(b);
         gpa.free(h.cores_path);
         h.tmp.cleanup();
-        testing.log_level = .warn;
+        logs.restore(h.log_level);
     }
 
     /// Polls until the install ends.

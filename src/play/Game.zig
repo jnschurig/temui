@@ -779,6 +779,7 @@ test "engine budget: up to the next present, never less than the last present to
 
 const lr = @import("libretro");
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const testcore = @import("testcore_spec");
 
 /// A `Game` on the test core with saving in a temporary directory, drawing
@@ -926,9 +927,8 @@ test "an unusable save directory turns saving off with a notice; the game runs" 
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err; // the warning is expected
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the warning is expected
+    defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const bad = try std.fmt.bufPrint(&pb, "{s}{c}file{c}saves", .{ h.dir, std.fs.path.sep, std.fs.path.sep });
@@ -943,9 +943,8 @@ test "a failed SRAM write shows a notice and is retried at the next check" {
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try h.start(.{});
     // A file where the directory was: the write fails.
     try h.tmp.dir.deleteTree(testing.io, "saves/other");
@@ -1045,9 +1044,9 @@ test "a core without save states, and saving off, say so" {
     try testing.expectEqualStrings("Can't load: this core doesn't support save states", h.modes.view().notice.?);
     h.stop();
 
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+
+    defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     try h.start(.{ .dir = try std.fmt.bufPrint(&pb, "{s}{c}file", .{ h.dir, std.fs.path.sep }) });
@@ -1269,9 +1268,8 @@ test "a resume state that fails its checks is left as it is; the game starts fre
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err; // the refusal is logged as a warning
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the refusal is logged as a warning
+    defer logs.restore(lv);
     try h.tmp.dir.createDirPath(testing.io, "states/other/testcore");
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = resume_path, .data = "not a state" });
     try h.start(.{});
@@ -1335,9 +1333,8 @@ test "a --state that fails its checks fails the start, and nothing stays loaded"
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err; // the refusal is logged as a warning
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the refusal is logged as a warning
+    defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "not a state" });
     const file = try std.fs.path.join(testing.allocator, &.{ h.dir, "bad.state" });
     defer testing.allocator.free(file);

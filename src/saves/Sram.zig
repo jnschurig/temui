@@ -140,6 +140,7 @@ pub fn onResult(s: *Sram, r: *const Writer.Result) void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const testcore = @import("testcore_spec");
 
 const Fixture = struct {
@@ -232,9 +233,8 @@ test "a file of another size is loaded up to the smaller size" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err; // the warning is expected
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // the warning is expected
+    defer logs.restore(lv);
     var short: [4]u8 = undefined;
     testcore.setSramFrames(&short, 77);
     try f.tmp.dir.createDirPath(testing.io, "saves/snes");
@@ -251,9 +251,8 @@ test "an unreadable file is an error, so it is never overwritten" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     // A directory where the file should be.
     try f.tmp.dir.createDirPath(testing.io, "saves/snes/Game.srm");
     try testing.expect(std.meta.isError(load(testing.allocator, &f.root, &f.rom)));

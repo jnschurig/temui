@@ -323,6 +323,7 @@ fn writeChunked(w: *Io.Writer, raw: []const u8) !void {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const golden = @import("golden.zig");
 const tmp_path = @import("../testing/tmp.zig");
 
@@ -564,9 +565,8 @@ test "shm transport: escape, object contents, deinit unlinks" {
 test "runtime fallback: failed shm and file move on to zlib for good" {
     if (comptime !posix) return error.SkipZigTest;
     const gpa = testing.allocator;
-    const prev_level = testing.log_level;
-    testing.log_level = .err; // the fallback warnings are expected
-    defer testing.log_level = prev_level;
+    const lv = logs.quiet(); // the fallback warnings are expected
+    defer logs.restore(lv);
     // shm name over 31 bytes, temp dir that doesn't exist.
     var k: Kitty = try .init(gpa, testing.io, golden.cell_px, .init(&.{ .shm, .file, .zlib }), .{
         .tmp_dir = "/nonexistent-temui-test-dir",

@@ -176,21 +176,22 @@ fn fail(why: *Reason, comptime fmt: []const u8, args: anytype) error{Reported} {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const pin_mod = @import("pin.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const Fixture = struct {
     tmp: testing.TmpDir,
     why: Reason = .{},
+    log_level: std.log.Level,
 
     fn init() Fixture {
         // Refusals log warnings on purpose.
-        testing.log_level = .err;
-        return .{ .tmp = testing.tmpDir(.{}) };
+        return .{ .tmp = testing.tmpDir(.{}), .log_level = logs.quiet() };
     }
 
     fn deinit(f: *Fixture) void {
-        testing.log_level = .warn;
+        logs.restore(f.log_level);
         f.tmp.cleanup();
     }
 

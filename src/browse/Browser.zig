@@ -1439,6 +1439,7 @@ fn romStem(rom: []const u8, os: Os) []const u8 {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const ms = std.time.ns_per_ms;
 
 /// A listing of `names`, in the order given: a trailing `/` makes a
@@ -1754,10 +1755,9 @@ test "~ goes to roms.dir, from the keys and the menu; unset, a notice says how t
 
     // Missing: shown as unreadable, as any failed read.
     h.out.clear();
-    const prev = testing.log_level;
-    testing.log_level = .err;
+    const lv = logs.quiet();
     try h.b.readFailed(error.FileNotFound, &h.out);
-    testing.log_level = prev;
+    logs.restore(lv);
     try testing.expectEqualStrings("/home/u/roms", h.b.dir.?);
     try testing.expectEqual(@as(anyerror, error.FileNotFound), h.b.content.failed);
 
@@ -1773,10 +1773,9 @@ test "a failed read shows the directory as unreadable; h still goes up" {
     try h.start("/roms", &.{"locked/"});
     _ = try h.char('l');
     h.out.clear();
-    const prev = testing.log_level;
-    testing.log_level = .err;
+    const lv = logs.quiet();
     try h.b.readFailed(error.AccessDenied, &h.out);
-    testing.log_level = prev;
+    logs.restore(lv);
     try testing.expectEqualStrings("/roms/locked", h.b.dir.?);
     try testing.expectEqual(@as(anyerror, error.AccessDenied), h.b.content.failed);
     try testing.expectEqual(@as(?Listing.Entry, null), h.b.selected());
@@ -1864,9 +1863,8 @@ test "a truncated listing shows a notice" {
     try h.b.open("/big", .first, 0, &h.out);
     var l = try fakeListing(&.{"a.gb"});
     l.truncated = true;
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try h.b.listingReady(l, &h.out);
     try testing.expectEqualStrings(truncated_text, h.b.noticeText().?);
 }
@@ -2105,10 +2103,9 @@ test "path prompt: a completion read that fails, is stale, or is cancelled with 
     try typeStr(&h, "/locked/x");
     _ = try h.named(.tab);
     h.out.clear();
-    const prev = testing.log_level;
-    testing.log_level = .err;
+    const lv = logs.quiet();
     try h.b.readFailed(error.AccessDenied, &h.out);
-    testing.log_level = prev;
+    logs.restore(lv);
     try testing.expectEqualStrings("cannot read /locked: permission denied", h.b.promptMessage().?);
     try testing.expectEqualStrings("/roms", h.b.dir.?);
     try testing.expect(h.b.content == .listing);
@@ -2164,10 +2161,9 @@ test "path prompt: Enter goes to a directory or launches a ROM; anything else st
     try h.b.readFailed(error.FileNotFound, &h.out);
     try testing.expectEqualStrings("no such file or directory: /etc/passwd", h.b.promptMessage().?);
     _ = try h.named(.enter);
-    const prev = testing.log_level;
-    testing.log_level = .err;
+    const lv = logs.quiet();
     try h.b.readFailed(error.AccessDenied, &h.out);
-    testing.log_level = prev;
+    logs.restore(lv);
     try testing.expectEqualStrings("cannot open /etc/passwd: permission denied", h.b.promptMessage().?);
     try testing.expectEqual(@as(?u32, null), h.b.readingNotice());
 

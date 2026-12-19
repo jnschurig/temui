@@ -8,6 +8,7 @@
 const std = @import("std");
 const time = @import("../time.zig");
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const lr = @import("libretro");
 const host = @import("../libretro/host.zig");
 const keys = @import("../term/keys.zig");
@@ -148,9 +149,8 @@ test "disabled: game keys never reach the core" {
     try host.loadTestCore(&.{});
     defer host.unload();
     // Disabling game input logs at warn level.
-    const lv = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var r: Rig = undefined;
     r.init(.disabled);
 

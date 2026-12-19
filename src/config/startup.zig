@@ -295,6 +295,7 @@ fn logControls(s: *const Startup) void {
 // ---- Tests --------------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -606,9 +607,8 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
     defer f.deinit();
     const a = f.arena.allocator();
     // The conflict is logged as a warning, which the test runner prints.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
 
     try f.writeConfig("return { input = { leader = ',' } }");
     var clean = (try f.run(&.{ "play", "g" })).ok;

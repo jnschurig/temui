@@ -108,6 +108,7 @@ fn writePpm(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
 }
 
 const testing = std.testing;
+const logs = @import("testing/logs.zig");
 const testcore = @import("testcore_spec");
 const tmpPath = @import("testing/tmp.zig").tmpPath;
 const PathBuf = @import("testing/tmp.zig").PathBuf;
@@ -172,9 +173,9 @@ test "run reports option warnings on stderr and fails cleanly on a bad core" {
     var err: std.Io.Writer = .fixed(&err_buf);
     var diag: host.Diagnostic = .{};
 
-    const prev_level = testing.log_level;
-    testing.log_level = .err; // the option warning is expected
-    defer testing.log_level = prev_level;
+    const lv = logs.quiet(); // the option warning is expected
+
+    defer logs.restore(lv);
     var opts = testRun(1);
     opts.option_buf[0] = .{ .key = "temui_test_nope", .value = "1" };
     opts.option_len = 1;
@@ -290,9 +291,8 @@ test "run --state starts from the state: its frames follow the saved one" {
 }
 
 test "run --state: a missing or refused state fails with the reason" {
-    const prev = testing.log_level;
-    testing.log_level = .err; // refusals are logged as warnings
-    defer testing.log_level = prev;
+    const lv = logs.quiet(); // refusals are logged as warnings
+    defer logs.restore(lv);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeTestState(tmp.dir, "other.state", 3, 1);

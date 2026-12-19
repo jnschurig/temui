@@ -616,6 +616,7 @@ fn inputState(port: c_uint, device: c_uint, index: c_uint, id: c_uint) callconv(
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const testcore = @import("testcore_spec");
 
 fn testConfig(options: []const env.Override) Config {
@@ -864,9 +865,8 @@ test "core log lines reach the sink with their level" {
 test "unknown environment command: false, logged once; SET_HW_RENDER refused" {
     try loadTestCore(&.{});
     defer unload();
-    const prev_level = testing.log_level;
-    testing.log_level = .err; // the warnings below are expected
-    defer testing.log_level = prev_level;
+    const lv = logs.quiet(); // the warnings below are expected
+    defer logs.restore(lv);
 
     const s = &state.?;
     const before = s.seen.len;

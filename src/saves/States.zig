@@ -487,6 +487,7 @@ pub fn deleteNamed(s: *States, name: []const u8) !void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const lr = @import("libretro");
 const env = @import("../libretro/env.zig");
 const testcore = @import("testcore_spec");
@@ -561,12 +562,6 @@ fn counter() u32 {
     return testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
 }
 
-fn quiet() std.log.Level {
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    return prev;
-}
-
 test "save and load in every slot, quick, resume and named" {
     var f: Fixture = undefined;
     try f.init(&.{});
@@ -622,8 +617,8 @@ test "a failed write's notice names the state" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     // A file where the states directory goes.
     try f.tmp.dir.createDirPath(testing.io, "states/other");
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "states/other/Game", .data = "" });
@@ -651,8 +646,8 @@ test "refused loads leave the game untouched" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try f.run(2);
     const good = try f.stateBytes(.{});
     defer testing.allocator.free(good);
@@ -690,8 +685,8 @@ test "a state from another core version loads, flagged" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    const prev = quiet();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try f.run(2);
     const at = counter();
     const bytes = try f.stateBytes(.{ .core_version = "0.9" });

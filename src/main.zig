@@ -378,6 +378,7 @@ test {
     _ = @import("testing/wait.zig");
     _ = @import("testing/tmp.zig");
     _ = @import("testing/strings.zig");
+    _ = @import("testing/logs.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
     _ = @import("config/lua.zig");

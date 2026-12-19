@@ -945,6 +945,7 @@ fn normalized(k: keys.Key) keys.Key {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const ms = std.time.ns_per_ms;
 const Button = map.Button;
 
@@ -1014,13 +1015,6 @@ const Harness = struct {
         return false;
     }
 };
-
-/// Disabling game input logs at warn level, which the test runner prints.
-fn quietLogs() std.log.Level {
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    return prev;
-}
 
 fn press(c: u21) keys.Event {
     return keys.Event.char(c);
@@ -1477,8 +1471,8 @@ test "Ctrl-C from the menu closes it; from TUI mode it works too" {
 }
 
 test "disabled: starts in TUI mode; no game key reaches the bindings" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled });
     const v = h.m.view();
     try testing.expectEqual(Mode.tui, v.mode);
@@ -1495,8 +1489,8 @@ test "disabled: starts in TUI mode; no game key reaches the bindings" {
 }
 
 test "disabled: i, Enter, the chord and the direct key show the notice for 3 s" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     const ways = [_]keys.Event{ press('i'), named(.enter), ctrl(']'), .typed('I') };
     for (ways) |way| {
         var h: Harness = .init(.{ .path = .disabled });
@@ -1517,8 +1511,8 @@ test "disabled: i, Enter, the chord and the direct key show the notice for 3 s" 
 }
 
 test "disabled: the menu has no i; Ctrl-C replaces the notice, and the notice doesn't replace the prompt" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled });
     _ = h.key(press(' '), 0);
     const items = h.m.view().menu.?;
@@ -1545,8 +1539,8 @@ test "disabled: the menu has no i; Ctrl-C replaces the notice, and the notice do
 }
 
 test "disabled: a recheck that finds the protocol enables game input and enters game mode" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled });
     h.recheck = null;
     try testing.expect(has(h.key(press('i'), 0), .recheck_keyboard));
@@ -1578,8 +1572,8 @@ test "disabled: a recheck that finds the protocol enables game input and enters 
 }
 
 test "disabled: a recheck answered with a modal box open enables game input but stays in TUI mode" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled });
     h.recheck = null;
     _ = h.key(press('i'), 0);
@@ -1658,8 +1652,8 @@ test "focus-out releases every button" {
 }
 
 test "switchToDisabled: releases, pauses, the box consumes its key, p resumes" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(press('e'), 0);
     try testing.expect(h.down(.up));
@@ -1694,8 +1688,8 @@ test "switchToDisabled: releases, pauses, the box consumes its key, p resumes" {
 }
 
 test "switchToDisabled while paused, from the menu; Ctrl-C replaces the box" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(named(.escape), 0);
     _ = h.key(press('p'), 1);
@@ -1728,8 +1722,8 @@ test "kitty: a release with a modifier held since the press still lets go" {
 }
 
 test "switchToDisabled set off by Ctrl-C: the prompt stays, and the next Ctrl-C quits" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .kitty });
     _ = h.key(ctrl('c'), 0);
     h.out.clear();
@@ -1815,8 +1809,8 @@ test "audio menu: Ctrl-C closes it for the prompt; a modal box closes it" {
     var v = h.m.view();
     try testing.expect(v.menu == null and !v.audio_menu and v.box != null);
 
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var d: Harness = .init(.{ .path = .kitty });
     _ = d.key(named(.escape), 0);
     _ = d.key(press(' '), 1);
@@ -1910,8 +1904,8 @@ test "reset: a paused game is stepped once and presented, and stays paused" {
 }
 
 test "reset: in the disabled path's menu too, which has no i" {
-    const prev = quietLogs();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled });
     _ = h.key(press(' '), 0);
     const items = h.m.view().menu.?;
@@ -1998,8 +1992,8 @@ test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {
     _ = h.key(kind('m', .release), 21);
     try testing.expectEqual(0, h.key(press('i'), 22).len);
 
-    const prev = quietLogs();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var d: Harness = .init(.{ .path = .disabled, .browser = true });
     d.m.prepareLaunch("Other", &default_mapping, false);
     v = d.m.view();
@@ -2008,8 +2002,8 @@ test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {
 }
 
 test "prepareLaunch keeps the path a recheck learned" {
-    const prev = quietLogs();
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled, .browser = true });
     h.recheck = true;
     _ = h.key(press('i'), 0);
@@ -2216,8 +2210,8 @@ test "game mode menu over a browser game: e opens the browser and stays in game 
 }
 
 test "disabled: Space in TUI mode still opens the menu as before" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled });
     _ = h.key(press(' '), 0);
     try testing.expectEqual(menu_items_disabled.len, h.m.view().menu.?.len);
@@ -2410,8 +2404,8 @@ test "game mode, running: an unbound . does nothing" {
 }
 
 test "disabled: TUI mode doesn't pause; p pauses and resumes the engine; . steps" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .disabled });
     try testing.expect(!h.paused);
     var fx = h.key(press('p'), 0);
@@ -2425,8 +2419,8 @@ test "disabled: TUI mode doesn't pause; p pauses and resumes the engine; . steps
 }
 
 test "losing release events holds the pause; a recheck returns to game mode still paused" {
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var h: Harness = .init(.{ .path = .kitty });
     h.out.clear();
     h.m.switchToDisabled(h.paused, &h.out);
@@ -2544,8 +2538,8 @@ test "quick keys: configurable; a modal box or an open menu takes them" {
     _ = h.key(press(' '), 6);
     try testing.expect(stateFx(h.key(named(.f5), 7)) == null);
     // The disabled path's TUI mode has them.
-    const lv = quietLogs();
-    defer testing.log_level = lv;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var d: Harness = .init(.{ .path = .disabled });
     try testing.expectEqual(StateCmd.quick_save, stateFx(d.key(ctrl('s'), 0)).?);
 }

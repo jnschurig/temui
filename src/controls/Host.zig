@@ -190,6 +190,7 @@ fn close(h: *Host, t: i96) Origin {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const builtin = @import("builtin");
 const ConfigFile = @import("../config/Config.zig");
 const Modes = @import("../play/Modes.zig");
@@ -349,9 +350,8 @@ test "a failed save keeps the change and shows a box" {
     defer testing.allocator.free(bad);
     f.h.store.path = bad;
     // The failure is logged as a warning, which this test expects.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
 
     _ = f.h.open(.browser, null, 0);
     _ = f.named(.enter); // SNES, the first system

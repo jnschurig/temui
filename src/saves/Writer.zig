@@ -227,6 +227,7 @@ fn lowerPriority() void {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 
 fn dupe(s: []const u8) ![]u8 {
     return testing.allocator.dupe(u8, s);
@@ -275,9 +276,8 @@ test "a failing job reports its error and the next one still runs" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     // The failure's warning is expected.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     // A file where a directory is needed.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "blocked", .data = "" });
     var w: Writer = .init(testing.allocator, testing.io, tmp.dir);

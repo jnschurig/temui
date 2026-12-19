@@ -373,6 +373,7 @@ pub fn render(o: *Output, out: []f32) void {
 // ---- Tests -----------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const rate_48k = 48000;
 
 /// No device, at 48 kHz, for a core at `core_rate`.
@@ -699,9 +700,8 @@ test "push counts an overrun when the ring is full" {
 
 test "a stop temui asked for isn't a failure; one it didn't is" {
     // `failed` logs a warning on purpose.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     var o = try testOutput(48000);
     defer o.deinit(testing.allocator);
     onEvent(&o, .rerouted);

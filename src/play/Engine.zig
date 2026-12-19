@@ -288,6 +288,7 @@ pub fn onSchedule(e: *const Engine) bool {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 const ns_per_s = std.time.ns_per_s;
 
 const FakeClock = time.FakeClock;
@@ -634,9 +635,8 @@ test "mute and volume 0 don't change pacing" {
 
 test "a device failure mid-run goes on with the wall clock, no stall or burst" {
     // `failed` logs a warning on purpose.
-    const prev = testing.log_level;
-    testing.log_level = .err;
-    defer testing.log_level = prev;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     try host.loadTestCore(&.{});
     defer host.unload();
     var s: Sim = .{};
