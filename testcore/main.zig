@@ -230,9 +230,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     const data = @as([*]const u8, @ptrCast(data_ptr))[0..gi.size];
     game.seed = std.hash.Crc32.hash(data);
 
-    var v: c.struct_retro_variable = .{ .key = option_key, .value = null };
-    if (env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &v) and v.value != null) {
-        const value = std.mem.span(v.value);
+    if (optionValue(option_key)) |value| {
         game.format = if (std.mem.eql(u8, value, "rgb565"))
             .rgb565
         else if (std.mem.eql(u8, value, "0rgb1555"))
@@ -251,18 +249,9 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
             }
         },
     }
-    var m: c.struct_retro_variable = .{ .key = marker_key, .value = null };
-    if (env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &m) and m.value != null and std.mem.eql(u8, std.mem.span(m.value), "on")) {
-        _ = puts(stdout_marker);
-    }
-    var h: c.struct_retro_variable = .{ .key = hang_key, .value = null };
-    if (env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &h) and h.value != null) {
-        game.hang_after = std.fmt.parseInt(u32, std.mem.span(h.value), 10) catch 0;
-    }
-    var t: c.struct_retro_variable = .{ .key = tone_key, .value = null };
-    if (env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &t) and t.value != null) {
-        game.silent = std.mem.eql(u8, std.mem.span(t.value), "off");
-    }
+    if (optionIs(marker_key, "on")) _ = puts(stdout_marker);
+    if (optionValue(hang_key)) |v| game.hang_after = std.fmt.parseInt(u32, v, 10) catch 0;
+    game.silent = optionIs(tone_key, "off");
     game.no_sram = optionIs(sram_key, "off");
     game.no_serialize = optionIs(serialize_key, "off");
     game.fresh = true;
@@ -275,9 +264,16 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     return true;
 }
 
-fn optionIs(key: [*:0]const u8, value: []const u8) bool {
+/// The frontend's value for option `key`, or null when it has none.
+fn optionValue(key: [*:0]const u8) ?[]const u8 {
     var v: c.struct_retro_variable = .{ .key = key, .value = null };
-    return env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &v) and v.value != null and std.mem.eql(u8, std.mem.span(v.value), value);
+    if (!env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &v)) return null;
+    return std.mem.span(v.value orelse return null);
+}
+
+fn optionIs(key: [*:0]const u8, value: []const u8) bool {
+    const v = optionValue(key) orelse return false;
+    return std.mem.eql(u8, v, value);
 }
 
 export fn retro_load_game_special(game_type: c_uint, info: ?*const c.struct_retro_game_info, num_info: usize) bool {
