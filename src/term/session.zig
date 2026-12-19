@@ -616,14 +616,6 @@ fn onAlarm(_: posix.SIG) callconv(.c) void {
 
 extern "c" fn alarm(seconds: c_uint) c_uint;
 
-/// Result of `pollInput`.
-pub const Input = struct {
-    /// Bytes read (a prefix of the caller's buffer); empty on timeout.
-    bytes: []u8,
-    /// Ctrl-C (0x03) or `q` was among them.
-    quit: bool,
-};
-
 /// Whether `poll` works on `fd`. macOS can't poll `/dev/tty` (the
 /// controlling-terminal alias): `poll` reports POLLNVAL at once, so a wait
 /// would spin and the following `read` would block. Seen when stdin is
@@ -633,29 +625,6 @@ pub fn pollable(fd: Fd) bool {
     var fds = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
     if (c.poll(&fds, 1, 0) < 0) return true; // EINTR and the like: not this problem
     return fds[0].revents & c.POLL.NVAL == 0;
-}
-
-/// Waits up to `timeout_ms` (negative: forever) for input on `fd`, reads
-/// what's there into `buf`, and flags Ctrl-C / `q`. POSIX only: Windows
-/// console input is event-based and arrives with item 06.
-pub fn pollInput(fd: Fd, buf: []u8, timeout_ms: i32) !Input {
-    if (is_windows) return error.Unsupported;
-    var fds = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
-    const ready = c.poll(&fds, 1, timeout_ms);
-    if (ready < 0) {
-        if (c._errno().* == @backingInt(c.E.INTR)) return .{ .bytes = buf[0..0], .quit = false };
-        return error.PollFailed;
-    }
-    if (ready == 0) return .{ .bytes = buf[0..0], .quit = false };
-    const n = c.read(fd, buf.ptr, buf.len);
-    if (n < 0) {
-        if (c._errno().* == @backingInt(c.E.INTR)) return .{ .bytes = buf[0..0], .quit = false };
-        return error.ReadFailed;
-    }
-    // n == 0 is end of input (the terminal went away): treat as quit.
-    const bytes = buf[0..@intCast(n)];
-    const quit = n == 0 or std.mem.indexOfAny(u8, bytes, "\x03q") != null;
-    return .{ .bytes = bytes, .quit = quit };
 }
 
 // ---------------------------------------------------------------- Windows
@@ -1105,32 +1074,6 @@ test "pollable: a pipe is, a closed fd is not" {
     try testing.expect(pollable(fds[0]));
     _ = c.close(fds[0]);
     try testing.expect(!pollable(fds[0]));
-}
-
-test "pollInput flags Ctrl-C and q, and times out" {
-    if (is_windows) return error.SkipZigTest;
-    var fds: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
-    defer _ = c.close(fds[0]);
-    var buf: [16]u8 = undefined;
-
-    const none = try pollInput(fds[0], &buf, 0);
-    try testing.expectEqual(@as(usize, 0), none.bytes.len);
-    try testing.expect(!none.quit);
-
-    _ = c.write(fds[1], "ab", 2);
-    const plain = try pollInput(fds[0], &buf, 100);
-    try testing.expectEqualStrings("ab", plain.bytes);
-    try testing.expect(!plain.quit);
-
-    _ = c.write(fds[1], "x\x03", 2);
-    try testing.expect((try pollInput(fds[0], &buf, 100)).quit);
-    _ = c.write(fds[1], "q", 1);
-    try testing.expect((try pollInput(fds[0], &buf, 100)).quit);
-
-    // Writer gone: end of input counts as quit.
-    _ = c.close(fds[1]);
-    try testing.expect((try pollInput(fds[0], &buf, 100)).quit);
 }
 
 extern "c" fn printf(format: [*:0]const u8, ...) c_int;
