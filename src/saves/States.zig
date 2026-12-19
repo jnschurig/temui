@@ -214,7 +214,7 @@ pub const Loaded = struct {
 pub fn load(s: *States, which: layout.Which) LoadError!Loaded {
     var lb: [names.max_bytes + 16]u8 = undefined;
     const label = std.fmt.bufPrint(&lb, "{f}", .{which}) catch unreachable;
-    if (!supported()) return loadFile(s.gpa, s.root.io, s.root.dir, "", s.rom_hash, label);
+    if (!supported()) return refuseUnsupported(label);
     s.writer.drain();
     var db: layout.PathBuf = undefined;
     var nb: layout.PathBuf = undefined;
@@ -227,10 +227,7 @@ pub fn load(s: *States, which: layout.Which) LoadError!Loaded {
 /// against the loaded game (`rom_hash`, and the core) and unserializes it.
 /// Every refusal leaves the core as it was. `label` names it in the log.
 pub fn loadFile(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, p: []const u8, rom_hash: u64, label: []const u8) LoadError!Loaded {
-    if (!supported()) {
-        log.info("load {s}: the core doesn't support save states", .{label});
-        return error.Unsupported;
-    }
+    if (!supported()) return refuseUnsupported(label);
     const buf = dir.readFileAlloc(io, p, gpa, .limited(max_file)) catch |err| switch (err) {
         error.FileNotFound => {
             log.info("load {s}: no {s}", .{ label, p });
@@ -269,6 +266,11 @@ pub fn loadFile(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, p: []const u8, rom_
     };
     log.info("load {s}: loaded {s} ({d} bytes)", .{ label, p, buf.len });
     return .{ .gpa = gpa, .buf = buf, .payload = payload, .version_differs = c == .core_version_differs };
+}
+
+fn refuseUnsupported(label: []const u8) LoadError {
+    log.info("load {s}: the core doesn't support save states", .{label});
+    return error.Unsupported;
 }
 
 fn refuse(label: []const u8, p: []const u8, err: LoadError) LoadError {
