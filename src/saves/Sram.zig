@@ -26,12 +26,8 @@ const Sram = @This();
 pub const max_file = 16 << 20;
 
 gpa: std.mem.Allocator,
-dir_buf: layout.PathBuf = undefined,
-dir_len: usize = 0,
-name_buf: layout.PathBuf = undefined,
-name_len: usize = 0,
-bak_buf: layout.PathBuf = undefined,
-bak_len: usize = 0,
+/// Borrowed: it must outlive the `Sram`.
+rom: *const layout.Rom,
 /// What is on disk: the SRAM as loaded, or as last written.
 saved: []u8,
 /// The latest write queued, until the writer reports it.
@@ -52,15 +48,14 @@ pub fn memory() ?[]u8 {
 /// of another size is copied up to the smaller size, with a warning. On
 /// failure (a read error, or a file over `max_file`) nothing is loaded and
 /// the caller must not write SRAM this session: the file on disk may be a
-/// save it couldn't read.
+/// save it couldn't read. `rom` must outlive the result.
 pub fn load(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout.Rom) !Sram {
     const mem = memory().?;
-    var s: Sram = .{ .gpa = gpa, .saved = undefined };
-    s.dir_len = rom.sramDir(&s.dir_buf).len;
-    s.name_len = rom.sramName(&s.name_buf).len;
-    s.bak_len = rom.sramBakName(&s.bak_buf).len;
+    var s: Sram = .{ .gpa = gpa, .rom = rom, .saved = undefined };
+    var db: layout.PathBuf = undefined;
+    var nb: layout.PathBuf = undefined;
     var pb: layout.PathBuf = undefined;
-    const p = layout.join(&pb, s.dir(), s.name());
+    const p = layout.join(&pb, rom.sramDir(&db), rom.sramName(&nb));
 
     const file: ?[]u8 = root.dir.readFileAlloc(root.io, p, gpa, .limited(max_file)) catch |err| switch (err) {
         error.FileNotFound => null,
@@ -94,14 +89,6 @@ pub fn deinit(s: *Sram) void {
     s.* = undefined;
 }
 
-pub fn dir(s: *const Sram) []const u8 {
-    return s.dir_buf[0..s.dir_len];
-}
-
-pub fn name(s: *const Sram) []const u8 {
-    return s.name_buf[0..s.name_len];
-}
-
 /// Whether SRAM differs from what was last written or queued.
 pub fn changed(s: *const Sram) bool {
     const mem = memory() orelse return false;
@@ -119,15 +106,18 @@ pub fn writeIfChanged(s: *Sram, w: *Writer) error{OutOfMemory}!bool {
 /// Copies SRAM and queues the copy's write.
 pub fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
     const mem = memory() orelse return;
+    var db: layout.PathBuf = undefined;
+    var nb: layout.PathBuf = undefined;
+    const dir = s.rom.sramDir(&db);
     if (s.original) |orig| {
         s.original = null;
-        try w.submit(.{ .kind = .sram_bak }, s.dir(), s.bak_buf[0..s.bak_len], orig, false);
+        try w.submit(.{ .kind = .sram_bak }, dir, s.rom.sramBakName(&nb), orig, false);
     }
     const copy = try s.gpa.dupe(u8, mem);
     errdefer s.gpa.free(copy);
     const out = try s.gpa.dupe(u8, mem);
     s.seq +%= 1;
-    try w.submit(.{ .kind = .sram, .seq = s.seq }, s.dir(), s.name(), out, false);
+    try w.submit(.{ .kind = .sram, .seq = s.seq }, dir, s.rom.sramName(&nb), out, false);
     if (s.pending) |b| s.gpa.free(b);
     s.pending = copy;
     s.pending_seq = s.seq;
