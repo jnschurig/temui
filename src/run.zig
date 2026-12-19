@@ -172,7 +172,7 @@ test "run dumps every K-th frame and the last, and prints a summary" {
 
     const data = try dir.readFileAlloc(testing.io, "frame-000005.ppm", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(data);
-    const header = "P6\n256 224\n255\n";
+    const header = ppm.header(256, 224);
     try testing.expectEqual(header.len + 256 * 224 * 3, data.len);
     try testing.expectEqualStrings(header, data[0..header.len]);
 }

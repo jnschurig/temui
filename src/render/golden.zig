@@ -8,6 +8,7 @@ const testing = std.testing;
 const test_options = @import("test_options");
 const layout = @import("layout.zig");
 const CellPx = @import("../term/caps.zig").CellPx;
+const ppm = @import("../ppm.zig");
 
 pub const cell_px: CellPx = .{ .w = 10, .h = 20 };
 pub const rect: layout.Rect = .{ .col = 1, .row = 1, .cols = 80, .rows = 24 };
@@ -17,7 +18,7 @@ pub const rect: layout.Rect = .{ .col = 1, .row = 1, .cols = 80, .rows = 24 };
 pub fn loadFrame60(gpa: std.mem.Allocator) !layout.Frame {
     const data = try std.Io.Dir.cwd().readFileAlloc(testing.io, test_options.golden_xrgb8888, gpa, .limited(1 << 20));
     errdefer gpa.free(data);
-    const header = "P6\n256 224\n255\n";
+    const header = ppm.header(256, 224);
     if (!std.mem.startsWith(u8, data, header) or data.len != header.len + 256 * 224 * 3) return error.BadPpm;
     std.mem.copyForwards(u8, data, data[header.len..]);
     const rgb = try gpa.realloc(data, 256 * 224 * 3);
