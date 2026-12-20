@@ -22,17 +22,17 @@ const path = @import("../fs/path.zig");
 const fs_reason = @import("../fs/reason.zig");
 const lua = @import("lua.zig");
 
-pub const file_name = "config.lua";
+const file_name = "config.lua";
 
 /// The module temui writes remaps to, and its file.
 pub const controls_module = "controls";
-pub const controls_file = @import("../controls/file.zig").name;
+const controls_file = @import("../controls/file.zig").name;
 
 /// What runs when there is no `config.lua` at the default path.
-pub const builtin_config = "return { controls = require \"controls\" }";
+const builtin_config = "return { controls = require \"controls\" }";
 
 /// The biggest config file read.
-pub const max_bytes = lua.max_module_bytes;
+const max_bytes = lua.max_module_bytes;
 
 pub const Options = struct {
     /// `--config <path>`, as typed (a leading `~` is expanded).
@@ -69,7 +69,7 @@ pub const Loaded = union(enum) {
     };
 };
 
-pub const Ran = struct {
+const Ran = struct {
     /// The config file; for the built-in config, the default path where
     /// there is no file.
     path: []const u8,
