@@ -1433,7 +1433,7 @@ fn freeSelect(b: *Browser, s: Select) void {
 /// The ROM's name without its directory or extension.
 fn romStem(rom: []const u8, os: Os) []const u8 {
     const name = if (path.parent(rom, os)) |p| p.child_name else rom;
-    return name[0 .. name.len - std.fs.path.extension(name).len];
+    return name[0 .. name.len - std.Io.Dir.path.extension(name).len];
 }
 
 // ---- Tests -------------------------------------------------------------

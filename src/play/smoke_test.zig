@@ -35,7 +35,7 @@ fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8,
     defer tmp.cleanup();
     const tmp_path = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
     defer gpa.free(tmp_path);
-    const log_path = try std.fs.path.joinZ(gpa, &.{ tmp_path, "play.log" });
+    const log_path = try std.Io.Dir.path.joinZ(gpa, &.{ tmp_path, "play.log" });
     defer gpa.free(log_path);
     const rom = try gpa.dupeSentinel(u8, o.testcore_rom, 0);
     defer gpa.free(rom);
@@ -242,9 +242,9 @@ test "play reads a config file, a dotted flag beats it, and a broken one stops b
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.lua", .data = "local x = 1\nerror('broken on purpose')" });
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
     defer gpa.free(dir);
-    const good = try std.fs.path.joinZ(gpa, &.{ dir, "good.lua" });
+    const good = try std.Io.Dir.path.joinZ(gpa, &.{ dir, "good.lua" });
     defer gpa.free(good);
-    const bad = try std.fs.path.joinZ(gpa, &.{ dir, "bad.lua" });
+    const bad = try std.Io.Dir.path.joinZ(gpa, &.{ dir, "bad.lua" });
     defer gpa.free(bad);
 
     {
@@ -280,7 +280,7 @@ test "play: a key bound in the controls screen presses its button, persists in c
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.lua", .data = "return { controls = require \"controls\" }\n" });
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
     defer gpa.free(dir);
-    const config = try std.fs.path.joinZ(gpa, &.{ dir, "config.lua" });
+    const config = try std.Io.Dir.path.joinZ(gpa, &.{ dir, "config.lua" });
     defer gpa.free(config);
     // `legacy`: game input on without detection, in game mode. The test
     // core is played as `retropad`, opened at its view; A is the fifth row
@@ -549,7 +549,7 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
 /// with `extra` arguments.
 fn runRun(gpa: std.mem.Allocator, sd: *const SavesDir, extra: []const [:0]const u8) !Run {
     const o = @import("test_options");
-    const log_path = try std.fs.path.joinZ(gpa, &.{ sd.path, "run.log" });
+    const log_path = try std.Io.Dir.path.joinZ(gpa, &.{ sd.path, "run.log" });
     defer gpa.free(log_path);
     const rom = try gpa.dupeSentinel(u8, o.testcore_rom, 0);
     defer gpa.free(rom);
@@ -568,7 +568,7 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
     try sd.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "not a state" });
-    const bad = try std.fs.path.joinZ(gpa, &.{ sd.path, "bad.state" });
+    const bad = try std.Io.Dir.path.joinZ(gpa, &.{ sd.path, "bad.state" });
     defer gpa.free(bad);
 
     for ([_]struct { []const [:0]const u8, u8, []const u8 }{

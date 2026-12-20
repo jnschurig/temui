@@ -33,7 +33,7 @@ pub fn loadFrame60(gpa: std.mem.Allocator) !layout.Frame {
 /// update can never pass silently.
 pub fn check(name: []const u8, got: []const u8) !void {
     const gpa = testing.allocator;
-    const path = try std.fs.path.join(gpa, &.{ test_options.golden_dir, name });
+    const path = try std.Io.Dir.path.join(gpa, &.{ test_options.golden_dir, name });
     defer gpa.free(path);
     const cwd = std.Io.Dir.cwd();
     const want: ?[]u8 = cwd.readFileAlloc(testing.io, path, gpa, .limited(16 << 20)) catch |err| switch (err) {

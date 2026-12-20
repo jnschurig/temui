@@ -621,7 +621,7 @@ const testcore = @import("testcore_spec");
 
 fn testConfig(options: []const env.Override) Config {
     const opts = @import("test_options");
-    const dir = std.fs.path.dirname(opts.testcore_rom) orelse ".";
+    const dir = std.Io.Dir.path.dirname(opts.testcore_rom) orelse ".";
     return .{
         .core_path = opts.test_core_path,
         .rom_path = opts.testcore_rom,

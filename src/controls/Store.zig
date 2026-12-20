@@ -114,8 +114,8 @@ fn write(s: *const Store, io: Io, gpa: Allocator, p: []const u8) !void {
     defer aw.deinit();
     try file.write(&aw.writer, &saved);
 
-    const dir_path = std.fs.path.dirname(p) orelse ".";
-    try atomic.writeAtomicIn(io, Io.Dir.cwd(), dir_path, std.fs.path.basename(p), aw.written(), .{});
+    const dir_path = Io.Dir.path.dirname(p) orelse ".";
+    try atomic.writeAtomicIn(io, Io.Dir.cwd(), dir_path, Io.Dir.path.basename(p), aw.written(), .{});
 }
 
 // ---------------------------------------------------------------- tests
@@ -156,7 +156,7 @@ const Fixture = struct {
     /// Runs `config.lua` and `controls.lua` in the dir; the store over them.
     fn load_(f: *Fixture) !Store {
         const a = f.arena.allocator();
-        const explicit = try std.fs.path.join(a, &.{ f.dir, "config.lua" });
+        const explicit = try Io.Dir.path.join(a, &.{ f.dir, "config.lua" });
         const l = switch (try load.load(testing.io, a, .{ .explicit = explicit, .env = .{}, .controls = true })) {
             .loaded => |l| l,
             else => return error.TestUnexpectedResult,
@@ -267,7 +267,7 @@ test "a config that doesn't require controls; no path saves nothing" {
 test "save creates the config directory" {
     var f: Fixture = try .init();
     defer f.deinit();
-    const p = try std.fs.path.join(f.arena.allocator(), &.{ f.dir, "new", "temui", "controls.lua" });
+    const p = try Io.Dir.path.join(f.arena.allocator(), &.{ f.dir, "new", "temui", "controls.lua" });
     var s: Store = .init(&f.cfg, p);
     s.set(.gb, map.System.gb.defaults());
     try s.save(testing.io, testing.allocator);

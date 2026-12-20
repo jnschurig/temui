@@ -413,8 +413,8 @@ fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
     };
     for (candidates) |c| {
         const native = try r.arena.dupe(u8, c);
-        if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, native, '/', std.fs.path.sep);
-        const path = try std.fs.path.join(r.arena, &.{ dir, native });
+        if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, native, '/', Io.Dir.path.sep);
+        const path = try Io.Dir.path.join(r.arena, &.{ dir, native });
         const bytes = Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .limited(max_module_bytes)) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
             error.OutOfMemory => return error.OutOfMemory,
@@ -728,7 +728,7 @@ test "a config dir with non-ASCII characters and ';' works" {
     try d.writeFile(testing.io, .{ .sub_path = "config.lua", .data = src });
     try d.writeFile(testing.io, .{ .sub_path = "mod.lua", .data = "return { x = 'é' }" });
     const dir = try d.realPathFileAlloc(testing.io, ".", a);
-    const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ dir, "config.lua" }), a, .limited(1024));
+    const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, try Io.Dir.path.join(a, &.{ dir, "config.lua" }), a, .limited(1024));
     const v = try expectValue(try run(testing.io, a, .{ .source = bytes, .name = "config.lua", .module_dir = dir }));
     try testing.expectEqualStrings("é", v.get("m").?.string);
 }

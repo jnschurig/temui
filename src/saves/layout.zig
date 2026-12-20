@@ -97,7 +97,7 @@ pub const Rom = struct {
 
     /// `rom_path`'s file name without its extension.
     pub fn init(rom_path: []const u8, system: System) Error!Rom {
-        const s = std.fs.path.stem(rom_path);
+        const s = Io.Dir.path.stem(rom_path);
         if (s.len == 0) return error.EmptyName;
         if (s.len > max_stem) return error.NameTooLong;
         var r: Rom = .{ .system = system, .stem_len = s.len };
@@ -180,7 +180,7 @@ pub const StateArg = union(enum) {
             }
         }.f;
         if (text.len > 0 and text[0] == '~' and (text.len == 1 or isSep(text[1], win))) return .{ .path = text };
-        const abs = if (win) std.fs.path.isAbsoluteWindows(text) else std.fs.path.isAbsolutePosix(text);
+        const abs = if (win) Io.Dir.path.isAbsoluteWindows(text) else Io.Dir.path.isAbsolutePosix(text);
         if (abs) return .{ .path = text };
         const seps: []const u8 = if (win) "/\\:" else "/\\";
         if (std.mem.findAny(u8, text, seps) != null or std.mem.endsWith(u8, text, state_ext)) return error.RelativePath;
@@ -196,7 +196,7 @@ pub const StateArg = union(enum) {
 pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, which: Which) error{OutOfMemory}![]u8 {
     var db: PathBuf = undefined;
     var nb: PathBuf = undefined;
-    return std.fs.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
+    return Io.Dir.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
 }
 
 /// The save directory: `configured` (`saves.dir`, absolute) if set, else

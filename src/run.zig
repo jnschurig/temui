@@ -22,7 +22,7 @@ pub fn run(
     stderr: *std.Io.Writer,
     diag: *host.Diagnostic,
 ) Error!void {
-    const rom_dir = std.fs.path.dirname(opts.rom) orelse ".";
+    const rom_dir = std.Io.Dir.path.dirname(opts.rom) orelse ".";
     try host.load(gpa, io, .{
         .core_path = opts.core,
         .rom_path = opts.rom,
@@ -301,7 +301,7 @@ test "run --state: a missing or refused state fails with the reason" {
         .{ "other.state", "other.state: from a different ROM" },
         .{ "gone.state", "gone.state: there is no such file" },
     }) |c| {
-        const file = try std.fs.path.join(testing.allocator, &.{ dir, c[0] });
+        const file = try std.Io.Dir.path.join(testing.allocator, &.{ dir, c[0] });
         defer testing.allocator.free(file);
         var opts = testRun(1);
         opts.state_file = file;

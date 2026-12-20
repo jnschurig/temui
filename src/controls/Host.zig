@@ -212,7 +212,7 @@ const Fixture = struct {
         errdefer tmp.cleanup();
         const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
         defer testing.allocator.free(dir);
-        f.* = .{ .tmp = tmp, .path = try std.fs.path.join(testing.allocator, &.{ dir, "controls.lua" }) };
+        f.* = .{ .tmp = tmp, .path = try Io.Dir.path.join(testing.allocator, &.{ dir, "controls.lua" }) };
         var store: Store = .init(&f.cfg, f.path);
         store.required = true;
         f.h.init(testing.allocator, testing.io, store, .{}, .{ .cols = 80, .rows = 24 });
@@ -345,8 +345,8 @@ test "a failed save keeps the change and shows a box" {
     defer f.destroy();
     // A path under a file: the directory can't be created, even as root.
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
-    const dir = std.fs.path.dirname(f.path).?;
-    const bad = try std.fs.path.join(testing.allocator, &.{ dir, "file", "controls.lua" });
+    const dir = Io.Dir.path.dirname(f.path).?;
+    const bad = try Io.Dir.path.join(testing.allocator, &.{ dir, "file", "controls.lua" });
     defer testing.allocator.free(bad);
     f.h.store.path = bad;
     // The failure is logged as a warning, which this test expects.

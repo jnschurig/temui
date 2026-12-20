@@ -112,7 +112,7 @@ pub fn open(gs: *GameSaves, sc: Config, rom_path: []const u8) error{OutOfMemory}
         return null;
     };
     d.close(gs.io);
-    const abs = std.fs.path.join(gs.gpa, &.{ dir, sub }) catch |e| {
+    const abs = std.Io.Dir.path.join(gs.gpa, &.{ dir, sub }) catch |e| {
         root.close();
         return e;
     };
@@ -256,7 +256,7 @@ pub fn loadStartState(gs: *GameSaves, st: StartState, diag: *host.Diagnostic) er
     switch (st.arg) {
         .which => |w| gs.notice.set("{s}", .{States.loadedText(&nb, w, &l)}),
         .path => gs.notice.set("Loaded {s}{s}", .{
-            std.fs.path.basename(st.path),
+            std.Io.Dir.path.basename(st.path),
             if (l.version_differs) " (saved by another version of the core)" else "",
         }),
     }

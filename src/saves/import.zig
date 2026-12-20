@@ -46,7 +46,7 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
 
     var nb: layout.PathBuf = undefined;
     const srm_name = r.sramName(&nb);
-    const src = c.srm orelse try std.fs.path.join(arena, &.{ std.fs.path.dirname(rom) orelse ".", srm_name });
+    const src = c.srm orelse try Io.Dir.path.join(arena, &.{ Io.Dir.path.dirname(rom) orelse ".", srm_name });
     const bytes = cwd.readFileAlloc(io, src, arena, .limited(Sram.max_file)) catch |e| switch (e) {
         error.FileNotFound => return log_mod.report(.saves, err, "no SRAM file at {s}{s}", .{ src, if (c.srm == null) " (name one: temui saves import <rom> <srm>)" else "" }),
         error.StreamTooLong => return log_mod.report(.saves, err, "{s} is over {d} MiB: not an SRAM file", .{ src, Sram.max_file >> 20 }),
@@ -58,7 +58,7 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
     var db: layout.PathBuf = undefined;
     const sram_dir = r.sramDir(&db);
     // For messages: native separators (`sram_dir` uses `/`, which every OS opens).
-    const target = try std.fs.path.join(arena, &.{ dir_path, "saves", @tagName(r.system), srm_name });
+    const target = try Io.Dir.path.join(arena, &.{ dir_path, "saves", @tagName(r.system), srm_name });
     var bb: layout.PathBuf = undefined;
     const bak = r.sramBakName(&bb);
 
@@ -66,7 +66,7 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
         return log_mod.report(.saves, err, "cannot use the save directory {s}: {s}", .{ dir_path, why(e) });
     defer root.close();
     var sdir = root.openDir(sram_dir) catch |e|
-        return log_mod.report(.saves, err, "cannot use the save directory {s}: {s}", .{ std.fs.path.dirname(target).?, why(e) });
+        return log_mod.report(.saves, err, "cannot use the save directory {s}: {s}", .{ Io.Dir.path.dirname(target).?, why(e) });
     defer sdir.close(io);
 
     try err.print("temui: warning: from now on temui reads and writes this game's save at\n  {s}\nnot {s}\n", .{ target, src });
@@ -129,12 +129,12 @@ const Fixture = struct {
     fn path(f: *Fixture, sub: []const u8) ![]const u8 {
         const a = f.arena.allocator();
         const native = try a.dupe(u8, sub);
-        std.mem.replaceScalar(u8, native, '/', std.fs.path.sep);
-        return std.fs.path.join(a, &.{ f.base, native });
+        std.mem.replaceScalar(u8, native, '/', Io.Dir.path.sep);
+        return Io.Dir.path.join(a, &.{ f.base, native });
     }
 
     fn write(f: *Fixture, sub: []const u8, data: []const u8) !void {
-        if (std.fs.path.dirname(sub)) |d| try f.tmp.dir.createDirPath(testing.io, d);
+        if (Io.Dir.path.dirname(sub)) |d| try f.tmp.dir.createDirPath(testing.io, d);
         try f.tmp.dir.writeFile(testing.io, .{ .sub_path = sub, .data = data });
     }
 

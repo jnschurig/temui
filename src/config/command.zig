@@ -114,8 +114,8 @@ fn writeOutput(out: *Writer, output: []const u8) !void {
 /// says so (or `--force`), each renamed to a free backup first.
 fn init(io: Io, arena: Allocator, lopts: load.Options, force: bool, confirm: ?*const fn (Io, []const u8) bool, out: *Writer, err: *Writer) !u8 {
     const p = try load.resolvePath(arena, lopts) orelse return noHome(err);
-    const dir = std.fs.path.dirname(p);
-    const files = [2][]const u8{ p, try std.fs.path.join(arena, &.{ dir orelse ".", controls_file.name }) };
+    const dir = Io.Dir.path.dirname(p);
+    const files = [2][]const u8{ p, try Io.Dir.path.join(arena, &.{ dir orelse ".", controls_file.name }) };
     var datas: [2][]const u8 = undefined;
     {
         var aw: Writer.Allocating = .init(arena);
@@ -380,7 +380,7 @@ test "config path, init, check" {
     try testing.expect(std.mem.endsWith(u8, t.out.written(), ": no file; built-in defaults apply\n"));
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "init" }));
-    const cp = try std.fs.path.join(t.d.a(), &.{ std.fs.path.dirname(p).?, "controls.lua" });
+    const cp = try Io.Dir.path.join(t.d.a(), &.{ Io.Dir.path.dirname(p).?, "controls.lua" });
     try testing.expectEqualStrings(try t.d.a().print("wrote {s}\nwrote {s}\n", .{ p, cp }), t.out.written());
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
@@ -405,7 +405,7 @@ test "config init: existing files are refused, or asked about, or forced; backup
     defer t.deinit();
     const a = t.d.a();
     const p = try t.d.configPath();
-    const cp = try std.fs.path.join(a, &.{ std.fs.path.dirname(p).?, "controls.lua" });
+    const cp = try Io.Dir.path.join(a, &.{ Io.Dir.path.dirname(p).?, "controls.lua" });
     try t.d.write("temui/controls.lua", "-- mine\nreturn {}");
 
     // No terminal: refused, naming the file, and nothing changes.
@@ -447,7 +447,7 @@ test "config check: controls.lua, alone and required" {
     defer t.deinit();
     const a = t.d.a();
     const p = try t.d.configPath();
-    const cp = try std.fs.path.join(a, &.{ t.d.path, "temui", "controls.lua" });
+    const cp = try Io.Dir.path.join(a, &.{ t.d.path, "temui", "controls.lua" });
     try t.d.write("temui/controls.lua", "return { gb = { { keys = { x = 'm' } } } }");
     // No config.lua: the built-in config requires it; its error is reported once.
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));

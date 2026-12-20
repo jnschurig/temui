@@ -109,7 +109,7 @@ pub fn resolvePath(arena: Allocator, opts: Options) Allocator.Error!?[]const u8 
 pub fn load(io: Io, arena: Allocator, opts: Options) Allocator.Error!Loaded {
     if (opts.skip) return .{ .defaults = .skipped };
     const p = try resolvePath(arena, opts) orelse return .{ .defaults = .no_home };
-    const dir = std.fs.path.dirname(p) orelse ".";
+    const dir = Io.Dir.path.dirname(p) orelse ".";
     var builtin_ran = false;
     const source = switch (try readFile(io, arena, p)) {
         .bytes => |b| b,
@@ -125,7 +125,7 @@ pub fn load(io: Io, arena: Allocator, opts: Options) Allocator.Error!Loaded {
     // controls.lua first: its own errors name it, not the config that
     // requires it.
     if (opts.controls) {
-        const cp = try std.fs.path.join(arena, &.{ dir, controls_file });
+        const cp = try Io.Dir.path.join(arena, &.{ dir, controls_file });
         ran.controls_path = cp;
         switch (try readFile(io, arena, cp)) {
             .missing => {},
@@ -141,7 +141,7 @@ pub fn load(io: Io, arena: Allocator, opts: Options) Allocator.Error!Loaded {
     }
     const res = try lua.run(io, arena, .{
         .source = source,
-        .name = if (builtin_ran) "(built-in config)" else std.fs.path.basename(p),
+        .name = if (builtin_ran) "(built-in config)" else Io.Dir.path.basename(p),
         .module_dir = dir,
         .empty_modules = &.{controls_module},
         .budget = opts.budget,
@@ -200,7 +200,7 @@ pub const TestDir = struct {
 
     /// `<tmp>/<rel>`, absolute.
     pub fn sub(t: *TestDir, rel: []const u8) ![:0]const u8 {
-        return std.fs.path.joinZ(t.a(), &.{ t.path, rel });
+        return Io.Dir.path.joinZ(t.a(), &.{ t.path, rel });
     }
 
     /// An environment whose config dir is `<tmp>/temui` and whose home is
@@ -218,12 +218,12 @@ pub const TestDir = struct {
 
     /// The default `config.lua` of `env()`.
     pub fn configPath(t: *TestDir) ![]const u8 {
-        return std.fs.path.join(t.a(), &.{ t.path, "temui", file_name });
+        return Io.Dir.path.join(t.a(), &.{ t.path, "temui", file_name });
     }
 
     /// Writes `<tmp>/<rel>`, creating its directories.
     pub fn write(t: *TestDir, rel: []const u8, data: []const u8) !void {
-        if (std.fs.path.dirname(rel)) |d| try t.tmp.dir.createDirPath(testing.io, d);
+        if (Io.Dir.path.dirname(rel)) |d| try t.tmp.dir.createDirPath(testing.io, d);
         try t.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = data });
     }
 
@@ -255,7 +255,7 @@ test "a missing default file means defaults" {
     var t: TestDir = try .init();
     defer t.deinit();
     const got = try load(testing.io, t.a(), .{ .env = try t.envAt("cfg") });
-    const want = try std.fs.path.join(t.a(), &.{ t.path, "cfg", "temui", file_name });
+    const want = try Io.Dir.path.join(t.a(), &.{ t.path, "cfg", "temui", file_name });
     try testing.expectEqualStrings(want, got.defaults.missing);
 }
 
@@ -365,7 +365,7 @@ test "controls: controls.lua beside --config's file; a config that doesn't requi
     const got = (try load(testing.io, t.a(), .{ .explicit = try t.sub("elsewhere/mine.lua"), .env = .{}, .controls = true })).loaded;
     try testing.expect(!got.builtin);
     try testing.expect(!got.requires(controls_module));
-    try testing.expectEqualStrings(try t.sub("elsewhere" ++ std.fs.path.sep_str ++ "controls.lua"), got.controls_path.?);
+    try testing.expectEqualStrings(try t.sub("elsewhere" ++ Io.Dir.path.sep_str ++ "controls.lua"), got.controls_path.?);
     try testing.expect(got.controls.?.get("nes") != null);
 }
 

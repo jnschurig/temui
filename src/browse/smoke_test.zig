@@ -43,8 +43,8 @@ const Tree = struct {
         return .{
             .tmp = tmp,
             .root = root,
-            .roms = try std.fs.path.joinZ(gpa, &.{ root, "roms" }),
-            .log_path = try std.fs.path.joinZ(gpa, &.{ root, "temui.log" }),
+            .roms = try std.Io.Dir.path.joinZ(gpa, &.{ root, "roms" }),
+            .log_path = try std.Io.Dir.path.joinZ(gpa, &.{ root, "temui.log" }),
             .env = .{
                 try gpa.printSentinel("HOME={s}/home", .{root}, 0),
                 try gpa.printSentinel("XDG_STATE_HOME={s}/state", .{root}, 0),
@@ -80,7 +80,7 @@ const Tree = struct {
         defer gpa.free(home);
         const dd = try dirs.dataDir(gpa, builtin.os.tag, .{ .home = home });
         defer gpa.free(dd);
-        const p = try std.fs.path.join(gpa, &.{ dd, sub });
+        const p = try std.Io.Dir.path.join(gpa, &.{ dd, sub });
         defer gpa.free(p);
         _ = std.Io.Dir.cwd().statFile(testing.io, p, .{}) catch |err| switch (err) {
             error.FileNotFound => return false,

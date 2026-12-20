@@ -291,7 +291,7 @@ fn resolveState(init: std.process.Init, env: dirs.Env, arg: layout.StateArg, rom
     const file = switch (arg) {
         .path => |p| blk: {
             const x = try fs_path.expandHome(arena, p, dirs.homeDir(os, env), os);
-            if (!std.fs.path.isAbsolute(x)) {
+            if (!std.Io.Dir.path.isAbsolute(x)) {
                 try stderr.print("temui: option '--state': '{s}' is a relative path (no home directory for ~); use an absolute path or a state name\n", .{p});
                 try stderr.flush();
                 return .{ .exit = 2 };

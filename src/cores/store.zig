@@ -75,7 +75,7 @@ pub const Store = struct {
 
     /// The full path of a file in the cores directory. Caller owns it.
     pub fn pathOf(s: Store, gpa: std.mem.Allocator, name: []const u8) ![]u8 {
-        return std.fs.path.join(gpa, &.{ s.path, name });
+        return Io.Dir.path.join(gpa, &.{ s.path, name });
     }
 
     /// The full path of a core's library. Caller owns it.

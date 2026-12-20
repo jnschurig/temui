@@ -45,7 +45,7 @@ test "sameAsCwd compares real paths" {
     const cwd = try std.process.currentPathAlloc(testing.io, testing.allocator);
     defer testing.allocator.free(cwd);
     try testing.expect(sameAsCwd(testing.io, cwd));
-    const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
+    const parent = Io.Dir.path.dirname(cwd) orelse return error.SkipZigTest;
     try testing.expect(!sameAsCwd(testing.io, parent));
     try testing.expect(!sameAsCwd(testing.io, "/no/such/dir/for/temui"));
 }
