@@ -52,7 +52,7 @@ pub const Conflict = struct {
     systems: std.EnumSet(map.System) = .empty,
 };
 
-pub const max_conflicts = 16;
+const max_conflicts = 16;
 
 pub const Conflicts = struct {
     buf: [max_conflicts]Conflict = undefined,

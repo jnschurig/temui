@@ -34,7 +34,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
 }
 
 /// Everything `detect` prints, in a shape `std.json` can serialise.
-pub const Report = struct {
+const Report = struct {
     terminal: ?[]const u8,
     term: ?[]const u8,
     term_program: ?[]const u8,
@@ -63,7 +63,7 @@ pub const Report = struct {
     },
 };
 
-pub fn report(cs: Capabilities, choice: caps.Choice, forced: bool) Report {
+fn report(cs: Capabilities, choice: caps.Choice, forced: bool) Report {
     const px = cs.cellPx();
     var r: Report = .{
         .terminal = cs.xtversion,
@@ -101,7 +101,7 @@ fn writeList(w: *std.Io.Writer, ts: []const Transport) !void {
     for (ts, 0..) |t, i| try w.print("{s}{t}", .{ if (i > 0) ", " else "", t });
 }
 
-pub fn writeText(w: *std.Io.Writer, r: Report) !void {
+fn writeText(w: *std.Io.Writer, r: Report) !void {
     try w.print("terminal:        {s}\n", .{r.terminal orelse "unknown (no XTVERSION reply)"});
     try w.print("environment:     TERM={s} TERM_PROGRAM={s} COLORTERM={s}\n", .{ r.term orelse "-", r.term_program orelse "-", r.colorterm orelse "-" });
     if (!r.is_tty) {

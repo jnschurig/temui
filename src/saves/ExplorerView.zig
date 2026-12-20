@@ -31,10 +31,10 @@ const Explorer = @import("Explorer.zig");
 
 const View = @This();
 
-pub const unreadable_text = "unreadable";
-pub const name_prefix = "Name: ";
-pub const name_hint = "Enter: save  Tab: complete  Esc: list";
-pub const filter_hint = "Enter: keep  Esc: clear";
+const unreadable_text = "unreadable";
+const name_prefix = "Name: ";
+const name_hint = "Enter: save  Tab: complete  Esc: list";
+const filter_hint = "Enter: keep  Esc: clear";
 
 /// `12-10 14:02`.
 const time_cols = @typeInfo(localtime.Buf).array.len;
@@ -55,7 +55,7 @@ pub fn init(frame: panel.Frame) View {
     return .{ .frame = frame };
 }
 
-pub fn title(mode: common.StateDir) []const u8 {
+fn title(mode: common.StateDir) []const u8 {
     return switch (mode) {
         .save => "Save state",
         .load => "Load state",

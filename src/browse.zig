@@ -71,7 +71,7 @@ const is_windows = os == .windows;
 const ns_per_ms = std.time.ns_per_ms;
 
 /// How long the startup read of a directory may take before it is dropped.
-pub const startup_timeout_ns: i96 = 3 * std.time.ns_per_s;
+const startup_timeout_ns: i96 = 3 * std.time.ns_per_s;
 /// How often a pending read or a running install is polled.
 const poll_ns: i96 = 100 * ns_per_ms;
 
@@ -917,7 +917,7 @@ const App = struct {
 /// The startup policy (pure): read the first choice (`StartDir`: the last
 /// ROM's directory, else the saved directory, else `roms.dir`), else the
 /// working directory, each within `startup_timeout_ns`.
-pub const Startup = struct {
+const Startup = struct {
     stage: Stage,
     /// When the current stage's read is given up.
     deadline: i96,

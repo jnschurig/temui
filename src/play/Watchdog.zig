@@ -28,9 +28,9 @@ const win = std.os.windows;
 
 const Watchdog = @This();
 
-pub const Raw = Events.Raw;
+const Raw = Events.Raw;
 /// Raw input held for the loop: 512 bytes (POSIX) or 64 console records.
-pub const handback_len = if (is_windows) 64 else 512;
+const handback_len = if (is_windows) 64 else 512;
 
 /// What the thread does on the second Ctrl-C. Production: `quitNow`, which
 /// doesn't return. Tests record the call instead.
@@ -123,7 +123,7 @@ fn leaveWait(ctx: *anyopaque) void {
 
 /// Whether a loop that left its wait at `busy_since_ns` (0: in the wait)
 /// counts as stuck at `now_ns`.
-pub fn isStale(busy_since_ns: i64, now_ns: i64, stale_ns: i64) bool {
+fn isStale(busy_since_ns: i64, now_ns: i64, stale_ns: i64) bool {
     return busy_since_ns != 0 and now_ns - busy_since_ns >= stale_ns;
 }
 
@@ -230,7 +230,7 @@ fn quitNow(_: ?*anyopaque) void {
 /// and releases don't count. Windows: a key-down `KEY_EVENT` for VK `C`
 /// with Ctrl. A pasted 0x03 doesn't count (the decoder discards pastes,
 /// and ends one that has gone quiet without its end marker).
-pub const CtrlCScanner = struct {
+const CtrlCScanner = struct {
     decoder: key_decoder.Decoder = .init(.kitty),
     count: usize = 0,
 
@@ -256,7 +256,7 @@ pub const CtrlCScanner = struct {
     }
 };
 
-pub fn isCtrlCRecord(r: console_keys.InputRecord) bool {
+fn isCtrlCRecord(r: console_keys.InputRecord) bool {
     if (r.EventType != console_keys.KEY_EVENT) return false;
     const k = r.Event.key;
     return k.bKeyDown != 0 and k.wVirtualKeyCode == 'C' and

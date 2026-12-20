@@ -53,16 +53,16 @@ const Browser = @This();
 /// How long a read runs before the list area says it is reading.
 pub const reading_notice_ns: i96 = 250 * std.time.ns_per_ms;
 /// How long a notice shows.
-pub const notice_ns: i96 = 3 * std.time.ns_per_s;
+const notice_ns: i96 = 3 * std.time.ns_per_s;
 
-pub const busy_text = "Still reading another directory; try again in a moment";
-pub const truncated_text = std.fmt.comptimePrint(
+const busy_text = "Still reading another directory; try again in a moment";
+const truncated_text = std.fmt.comptimePrint(
     "This directory has too many entries; only the first {d} were read",
     .{(Listing.Options{}).max_entries},
 );
 pub const no_matches_text = "no matches";
 pub const install_hint = "Enter installs, any other key cancels";
-pub const installing_hint = "Esc cancels";
+const installing_hint = "Esc cancels";
 pub const unsigned_note = "macOS builds are unsigned: trusted on first download.";
 
 pub const Config = struct {
@@ -75,7 +75,7 @@ pub const Config = struct {
     roms_dir: ?[]const u8 = null,
 };
 
-pub const no_roms_dir_text = "No ROM directory: set roms.dir in config.lua, or pass --roms.dir <path>";
+const no_roms_dir_text = "No ROM directory: set roms.dir in config.lua, or pass --roms.dir <path>";
 
 /// Which entry to select once a read is done.
 pub const Select = union(enum) {
@@ -161,11 +161,11 @@ pub const Action = enum {
 const Keys = keytable.KeyTable(Action);
 pub const Binding = Keys.Binding;
 pub const HelpSection = Keys.HelpSection;
-pub const actionFor = Keys.actionFor;
+const actionFor = Keys.actionFor;
 pub const bindingFor = Keys.bindingFor;
 
 /// Keys every context takes, ahead of its own table.
-pub const common_keys = [_]Binding{
+const common_keys = [_]Binding{
     .{ .keys = &.{.{ .ctrl = 'c' }}, .label = "quit (twice, or Enter at the prompt)", .action = .ctrl_c },
 };
 
@@ -220,7 +220,7 @@ pub const path_keys = [_]Binding{
 } ++ passthrough_keys;
 
 /// The help box's keys: it scrolls, since it is taller than most windows.
-pub const help_keys = [_]Binding{
+const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "scroll down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "scroll up", .action = .up },
     .{ .keys = &.{ .{ .named = .page_down }, .{ .ctrl = 'd' } }, .label = "page down", .action = .page_down },
@@ -270,7 +270,7 @@ fn menuFor(comptime loaded: bool) []const MenuItem {
 }
 
 /// The leader menu, without and with a loaded game.
-pub const menu_items = menuFor(false)[0..].*;
+const menu_items = menuFor(false)[0..].*;
 pub const menu_items_loaded = menuFor(true)[0..].*;
 
 // ---- State -------------------------------------------------------------
@@ -1197,7 +1197,7 @@ pub fn context(b: *const Browser) Context {
 }
 
 /// The selected entry, if any is visible.
-pub fn selected(b: *const Browser) ?Listing.Entry {
+fn selected(b: *const Browser) ?Listing.Entry {
     const l = switch (b.content) {
         .listing => |*l| l,
         else => return null,

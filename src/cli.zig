@@ -35,10 +35,10 @@ pub const SavesSub = enum { import };
 pub const Keyboard = enum { auto, kitty, legacy };
 
 /// At most this many `--option` flags; parsing stays allocation-free.
-pub const max_core_options = 64;
+const max_core_options = 64;
 
 /// At most this many config-key flags (dotted and aliases).
-pub const max_sets = 64;
+const max_sets = 64;
 
 /// A config key set on the command line: `--emulation.speed 2`, or an alias
 /// such as `--speed 2` or `--verbose`. `main` applies it over the config

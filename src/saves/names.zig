@@ -11,7 +11,7 @@ pub const max_chars = 64;
 pub const max_bytes = 160;
 
 /// Characters no name may hold, for Windows' sake (and `/` everywhere).
-pub const forbidden = "/\\:*?\"<>|";
+const forbidden = "/\\:*?\"<>|";
 
 pub const Problem = enum {
     empty,

@@ -13,7 +13,7 @@ pub const Buf = [11]u8;
 const max_unix_s = 253_402_300_799;
 
 /// What a time outside that range shows, in the same shape.
-pub const unknown = "??-?? ??:??";
+const unknown = "??-?? ??:??";
 
 /// `unix_s` as `MM-DD HH:MM` in local time, or in UTC if the local time
 /// can't be found.

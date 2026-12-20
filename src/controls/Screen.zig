@@ -40,7 +40,7 @@ pub const Config = keyname.Reserved;
 pub const not_saved_text = "--no-config: remaps here last only until temui quits";
 pub const not_required_text = "config.lua doesn't require \"controls\": remaps here last only until temui quits";
 pub const overridden_text = "config.lua overrides controls.lua";
-pub const chord_text = "chords can't be bound: press the key alone";
+const chord_text = "chords can't be bound: press the key alone";
 
 pub const Effect = union(enum) {
     /// Anything shown changed: redraw.
@@ -322,7 +322,7 @@ pub fn buttonLabel(b: map.Button) []const u8 {
 }
 
 /// "controller 1 A".
-pub fn writeSlot(sl: map.Slot, w: *Writer) Writer.Error!void {
+fn writeSlot(sl: map.Slot, w: *Writer) Writer.Error!void {
     try w.print("controller {d} {s}", .{ sl.port + 1, buttonLabel(sl.button) });
 }
 
@@ -341,7 +341,7 @@ pub fn writeKey(k: keys.Key, w: *Writer) Writer.Error!void {
 }
 
 /// As `writeKey`, a single character in quotes, for messages: `"k"`.
-pub fn writeKeyQuoted(k: keys.Key, w: *Writer) Writer.Error!void {
+fn writeKeyQuoted(k: keys.Key, w: *Writer) Writer.Error!void {
     if (k == .char and k.char != ' ') {
         try w.writeByte('"');
         try writeKey(k, w);

@@ -119,7 +119,7 @@ pub fn described(v: Value) Described {
     return .{ .v = v };
 }
 
-pub const Described = struct {
+const Described = struct {
     v: Value,
 
     pub fn format(d: Described, w: *Io.Writer) Io.Writer.Error!void {

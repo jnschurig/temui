@@ -17,7 +17,7 @@ const Pacer = @This();
 pub const max_lag_ns: i96 = 100 * std.time.ns_per_ms;
 
 /// The speed ladder the temporary keys walk; `max` sits above its top.
-pub const ladder = [_]f64{ 0.25, 0.5, 1, 2, 4, 8 };
+const ladder = [_]f64{ 0.25, 0.5, 1, 2, 4, 8 };
 
 pub const Speed = union(enum) {
     /// A multiple of the core's fps (> 0); < 1 is slow motion.

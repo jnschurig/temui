@@ -19,9 +19,9 @@ const log = std.log.scoped(.audio);
 const Output = @This();
 
 /// The ring holds at least this much audio at the device rate.
-pub const ring_ms = 250;
+const ring_ms = 250;
 /// How long `close` waits for the fade-out.
-pub const close_wait_ms = 20;
+const close_wait_ms = 20;
 
 /// Frames `push` converts and resamples at a time.
 const staging_in_frames = 512;
@@ -88,7 +88,7 @@ pub const Reason = union(enum) {
     }
 };
 
-pub fn usableRate(hz: f64) bool {
+fn usableRate(hz: f64) bool {
     return std.math.isFinite(hz) and hz > 0;
 }
 

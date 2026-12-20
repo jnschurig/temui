@@ -132,12 +132,12 @@ pub const common_keys = [_]Binding{
 };
 
 /// Load mode's list keys, ahead of `list_keys`.
-pub const load_keys = [_]Binding{
+const load_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .enter }}, .label = "load the state", .action = .load },
 };
 
 /// Save mode's list keys, ahead of `list_keys`.
-pub const save_keys = [_]Binding{
+const save_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .enter }}, .label = "save over the state", .action = .overwrite },
     .{ .keys = &.{.{ .char = 'n' }}, .label = "save under a new name", .action = .name_prompt },
 };
@@ -166,7 +166,7 @@ const passthrough_keys = [_]Binding{
 };
 
 /// The filter prompt's keys (`/`).
-pub const filter_keys = [_]Binding{
+const filter_keys = [_]Binding{
     .{ .keys = &.{.printable}, .label = "type (Space separates terms)", .action = .type },
     .{ .keys = &.{.{ .named = .backspace }}, .label = "delete a character", .action = .backspace },
     .{ .keys = &.{.{ .ctrl = 'u' }}, .label = "clear", .action = .clear },
@@ -197,13 +197,13 @@ pub const help_keys = [_]Binding{
 };
 
 /// The help box's contents, per mode.
-pub const load_help = [_]HelpSection{
+const load_help = [_]HelpSection{
     .{ .title = "Named states", .bindings = &(load_keys ++ list_keys ++ common_keys) },
     .{ .title = "Filter (/)", .bindings = &filter_keys },
     .{ .title = "Help (?)", .bindings = &help_keys },
 };
 
-pub const save_help = [_]HelpSection{
+const save_help = [_]HelpSection{
     .{ .title = "Name", .bindings = &prompt_keys },
     .{ .title = "Named states (Esc from the name)", .bindings = &(save_keys ++ list_keys ++ common_keys) },
     .{ .title = "Filter (/)", .bindings = &filter_keys },

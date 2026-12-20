@@ -34,14 +34,14 @@ const log = std.log.scoped(.play);
 
 /// The status line's text is checked at most this often (and at once when
 /// the layers change).
-pub const status_period_ns: i96 = 250 * std.time.ns_per_ms;
+const status_period_ns: i96 = 250 * std.time.ns_per_ms;
 
 /// TUI mode draws the picture at this brightness, out of 256 (about 40 %).
-pub const dim_level = 102;
+const dim_level = 102;
 
 /// Under the browser's panel the dimmed picture is darker still: this, out
 /// of 256, of it (about 14 % overall).
-pub const panel_dim_level = 92;
+const panel_dim_level = 92;
 
 /// Where finished updates go: the terminal (`session.writeOut`) in play,
 /// a buffer in tests.
@@ -320,7 +320,7 @@ fn setWindow(v: *Viewer, ws: caps.WinSize) void {
 /// up, presenting waits for it, but at most one more period: a core that
 /// can't keep up is behind for good, and must still be shown (at half
 /// the present rate, since `nextPresent` then restarts the period).
-pub fn shouldPresent(p: struct {
+fn shouldPresent(p: struct {
     now: i96,
     next_present_ns: i96,
     period_ns: i96,
@@ -368,7 +368,7 @@ pub fn statusChanged(v: *Viewer) void {
     v.next_status_ns = 0;
 }
 
-pub fn statsShown(v: *const Viewer) bool {
+fn statsShown(v: *const Viewer) bool {
     return v.detailed_stats;
 }
 
@@ -521,7 +521,7 @@ fn dimmedFrame(v: *Viewer, f: Renderer.Frame) !Renderer.Frame {
 }
 
 /// Each byte of `src` scaled to `dim_level`/256, into `dst` (same length).
-pub fn dim(dst: []u8, src: []const u8) void {
+fn dim(dst: []u8, src: []const u8) void {
     for (dst, src) |*d, x| d.* = @intCast((@as(u16, x) * dim_level) >> 8);
 }
 
@@ -554,8 +554,6 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
     v.status_stale = false;
     try statusline.draw(w, row, row_text, v.basic_color);
 }
-
-pub const alert_style = sgr.alert_style;
 
 fn rectsEql(a: []const Rect, b: []const Rect) bool {
     if (a.len != b.len) return false;
@@ -827,7 +825,7 @@ test "game input disabled: the flag is drawn white on red, the rest as usual" {
     try v.update(viewSource(1, .{ .mode = .tui, .flag = .game_disabled, .menu = null, .box = null }), &h.stats, 0);
     const out = h.take();
     const style = comptime boxes.style(false);
-    try testing.expect(contains(out, style ++ " TUI  " ++ sgr.reset ++ alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ style ++ "  Space: menu"));
+    try testing.expect(contains(out, style ++ " TUI  " ++ sgr.reset ++ sgr.alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ style ++ "  Space: menu"));
     var buf: [512]u8 = undefined;
     try testing.expect(std.mem.startsWith(u8, h.row(&buf, 12), " TUI  GAME MODE DISABLED  Space: menu"));
 }

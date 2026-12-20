@@ -11,7 +11,7 @@ pub const target_ms = 64;
 /// Never wake sooner than this when waiting for the buffer to drain: the
 /// device drains it a period at a time, so an estimate that has passed means
 /// the next callback hasn't come yet.
-pub const min_wait_ns: i96 = std.time.ns_per_ms;
+const min_wait_ns: i96 = std.time.ns_per_ms;
 
 /// `target_ms` in frames at `rate` Hz.
 pub fn target(rate: u32) usize {

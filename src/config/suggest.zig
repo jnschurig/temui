@@ -4,7 +4,7 @@
 const std = @import("std");
 
 /// Suggestions are at most this many edits away.
-pub const max_distance = 2;
+const max_distance = 2;
 
 /// The candidate nearest `name`, if one is within `max_distance` edits.
 pub fn nearest(name: []const u8, candidates: []const []const u8) ?[]const u8 {
@@ -22,7 +22,7 @@ pub fn nearest(name: []const u8, candidates: []const []const u8) ?[]const u8 {
 
 /// Levenshtein distance, ignoring ASCII case; names over 64 bytes are
 /// never near anything.
-pub fn distance(a: []const u8, b: []const u8) usize {
+fn distance(a: []const u8, b: []const u8) usize {
     const max = 64;
     if (a.len > max or b.len > max) return std.math.maxInt(usize);
     var row: [max + 1]usize = undefined;

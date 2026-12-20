@@ -73,7 +73,7 @@ pub const Wake = struct {
 
 /// Most `keys.Input`s one wait returns; a record's extra repeats past it
 /// are dropped.
-pub const max_keys = 128;
+const max_keys = 128;
 
 io: Io,
 opts: Options,

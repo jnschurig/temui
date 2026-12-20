@@ -104,7 +104,7 @@ pub fn writeIfChanged(s: *Sram, w: *Writer) error{OutOfMemory}!bool {
 }
 
 /// Copies SRAM and queues the copy's write.
-pub fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
+fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
     const mem = memory() orelse return;
     var db: layout.PathBuf = undefined;
     var nb: layout.PathBuf = undefined;

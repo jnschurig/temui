@@ -99,8 +99,8 @@ pub const Config = struct {
 const default_mapping = map.System.retropad.defaults();
 
 const Mode = common.Mode;
-pub const Modal = enum { none, reset_prompt, input_lost };
-pub const Transient = struct {
+const Modal = enum { none, reset_prompt, input_lost };
+const Transient = struct {
     kind: enum { ctrl_c, game_disabled },
     /// When it goes away.
     until: i96,
@@ -157,7 +157,7 @@ pub const Effects = effects.Effects(Effect, map.max_controllers + 16);
 pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit_menu, quit, close_game, mute, volume_up, volume_down, slot, named_states };
 
 /// Which menu is open: the leader menu, or one it opens in its place.
-pub const Menu = enum { leader, audio, save, load, quit };
+const Menu = enum { leader, audio, save, load, quit };
 
 pub const MenuItem = struct {
     key: u8,
@@ -210,8 +210,8 @@ pub const menu_items = menuFor(false, false)[0..].*;
 /// Without "back to game": game input disabled, or opened in game mode.
 pub const menu_items_disabled = menuFor(false, true)[0..].*;
 /// The menu over a game launched from the ROM browser.
-pub const menu_items_browser = menuFor(true, false)[0..].*;
-pub const menu_items_browser_disabled = menuFor(true, true)[0..].*;
+const menu_items_browser = menuFor(true, false)[0..].*;
+const menu_items_browser_disabled = menuFor(true, true)[0..].*;
 /// The audio menu (leader `a`): it stays open after each key, until Esc or
 /// the leader. ↑ and ↓ work as `k` and `j`.
 pub const audio_items = [_]MenuItem{
@@ -245,12 +245,12 @@ pub const quit_items_browser = quit_items ++ [_]MenuItem{
 /// The longest menu, for the viewer's line buffers.
 pub const max_menu_items = @max(all_items.len, audio_items.len, state_items.len, quit_items_browser.len);
 
-pub const game_disabled_text = [_][]const u8{
+const game_disabled_text = [_][]const u8{
     "Game input needs the kitty keyboard protocol",
     "(Ghostty, kitty, WezTerm, Rex, foot) or Windows.",
     "If yours has it, try --keyboard kitty.",
 };
-pub const input_lost_text = [_][]const u8{
+const input_lost_text = [_][]const u8{
     "The terminal stopped reporting key releases,",
     "so game input is off.",
     "Press any key.",
@@ -623,7 +623,7 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, paused: bool, out: *Effects) v
 
 /// `.` with no Ctrl, Alt or Super: the step key, which works in game mode
 /// too while paused.
-pub fn isStepKey(e: keys.Event) bool {
+fn isStepKey(e: keys.Event) bool {
     return !e.mods.chord() and e.produced() == '.';
 }
 

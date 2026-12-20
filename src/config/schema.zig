@@ -31,7 +31,7 @@ const Value = lua.Value;
 const described = lua.described;
 
 /// How a flag's text becomes a value for `Key.apply`.
-pub const Text = enum {
+const Text = enum {
     /// Always a string.
     string,
     /// `true` and `false` are booleans; anything else stays a string.
@@ -72,7 +72,7 @@ pub const Key = struct {
     }
 };
 
-pub const Fail = error{ Invalid, OutOfMemory };
+const Fail = error{ Invalid, OutOfMemory };
 
 pub const Options = struct {
     /// For a leading `~` in paths.
@@ -89,7 +89,7 @@ pub const Options = struct {
 };
 
 /// What an `apply` works with.
-pub const Ctx = struct {
+const Ctx = struct {
     cfg: *Config,
     /// Messages and other short-lived allocations.
     scratch: Allocator,
@@ -239,7 +239,7 @@ pub fn find(path: []const u8) ?usize {
     return null;
 }
 
-pub const Report = struct {
+const Report = struct {
     /// `key.path: expected …, got …`, in key order.
     errors: []const []const u8,
     /// Unknown keys, each with the nearest known key when there is one.
@@ -340,7 +340,7 @@ pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: 
 }
 
 /// Before a message about `controls.lua`'s value.
-pub const controls_label = @import("../controls/file.zig").name ++ ": ";
+const controls_label = @import("../controls/file.zig").name ++ ": ";
 
 const system_names = blk: {
     const vs = std.enums.values(map.System);
@@ -491,7 +491,7 @@ pub fn suggestFlag(name: []const u8) ?[]const u8 {
 
 /// A flag's text as the value `Key.apply` takes, so a flag goes through the
 /// same parser as the key in `config.lua`.
-pub fn fromText(t: Text, s: []const u8) Value {
+fn fromText(t: Text, s: []const u8) Value {
     return switch (t) {
         .string => .{ .string = s },
         .boolean => if (std.mem.eql(u8, s, "true")) .{ .boolean = true } else if (std.mem.eql(u8, s, "false")) .{ .boolean = false } else .{ .string = s },
@@ -656,7 +656,7 @@ fn renderer(v: Value) error{Invalid}!?Backend {
 const mode_key_expected = "a Ctrl chord: \"ctrl-a\" to \"ctrl-z\" (not \"ctrl-c\"), \"ctrl-[\", \"ctrl-]\", \"ctrl-\\\\\", \"ctrl-^\", \"ctrl-tab\", \"ctrl-enter\", \"ctrl-backspace\" or \"ctrl-esc\"";
 
 /// The mode key: a Ctrl chord `keyname` accepts.
-pub fn modeKey(text: []const u8) ?keyname.Key {
+fn modeKey(text: []const u8) ?keyname.Key {
     const k = keyname.parse(text) orelse return null;
     return switch (k) {
         .ctrl, .ctrl_named => k,
@@ -678,7 +678,7 @@ pub fn quickKey(text: []const u8) ?keyname.Key {
 }
 
 /// The largest `saves.autosave_interval`: a day.
-pub const max_autosave_interval = 86400;
+const max_autosave_interval = 86400;
 
 /// `"a", "b" or "c"`.
 fn choices(comptime E: type) []const u8 {

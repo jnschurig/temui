@@ -31,24 +31,24 @@ const win = std.os.windows;
 
 /// Alternate screen on, cursor hidden, screen cleared and homed, then every
 /// kitty placement there deleted, so a fresh start never shows stale images.
-pub const enter_alt = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2\x1b\\";
+const enter_alt = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2\x1b\\";
 /// Kitty images on the alt screen deleted, SGR reset, cursor shown, alt
 /// screen left.
-pub const leave_alt = "\x1b_Ga=d,d=A,q=2\x1b\\\x1b[0m\x1b[?25h\x1b[?1049l";
+const leave_alt = "\x1b_Ga=d,d=A,q=2\x1b\\\x1b[0m\x1b[?25h\x1b[?1049l";
 
 /// String terminator. Leads every cleanup string, so a kitty image
 /// sequence cut off mid-write (a crash, a signal) is closed and the rest of
 /// the cleanup is read as commands, not as image data.
-pub const string_terminator = "\x1b\\";
+const string_terminator = "\x1b\\";
 /// Focus reporting (`CSI I` / `CSI O`) on and off.
-pub const focus_on = "\x1b[?1004h";
-pub const focus_off = "\x1b[?1004l";
+const focus_on = "\x1b[?1004h";
+const focus_off = "\x1b[?1004l";
 /// Bracketed paste on and off: a paste arrives between `CSI 200 ~` and
 /// `CSI 201 ~`, so it can be told from typed keys.
-pub const paste_on = "\x1b[?2004h";
-pub const paste_off = "\x1b[?2004l";
+const paste_on = "\x1b[?2004h";
+const paste_off = "\x1b[?2004l";
 /// Pops the kitty keyboard flags pushed at `enter`.
-pub const kitty_pop = "\x1b[<u";
+const kitty_pop = "\x1b[<u";
 /// Asks for the current kitty keyboard flags, then sends DA1 as a sentinel:
 /// a terminal that doesn't know the protocol answers only the DA1.
 pub const kitty_query = "\x1b[?u\x1b[c";
@@ -75,20 +75,20 @@ pub const Options = struct {
 };
 
 /// The bytes `enter` writes and the cleanup `restore` writes.
-pub const Strings = struct {
+const Strings = struct {
     enter: []const u8,
     cleanup: []const u8,
 };
 
 /// Longest output of `buildStrings`, with room to spare.
-pub const max_string_len = 128;
+const max_string_len = 128;
 
 /// Builds the enter and cleanup strings for `opts` into the buffers.
 /// Enter: alternate screen, kitty push, focus on, paste on, kitty query.
 /// Cleanup, in reverse: paste off, focus off, kitty pop, alternate screen
 /// left, after a leading `string_terminator` (none when there is nothing
 /// to clean up).
-pub fn buildStrings(opts: Options, enter_out: *[max_string_len]u8, cleanup_out: *[max_string_len]u8) Strings {
+fn buildStrings(opts: Options, enter_out: *[max_string_len]u8, cleanup_out: *[max_string_len]u8) Strings {
     var e: std.Io.Writer = .fixed(enter_out);
     var x: std.Io.Writer = .fixed(cleanup_out);
     // Fixed parts, bounded well below `max_string_len`: the writes can't fail.

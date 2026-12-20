@@ -9,7 +9,7 @@ const time = @import("../time.zig");
 /// invalid UTF-8 replaced by `?`, so text from the network or a core can't
 /// inject terminal escape sequences. A raw 0x80–0x9F byte is invalid UTF-8,
 /// so it is caught too.
-pub const Sanitized = struct {
+const Sanitized = struct {
     s: []const u8,
 
     pub fn format(self: Sanitized, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -23,7 +23,7 @@ pub fn sanitized(s: []const u8) Sanitized {
 
 /// Prints a URL without its `user:password@` part, sanitized. Used for every
 /// URL that is printed or logged (proxy URLs carry credentials).
-pub const Redacted = struct {
+const Redacted = struct {
     url: []const u8,
 
     pub fn format(self: Redacted, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -44,7 +44,7 @@ pub fn redacted(url: []const u8) Redacted {
     return .{ .url = url };
 }
 
-pub const hex_prefix_len = 12;
+const hex_prefix_len = 12;
 
 /// The first 12 lowercase hex characters of a SHA-256.
 pub fn hexPrefix(hash: [32]u8) [hex_prefix_len]u8 {

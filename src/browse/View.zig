@@ -36,7 +36,7 @@ const Listing = @import("Listing.zig");
 const View = @This();
 
 pub const empty_text = "empty directory";
-pub const empty_hint = "h  parent directory    :  go to path";
+const empty_hint = "h  parent directory    :  go to path";
 
 const menu_line_len = 48;
 const max_menu = Browser.menu_items_loaded.len;

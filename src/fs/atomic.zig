@@ -35,7 +35,7 @@ pub const Temp = struct {
         return t.name_buf[0..t.name_len];
     }
 
-    pub fn finalName(t: *const Temp) []const u8 {
+    fn finalName(t: *const Temp) []const u8 {
         return t.final_name[0..t.final_len];
     }
 
@@ -76,7 +76,7 @@ pub fn createTemp(io: Io, dir: Io.Dir, final_name: []const u8) !Temp {
 }
 
 /// `createTemp` with a chosen token, so tests can collide on purpose.
-pub fn createTempWith(io: Io, dir: Io.Dir, final_name: []const u8, token: [8]u8) !Temp {
+fn createTempWith(io: Io, dir: Io.Dir, final_name: []const u8, token: [8]u8) !Temp {
     if (final_name.len > max_name) return error.NameTooLong;
     var t: Temp = .{ .io = io, .dir = dir, .file = undefined, .final_name = undefined, .final_len = final_name.len, .name_len = 0 };
     @memcpy(t.final_name[0..final_name.len], final_name);
@@ -158,17 +158,17 @@ pub fn sweepTemps(io: Io, dir: Io.Dir, now: Io.Timestamp, max_age: Io.Duration) 
     return deleted;
 }
 
-pub const TempNameBuf = [1 + max_name + 1 + 16 + ".tmp".len]u8;
+const TempNameBuf = [1 + max_name + 1 + 16 + ".tmp".len]u8;
 
 /// `.{stem}.{token}.tmp{ext}`: the extension stays last, so Windows
 /// `LoadLibrary` doesn't append `.dll` when the post-install check loads it.
-pub fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [8]u8) []const u8 {
+fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [8]u8) []const u8 {
     const dot = std.mem.lastIndexOfScalar(u8, final_name, '.') orelse final_name.len;
     const hex = std.fmt.bytesToHex(token, .lower);
     return std.fmt.bufPrint(buf, ".{s}.{s}.tmp{s}", .{ final_name[0..dot], &hex, final_name[dot..] }) catch unreachable;
 }
 
-pub fn isTempName(n: []const u8) bool {
+fn isTempName(n: []const u8) bool {
     return n.len > 1 and n[0] == '.' and std.mem.indexOf(u8, n, ".tmp") != null;
 }
 

@@ -36,12 +36,12 @@ const Transport = caps.Transport;
 pub const posix = builtin.os.tag != .windows;
 
 /// Max base64 bytes per escape sequence (protocol limit).
-pub const chunk_len = 4096;
+const chunk_len = 4096;
 const raw_chunk_len = chunk_len / 4 * 3;
 const b64 = std.base64.standard.Encoder;
 
 /// Objects the terminal hasn't consumed after this long are unlinked.
-pub const object_ttl_ns: i96 = 5 * std.time.ns_per_s;
+const object_ttl_ns: i96 = 5 * std.time.ns_per_s;
 
 /// Hands out id pairs (`2k+1`, `2k+2`) so instances never share ids.
 var next_pair: std.atomic.Value(u32) = .init(0);

@@ -33,7 +33,7 @@ pub const Key = struct {
     sec1: [65]u8,
 };
 
-pub fn keyId(sec1: [65]u8) [8]u8 {
+fn keyId(sec1: [65]u8) [8]u8 {
     var h: [32]u8 = undefined;
     Sha256.hash(&sec1, &h, .{});
     return h[0..8].*;
@@ -107,7 +107,7 @@ pub fn verify(sig: Sig, expected_name: []const u8, lib_hash: [32]u8, keys: []con
 
 /// RFC 6979 A.2.5's P-256 key (the key RetroArch's own harness uses). Its
 /// private half is public, so it is only ever trusted in tests.
-pub const test_secret: [32]u8 = .{
+const test_secret: [32]u8 = .{
     0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x57, 0x67, 0xb1, 0xd6, 0x93,
     0x4e, 0x50, 0xc3, 0xdb, 0x36, 0xe8, 0x9b, 0x12, 0x7b, 0x8a, 0x62, 0x2b, 0x12, 0x0f, 0x67, 0x21,
 };

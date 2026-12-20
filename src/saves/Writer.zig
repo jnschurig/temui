@@ -27,7 +27,7 @@ pub const Tag = packed struct(u32) {
     pub const Kind = enum(u8) { sram, sram_bak, state };
 };
 
-pub const Job = struct {
+const Job = struct {
     /// The caller's, handed back in the result.
     tag: Tag,
     /// Relative to the root, created if missing. Owned.

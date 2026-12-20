@@ -27,17 +27,17 @@ const path = @import("fs/path.zig");
 const log = std.log.scoped(.state);
 const os = builtin.os.tag;
 
-pub const file_name = "state.json";
+const file_name = "state.json";
 /// The browser's file before `state.json` (08); read for `dir` only.
-pub const legacy_file_name = "browser-state.json";
-pub const version = 1;
+const legacy_file_name = "browser-state.json";
+const version = 1;
 
 /// Anything bigger is not ours.
 const max_bytes = 64 * 1024;
 
 /// How long an audio change waits before it is written: changes in a burst
 /// (a held key) are written once.
-pub const audio_delay_ns: i96 = std.time.ns_per_s;
+const audio_delay_ns: i96 = std.time.ns_per_s;
 
 pub const LastRom = struct {
     /// Absolute.

@@ -74,7 +74,7 @@ pub const Completion = struct {
 
     /// The text that picks candidate `i`: the head, its name, and a
     /// separator for a directory. Allocated with `gpa`.
-    pub fn candidateText(c: *const Completion, gpa: Allocator, i: usize) Allocator.Error![]u8 {
+    fn candidateText(c: *const Completion, gpa: Allocator, i: usize) Allocator.Error![]u8 {
         const cand = c.candidates[i];
         const sep: []const u8 = if (cand.is_dir) &.{path.separator(c.os)} else "";
         return std.mem.concat(gpa, u8, &.{ c.head, cand.name, sep });

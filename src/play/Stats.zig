@@ -14,8 +14,8 @@ const std = @import("std");
 
 const Stats = @This();
 
-pub const bucket_ns: i96 = 100 * std.time.ns_per_ms;
-pub const buckets = 10;
+const bucket_ns: i96 = 100 * std.time.ns_per_ms;
+const buckets = 10;
 
 pub const Counts = struct {
     /// Frames the core ran.
@@ -80,7 +80,7 @@ fn slot(s: *Stats, now_ns: i96) *Counts {
     return &b.counts;
 }
 
-pub fn record(s: *Stats, now_ns: i96, c: Counts) void {
+fn record(s: *Stats, now_ns: i96, c: Counts) void {
     s.slot(now_ns).add(c);
     s.totals.add(c);
 }
