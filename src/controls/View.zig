@@ -38,10 +38,10 @@ const Screen = @import("Screen.zig");
 
 const View = @This();
 
-pub const title = "Controls";
+const title = "Controls";
 /// The systems pane's header, beside the tabs.
-pub const system_header = "System";
-pub const unbound_text = "unbound";
+const system_header = "System";
+const unbound_text = "unbound";
 
 /// Columns of the systems pane (` Game Boy `), and of a view row's button
 /// label.

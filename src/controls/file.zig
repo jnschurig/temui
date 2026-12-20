@@ -102,7 +102,7 @@ fn writeSystem(w: *Writer, comment: []const u8, s: map.System, m: *const map.Map
 }
 
 /// A key as a Lua string of its game key name (`"k"`, `"space"`, `"\\"`).
-pub fn writeKey(w: *Writer, k: @import("../term/keys.zig").Key) Writer.Error!void {
+fn writeKey(w: *Writer, k: @import("../term/keys.zig").Key) Writer.Error!void {
     var buf: [16]u8 = undefined;
     var bw: Writer = .fixed(&buf);
     keyname.formatGame(k, &bw) catch unreachable;
