@@ -126,7 +126,7 @@ pub const Order = struct {
 
 /// The terminal's transport preference, keyed by XTVERSION's first word
 /// (D7, spike 02): Rex prefers inline zlib; everyone else local-first.
-pub fn preferenceOrder(name: ?[]const u8) [3]Transport {
+fn preferenceOrder(name: ?[]const u8) [3]Transport {
     if (name) |n| if (std.ascii.eqlIgnoreCase(n, "rex")) return .{ .zlib, .shm, .file };
     return .{ .shm, .file, .zlib };
 }
@@ -142,7 +142,7 @@ pub const default_overlay_z: i32 = -1_073_741_825;
 const no_overlay_z = [_][]const u8{};
 
 /// The z-index for kitty images when temui draws an overlay over them.
-pub fn overlayZ(name: ?[]const u8) i32 {
+fn overlayZ(name: ?[]const u8) i32 {
     if (name) |n| for (no_overlay_z) |t| if (std.ascii.eqlIgnoreCase(n, t)) return -1;
     return default_overlay_z;
 }

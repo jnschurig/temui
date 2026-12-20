@@ -37,20 +37,20 @@ const log = std.log.scoped(.term);
 const is_windows = builtin.os.tag == .windows;
 const b64 = std.base64.standard.Encoder;
 
-pub const default_timeout_ms = 500;
+const default_timeout_ms = 500;
 
 /// Image id of the round-1 kitty query; probes use the next ids, one per
 /// transport. `a=q` never stores an image, so these can't collide with a
 /// renderer's ids.
-pub const query_id = 31;
-pub const probe_ids = [_]u32{ 32, 33, 34 };
+const query_id = 31;
+const probe_ids = [_]u32{ 32, 33, 34 };
 const probe_order = [_]Transport{ .shm, .file, .zlib };
 
 const da1 = "\x1b[c";
 
 /// Round 1: the spike 02 queries. DECRQSS sets a truecolor background, asks
 /// for the current SGR, then resets.
-pub const round1_queries = std.fmt.comptimePrint("\x1b_Gi={d},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", .{query_id}) ++
+const round1_queries = std.fmt.comptimePrint("\x1b_Gi={d},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", .{query_id}) ++
     "\x1b[?u" ++
     "\x1b[48:2::1:2:3m\x1bP$qm\x1b\\\x1b[0m" ++
     "\x1b[14t" ++
@@ -69,7 +69,7 @@ pub const Options = struct {
 
 /// The environment part of the capabilities (`TERM`, `TERM_PROGRAM`,
 /// `COLORTERM`). Strings point into `env`.
-pub fn fromEnv(env: *const std.process.Environ.Map) Capabilities {
+fn fromEnv(env: *const std.process.Environ.Map) Capabilities {
     return .{
         .term = env.get("TERM"),
         .term_program = env.get("TERM_PROGRAM"),
@@ -168,7 +168,7 @@ pub const Report = struct {
 /// Runs both rounds: writes queries to `out_fd`, reads replies from
 /// `in_fd`, and folds them into `cs`. The terminal must already be in raw
 /// mode (or the fds are pipes, in tests).
-pub fn query(arena: std.mem.Allocator, io: Io, cs: *Capabilities, in_fd: c.fd_t, out_fd: c.fd_t, opts: Options) !Report {
+fn query(arena: std.mem.Allocator, io: Io, cs: *Capabilities, in_fd: c.fd_t, out_fd: c.fd_t, opts: Options) !Report {
     if (comptime is_windows) @compileError("detection queries are POSIX-only");
     var r: Reader = .{ .io = io, .fd = in_fd };
     r.drain();
@@ -378,7 +378,7 @@ fn msSince(io: Io, t0: i96) i96 {
 }
 
 /// One info line with everything detection found.
-pub fn logCaps(cs: Capabilities) void {
+fn logCaps(cs: Capabilities) void {
     const px = cs.cellPx();
     log.info("detect: terminal={s} TERM={s} TERM_PROGRAM={s} COLORTERM={s} da1={} kitty_graphics={} transports_ok={{shm={},file={},zlib={}}} kitty_keyboard={?d} truecolor={} cell_px={d}x{d} ({t}) winsize={?any}", .{
         cs.xtversion orelse "?",

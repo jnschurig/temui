@@ -65,27 +65,27 @@ pub const VkToChar = *const fn (vk: u16) u21;
 /// Which keys are down, by `downIndex`.
 pub const DownSet = std.StaticBitSet(256);
 
-pub const RIGHT_ALT_PRESSED: u32 = 0x0001;
-pub const LEFT_ALT_PRESSED: u32 = 0x0002;
+const RIGHT_ALT_PRESSED: u32 = 0x0001;
+const LEFT_ALT_PRESSED: u32 = 0x0002;
 pub const RIGHT_CTRL_PRESSED: u32 = 0x0004;
 pub const LEFT_CTRL_PRESSED: u32 = 0x0008;
-pub const SHIFT_PRESSED: u32 = 0x0010;
-pub const ENHANCED_KEY: u32 = 0x0100;
+const SHIFT_PRESSED: u32 = 0x0010;
+const ENHANCED_KEY: u32 = 0x0100;
 
-pub const VK_BACK = 0x08;
-pub const VK_TAB = 0x09;
-pub const VK_RETURN = 0x0D;
-pub const VK_SHIFT = 0x10;
-pub const VK_CONTROL = 0x11;
-pub const VK_MENU = 0x12;
-pub const VK_CAPITAL = 0x14;
-pub const VK_ESCAPE = 0x1B;
-pub const VK_SPACE = 0x20;
-pub const VK_UP = 0x26;
-pub const VK_F1 = 0x70;
-pub const VK_OEM_1 = 0xBA;
-pub const VK_OEM_PLUS = 0xBB;
-pub const VK_OEM_6 = 0xDD;
+const VK_BACK = 0x08;
+const VK_TAB = 0x09;
+const VK_RETURN = 0x0D;
+const VK_SHIFT = 0x10;
+const VK_CONTROL = 0x11;
+const VK_MENU = 0x12;
+const VK_CAPITAL = 0x14;
+const VK_ESCAPE = 0x1B;
+const VK_SPACE = 0x20;
+const VK_UP = 0x26;
+const VK_F1 = 0x70;
+const VK_OEM_1 = 0xBA;
+const VK_OEM_PLUS = 0xBB;
+const VK_OEM_6 = 0xDD;
 
 const scan_right_shift = 0x36;
 
