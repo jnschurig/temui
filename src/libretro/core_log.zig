@@ -8,14 +8,14 @@ const std = @import("std");
 /// (`retro_log_printf_t`). Defined in `core_log.c`.
 pub extern fn temui_core_log(level: c_int, fmt: ?[*:0]const u8, ...) callconv(.c) void;
 
-pub const Sink = *const fn (level: std.log.Level, msg: []const u8) void;
+const Sink = *const fn (level: std.log.Level, msg: []const u8) void;
 
 /// Where formatted core messages go. Tests swap this to capture them.
 pub var sink: Sink = &toFileLog;
 
 /// Maps a `retro_log_level` (DEBUG=0, INFO=1, WARN=2, ERROR=3) to a std level.
 /// Out-of-range values are logged as warnings rather than dropped.
-pub fn mapLevel(level: c_int) std.log.Level {
+fn mapLevel(level: c_int) std.log.Level {
     return switch (level) {
         0 => .debug,
         1 => .info,

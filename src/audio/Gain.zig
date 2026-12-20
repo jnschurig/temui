@@ -15,8 +15,8 @@ const Gain = @This();
 /// The volume is a percent, 0 to 100.
 pub const max_volume = 100;
 
-pub const play_ms = 5;
-pub const level_ms = 10;
+const play_ms = 5;
+const level_ms = 10;
 
 play: Ramp,
 mute: Ramp,
@@ -36,7 +36,7 @@ fn framesFor(rate: u32, ms: u32) u32 {
 }
 
 /// The gain for `pct` percent (above 100 counts as 100).
-pub fn volumeLevel(pct: u8) f32 {
+fn volumeLevel(pct: u8) f32 {
     return @as(f32, @floatFromInt(@min(pct, max_volume))) / max_volume;
 }
 
@@ -89,7 +89,7 @@ pub fn skip(g: *Gain, frames: usize) void {
     g.volume.advance(frames);
 }
 
-pub const Ramp = struct {
+const Ramp = struct {
     value: f32,
     target: f32,
     step: f32 = 0,
