@@ -170,9 +170,9 @@ test "drawDimmed: the marked lines are faint, unless basic colour" {
     var w: std.Io.Writer = .fixed(&buf);
     try drawDimmed(&w, rect, &lines, false, 0b10);
     const out = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, out, "\x1b[2m2  empty") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "\x1b[2m1") == null);
+    try testing.expect(std.mem.find(u8, out, "\x1b[2m2  empty") != null);
+    try testing.expect(std.mem.find(u8, out, "\x1b[2m1") == null);
     w = .fixed(&buf);
     try drawDimmed(&w, rect, &lines, true, 0b10);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[2m") == null);
+    try testing.expect(std.mem.find(u8, w.buffered(), "\x1b[2m") == null);
 }

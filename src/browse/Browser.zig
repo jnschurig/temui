@@ -2523,10 +2523,10 @@ test "key tables: each entry dispatches to its action, and help lists it" {
                 var w: std.Io.Writer = .fixed(&name);
                 try k.write(.space, &w);
                 const is_common = actionFor(&common_keys, eventFor(k)) != null;
-                if (!is_common) try testing.expect(std.mem.indexOf(u8, help, w.buffered()) != null);
+                if (!is_common) try testing.expect(std.mem.find(u8, help, w.buffered()) != null);
             }
             const is_common = b.action == .ctrl_c;
-            if (!is_common) try testing.expect(std.mem.indexOf(u8, help, b.label) != null);
+            if (!is_common) try testing.expect(std.mem.find(u8, help, b.label) != null);
         }
     }
 }

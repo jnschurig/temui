@@ -89,7 +89,7 @@ const Options = struct {
 };
 
 fn parseDims(s: []const u8) ?[2]u32 {
-    const x = std.mem.indexOfScalar(u8, s, 'x') orelse return null;
+    const x = std.mem.findScalar(u8, s, 'x') orelse return null;
     const a = std.fmt.parseInt(u32, s[0..x], 10) catch return null;
     const b = std.fmt.parseInt(u32, s[x + 1 ..], 10) catch return null;
     if (a == 0 or b == 0 or a > 8192 or b > 8192) return null;

@@ -162,10 +162,10 @@ test "browser: lists dirs first, enters and leaves, filters, completes a path, q
     try r.expectExit(0);
 
     const out = r.out.items;
-    const alpha = std.mem.indexOf(u8, out, "alpha/") orelse return error.NoAlpha;
-    const mario = std.mem.indexOf(u8, out, "mario") orelse return error.NoMario;
+    const alpha = std.mem.find(u8, out, "alpha/") orelse return error.NoAlpha;
+    const mario = std.mem.find(u8, out, "mario") orelse return error.NoMario;
     try testing.expect(alpha < mario);
-    try testing.expect(std.mem.indexOf(u8, out, "readme") == null);
+    try testing.expect(std.mem.find(u8, out, "readme") == null);
 
     const log_text = r.log_text;
     var buf: [1024]u8 = undefined;
@@ -300,9 +300,9 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     // is the extension's: the test core is no catalog core).
     try expectContains(log_text, "info(play): saves: in ");
     try expectContains(log_text, " as nes/mario\n");
-    const switched = std.mem.indexOf(u8, log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{inner})).?;
-    const mario_resume = std.mem.indexOf(u8, log_text, "info(saves): wrote states/nes/mario/resume.state (") orelse return error.NoResumeWrite;
-    const mario_srm = std.mem.indexOf(u8, log_text, "info(saves): wrote saves/nes/mario.srm (") orelse return error.NoSramWrite;
+    const switched = std.mem.find(u8, log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{inner})).?;
+    const mario_resume = std.mem.find(u8, log_text, "info(saves): wrote states/nes/mario/resume.state (") orelse return error.NoResumeWrite;
+    const mario_srm = std.mem.find(u8, log_text, "info(saves): wrote saves/nes/mario.srm (") orelse return error.NoSramWrite;
     try testing.expect(mario_resume < switched and mario_srm < switched);
     try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
     try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
@@ -375,7 +375,7 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     defer again.deinit(gpa);
     try again.expectExit(0);
     try expectContains(again.log_text, "info(input): close the game (it resumes next time)");
-    const closing = std.mem.indexOf(u8, again.log_text, try std.mem.print(&buf, "info(app): closing {s}\n", .{mario})) orelse return error.NotClosed;
+    const closing = std.mem.find(u8, again.log_text, try std.mem.print(&buf, "info(app): closing {s}\n", .{mario})) orelse return error.NotClosed;
     // From the close on, one stop and one resume write: nothing was loaded
     // at the browser's quit.
     const after = again.log_text[closing..];
@@ -419,8 +419,8 @@ test "browser: its own leader menu has no save or load items; quitting from it s
     });
     defer r.deinit(gpa);
     try r.expectExit(0);
-    if (std.mem.indexOf(u8, r.log_text, "_menu opened") != null) return error.StateMenuOpened;
-    if (std.mem.indexOf(u8, r.out.items, "save state") != null) return error.SaveItemShown;
+    if (std.mem.find(u8, r.log_text, "_menu opened") != null) return error.StateMenuOpened;
+    if (std.mem.find(u8, r.out.items, "save state") != null) return error.SaveItemShown;
     try expectContains(r.log_text, "info(saves): wrote states/nes/mario/resume.state (");
     try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
     try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
@@ -446,6 +446,6 @@ test "browser: a launch that fails shows why and loads nothing" {
     try r.expectExit(0);
     try expectContains(r.log_text, "info(browse): install declined");
     try expectContains(r.log_text, "dropped: ");
-    try testing.expect(std.mem.indexOf(u8, r.log_text, "info(app): launched ") == null);
+    try testing.expect(std.mem.find(u8, r.log_text, "info(app): launched ") == null);
     try pty.expectBetween(r.out.items, 0, r.out.items.len, "from the libretro buildbot?");
 }

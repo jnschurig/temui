@@ -215,7 +215,7 @@ test "hand-edited values survive a save of another system; reset removes only it
     try testing.expect(back.mapping(.nes).eql(&nes));
     try testing.expect(back.mapping(.gb).eql(&gb));
     try testing.expect(back.mapping(.snes).eql(&m));
-    try testing.expect(std.mem.indexOf(u8, try f.read("controls.lua"), "-- mine") == null);
+    try testing.expect(std.mem.find(u8, try f.read("controls.lua"), "-- mine") == null);
 
     // Reset: the session falls back to the default; only gb leaves the file.
     try testing.expect(!back.reset(.gb));

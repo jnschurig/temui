@@ -55,7 +55,7 @@ pub fn moveTo(c: *ListCursor, n: usize, i: usize) bool {
 /// After the list changed: selects the row of `visible` holding `entry`
 /// (an index into the unfiltered entries) if it is there, else the first.
 pub fn keep(c: *ListCursor, visible: []const usize, entry: ?usize) void {
-    c.sel = if (entry) |e| std.mem.indexOfScalar(usize, visible, e) orelse 0 else 0;
+    c.sel = if (entry) |e| std.mem.findScalar(usize, visible, e) orelse 0 else 0;
     c.clamp(visible.len);
 }
 

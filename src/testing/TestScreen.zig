@@ -66,7 +66,7 @@ pub fn feed(s: *TestScreen, bytes: []const u8) !void {
             if (i + 1 >= bytes.len) return error.TruncatedEscape;
             if (bytes[i + 1] == '_') {
                 // APC (kitty graphics), up to ST.
-                const st = std.mem.indexOfPos(u8, bytes, i + 2, "\x1b\\") orelse return error.TruncatedEscape;
+                const st = std.mem.findPos(u8, bytes, i + 2, "\x1b\\") orelse return error.TruncatedEscape;
                 i = st + 2;
                 continue;
             }

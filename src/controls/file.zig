@@ -160,14 +160,14 @@ test "template: valid as written (empty), and the built-in defaults uncommented"
     try template(&aw.writer, .space, .ctrl_bracket);
     const t = aw.written();
     try testing.expect(std.mem.startsWith(u8, t, header));
-    try testing.expect(std.mem.indexOf(u8, t, "(input.leader, space by default), the mode key (input.mode_key, ctrl-] by") != null);
-    try testing.expect(std.mem.indexOf(u8, t, "--   nes: 1 to 4 (up down left right a b start select)\n") != null);
+    try testing.expect(std.mem.find(u8, t, "(input.leader, space by default), the mode key (input.mode_key, ctrl-] by") != null);
+    try testing.expect(std.mem.find(u8, t, "--   nes: 1 to 4 (up down left right a b start select)\n") != null);
     const as_is = try readBack(a, t);
     for (as_is.values) |m| try testing.expectEqual(null, m);
 
     // Uncomment the system lines (after `return {`): every default, exactly.
     var un: std.ArrayList(u8) = .empty;
-    const body = t[std.mem.indexOf(u8, t, "\nreturn {\n").?..];
+    const body = t[std.mem.find(u8, t, "\nreturn {\n").?..];
     try un.appendSlice(a, t[0 .. t.len - body.len]);
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |line| {
@@ -200,9 +200,9 @@ test "round-trip: every system, unbound controllers, escaped and named keys" {
     saved.set(.nes, null);
 
     const got = try render(arena.allocator(), &saved);
-    try testing.expect(std.mem.indexOf(u8, got, "a = \"\\\"\"") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "b = \"\\\\\"") != null);
-    try testing.expect(std.mem.indexOf(u8, got, "{ keys = {} },") != null);
+    try testing.expect(std.mem.find(u8, got, "a = \"\\\"\"") != null);
+    try testing.expect(std.mem.find(u8, got, "b = \"\\\\\"") != null);
+    try testing.expect(std.mem.find(u8, got, "{ keys = {} },") != null);
     const back = try readBack(arena.allocator(), got);
     for (std.enums.values(map.System)) |s| {
         const want = saved.get(s) orelse {

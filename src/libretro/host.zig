@@ -672,7 +672,7 @@ test "load errors: missing file, not a library, missing symbol" {
     cfg.core_path = "does-not-exist/temui_nope_libretro.so";
     try testing.expectError(error.CoreOpenFailed, load(testing.allocator, testing.io, cfg, &diag));
     try testing.expect(std.mem.startsWith(u8, diag.message(), "cannot load core does-not-exist/"));
-    try testing.expect(std.mem.indexOfScalar(u8, diag.message(), '\n') == null);
+    try testing.expect(std.mem.findScalar(u8, diag.message(), '\n') == null);
     try testing.expect(!isLoaded());
 
     cfg.core_path = cfg.rom_path;

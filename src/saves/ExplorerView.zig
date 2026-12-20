@@ -287,7 +287,7 @@ const Harness = struct {
     }
 
     fn lineHas(h: *Harness, row: u32, needle: []const u8) bool {
-        return std.mem.indexOf(u8, h.line(row), needle) != null;
+        return std.mem.find(u8, h.line(row), needle) != null;
     }
 
     fn rowOf(h: *Harness, needle: []const u8) ?u32 {

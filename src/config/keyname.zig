@@ -124,7 +124,7 @@ pub const expected_game = blk: {
     var list: []const []const u8 = &.{ "\"space\"", "one printable character" };
     var seen: []const keys.Named = &.{.escape}; // parses, but can't be bound
     for (game_words) |g| {
-        if (std.mem.indexOfScalar(keys.Named, seen, g[1]) != null) continue;
+        if (std.mem.findScalar(keys.Named, seen, g[1]) != null) continue;
         seen = seen ++ &[_]keys.Named{g[1]};
         if (g[1] == .left_shift) list = list ++ &[_][]const u8{"\"f1\" to \"f12\""};
         list = list ++ &[_][]const u8{"\"" ++ g[0] ++ "\""};
@@ -305,7 +305,7 @@ fn takes(r: Key, k: keys.Key) ?enum { itself, legacy } {
 /// character, so a binding on one fires only where the terminal reports
 /// that character unshifted; config warns about it.
 pub fn usShifted(k: keys.Key) bool {
-    return k == .char and k.char < 0x80 and std.mem.indexOfScalar(u8, "~!@#$%^&*()_+{}|:\"<>?", @intCast(k.char)) != null;
+    return k == .char and k.char < 0x80 and std.mem.findScalar(u8, "~!@#$%^&*()_+{}|:\"<>?", @intCast(k.char)) != null;
 }
 
 const testing = std.testing;

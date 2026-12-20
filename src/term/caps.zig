@@ -84,7 +84,7 @@ pub const Capabilities = struct {
             .kitty_graphics => c.kitty_graphics = c.kitty_graphics or e.kittyOk(),
             .kitty_keyboard => c.kitty_keyboard_flags = e.keyboardFlags(),
             .decrqss => c.truecolor_decrqss = c.truecolor_decrqss or (e.decrqssValid() and
-                (std.mem.indexOf(u8, e.body, "1:2:3") != null or std.mem.indexOf(u8, e.body, "1;2;3") != null)),
+                (std.mem.find(u8, e.body, "1:2:3") != null or std.mem.find(u8, e.body, "1;2;3") != null)),
             .cell_px => if (e.dims()) |hw| {
                 c.cell_px_reply = .{ .w = hw[1], .h = hw[0] };
             },
@@ -120,7 +120,7 @@ pub const Order = struct {
     }
 
     fn contains(o: Order, t: Transport) bool {
-        return std.mem.indexOfScalar(Transport, o.buf[0..o.len], t) != null;
+        return std.mem.findScalar(Transport, o.buf[0..o.len], t) != null;
     }
 };
 
@@ -170,7 +170,7 @@ pub fn select(c: Capabilities, override: ?Backend, os: Os) Choice {
         .none
     else if (os == .windows or c.truecolor())
         .truecolor
-    else if (c.term != null and std.mem.indexOf(u8, c.term.?, "256color") != null)
+    else if (c.term != null and std.mem.find(u8, c.term.?, "256color") != null)
         .ansi256
     else
         .none;

@@ -183,7 +183,7 @@ pub const StateArg = union(enum) {
         const abs = if (win) std.fs.path.isAbsoluteWindows(text) else std.fs.path.isAbsolutePosix(text);
         if (abs) return .{ .path = text };
         const seps: []const u8 = if (win) "/\\:" else "/\\";
-        if (std.mem.indexOfAny(u8, text, seps) != null or std.mem.endsWith(u8, text, state_ext)) return error.RelativePath;
+        if (std.mem.findAny(u8, text, seps) != null or std.mem.endsWith(u8, text, state_ext)) return error.RelativePath;
         if (text.len == 1 and text[0] >= '1' and text[0] <= '9') return .{ .which = .{ .slot = text[0] - '0' } };
         if (std.mem.eql(u8, text, "quick")) return .{ .which = .quick };
         if (names.validate(text) != null) return error.BadName;

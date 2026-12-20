@@ -163,13 +163,13 @@ const TempNameBuf = [1 + max_name + 1 + 16 + ".tmp".len]u8;
 /// `.{stem}.{token}.tmp{ext}`: the extension stays last, so Windows
 /// `LoadLibrary` doesn't append `.dll` when the post-install check loads it.
 fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [8]u8) []const u8 {
-    const dot = std.mem.lastIndexOfScalar(u8, final_name, '.') orelse final_name.len;
+    const dot = std.mem.findScalarLast(u8, final_name, '.') orelse final_name.len;
     const hex = std.fmt.bytesToHex(token, .lower);
     return std.mem.print(buf, ".{s}.{s}.tmp{s}", .{ final_name[0..dot], &hex, final_name[dot..] }) catch unreachable;
 }
 
 fn isTempName(n: []const u8) bool {
-    return n.len > 1 and n[0] == '.' and std.mem.indexOf(u8, n, ".tmp") != null;
+    return n.len > 1 and n[0] == '.' and std.mem.find(u8, n, ".tmp") != null;
 }
 
 /// On Windows an open or loaded file can't be replaced or deleted; say so

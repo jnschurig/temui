@@ -87,7 +87,7 @@ pub fn normalize(gpa: Allocator, p: []const u8, os: Os) Allocator.Error![]u8 {
         if (std.mem.eql(u8, part, ".")) continue;
         if (std.mem.eql(u8, part, "..")) {
             if (out.items.len > root_end) {
-                const last = std.mem.lastIndexOfScalar(u8, out.items[root_end..], sep);
+                const last = std.mem.findScalarLast(u8, out.items[root_end..], sep);
                 out.items.len = if (last) |l| root_end + l else root_end;
             }
             continue;
@@ -111,7 +111,7 @@ pub fn parent(p: []const u8, os: Os) ?Parent {
     const root = rootLen(p, os);
     if (p.len <= root) return null;
     const sep = separator(os);
-    const i = std.mem.lastIndexOfScalar(u8, p[root..], sep) orelse
+    const i = std.mem.findScalarLast(u8, p[root..], sep) orelse
         return .{ .dir = p[0..root], .child_name = p[root..] };
     return .{ .dir = p[0 .. root + i], .child_name = p[root + i + 1 ..] };
 }

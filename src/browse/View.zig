@@ -352,7 +352,7 @@ const Harness = struct {
     }
 
     fn lineHas(h: *Harness, row: u32, needle: []const u8) bool {
-        return std.mem.indexOf(u8, h.line(row), needle) != null;
+        return std.mem.find(u8, h.line(row), needle) != null;
     }
 
     fn rowSelected(h: *const Harness, row: u32) bool {
@@ -678,7 +678,7 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     try h.expectLine(p.row + 1, hashes[0..10] ++ "│ Hacks/" ++ sp(51) ++ "│" ++ hashes[0..10]);
     try h.expectLine(p.row + 3, hashes[0..10] ++ "│ Super Mario Kart" ++ sp(36) ++ "SNES │" ++ hashes[0..10]);
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
-    try testing.expect(std.mem.indexOf(u8, h.line(24), "Tetris · paused") != null);
+    try testing.expect(std.mem.find(u8, h.line(24), "Tetris · paused") != null);
     // A kept filter shows near the border's right end; the prompt is the
     // panel's last inside row.
     try h.key(.char('/'));

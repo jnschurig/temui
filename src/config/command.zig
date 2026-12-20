@@ -280,7 +280,7 @@ test "the template carries the mode key's note, as comments after its doc line" 
         \\    -- Backspace, Enter or Esc in terminals without the kitty keyboard protocol
         \\    -- mode_key = "ctrl-]",
     ;
-    try testing.expect(std.mem.indexOf(u8, aw.written(), want) != null);
+    try testing.expect(std.mem.find(u8, aw.written(), want) != null);
 }
 
 test "the template has the saves keys and the quick keys" {
@@ -294,7 +294,7 @@ test "the template has the saves keys and the quick keys" {
         "    -- autosave_interval = 10,",
         "    -- resume = true,",
     }) |want| {
-        if (std.mem.indexOf(u8, aw.written(), want) == null) {
+        if (std.mem.find(u8, aw.written(), want) == null) {
             std.debug.print("template lacks '{s}'\n", .{want});
             return error.TestUnexpectedResult;
         }
@@ -316,7 +316,7 @@ test "the template is valid as written and with every key uncommented, and chang
     var uncommented: usize = 0;
     while (lines.next()) |line| {
         const body = "    -- ";
-        if (std.mem.startsWith(u8, line, body) and std.mem.endsWith(u8, line, ",") and std.mem.indexOf(u8, line, " = ") != null) {
+        if (std.mem.startsWith(u8, line, body) and std.mem.endsWith(u8, line, ",") and std.mem.find(u8, line, " = ") != null) {
             try un.appendSlice(testing.allocator, "    ");
             try un.appendSlice(testing.allocator, line[body.len..]);
             uncommented += 1;
@@ -374,7 +374,7 @@ test "config path, init, check" {
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
     try testing.expectEqualStrings(try t.d.a().print("{s}\n", .{p}), t.out.written());
-    try testing.expect(std.mem.indexOf(u8, t.err.written(), "no file there") != null);
+    try testing.expect(std.mem.find(u8, t.err.written(), "no file there") != null);
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     try testing.expect(std.mem.endsWith(u8, t.out.written(), ": no file; built-in defaults apply\n"));
@@ -436,8 +436,8 @@ test "config init: existing files are refused, or asked about, or forced; backup
     try testing.expectEqual(null, asked);
     try testing.expectEqualStrings(try a.print("backed up {s} to {s}.bak\nwrote {s}\nbacked up {s} to {s}.1.bak\nwrote {s}\n", .{ p, p, p, cp, cp, cp }), t.out.written());
     try testing.expectEqual(0, try t.cmd(&.{ "config", "init", "--force" }));
-    try testing.expect(std.mem.indexOf(u8, t.out.written(), "controls.lua.2.bak\n") != null);
-    try testing.expect(std.mem.indexOf(u8, t.out.written(), "config.lua.1.bak\n") != null);
+    try testing.expect(std.mem.find(u8, t.out.written(), "controls.lua.2.bak\n") != null);
+    try testing.expect(std.mem.find(u8, t.out.written(), "config.lua.1.bak\n") != null);
     try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua.bak"));
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
 }
@@ -471,7 +471,7 @@ test "config check: controls.lua, alone and required" {
     try testing.expectEqualStrings(try a.print("{s} and {s}: ok\n", .{ p, cp }), t.out.written());
     try t.d.write("temui/config.lua", "return {}");
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
-    try testing.expect(std.mem.indexOf(u8, t.out.written(), "note: the config doesn't require \"controls\"") != null);
+    try testing.expect(std.mem.find(u8, t.out.written(), "note: the config doesn't require \"controls\"") != null);
 }
 
 test "config check: output, warnings and errors; a file argument" {

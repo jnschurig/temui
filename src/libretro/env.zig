@@ -150,7 +150,7 @@ pub const Options = struct {
 
 /// Splits "Description; a|b|c" into NUL-terminated values.
 fn parseValues(a: std.mem.Allocator, raw: []const u8) error{ Malformed, OutOfMemory }![]const [:0]const u8 {
-    const sep = std.mem.indexOf(u8, raw, "; ") orelse return error.Malformed;
+    const sep = std.mem.find(u8, raw, "; ") orelse return error.Malformed;
     const list = raw[sep + 2 ..];
     if (list.len == 0) return error.Malformed;
     const values = try a.alloc([:0]const u8, std.mem.countScalar(u8, list, '|') + 1);

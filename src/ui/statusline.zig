@@ -495,7 +495,7 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     var w: std.Io.Writer = .fixed(&out);
     try draw(&w, 12, row, false);
     var bytes = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, bytes, "mute " ++ sgr.strike ++ "60%" ++ sgr.no_strike ++ "  60.0 fps") != null);
+    try testing.expect(std.mem.find(u8, bytes, "mute " ++ sgr.strike ++ "60%" ++ sgr.no_strike ++ "  60.0 fps") != null);
     try testing.expect(std.mem.endsWith(u8, bytes, " " ++ sgr.reset));
 
     row = format(&buf, .{ .mode = .tui, .flag = .game_disabled, .audio = audioOn(60, true), .stats = steady }, default_layout, 80);
@@ -504,8 +504,8 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     bytes = w.buffered();
     var want_buf: [128]u8 = undefined;
     const want_alert = try std.mem.print(&want_buf, sgr.reset ++ sgr.alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ "{s}  Space: menu", .{style});
-    const alert_at = std.mem.indexOf(u8, bytes, want_alert).?;
-    const strike_at = std.mem.indexOf(u8, bytes, "mute " ++ sgr.strike ++ "60%" ++ sgr.no_strike).?;
+    const alert_at = std.mem.find(u8, bytes, want_alert).?;
+    const strike_at = std.mem.find(u8, bytes, "mute " ++ sgr.strike ++ "60%" ++ sgr.no_strike).?;
     try testing.expect(alert_at < strike_at);
     try testing.expect(std.mem.endsWith(u8, bytes, " " ++ sgr.reset));
 
@@ -513,7 +513,7 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     row = format(&buf, .{ .mode = .game, .audio = audioOn(60, false), .stats = steady }, default_layout, 40);
     w = .fixed(&out);
     try draw(&w, 12, row, false);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), sgr.strike) == null);
+    try testing.expect(std.mem.find(u8, w.buffered(), sgr.strike) == null);
 }
 
 test "detailed stats replace the game" {

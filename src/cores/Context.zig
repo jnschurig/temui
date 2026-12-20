@@ -180,6 +180,6 @@ test "badBaseUrl redacts credentials" {
     var buf: [256]u8 = undefined;
     var w: Writer = .fixed(&buf);
     try w.print("{f}", .{badBaseUrl("http://u:p@mirror.example/x")});
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "u:p") == null);
+    try testing.expect(std.mem.find(u8, w.buffered(), "u:p") == null);
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "TEMUI_BUILDBOT_URL=http://mirror.example/x is not allowed: only https://"));
 }

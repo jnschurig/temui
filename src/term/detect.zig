@@ -522,8 +522,8 @@ const posix_tests = struct {
         var buf: [4096]u8 = undefined;
         const sent = try session.readAvailable(p.out[0], &buf);
         try testing.expect(std.mem.startsWith(u8, sent, round1_queries ++ da1));
-        try testing.expect(std.mem.indexOf(u8, sent, "a=q,f=32,t=s,S=4;") != null);
-        try testing.expect(std.mem.indexOf(u8, sent, "a=q,f=32,t=t;") != null);
+        try testing.expect(std.mem.find(u8, sent, "a=q,f=32,t=s,S=4;") != null);
+        try testing.expect(std.mem.find(u8, sent, "a=q,f=32,t=t;") != null);
         try testing.expect(std.mem.endsWith(u8, sent, "a=q,f=24,o=z;eAEBAwD8/wAAAAADAAE=\x1b\\" ++ da1));
 
         // The terminal (a pipe) consumed nothing; detection unlinked both.

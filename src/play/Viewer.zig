@@ -709,7 +709,7 @@ fn viewSource(seq: u64, view: Modes.View) Source {
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, hay, needle) != null;
+    return std.mem.find(u8, hay, needle) != null;
 }
 
 test "the first update presents; an unchanged frame is not re-sent" {

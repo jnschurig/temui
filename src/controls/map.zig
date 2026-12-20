@@ -54,7 +54,7 @@ pub const System = enum {
     }
 
     pub fn has(s: System, b: Button) bool {
-        return std.mem.indexOfScalar(Button, s.buttons(), b) != null;
+        return std.mem.findScalar(Button, s.buttons(), b) != null;
     }
 
     /// Controllers without a config: the console's own count.

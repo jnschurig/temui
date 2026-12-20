@@ -334,7 +334,7 @@ test "a bad .sig fails and leaves no files" {
     _ = try h.installer.start(test_core, null);
     const p = try h.wait();
     try testing.expect(std.mem.startsWith(u8, p.failed, test_core ++ ": "));
-    try testing.expect(std.mem.indexOf(u8, p.failed, "does not match its signature") != null);
+    try testing.expect(std.mem.find(u8, p.failed, "does not match its signature") != null);
     try testing.expectEqual(0, try h.files());
 }
 

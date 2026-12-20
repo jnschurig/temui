@@ -340,8 +340,8 @@ test "managed mode rolls at the cap and prunes" {
     var buf: [log_files.Name.max_len]u8 = undefined;
     const content = try tmp.dir.readFileAlloc(testing.io, got[0].format(&buf), testing.allocator, .unlimited);
     defer testing.allocator.free(content);
-    try testing.expect(std.mem.indexOf(u8, content, " info(t): line 4 ") != null);
-    try testing.expect(std.mem.indexOf(u8, content, "dropped") == null);
+    try testing.expect(std.mem.find(u8, content, " info(t): line 4 ") != null);
+    try testing.expect(std.mem.find(u8, content, "dropped") == null);
 }
 
 test "managed mode skips an existing name" {

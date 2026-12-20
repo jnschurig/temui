@@ -64,11 +64,11 @@ pub const Key = struct {
     apply: *const fn (ctx: *Ctx, v: Value) Fail!void,
 
     pub fn section(k: Key) []const u8 {
-        return k.path[0..std.mem.indexOfScalar(u8, k.path, '.').?];
+        return k.path[0..std.mem.findScalar(u8, k.path, '.').?];
     }
 
     pub fn name(k: Key) []const u8 {
-        return k.path[std.mem.indexOfScalar(u8, k.path, '.').? + 1 ..];
+        return k.path[std.mem.findScalar(u8, k.path, '.').? + 1 ..];
     }
 };
 
@@ -570,11 +570,11 @@ fn unknownKey(scratch: Allocator, shown: []const u8, name: []const u8, candidate
 // ---- Field access by path ------------------------------------------------------
 
 fn sectionOf(comptime p: []const u8) []const u8 {
-    return p[0..comptime std.mem.indexOfScalar(u8, p, '.').?];
+    return p[0..comptime std.mem.findScalar(u8, p, '.').?];
 }
 
 fn nameOf(comptime p: []const u8) []const u8 {
-    return p[comptime std.mem.indexOfScalar(u8, p, '.').? + 1..];
+    return p[comptime std.mem.findScalar(u8, p, '.').? + 1..];
 }
 
 fn FieldType(comptime p: []const u8) type {
@@ -689,7 +689,7 @@ fn choices(comptime E: type) []const u8 {
 
 /// A path: a non-empty string without NUL, `~` expanded.
 fn pathValue(ctx: *Ctx, v: Value) Fail![]const u8 {
-    if (v != .string or v.string.len == 0 or std.mem.indexOfScalar(u8, v.string, 0) != null) return error.Invalid;
+    if (v != .string or v.string.len == 0 or std.mem.findScalar(u8, v.string, 0) != null) return error.Invalid;
     return path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
 }
 
@@ -1607,7 +1607,7 @@ test "video.renderer: a terminal or default given twice, in any case" {
         try testing.expectEqual(@as(usize, 1), c.report.errors.len);
         const m = c.report.errors[0];
         try testing.expect(std.mem.startsWith(u8, m, "video.renderer."));
-        try testing.expect(std.mem.indexOf(u8, m, ": expected " ++ once ++ ", got \"") != null);
+        try testing.expect(std.mem.find(u8, m, ": expected " ++ once ++ ", got \"") != null);
     }
 }
 

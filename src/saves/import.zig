@@ -160,7 +160,7 @@ const Fixture = struct {
     }
 
     fn expectErr(f: *Fixture, want: []const u8) !void {
-        if (std.mem.indexOf(u8, f.err.written(), want) == null) {
+        if (std.mem.find(u8, f.err.written(), want) == null) {
             std.debug.print("stderr lacks '{s}':\n{s}\n", .{ want, f.err.written() });
             return error.TestUnexpectedResult;
         }
@@ -253,7 +253,7 @@ test "import errors exit 1 with a message" {
     try f.expectErr("(name one: temui saves import <rom> <srm>)");
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", try f.argZ("roms/Game.gb"), try f.argZ("nope.srm") }, data, null));
     try f.expectErr("no SRAM file at ");
-    try testing.expect(std.mem.indexOf(u8, f.err.written(), "name one") == null);
+    try testing.expect(std.mem.find(u8, f.err.written(), "name one") == null);
 
     // Missing ROM.
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", try f.argZ("roms/Gone.gb") }, data, null));

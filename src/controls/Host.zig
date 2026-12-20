@@ -249,7 +249,7 @@ const Fixture = struct {
 
     /// Selects button `b`'s row in the open system's view.
     fn selectRow(f: *Fixture, b: map.Button) void {
-        f.h.screen.row = @intCast(std.mem.indexOfScalar(map.Button, f.h.screen.system.buttons(), b).?);
+        f.h.screen.row = @intCast(std.mem.findScalar(map.Button, f.h.screen.system.buttons(), b).?);
     }
 };
 
@@ -276,7 +276,7 @@ test "a rebind reaches the running core on the next frame, and is saved" {
     // Saved at once.
     const saved = try f.tmp.dir.readFileAlloc(testing.io, "controls.lua", testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(saved);
-    try testing.expect(std.mem.indexOf(u8, saved, "a = \"m\"") != null);
+    try testing.expect(std.mem.find(u8, saved, "a = \"m\"") != null);
 
     // The leader closes it: back to game mode, running again.
     const c = f.char(' ');

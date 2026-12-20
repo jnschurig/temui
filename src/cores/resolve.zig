@@ -66,7 +66,7 @@ pub fn closeCores(cores: Cores) void {
 
 /// A path, not a name: it has a separator or a library extension.
 pub fn isPath(arg: []const u8) bool {
-    if (std.mem.indexOfAny(u8, arg, "/\\") != null) return true;
+    if (std.mem.findAny(u8, arg, "/\\") != null) return true;
     const ext = std.fs.path.extension(arg);
     for ([_][]const u8{ ".so", ".dylib", ".dll" }) |e| if (std.ascii.eqlIgnoreCase(ext, e)) return true;
     return false;

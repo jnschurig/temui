@@ -247,7 +247,7 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
             const r = c.read(self.winch_read, &sink, sink.len);
             if (r <= 0) break;
             // `t` (a termination) only wakes: `wait` reports it.
-            if (std.mem.indexOfScalar(u8, sink[0..@intCast(r)], 'w') != null) wake.resized = true;
+            if (std.mem.findScalar(u8, sink[0..@intCast(r)], 'w') != null) wake.resized = true;
         }
     }
     if (self.opts.in != null and fds[in_i].revents & c.POLL.NVAL != 0) return error.InputNotPollable;

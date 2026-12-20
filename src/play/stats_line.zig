@@ -165,7 +165,7 @@ test "speeds" {
         const line = format(&buf, .{ .rates = steady, .speed = c[0], .paused = c[1], .rebases = 0 }, 200);
         const want = try testing.allocator.print(" · {s} · ", .{c[2]});
         defer testing.allocator.free(want);
-        try testing.expect(std.mem.indexOf(u8, line, want) != null);
+        try testing.expect(std.mem.find(u8, line, want) != null);
     }
 }
 

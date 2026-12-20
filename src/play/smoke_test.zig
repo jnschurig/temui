@@ -67,14 +67,14 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
 
     // Alternate screen entered and left, the kitty flags pushed and popped,
     // focus reporting on and off; the core's stdout never shown.
-    const enter = std.mem.indexOf(u8, out, "\x1b[?1049h") orelse return error.NoAltScreenEnter;
+    const enter = std.mem.find(u8, out, "\x1b[?1049h") orelse return error.NoAltScreenEnter;
     const leave = try r.leaveAt();
     try testing.expect(enter < leave);
     try expectBetween(out, enter, leave, "\x1b[>15u");
     try expectBetween(out, enter, leave, "\x1b[?1004h");
     try expectBetween(out, enter, leave + 8, "\x1b[<u");
     try expectBetween(out, enter, leave + 8, "\x1b[?1004l");
-    try testing.expect(std.mem.indexOf(u8, out, marker) == null);
+    try testing.expect(std.mem.find(u8, out, marker) == null);
 
     // The summary, after the terminal is restored. A loaded machine runs
     // fewer frames, never more than 60 fps allows (D14). (1.5 s, so the
@@ -104,8 +104,8 @@ test "play with audio exits cleanly, with or without a device, and says which" {
     const leave = try r.leaveAt();
     _ = try summaryFrames(r.out.items, leave);
     // CI runners usually have no device; a desktop does.
-    const opened = std.mem.indexOf(u8, r.log_text, "info(audio): opened ") != null;
-    const none = std.mem.indexOf(u8, r.log_text, "warning(play): audio: none: ") != null;
+    const opened = std.mem.find(u8, r.log_text, "info(audio): opened ") != null;
+    const none = std.mem.find(u8, r.log_text, "warning(play): audio: none: ") != null;
     if (opened == none) {
         r.dump();
         return error.TestUnexpectedResult;
@@ -121,7 +121,7 @@ test "play --no-audio opens no device and says so" {
     defer r.deinit(gpa);
     try r.expectExit(0);
     try expectContains(r.log_text, "info(play): audio: off (--no-audio)");
-    if (std.mem.indexOf(u8, r.log_text, "(audio):") != null) return error.DeviceOpened;
+    if (std.mem.find(u8, r.log_text, "(audio):") != null) return error.DeviceOpened;
     const leave = try r.leaveAt();
     try expectBetween(r.out.items, leave, r.out.items.len, "audio: none (turned off with --no-audio)");
 }
@@ -145,7 +145,7 @@ test "play: the quit menu's q quits normally" {
     try expectBetween(r.out.items, 0, leave, "\x1b[97;41mGAME MODE DISABLED\x1b[0m");
     try expectContains(r.log_text, "info(input): menu opened");
     try expectContains(r.log_text, "info(input): quit (no resume state)");
-    if (std.mem.indexOf(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
+    if (std.mem.find(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
 }
 
 test "play: game input disabled, `i` rechecks the protocol: refused, then found and entered" {
@@ -170,15 +170,15 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
     const leave = try r.leaveAt();
     // The first recheck pushes, the second sets; the pop comes before
     // leaving the alternate screen.
-    const push = std.mem.indexOf(u8, out, "\x1b[>15u\x1b[?u\x1b[c") orelse return error.NoPush;
-    const set = std.mem.indexOf(u8, out, "\x1b[=15;1u\x1b[?u\x1b[c") orelse return error.NoSet;
+    const push = std.mem.find(u8, out, "\x1b[>15u\x1b[?u\x1b[c") orelse return error.NoPush;
+    const set = std.mem.find(u8, out, "\x1b[=15;1u\x1b[?u\x1b[c") orelse return error.NoSet;
     try testing.expect(push < set and set < leave);
     try expectBetween(out, set, leave + 8, "\x1b[<u");
     try expectContains(r.log_text, "debug(input): game mode refused: game input disabled");
     try expectContains(r.log_text, "info(input): the kitty keyboard protocol is active: game input enabled");
     try expectContains(r.log_text, "info(input): mode: game");
     try expectContains(r.log_text, "info(input): quit (no resume state)");
-    if (std.mem.indexOf(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
+    if (std.mem.find(u8, r.log_text, "--duration reached") != null) return error.QuitByDuration;
 }
 
 test "play: a bracketed paste is discarded; the keys after it act" {
@@ -195,13 +195,13 @@ test "play: a bracketed paste is discarded; the keys after it act" {
     defer r.deinit(gpa);
     try r.expectExit(0);
     const out = r.out.items;
-    const enter = std.mem.indexOf(u8, out, "\x1b[?1049h") orelse return error.NoAltScreenEnter;
+    const enter = std.mem.find(u8, out, "\x1b[?1049h") orelse return error.NoAltScreenEnter;
     const leave = try r.leaveAt();
     try expectBetween(out, enter, leave, "\x1b[?2004h");
     try expectBetween(out, enter, leave + 8, "\x1b[?2004l");
     try expectContains(r.log_text, "debug(input): paste: 6 bytes discarded");
     try testing.expectEqual(1, std.mem.count(u8, r.log_text, "info(input): menu opened"));
-    if (std.mem.indexOf(u8, r.log_text, "Ctrl-C") != null) return error.PastedCtrlCActed;
+    if (std.mem.find(u8, r.log_text, "Ctrl-C") != null) return error.PastedCtrlCActed;
 }
 
 test "play: a core stuck in retro_run quits on two Ctrl-Cs via the watchdog" {
@@ -215,19 +215,19 @@ test "play: a core stuck in retro_run quits on two Ctrl-Cs via the watchdog" {
     defer r.deinit(gpa);
     try r.expectExit(130);
     const out = r.out.items;
-    const not_responding = std.mem.indexOf(u8, out, "temui: not responding; quit") orelse {
+    const not_responding = std.mem.find(u8, out, "temui: not responding; quit") orelse {
         r.dump();
         return error.NoMessage;
     };
     // The terminal restored, before the message; no summary.
     const leave = try r.leaveAt();
     try testing.expect(leave < not_responding);
-    try testing.expect(std.mem.indexOf(u8, out, " frames in ") == null);
+    try testing.expect(std.mem.find(u8, out, " frames in ") == null);
 }
 
 /// The frame count in the exit summary printed after `from`.
 fn summaryFrames(out: []const u8, from: usize) !u64 {
-    const at = std.mem.indexOfPos(u8, out, from, " frames in ") orelse return error.NoSummary;
+    const at = std.mem.findPos(u8, out, from, " frames in ") orelse return error.NoSummary;
     var i = at;
     while (i > 0 and std.ascii.isDigit(out[i - 1])) i -= 1;
     return std.fmt.parseInt(u64, out[i..at], 10);
@@ -268,7 +268,7 @@ test "play reads a config file, a dotted flag beats it, and a broken one stops b
         try r.expectExit(2);
         try expectContains(r.out.items, "bad.lua:2: broken on purpose");
         // The terminal was never touched: no escape sequence at all.
-        try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
+        try testing.expect(std.mem.findScalar(u8, r.out.items, 0x1b) == null);
     }
 }
 
@@ -347,10 +347,10 @@ test "play: a configured leader opens the menu and names itself; one that shadow
         defer r.deinit(gpa);
         try r.expectExit(0);
         // Space opened nothing: the only menu is the leader's.
-        const first = std.mem.indexOf(u8, r.log_text, "info(input): menu opened").?;
-        try testing.expect(std.mem.indexOfPos(u8, r.log_text, first + 1, "info(input): menu opened") == null);
+        const first = std.mem.find(u8, r.log_text, "info(input): menu opened").?;
+        try testing.expect(std.mem.findPos(u8, r.log_text, first + 1, "info(input): menu opened") == null);
         try expectContains(r.log_text, "info(input): quit (no resume state)");
-        if (std.mem.indexOf(u8, r.log_text, "shadows") != null) return error.TestUnexpectedResult;
+        if (std.mem.find(u8, r.log_text, "shadows") != null) return error.TestUnexpectedResult;
     }
     {
         var r = try runPlay(gpa, &.{ "--duration", "0.5", "--input.leader", "k" }, &.{});
@@ -596,7 +596,7 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
         defer r.deinit(gpa);
         try r.expectExit(1);
         try expectContains(r.out.items, "temui: no quick save (no ");
-        try testing.expect(std.mem.indexOfScalar(u8, r.out.items, 0x1b) == null);
+        try testing.expect(std.mem.findScalar(u8, r.out.items, 0x1b) == null);
     }
     // A refused one needs the core, loaded after the terminal: restored
     // first, then the message.

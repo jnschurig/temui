@@ -712,7 +712,7 @@ pub const Harness = struct {
 
     /// Selects the row of button `b` in the view.
     fn selectRow(h: *Harness, b: map.Button) void {
-        h.screen.row = @intCast(std.mem.indexOfScalar(map.Button, h.screen.system.buttons(), b).?);
+        h.screen.row = @intCast(std.mem.findScalar(map.Button, h.screen.system.buttons(), b).?);
     }
 };
 

@@ -1010,7 +1010,7 @@ const Harness = struct {
     /// Any button on any port.
     fn anyDown(h: *const Harness) bool {
         for (0..map.max_controllers) |port| {
-            if (std.mem.indexOfScalar(bool, &h.m.buttons(@intCast(port)), true) != null) return true;
+            if (std.mem.findScalar(bool, &h.m.buttons(@intCast(port)), true) != null) return true;
         }
         return false;
     }
@@ -1096,7 +1096,7 @@ test "controllers: each reaches its port; one set_input per changed port" {
     var n: usize = 0;
     for (fx) |e| if (e == .engine and e.engine == .set_input) {
         n += 1;
-        try testing.expect(std.mem.indexOfScalar(bool, &e.engine.set_input.buttons, true) == null);
+        try testing.expect(std.mem.findScalar(bool, &e.engine.set_input.buttons, true) == null);
     };
     try testing.expectEqual(2, n);
     try testing.expect(!h.anyDown());

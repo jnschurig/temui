@@ -721,9 +721,9 @@ fn fakeSession(opts: Options) ![2]c.fd_t {
 test "cleanup strings" {
     try testing.expectEqualStrings("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b_Ga=d,d=A,q=2\x1b\\", enter_alt);
     // Images are deleted while still on the alt screen, before leaving it.
-    try testing.expect(std.mem.indexOf(u8, leave_alt, "a=d,d=A").? < std.mem.indexOf(u8, leave_alt, "\x1b[?1049l").?);
-    try testing.expect(std.mem.indexOf(u8, leave_alt, "\x1b[?25h") != null);
-    try testing.expect(std.mem.indexOf(u8, leave_alt, "\x1b[0m") != null);
+    try testing.expect(std.mem.find(u8, leave_alt, "a=d,d=A").? < std.mem.find(u8, leave_alt, "\x1b[?1049l").?);
+    try testing.expect(std.mem.find(u8, leave_alt, "\x1b[?25h") != null);
+    try testing.expect(std.mem.find(u8, leave_alt, "\x1b[0m") != null);
 }
 
 test "enter and cleanup strings for each option combination" {
@@ -788,8 +788,8 @@ test "restore writes the cleanup once and is idempotent" {
     const got = try readAvailable(fds[0], &buf);
     try testing.expectEqualStrings(string_terminator ++ focus_off ++ kitty_pop ++ leave_alt, got);
     // The pop and focus-off happen on the alt screen, before leaving it.
-    try testing.expect(std.mem.indexOf(u8, got, kitty_pop).? < std.mem.indexOf(u8, got, "\x1b[?1049l").?);
-    try testing.expect(std.mem.indexOf(u8, got, focus_off).? < std.mem.indexOf(u8, got, "\x1b[?1049l").?);
+    try testing.expect(std.mem.find(u8, got, kitty_pop).? < std.mem.find(u8, got, "\x1b[?1049l").?);
+    try testing.expect(std.mem.find(u8, got, focus_off).? < std.mem.find(u8, got, "\x1b[?1049l").?);
 }
 
 test "requestKittyFlags pushes once, then sets; restore pops what was pushed" {

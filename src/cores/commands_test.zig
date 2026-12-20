@@ -130,7 +130,7 @@ fn expectCode(h: *Harness, want: u8, got: u8) !void {
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, haystack, needle) == null) {
+    if (std.mem.find(u8, haystack, needle) == null) {
         std.debug.print("expected to find '{s}' in:\n{s}\n", .{ needle, haystack });
         return error.TestUnexpectedResult;
     }
@@ -191,14 +191,14 @@ test "list: every status, aligned, version sanitized" {
     try expectContains(lines.items[1], " nes ");
 
     // The escape is replaced, so nothing reaches the terminal raw.
-    try testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
+    try testing.expect(std.mem.findScalar(u8, out, 0x1b) == null);
     try expectContains(lines.items[2], "v0.5.0?[2J");
 
     // Columns line up: every row's status starts where the header's does.
-    const col = std.mem.indexOf(u8, lines.items[0], "status").?;
+    const col = std.mem.find(u8, lines.items[0], "status").?;
     for (lines.items[1..]) |l| try testing.expect(l[col - 1] == ' ' and l[col] != ' ');
     // A broken record has no pin to show.
-    try testing.expect(std.mem.indexOf(u8, lines.items[3], "signed") == null);
+    try testing.expect(std.mem.find(u8, lines.items[3], "signed") == null);
 }
 
 test "list: no network" {

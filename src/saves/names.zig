@@ -37,7 +37,7 @@ pub const Problem = enum {
 /// Why `cp` can never be typed into a name, or null if it can.
 pub fn refusedChar(cp: u21) ?[]const u8 {
     if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp < 0xa0)) return "control characters can't be used";
-    if (cp < 0x80 and std.mem.indexOfScalar(u8, forbidden, @intCast(cp)) != null) {
+    if (cp < 0x80 and std.mem.findScalar(u8, forbidden, @intCast(cp)) != null) {
         return "names can't contain / \\ : * ? \" < > |";
     }
     return null;

@@ -28,10 +28,10 @@ const Redacted = struct {
 
     pub fn format(self: Redacted, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const u = self.url;
-        const scheme_end = if (std.mem.indexOf(u8, u, "://")) |i| i + 3 else 0;
+        const scheme_end = if (std.mem.find(u8, u, "://")) |i| i + 3 else 0;
         const rest = u[scheme_end..];
-        const auth_len = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
-        if (std.mem.lastIndexOfScalar(u8, rest[0..auth_len], '@')) |at| {
+        const auth_len = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
+        if (std.mem.findScalarLast(u8, rest[0..auth_len], '@')) |at| {
             try sanitized(u[0..scheme_end]).format(w);
             try sanitized(rest[at + 1 ..]).format(w);
         } else {
