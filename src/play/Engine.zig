@@ -62,7 +62,7 @@ const fallback_fps = 60;
 
 /// After this many frames in a row with no samples from the core, the
 /// audio buffer can't pace it: the wall clock does until samples come back.
-pub const max_silent_frames = 8;
+const max_silent_frames = 8;
 
 clock: time.Clock,
 pacer: Pacer,

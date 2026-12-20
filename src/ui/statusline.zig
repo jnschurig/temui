@@ -95,8 +95,8 @@ pub const Icons = enum { ascii, nerdfont };
 
 /// Nerd Font's `nf-md-volume_high` (U+F057E) and `nf-md-volume_off`
 /// (U+F0581), each one cell.
-pub const volume_icon = "\u{F057E}";
-pub const mute_icon = "\u{F0581}";
+const volume_icon = "\u{F057E}";
+const mute_icon = "\u{F0581}";
 
 /// The audio setting, not what is audible: paused or fast, it still
 /// reads `vol 60%`.
@@ -132,7 +132,7 @@ pub const State = struct {
 };
 
 /// Wider windows get a line this wide; the rest of the row is left alone.
-pub const max_cols = 1024;
+const max_cols = 1024;
 const seg_cap = 512;
 /// Large enough for any line `format` builds.
 pub const max_len = 3 * seg_cap + max_cols;

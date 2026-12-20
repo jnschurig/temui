@@ -36,10 +36,10 @@ const is_windows = builtin.os.tag == .windows;
 
 /// The kitty keyboard flags pushed (D9): disambiguate, event types,
 /// alternate keys and all keys as escape codes.
-pub const kitty_flags: u8 = 15;
+const kitty_flags: u8 = 15;
 
 /// The window size assumed when the terminal reports none.
-pub const fallback_window: caps.WinSize = .{ .cols = 80, .rows = 24, .px_w = 0, .px_h = 0 };
+const fallback_window: caps.WinSize = .{ .cols = 80, .rows = 24, .px_w = 0, .px_h = 0 };
 
 pub const Options = struct {
     /// The config's `video.renderer`.

@@ -6,7 +6,7 @@ const std = @import("std");
 const c = std.c;
 
 /// Longest line kept whole; longer ones are split into pieces this long.
-pub const max_line = 512;
+const max_line = 512;
 
 pub const Drain = struct {
     fd: c.fd_t,

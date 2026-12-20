@@ -155,7 +155,7 @@ const ExplorerHost = struct {
 };
 
 /// Why a game has no audio output.
-pub const NoAudio = union(enum) {
+const NoAudio = union(enum) {
     /// It has one.
     none,
     /// `--no-audio`.
@@ -286,7 +286,7 @@ pub fn writeResume(g: *Game) void {
 
 /// Loads a state, with a notice either way; a paused game shows it
 /// (`GameSaves.load`).
-pub fn loadState(g: *Game, which: layout.Which) void {
+fn loadState(g: *Game, which: layout.Which) void {
     g.saves.load(which, &g.engine);
     g.viewer.statusChanged();
 }
@@ -521,7 +521,7 @@ fn applyState(g: *Game, cmd: Modes.StateCmd) void {
 
 // ---- The named-state explorer ---------------------------------------------
 
-pub fn explorerOpen(g: *const Game) bool {
+fn explorerOpen(g: *const Game) bool {
     return g.ex.x.is_open;
 }
 
@@ -669,7 +669,7 @@ pub fn audioLevel(g: *const Game) ?state.Audio {
 }
 
 /// For the audio menu and the status line.
-pub fn audioStatus(g: *const Game) Viewer.AudioStatus {
+fn audioStatus(g: *const Game) Viewer.AudioStatus {
     const o = g.audio orelse return .{ .none = g.no_audio_text };
     if (o.lost.load(.acquire)) return .{ .none = "the audio device stopped" };
     return .{ .on = .{ .volume = o.volumePercent(), .muted = o.isMuted() } };

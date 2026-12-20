@@ -18,8 +18,8 @@ const text = @import("../term/text.zig");
 pub const Anchor = enum { center, bottom };
 
 /// Below this, `layout` gives up and the text belongs on the status line.
-pub const min_cols = 20;
-pub const min_rows = 3;
+const min_cols = 20;
+const min_rows = 3;
 
 /// A border cell and a space of padding on each side.
 const frame_cols = 4;

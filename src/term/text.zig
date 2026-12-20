@@ -11,7 +11,7 @@ const builtin = @import("builtin");
 /// Cells a code point takes. East Asian wide and emoji ranges are 2, the
 /// rest 1 (combining marks too: overestimating only leaves a gap, while
 /// underestimating would push text past its cells).
-pub fn cpWidth(cp: u21) u2 {
+fn cpWidth(cp: u21) u2 {
     if (cp < 0x1100) return 1;
     const wide = [_][2]u21{
         .{ 0x1100, 0x115F },   .{ 0x2E80, 0x303E },   .{ 0x3041, 0x33FF },

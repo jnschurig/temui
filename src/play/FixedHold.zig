@@ -12,13 +12,13 @@ const keys = @import("../term/keys.zig");
 
 const FixedHold = @This();
 
-pub const hold_ns: i96 = 100 * std.time.ns_per_ms;
+const hold_ns: i96 = 100 * std.time.ns_per_ms;
 
 /// The most keys held at once. More than this is mashing; the hold that
 /// runs out soonest is dropped to make room.
 pub const capacity = 16;
 
-pub const Held = struct { key: keys.Key, until: i96 };
+const Held = struct { key: keys.Key, until: i96 };
 
 held: [capacity]Held = undefined,
 len: usize = 0,
