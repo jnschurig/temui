@@ -317,9 +317,9 @@ test "load mode: the title rule, rows of name and time, the selection, the statu
     try h.render();
     try testing.expectEqualStrings("─ Load state " ++ comptime rep("─", 27), h.line(1));
     var want: [64]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, " boss{s}{s}", .{ comptime rep(" ", 23), timeOf(0) }), h.trimmed(2));
+    try testing.expectEqualStrings(try std.mem.print(&want, " boss{s}{s}", .{ comptime rep(" ", 23), timeOf(0) }), h.trimmed(2));
     // Names are escaped; an unreadable time says so, dimmed.
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, " alpha\\e{s}{s}", .{ comptime rep(" ", 20), timeOf(1) }), h.trimmed(3));
+    try testing.expectEqualStrings(try std.mem.print(&want, " alpha\\e{s}{s}", .{ comptime rep(" ", 20), timeOf(1) }), h.trimmed(3));
     try testing.expectEqualStrings(" bonus" ++ comptime rep(" ", 23) ++ unreadable_text, h.trimmed(4));
     try testing.expect(h.term.at(4, 30).dim and !h.term.at(4, 2).dim);
     try testing.expect(h.rowSelected(2, 1, 40));
@@ -444,7 +444,7 @@ test "too small, a box with no room on the status line, and a panel over a game"
     h.view.game = "Zel\x1bda";
     for (1..24) |r| {
         var buf: [16]u8 = undefined;
-        try h.term.feed(try std.fmt.bufPrint(&buf, "\x1b[{d};1H", .{r}));
+        try h.term.feed(try std.mem.print(&buf, "\x1b[{d};1H", .{r}));
         try h.term.feed(&hashes);
     }
     try h.open(.save, &.{"boss"}, false);

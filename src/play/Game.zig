@@ -940,7 +940,7 @@ test "an unusable save directory turns saving off with a notice; the game runs" 
     defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    const bad = try std.fmt.bufPrint(&pb, "{s}{c}file{c}saves", .{ h.dir, std.fs.path.sep, std.fs.path.sep });
+    const bad = try std.mem.print(&pb, "{s}{c}file{c}saves", .{ h.dir, std.fs.path.sep, std.fs.path.sep });
     try h.start(.{ .dir = bad });
     try testing.expect(h.g.saves.saving == null);
     try h.tick();
@@ -1053,7 +1053,7 @@ test "a core without save states, and saving off, say so" {
     defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    try h.start(.{ .dir = try std.fmt.bufPrint(&pb, "{s}{c}file", .{ h.dir, std.fs.path.sep }) });
+    try h.start(.{ .dir = try std.mem.print(&pb, "{s}{c}file", .{ h.dir, std.fs.path.sep }) });
     h.g.saves.save(.quick);
     try h.tick();
     try testing.expectStringEndsWith(h.modes.view().notice.?, "Can't save: saving is off (see the log)");

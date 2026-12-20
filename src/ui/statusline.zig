@@ -427,7 +427,7 @@ test "the audio item: its four states, just before the stats" {
         const row = format(&buf, .{ .mode = .game, .audio = c.audio, .game = game, .stats = steady }, default_layout, 82);
         try testing.expectEqual(82, text.width(row.text));
         var tail_buf: [64]u8 = undefined;
-        const tail = try std.fmt.bufPrint(&tail_buf, "  {s}  60.0 fps · 1× ", .{c.item});
+        const tail = try std.mem.print(&tail_buf, "  {s}  60.0 fps · 1× ", .{c.item});
         try testing.expect(std.mem.endsWith(u8, row.text, tail));
         // Not in the left segment any more.
         try testing.expect(std.mem.startsWith(u8, row.text, " GAME    "));
@@ -503,7 +503,7 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     try draw(&w, 12, row, false);
     bytes = w.buffered();
     var want_buf: [128]u8 = undefined;
-    const want_alert = try std.fmt.bufPrint(&want_buf, sgr.reset ++ sgr.alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ "{s}  Space: menu", .{style});
+    const want_alert = try std.mem.print(&want_buf, sgr.reset ++ sgr.alert_style ++ "GAME MODE DISABLED" ++ sgr.reset ++ "{s}  Space: menu", .{style});
     const alert_at = std.mem.indexOf(u8, bytes, want_alert).?;
     const strike_at = std.mem.indexOf(u8, bytes, "mute " ++ sgr.strike ++ "60%" ++ sgr.no_strike).?;
     try testing.expect(alert_at < strike_at);

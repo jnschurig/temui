@@ -103,7 +103,7 @@ pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, opt
     // Synced and closed before the old file is touched.
     try t.close();
     var bak_buf: [max_name + ".bak".len]u8 = undefined;
-    const bak = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{name}) catch unreachable;
+    const bak = std.mem.print(&bak_buf, "{s}.bak", .{name}) catch unreachable;
     // Old → .bak, then temp → final: a crash in between leaves the old
     // file under .bak, never nothing.
     var moved = false;
@@ -165,7 +165,7 @@ const TempNameBuf = [1 + max_name + 1 + 16 + ".tmp".len]u8;
 fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [8]u8) []const u8 {
     const dot = std.mem.lastIndexOfScalar(u8, final_name, '.') orelse final_name.len;
     const hex = std.fmt.bytesToHex(token, .lower);
-    return std.fmt.bufPrint(buf, ".{s}.{s}.tmp{s}", .{ final_name[0..dot], &hex, final_name[dot..] }) catch unreachable;
+    return std.mem.print(buf, ".{s}.{s}.tmp{s}", .{ final_name[0..dot], &hex, final_name[dot..] }) catch unreachable;
 }
 
 fn isTempName(n: []const u8) bool {

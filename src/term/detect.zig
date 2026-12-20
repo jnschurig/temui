@@ -528,8 +528,8 @@ const posix_tests = struct {
 
         // The terminal (a pipe) consumed nothing; detection unlinked both.
         var name: [64]u8 = undefined;
-        try testing.expect(!dir.exists(try std.fmt.bufPrint(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()})));
-        const shm_name = try std.fmt.bufPrintSentinel(&name, "/temui-dt-{d}", .{c.getpid()}, 0);
+        try testing.expect(!dir.exists(try std.mem.print(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()})));
+        const shm_name = try std.mem.printSentinel(&name, "/temui-dt-{d}", .{c.getpid()}, 0);
         const fd = c.shm_open(shm_name, @bitCast(c.O{ .ACCMODE = .RDONLY }), @as(c.mode_t, 0));
         if (fd >= 0) _ = c.close(fd);
         try testing.expect(fd < 0);
@@ -588,7 +588,7 @@ const posix_tests = struct {
         try testing.expect(cs.kitty_graphics);
         try testing.expectEqual(@as(usize, 0), cs.transports_ok.count());
         var name: [64]u8 = undefined;
-        try testing.expect(!dir.exists(try std.fmt.bufPrint(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()})));
+        try testing.expect(!dir.exists(try std.mem.print(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()})));
     }
 
     test "slow terminal: late round-1 replies are recorded and its last DA1 drained" {
@@ -620,7 +620,7 @@ const posix_tests = struct {
             /// it does as it ends.
             fn awaitRound2End(d: *TestDir) !void {
                 var name: [64]u8 = undefined;
-                const file = try std.fmt.bufPrint(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()});
+                const file = try std.mem.print(&name, "tty-graphics-protocol-temui-dt-{d}.rgba", .{c.getpid()});
                 var dl: Deadline = .start(testing.io, "round 2's end");
                 while (d.exists(file)) try dl.tick();
             }

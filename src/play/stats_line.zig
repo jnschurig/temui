@@ -96,7 +96,7 @@ fn writeSpeed(w: *std.Io.Writer, speed: Pacer.Speed, paused: bool) !void {
         .x => |x| {
             // Up to two decimals, trailing zeros dropped: 1×, 0.25×, 1.5×.
             var tmp: [32]u8 = undefined;
-            var s: []const u8 = std.fmt.bufPrint(&tmp, "{d:.2}", .{clampRate(x)}) catch unreachable;
+            var s: []const u8 = std.mem.print(&tmp, "{d:.2}", .{clampRate(x)}) catch unreachable;
             s = std.mem.trimEnd(u8, s, "0");
             s = std.mem.trimEnd(u8, s, ".");
             try w.print("{s}×", .{s});

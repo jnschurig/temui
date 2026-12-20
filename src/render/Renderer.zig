@@ -445,7 +445,7 @@ test "kitty: placements carry the choice's z-index" {
         const out = try draw(&r, frame, .{ .cols = 2, .rows = 1 });
         defer gpa.free(out);
         var buf: [32]u8 = undefined;
-        const key = try std.fmt.bufPrint(&buf, ",z={d},", .{z});
+        const key = try std.mem.print(&buf, ",z={d},", .{z});
         try testing.expectEqual(z != 0, std.mem.indexOf(u8, out, key) != null);
         try testing.expectEqual(z != 0, std.mem.indexOf(u8, out, ",z=") != null);
     }

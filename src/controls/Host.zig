@@ -174,7 +174,7 @@ fn apply(h: *Host, t: i96) Outcome {
 fn save(h: *Host, sys: map.System) void {
     log.info("controls.{t} changed", .{sys});
     h.store.save(h.io, h.gpa) catch |err| {
-        const first = std.fmt.bufPrint(&h.err_buf, "Could not save controls.lua: {t}", .{err}) catch &h.err_buf;
+        const first = std.mem.print(&h.err_buf, "Could not save controls.lua: {t}", .{err}) catch &h.err_buf;
         h.screen.showError(&.{ first, "The change lasts until temui quits." }, &h.fx);
     };
 }

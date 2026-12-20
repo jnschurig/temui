@@ -70,7 +70,7 @@ pub const Store = struct {
 
     pub fn pinName(buf: *PinNameBuf, core: []const u8) []const u8 {
         std.debug.assert(catalog.validCoreName(core));
-        return std.fmt.bufPrint(buf, "{s}.json", .{core}) catch unreachable;
+        return std.mem.print(buf, "{s}.json", .{core}) catch unreachable;
     }
 
     /// The full path of a file in the cores directory. Caller owns it.

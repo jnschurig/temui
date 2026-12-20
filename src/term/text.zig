@@ -170,13 +170,13 @@ fn escFixed(len: usize, e: []const u8) EscUnit {
 
 fn escByte(len: usize, b: u8) EscUnit {
     var buf: [4]u8 = undefined;
-    const e = std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{b}) catch unreachable;
+    const e = std.mem.print(&buf, "\\x{x:0>2}", .{b}) catch unreachable;
     return escFixed(len, e);
 }
 
 fn escCodePoint(len: usize, cp: u21) EscUnit {
     var buf: [8]u8 = undefined;
-    const e = std.fmt.bufPrint(&buf, "\\u{{{X:0>4}}}", .{cp}) catch unreachable;
+    const e = std.mem.print(&buf, "\\u{{{X:0>4}}}", .{cp}) catch unreachable;
     return escFixed(len, e);
 }
 

@@ -435,7 +435,7 @@ test "an unusable field is dropped alone" {
     }
     for ([_][]const u8{ "{\"volume_pct\":101,\"muted\":false}", "{\"volume_pct\":50}", "{\"volume_pct\":-1,\"muted\":true}", "7" }) |a| {
         var buf: [256]u8 = undefined;
-        try writeFile(tmp.dir, file_name, try std.fmt.bufPrint(&buf, "{{\"version\":1,\"dir\":{s},\"audio\":{s}}}", .{ js(abs), a }));
+        try writeFile(tmp.dir, file_name, try std.mem.print(&buf, "{{\"version\":1,\"dir\":{s},\"audio\":{s}}}", .{ js(abs), a }));
         const st = loadTest(tmp.dir);
         defer freeState(testing.allocator, st);
         try expectStr(abs, st.dir);

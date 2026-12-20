@@ -23,7 +23,7 @@ pub fn format(buf: *Buf, unix_s: i64) []const u8 {
         return buf;
     }
     const t = local(unix_s) orelse utc(unix_s);
-    return std.fmt.bufPrint(buf, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ t.month, t.day, t.hour, t.minute }) catch unreachable;
+    return std.mem.print(buf, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ t.month, t.day, t.hour, t.minute }) catch unreachable;
 }
 
 const Parts = struct { month: u8, day: u8, hour: u8, minute: u8 };

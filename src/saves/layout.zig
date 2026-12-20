@@ -111,23 +111,23 @@ pub const Rom = struct {
 
     /// `saves/<system>`: SRAM, and the core's own files (`GET_SAVE_DIRECTORY`).
     pub fn sramDir(r: *const Rom, buf: *PathBuf) []const u8 {
-        return std.fmt.bufPrint(buf, "saves/{t}", .{r.system}) catch unreachable;
+        return std.mem.print(buf, "saves/{t}", .{r.system}) catch unreachable;
     }
 
     /// `<rom>.srm`.
     pub fn sramName(r: *const Rom, buf: *PathBuf) []const u8 {
-        return std.fmt.bufPrint(buf, "{s}.srm", .{r.stem()}) catch unreachable;
+        return std.mem.print(buf, "{s}.srm", .{r.stem()}) catch unreachable;
     }
 
     /// `<rom>.srm.bak`.
     pub fn sramBakName(r: *const Rom, buf: *PathBuf) []const u8 {
-        return std.fmt.bufPrint(buf, "{s}.srm.bak", .{r.stem()}) catch unreachable;
+        return std.mem.print(buf, "{s}.srm.bak", .{r.stem()}) catch unreachable;
     }
 
     /// `states/<system>/<rom>`, or its `named` directory for a named state.
     pub fn stateDir(r: *const Rom, buf: *PathBuf, which: Which) []const u8 {
         const tail: []const u8 = if (which == .named) "/named" else "";
-        return std.fmt.bufPrint(buf, "states/{t}/{s}{s}", .{ r.system, r.stem(), tail }) catch unreachable;
+        return std.mem.print(buf, "states/{t}/{s}{s}", .{ r.system, r.stem(), tail }) catch unreachable;
     }
 
     /// `states/<system>/<rom>/named`.
@@ -143,16 +143,16 @@ pub const state_ext = ".state";
 /// `<name>.state`.
 pub fn stateName(buf: *PathBuf, which: Which) []const u8 {
     return switch (which) {
-        .slot => |n| std.fmt.bufPrint(buf, "slot{d}" ++ state_ext, .{n}),
-        .quick => std.fmt.bufPrint(buf, "quick" ++ state_ext, .{}),
-        .@"resume" => std.fmt.bufPrint(buf, "resume" ++ state_ext, .{}),
-        .named => |n| std.fmt.bufPrint(buf, "{s}" ++ state_ext, .{n}),
+        .slot => |n| std.mem.print(buf, "slot{d}" ++ state_ext, .{n}),
+        .quick => std.mem.print(buf, "quick" ++ state_ext, .{}),
+        .@"resume" => std.mem.print(buf, "resume" ++ state_ext, .{}),
+        .named => |n| std.mem.print(buf, "{s}" ++ state_ext, .{n}),
     } catch unreachable;
 }
 
 /// `dir/name` in `buf`.
 pub fn join(buf: *PathBuf, dir: []const u8, name: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
+    return std.mem.print(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
 }
 
 /// `--state`'s value: a state file, or one of the ROM's states.
@@ -363,8 +363,8 @@ test "a state name's file for a ROM" {
 
 test "which formats for notices" {
     var buf: [32]u8 = undefined;
-    try testing.expectEqualStrings("slot 3", try std.fmt.bufPrint(&buf, "{f}", .{Which{ .slot = 3 }}));
-    try testing.expectEqualStrings("'boss'", try std.fmt.bufPrint(&buf, "{f}", .{Which{ .named = "boss" }}));
+    try testing.expectEqualStrings("slot 3", try std.mem.print(&buf, "{f}", .{Which{ .slot = 3 }}));
+    try testing.expectEqualStrings("'boss'", try std.mem.print(&buf, "{f}", .{Which{ .named = "boss" }}));
     try testing.expect((Which{ .named = "a" }).eql(.{ .named = "a" }));
     try testing.expect(!(Which{ .slot = 1 }).eql(.{ .slot = 2 }));
 }

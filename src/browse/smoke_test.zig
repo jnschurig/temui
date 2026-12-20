@@ -169,14 +169,14 @@ test "browser: lists dirs first, enters and leaves, filters, completes a path, q
 
     const log_text = r.log_text;
     var buf: [1024]u8 = undefined;
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): no saved directory or roms.dir: starting in the working directory {s}\n", .{t.roms}));
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
-    const beta = try std.fmt.bufPrint(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms});
+    try expectContains(log_text, try std.mem.print(&buf, "info(app): no saved directory or roms.dir: starting in the working directory {s}\n", .{t.roms}));
+    try expectContains(log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+    const beta = try std.mem.print(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms});
     try pty.expectCount(log_text, beta, 2);
     try expectContains(log_text, "debug(browse): search kept: 1 of 4 shown");
     try expectContains(log_text, "debug(browse): filter cleared");
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(browse): path prompt: directory {s}/alpha", .{t.roms}));
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}/alpha: 0 entries", .{t.roms}));
+    try expectContains(log_text, try std.mem.print(&buf, "info(browse): path prompt: directory {s}/alpha", .{t.roms}));
+    try expectContains(log_text, try std.mem.print(&buf, "info(app): read {s}/alpha: 0 entries", .{t.roms}));
     try expectContains(log_text, "info(browse): quit confirmed");
 }
 
@@ -198,9 +198,9 @@ test "browser: a saved directory that is gone opens the working directory with a
     try r.expectExit(0);
 
     var buf: [1024]u8 = undefined;
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in the saved directory {s}\n", .{gone}));
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "warning(app): cannot read the saved directory {s}: no such directory; opening the working directory", .{gone}));
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+    try expectContains(r.log_text, try std.mem.print(&buf, "info(app): starting in the saved directory {s}\n", .{gone}));
+    try expectContains(r.log_text, try std.mem.print(&buf, "warning(app): cannot read the saved directory {s}: no such directory; opening the working directory", .{gone}));
+    try expectContains(r.log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     // The notice, on the status line.
     try pty.expectBetween(r.out.items, 0, r.out.items.len, "Cannot read ");
 }
@@ -224,9 +224,9 @@ test "browser: roms.dir is the start directory without a saved one, and ~ goes b
     defer r.deinit(gpa);
     try r.expectExit(0);
     var buf: [1024]u8 = undefined;
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in roms.dir {s}\n", .{beta}));
-    try pty.expectCount(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 1 entries", .{beta}), 2);
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+    try expectContains(r.log_text, try std.mem.print(&buf, "info(app): starting in roms.dir {s}\n", .{beta}));
+    try pty.expectCount(r.log_text, try std.mem.print(&buf, "info(app): read {s}: 1 entries", .{beta}), 2);
+    try expectContains(r.log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
 
     // Missing: the working directory, with a notice naming roms.dir.
     const gone = try std.fmt.allocPrintSentinel(gpa, "{s}/gone", .{t.root}, 0);
@@ -238,8 +238,8 @@ test "browser: roms.dir is the start directory without a saved one, and ~ goes b
     });
     defer m.deinit(gpa);
     try m.expectExit(0);
-    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "warning(app): cannot read roms.dir {s}: no such directory; opening the working directory", .{gone}));
-    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
+    try expectContains(m.log_text, try std.mem.print(&buf, "warning(app): cannot read roms.dir {s}: no such directory; opening the working directory", .{gone}));
+    try expectContains(m.log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
     try pty.expectBetween(m.out.items, 0, m.out.items.len, "Cannot read roms.dir ");
 }
 
@@ -285,22 +285,22 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     const inner = try std.fmt.allocPrint(gpa, "{s}/beta/inner.sfc", .{t.roms});
     defer gpa.free(inner);
 
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with ", .{mario}));
+    try expectContains(log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{mario}));
     try expectContains(log_text, "info(app): to the browser: game paused\n");
     // The return re-reads the ROM's directory.
-    if (std.mem.count(u8, log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 4 entries", .{t.roms})) < 3) {
+    if (std.mem.count(u8, log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms})) < 3) {
         std.debug.print("expected the start and two returns to read roms:\n{s}\n", .{log_text});
         return error.TestUnexpectedResult;
     }
     try expectContains(log_text, "info(app): back to the game, running");
     try expectContains(log_text, "info(browse): switch confirmed");
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): stopping {s}\n", .{mario}));
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with ", .{inner}));
+    try expectContains(log_text, try std.mem.print(&buf, "info(app): stopping {s}\n", .{mario}));
+    try expectContains(log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{inner}));
     // Switching wrote the first game's resume state and SRAM (the system
     // is the extension's: the test core is no catalog core).
     try expectContains(log_text, "info(play): saves: in ");
     try expectContains(log_text, " as nes/mario\n");
-    const switched = std.mem.indexOf(u8, log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with ", .{inner})).?;
+    const switched = std.mem.indexOf(u8, log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{inner})).?;
     const mario_resume = std.mem.indexOf(u8, log_text, "info(saves): wrote states/nes/mario/resume.state (") orelse return error.NoResumeWrite;
     const mario_srm = std.mem.indexOf(u8, log_text, "info(saves): wrote saves/nes/mario.srm (") orelse return error.NoSramWrite;
     try testing.expect(mario_resume < switched and mario_srm < switched);
@@ -311,7 +311,7 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try pty.expectCount(log_text, "info(libretro): loaded ", 2);
     try expectContains(log_text, "info(input): reset confirmed");
     try expectContains(log_text, "info(input): quit (the game resumes next time)");
-    try expectContains(log_text, try std.fmt.bufPrint(&buf, "info(app): stopping {s}\n", .{inner}));
+    try expectContains(log_text, try std.mem.print(&buf, "info(app): stopping {s}\n", .{inner}));
 
     const saved = try t.loadState(gpa);
     defer state.freeState(gpa, saved);
@@ -328,8 +328,8 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     });
     defer again.deinit(gpa);
     try again.expectExit(0);
-    try expectContains(again.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in the saved directory {s}\n", .{beta}));
-    try expectContains(again.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}: 1 entries", .{beta}));
+    try expectContains(again.log_text, try std.mem.print(&buf, "info(app): starting in the saved directory {s}\n", .{beta}));
+    try expectContains(again.log_text, try std.mem.print(&buf, "info(app): read {s}: 1 entries", .{beta}));
 }
 
 test "browser: roms.open_last launches the last ROM played; a missing one opens its directory with a notice" {
@@ -353,9 +353,9 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     defer r.deinit(gpa);
     try r.expectExit(0);
     var buf: [1024]u8 = undefined;
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): starting in the last ROM's directory {s}\n", .{t.roms}));
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): roms.open_last: launching {s}\n", .{mario}));
-    try expectContains(r.log_text, try std.fmt.bufPrint(&buf, "info(app): launched {s} with {s}\n", .{ mario, core }));
+    try expectContains(r.log_text, try std.mem.print(&buf, "info(app): starting in the last ROM's directory {s}\n", .{t.roms}));
+    try expectContains(r.log_text, try std.mem.print(&buf, "info(app): roms.open_last: launching {s}\n", .{mario}));
+    try expectContains(r.log_text, try std.mem.print(&buf, "info(app): launched {s} with {s}\n", .{ mario, core }));
     const saved = try t.loadState(gpa);
     defer state.freeState(gpa, saved);
     try testing.expectEqualStrings(t.roms, saved.dir orelse return error.NothingSaved);
@@ -375,7 +375,7 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     defer again.deinit(gpa);
     try again.expectExit(0);
     try expectContains(again.log_text, "info(input): close the game (it resumes next time)");
-    const closing = std.mem.indexOf(u8, again.log_text, try std.fmt.bufPrint(&buf, "info(app): closing {s}\n", .{mario})) orelse return error.NotClosed;
+    const closing = std.mem.indexOf(u8, again.log_text, try std.mem.print(&buf, "info(app): closing {s}\n", .{mario})) orelse return error.NotClosed;
     // From the close on, one stop and one resume write: nothing was loaded
     // at the browser's quit.
     const after = again.log_text[closing..];
@@ -393,8 +393,8 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     });
     defer m.deinit(gpa);
     try m.expectExit(0);
-    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "warning(app): roms.open_last: the last ROM {s} is missing; opening its directory", .{gone}));
-    try expectContains(m.log_text, try std.fmt.bufPrint(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms}));
+    try expectContains(m.log_text, try std.mem.print(&buf, "warning(app): roms.open_last: the last ROM {s} is missing; opening its directory", .{gone}));
+    try expectContains(m.log_text, try std.mem.print(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms}));
     // The log is appended to: only the first two runs launched.
     try pty.expectCount(m.log_text, "info(app): launched ", 2);
     try pty.expectBetween(m.out.items, 0, m.out.items.len, "Last ROM gone.sfc is missing");

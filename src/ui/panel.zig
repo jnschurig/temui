@@ -147,7 +147,7 @@ pub const Frame = struct {
         var s = st;
         s.flag = f.flag;
         s.icons = f.icons;
-        s.game = if (game.len > 0) std.fmt.bufPrint(&game_buf, "{s} · paused", .{game}) catch game else "";
+        s.game = if (game.len > 0) std.mem.print(&game_buf, "{s} · paused", .{game}) catch game else "";
         var buf: [statusline.max_len]u8 = undefined;
         const row = statusline.format(&buf, s, f.layout, f.cols);
         try statusline.draw(w, f.rows, row, f.basic_color);

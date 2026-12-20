@@ -55,7 +55,7 @@ pub fn hexPrefix(hash: [32]u8) [hex_prefix_len]u8 {
 pub fn dateOf(epoch_s: u64) [10]u8 {
     const t = time.utcParts(epoch_s);
     var buf: [10]u8 = undefined;
-    _ = std.fmt.bufPrint(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ t.year, t.month, t.day }) catch unreachable;
+    _ = std.mem.print(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ t.year, t.month, t.day }) catch unreachable;
     return buf;
 }
 
@@ -65,7 +65,7 @@ const testing = std.testing;
 
 fn expectFmt(want: []const u8, value: anytype) !void {
     var buf: [256]u8 = undefined;
-    const got = try std.fmt.bufPrint(&buf, "{f}", .{value});
+    const got = try std.mem.print(&buf, "{f}", .{value});
     try testing.expectEqualStrings(want, got);
 }
 

@@ -84,7 +84,7 @@ pub const PathBuf = [256]u8;
 /// `/{dir}/latest/{core}_libretro.{ext}.{suffix}`.
 pub fn routePath(s: *const ServedCore, buf: *PathBuf, core: []const u8, suffix: []const u8) []const u8 {
     var lbuf: catalog.LibNameBuf = undefined;
-    return std.fmt.bufPrint(buf, "/{s}/latest/{s}.{s}", .{ s.platform.buildbotDir() orelse "none", s.libName(&lbuf, core), suffix }) catch unreachable;
+    return std.mem.print(buf, "/{s}/latest/{s}.{s}", .{ s.platform.buildbotDir() orelse "none", s.libName(&lbuf, core), suffix }) catch unreachable;
 }
 
 /// The route serving `core`'s `suffix` (`"zip"` or `"sig"`), to change its

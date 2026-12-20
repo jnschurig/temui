@@ -1371,9 +1371,9 @@ fn formatProgress(b: *Browser) Allocator.Error!void {
     const p = b.box.?.installing;
     var tmp: [64]u8 = undefined;
     const progress = (if (p.total) |t|
-        std.fmt.bufPrint(&tmp, "{d} KiB of {d} KiB", .{ p.received / 1024, t / 1024 })
+        std.mem.print(&tmp, "{d} KiB of {d} KiB", .{ p.received / 1024, t / 1024 })
     else
-        std.fmt.bufPrint(&tmp, "{d} KiB", .{p.received / 1024})) catch unreachable; // u64s fit
+        std.mem.print(&tmp, "{d} KiB", .{p.received / 1024})) catch unreachable; // u64s fit
     // The first line slices the old buffer: copy it before freeing.
     const first = b.box_lines[0];
     const buf = try std.mem.concat(b.gpa, u8, &.{ first, progress });

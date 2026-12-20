@@ -266,7 +266,7 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
 
     // 1. The zip, to a temporary file that is always deleted.
     var zbuf: [@sizeOf(catalog.LibNameBuf) + ".zip".len]u8 = undefined;
-    const zip_name = std.fmt.bufPrint(&zbuf, "{s}.zip", .{lib_name}) catch unreachable;
+    const zip_name = std.mem.print(&zbuf, "{s}.zip", .{lib_name}) catch unreachable;
     var zip_tmp = try r.store.createTemp(zip_name);
     defer zip_tmp.discard();
     log.info("downloading {f}", .{text.redacted(zip_url)});

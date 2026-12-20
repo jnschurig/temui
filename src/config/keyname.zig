@@ -328,7 +328,7 @@ test "parse and format round-trip" {
         const k = parse(c[0]) orelse return error.TestUnexpectedResult;
         try testing.expect(k.eql(c[1]));
         var buf: [16]u8 = undefined;
-        try testing.expectEqualStrings(c[2], try std.fmt.bufPrint(&buf, "{f}", .{k}));
+        try testing.expectEqualStrings(c[2], try std.mem.print(&buf, "{f}", .{k}));
     }
 }
 
@@ -356,7 +356,7 @@ test "ctrl+ and named keys" {
         };
         try testing.expect(k.eql(c[1]));
         var buf: [16]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "{f}", .{k});
+        const name = try std.mem.print(&buf, "{f}", .{k});
         try testing.expectEqualStrings(c[2], name);
         try testing.expect(parse(name).?.eql(k));
     }
@@ -390,7 +390,7 @@ test "parse refuses" {
 }
 
 fn gameName(k: keys.Key, buf: []u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{f}", .{gameFmt(k)});
+    return std.mem.print(buf, "{f}", .{gameFmt(k)});
 }
 
 test "parseGame and formatGame round-trip" {

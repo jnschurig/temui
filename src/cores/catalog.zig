@@ -188,7 +188,7 @@ pub const LibNameBuf = [max_core_name + "_libretro.dylib".len]u8;
 /// `{core}_libretro.{ext}`. `core` must be a valid core name.
 pub fn libFileName(buf: *LibNameBuf, core: []const u8, platform: Platform) []const u8 {
     std.debug.assert(validCoreName(core));
-    return std.fmt.bufPrint(buf, "{s}_libretro.{s}", .{ core, platform.libExt() }) catch unreachable;
+    return std.mem.print(buf, "{s}_libretro.{s}", .{ core, platform.libExt() }) catch unreachable;
 }
 
 // ---------------------------------------------------------------- tests

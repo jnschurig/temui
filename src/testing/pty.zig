@@ -113,7 +113,7 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     };
     if (grantpt(master) != 0 or unlockpt(master) != 0) return error.PtyFailed;
     var slave_buf: [128]u8 = undefined;
-    const slave = try std.fmt.bufPrintSentinel(&slave_buf, "{s}", .{ptsname(master) orelse return error.PtyFailed}, 0);
+    const slave = try std.mem.printSentinel(&slave_buf, "{s}", .{ptsname(master) orelse return error.PtyFailed}, 0);
     var ws: c.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
 
     const pid = c.fork();

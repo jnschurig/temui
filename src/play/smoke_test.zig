@@ -512,7 +512,7 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
     try expectContains(first.log_text, "info(saves): wrote " ++ sram_file ++ " (");
     for ([_][]const u8{ "slot3.state", "quick.state", "named/boss.state" }) |f| {
         var buf: [128]u8 = undefined;
-        try testing.expect(sd.exists(try std.fmt.bufPrint(&buf, "states/other/testcore/{s}", .{f})));
+        try testing.expect(sd.exists(try std.mem.print(&buf, "states/other/testcore/{s}", .{f})));
     }
 
     const loaded = "info(saves): load ";

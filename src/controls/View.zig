@@ -174,9 +174,9 @@ fn tabCells(l: *const Line, s: *const Screen) usize {
 
 fn tabLabel(buf: []u8, cells: usize, i: usize) []const u8 {
     return if (cells == 3)
-        std.fmt.bufPrint(buf, " {d} ", .{i + 1}) catch unreachable
+        std.mem.print(buf, " {d} ", .{i + 1}) catch unreachable
     else
-        std.fmt.bufPrint(buf, " Controller {d} ", .{i + 1}) catch unreachable;
+        std.mem.print(buf, " Controller {d} ", .{i + 1}) catch unreachable;
 }
 
 /// `│ Controller 1 │ Controller 2 │`, the current controller in reverse
@@ -590,7 +590,7 @@ test "too small, a box with no room on the status line, and a panel over a game"
     h.view.game = "Zel\x1bda";
     for (1..24) |r| {
         var buf: [16]u8 = undefined;
-        try h.term.feed(try std.fmt.bufPrint(&buf, "\x1b[{d};1H", .{r}));
+        try h.term.feed(try std.mem.print(&buf, "\x1b[{d};1H", .{r}));
         try h.term.feed(&hashes);
     }
     h.openAt(.nes);

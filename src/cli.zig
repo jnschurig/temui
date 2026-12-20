@@ -1240,7 +1240,7 @@ test "detect: command, --json and --renderer" {
     try testing.expectEqual(@as(?Backend, .halfblock), r.ok.renderer);
     for ([_]struct { [:0]const u8, ?Backend }{ .{ "kitty", .kitty }, .{ "ascii", .ascii }, .{ "auto", null } }) |c| {
         var buf: [32]u8 = undefined;
-        const arg = try std.fmt.bufPrintSentinel(&buf, "--renderer={s}", .{c[0]}, 0);
+        const arg = try std.mem.printSentinel(&buf, "--renderer={s}", .{c[0]}, 0);
         const rr = parse(&.{ "detect", arg });
         try testing.expectEqual(c[1], rr.ok.renderer);
     }

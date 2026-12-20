@@ -593,9 +593,9 @@ test "open rejects an unusable sample rate before touching the device" {
     }
     var buf: [64]u8 = undefined;
     const r: Reason = .{ .bad_rate = 0 };
-    try testing.expectEqualStrings("the core's sample rate (0) isn't usable", try std.fmt.bufPrint(&buf, "{f}", .{r}));
+    try testing.expectEqualStrings("the core's sample rate (0) isn't usable", try std.mem.print(&buf, "{f}", .{r}));
     const none: Reason = .{ .device = .{ .code = -204 } };
-    try testing.expectEqualStrings("no audio device", try std.fmt.bufPrint(&buf, "{f}", .{none}));
+    try testing.expectEqualStrings("no audio device", try std.mem.print(&buf, "{f}", .{none}));
 }
 
 const test_tone = @import("test_tone.zig");

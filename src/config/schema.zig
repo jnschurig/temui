@@ -1002,7 +1002,7 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
     const T = @TypeOf(v);
     if (T == keyname.Key) {
         var buf: [16]u8 = undefined;
-        return lua.writeString(w, std.fmt.bufPrint(&buf, "{f}", .{v}) catch unreachable);
+        return lua.writeString(w, std.mem.print(&buf, "{f}", .{v}) catch unreachable);
     }
     if (T == ?Backend) return w.print("\"{s}\"", .{if (v) |b| @tagName(b) else "auto"});
     if (T == []const u8) return lua.writeString(w, v);
@@ -1125,7 +1125,7 @@ pub fn expectReport(c: *const Checked, errors: []const []const u8, warnings: []c
 /// `return { <section> = { <name> = <lua> } }` for `p = section.name`.
 fn sourceFor(buf: []u8, p: []const u8, value_lua: []const u8) ![]const u8 {
     const k = keys[find(p).?];
-    return std.fmt.bufPrint(buf, "return {{ {s} = {{ {s} = {s} }} }}", .{ k.section(), k.name(), value_lua });
+    return std.mem.print(buf, "return {{ {s} = {{ {s} = {s} }} }}", .{ k.section(), k.name(), value_lua });
 }
 
 test "renderer_names lists auto and every backend" {
@@ -1503,7 +1503,7 @@ test "controls: every error, with its key path" {
     }, &.{});
     for (cases) |cs| {
         var buf: [256]u8 = undefined;
-        var c = try checkForTest(try std.fmt.bufPrint(&buf, "return {{ controls = {s} }}", .{cs[0]}), .{});
+        var c = try checkForTest(try std.mem.print(&buf, "return {{ controls = {s} }}", .{cs[0]}), .{});
         defer c.deinit();
         errdefer std.debug.print("case: {s}\n", .{cs[0]});
         try expectReport(&c, &.{cs[1]}, &.{});

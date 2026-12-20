@@ -605,7 +605,7 @@ test "a status reason with ESC is sanitized; credentials are redacted" {
     try testing.expect(std.mem.endsWith(u8, msg, "HTTP 500 Bad?]52;c;AAAA? Thing"));
 
     var url_buf: [256]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://user:secret@127.0.0.1:{d}/500", .{h.server.port});
+    const url = try std.mem.print(&url_buf, "http://user:secret@127.0.0.1:{d}/500", .{h.server.port});
     try testing.expectError(error.HttpStatus, h.fetcher.get(url, &h.out.writer, 1024, null, &h.diag));
     try testing.expect(std.mem.indexOf(u8, h.diag.message(), "secret") == null);
     try testing.expect(std.mem.startsWith(u8, h.diag.message(), "http://127.0.0.1:"));
