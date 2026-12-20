@@ -264,7 +264,7 @@ test "install: first install, then a no-op, even after upstream changes" {
     var lib_hash: [32]u8 = undefined;
     Sha256.hash(h.served.lib, &lib_hash, .{});
     const key_hex = testKeyHex();
-    const want = try std.fmt.allocPrint(gpa, "installed temui_test: temui test core 1, built 2026-11-27, signed (key {s}\u{2026}), sha256 {s}\n", .{ key_hex[0..8], &text.hexPrefix(lib_hash) });
+    const want = try gpa.print("installed temui_test: temui test core 1, built 2026-11-27, signed (key {s}\u{2026}), sha256 {s}\n", .{ key_hex[0..8], &text.hexPrefix(lib_hash) });
     defer gpa.free(want);
     try testing.expectEqualStrings(want, h.out.written());
     try testing.expectEqualStrings("", h.err.written());
@@ -392,7 +392,7 @@ test "install: a core the buildbot doesn't build, with the system's alternative"
     defer h.deinit();
     try h.serve(signed_platform);
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{ "gb", "nestopia" }, .{}));
-    const want = try std.fmt.allocPrint(testing.allocator,
+    const want = try testing.allocator.print(
         \\temui: gambatte is not available for {0s} on the buildbot; try: temui core install sameboy
         \\temui: nestopia is not available for {0s} on the buildbot
         \\
@@ -519,7 +519,7 @@ test "update: replaces the library and rewrites the pin" {
     try h.served.setUpstream(test_core, v2, build_time + day);
 
     try expectCode(&h, 0, try commands.update(&h.ctx, &.{test_core}, .{}));
-    const want = try std.fmt.allocPrint(testing.allocator, "updated temui_test: 2026-11-27 {s} \u{2192} 2026-11-28 {s}\n", .{
+    const want = try testing.allocator.print("updated temui_test: 2026-11-27 {s} \u{2192} 2026-11-28 {s}\n", .{
         &text.hexPrefix(hashOf(h.served.lib)), &text.hexPrefix(hashOf(v2)),
     });
     defer testing.allocator.free(want);
@@ -646,7 +646,7 @@ test "update repairs modified, missing and broken records" {
         // --check says so without changing anything.
         h.reset();
         try expectCode(&h, 10, try commands.update(&h.ctx, &.{test_core}, .{ .check = true }));
-        const want = try std.fmt.allocPrint(testing.allocator, "temui_test: {s}; temui core update temui_test would reinstall it\n", .{c[0]});
+        const want = try testing.allocator.print("temui_test: {s}; temui core update temui_test would reinstall it\n", .{c[0]});
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, h.out.written());
 

@@ -491,7 +491,7 @@ test "file transport: escape, file contents, reap and deinit unlink" {
     try testing.expectEqualStrings("a=T,i=7,p=1,q=2,C=1,c=2,r=1,f=32,s=2,v=1,t=t", cs[0].keys);
     const path = try payloadOf(gpa, cs);
     defer gpa.free(path);
-    const want_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-0.rgba", .{ dir, k.pid });
+    const want_path = try gpa.print("{s}/tty-graphics-protocol-t-{d}-3-0.rgba", .{ dir, k.pid });
     defer gpa.free(want_path);
     try testing.expectEqualStrings(want_path, path);
     const got = try Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(64));
@@ -510,7 +510,7 @@ test "file transport: escape, file contents, reap and deinit unlink" {
 
     // deinit unlinks whatever is left.
     gpa.free(try render(&k, frame, .{ .cols = 2, .rows = 1 }));
-    const last_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-2.rgba", .{ dir, k.pid });
+    const last_path = try gpa.print("{s}/tty-graphics-protocol-t-{d}-3-2.rgba", .{ dir, k.pid });
     defer gpa.free(last_path);
     try Io.Dir.cwd().access(testing.io, last_path, .{});
     k.deinit();
@@ -530,7 +530,7 @@ test "shm transport: escape, object contents, deinit unlinks" {
     try testing.expectEqualStrings("a=T,i=11,p=1,q=2,C=1,c=2,r=1,f=32,s=2,v=1,t=s,S=8", cs[0].keys);
     const name = try payloadOf(gpa, cs);
     defer gpa.free(name);
-    const want = try std.fmt.allocPrint(gpa, "/tt-{d}-5-0", .{k.pid});
+    const want = try gpa.print("/tt-{d}-5-0", .{k.pid});
     defer gpa.free(want);
     try testing.expectEqualStrings(want, name);
 

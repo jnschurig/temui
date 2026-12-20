@@ -180,7 +180,7 @@ pub fn run(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
         .empty_modules = opts.empty_modules,
         .deadline = Io.Timestamp.now(io, .awake).addDuration(opts.budget),
     };
-    const name_z = try std.fmt.allocPrintSentinel(arena, "@{s}", .{opts.name}, 0);
+    const name_z = try arena.printSentinel("@{s}", .{opts.name}, 0);
     const cfg: CConfig = .{
         .user = &r,
         .chunk = opts.source.ptr,
@@ -408,8 +408,8 @@ fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
     const rel = try r.arena.dupe(u8, name);
     std.mem.replaceScalar(u8, rel, '.', '/');
     const candidates = [_][]const u8{
-        try std.fmt.allocPrint(r.arena, "{s}.lua", .{rel}),
-        try std.fmt.allocPrint(r.arena, "{s}/init.lua", .{rel}),
+        try r.arena.print("{s}.lua", .{rel}),
+        try r.arena.print("{s}/init.lua", .{rel}),
     };
     for (candidates) |c| {
         const native = try r.arena.dupe(u8, c);
@@ -418,16 +418,16 @@ fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
         const bytes = Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .limited(max_module_bytes)) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: module is larger than {d} KiB", .{ c, max_module_bytes / 1024 }) },
-            else => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: {s}", .{ c, fs_reason.of(err) }) },
+            error.StreamTooLong => return .{ .unreadable = try r.arena.print("{s}: module is larger than {d} KiB", .{ c, max_module_bytes / 1024 }) },
+            else => return .{ .unreadable = try r.arena.print("{s}: {s}", .{ c, fs_reason.of(err) }) },
         };
-        return .{ .source = .{ .bytes = bytes, .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{c}, 0) } };
+        return .{ .source = .{ .bytes = bytes, .name = try r.arena.printSentinel("@{s}", .{c}, 0) } };
     }
     for (r.empty_modules) |m| if (std.mem.eql(u8, m, name)) return .{ .source = .{
         .bytes = "return {}",
-        .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{candidates[0]}, 0),
+        .name = try r.arena.printSentinel("@{s}", .{candidates[0]}, 0),
     } };
-    return .{ .not_found = try std.fmt.allocPrint(r.arena, "no file '{s}' or '{s}' in the config directory", .{ candidates[0], candidates[1] }) };
+    return .{ .not_found = try r.arena.print("no file '{s}' or '{s}' in the config directory", .{ candidates[0], candidates[1] }) };
 }
 
 /// Dot-separated parts, each non-empty, of ASCII letters, digits, `_`, `-`:

@@ -163,7 +163,7 @@ test "speeds" {
     for (cases) |c| {
         var buf: [max_len]u8 = undefined;
         const line = format(&buf, .{ .rates = steady, .speed = c[0], .paused = c[1], .rebases = 0 }, 200);
-        const want = try std.fmt.allocPrint(testing.allocator, " · {s} · ", .{c[2]});
+        const want = try testing.allocator.print(" · {s} · ", .{c[2]});
         defer testing.allocator.free(want);
         try testing.expect(std.mem.indexOf(u8, line, want) != null);
     }

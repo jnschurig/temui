@@ -78,7 +78,7 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
     if (exists and !c.force) {
         const ask = confirm orelse
             return log_mod.report(.saves, err, "a save already exists there; nothing copied (--force replaces it, keeping it as {s})", .{bak});
-        const q = try std.fmt.allocPrint(arena, "A save already exists there. Replace it? It is kept as {s} first. [y/N] ", .{bak});
+        const q = try arena.print("A save already exists there. Replace it? It is kept as {s} first. [y/N] ", .{bak});
         if (!ask(io, q)) return log_mod.report(.saves, err, "nothing copied", .{});
     }
 
@@ -186,7 +186,7 @@ test "import copies the .srm beside the ROM, with a warning naming the new place
     try testing.expectEqualStrings("sram-1", try f.read("data/saves/snes/Game.srm"));
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "data/saves/snes/Game.srm.bak", .{}));
     const target = try f.path("data/saves/snes/Game.srm");
-    try f.expectErr(try std.fmt.allocPrint(f.arena.allocator(), "temui: warning: from now on temui reads and writes this game's save at\n  {s}\nnot {s}\n", .{ target, try f.path("roms/Game.srm") }));
+    try f.expectErr(try f.arena.allocator().print("temui: warning: from now on temui reads and writes this game's save at\n  {s}\nnot {s}\n", .{ target, try f.path("roms/Game.srm") }));
     try testing.expect(std.mem.startsWith(u8, f.out.written(), "imported "));
     // The source is left as it is.
     try testing.expectEqualStrings("sram-1", try f.read("roms/Game.srm"));

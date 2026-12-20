@@ -208,7 +208,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     });
 
     const si = host.systemInfo();
-    g.label = try std.fmt.allocPrint(gpa, "{s} · {s} {s}", .{ std.fs.path.stem(cfg.rom_path), si.name, si.version });
+    g.label = try gpa.print("{s} · {s} {s}", .{ std.fs.path.stem(cfg.rom_path), si.name, si.version });
     errdefer gpa.free(g.label);
 
     g.viewer = Viewer.init(gpa, io, cfg.choice, clk, g.output, .{

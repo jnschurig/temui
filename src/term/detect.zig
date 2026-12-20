@@ -333,8 +333,8 @@ const Probes = struct {
         const pid = c.getpid();
         const dir = std.mem.trimEnd(u8, opts.tmp_dir orelse kitty_objects.defaultTmpDir(), "/");
         return .{
-            .file = try std.fmt.allocPrintSentinel(arena, "{s}/tty-graphics-protocol-{s}-{d}.rgba", .{ dir, opts.prefix, pid }, 0),
-            .shm = try std.fmt.allocPrintSentinel(arena, "/{s}-{d}", .{ opts.prefix, pid }, 0),
+            .file = try arena.printSentinel("{s}/tty-graphics-protocol-{s}-{d}.rgba", .{ dir, opts.prefix, pid }, 0),
+            .shm = try arena.printSentinel("/{s}-{d}", .{ opts.prefix, pid }, 0),
         };
     }
 

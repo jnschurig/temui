@@ -118,13 +118,13 @@ const Ctx = struct {
     }
 
     fn warn(ctx: *Ctx, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
-        try ctx.warnings.append(ctx.scratch, try std.fmt.allocPrint(ctx.scratch, fmt, args));
+        try ctx.warnings.append(ctx.scratch, try ctx.scratch.print(fmt, args));
     }
 
     /// Adds `path ++ at: <message>` to `errors`.
     fn fail(ctx: *Ctx, at: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
-        const m = try std.fmt.allocPrint(ctx.scratch, fmt, args);
-        try ctx.errors.append(ctx.scratch, try std.fmt.allocPrint(ctx.scratch, "{s}{s}{s}: {s}", .{ ctx.label, ctx.path, at, m }));
+        const m = try ctx.scratch.print(fmt, args);
+        try ctx.errors.append(ctx.scratch, try ctx.scratch.print("{s}{s}{s}: {s}", .{ ctx.label, ctx.path, at, m }));
     }
 };
 
@@ -263,13 +263,13 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
             return .{ .errors = errors.items, .warnings = warnings.items };
         },
         else => {
-            try errors.append(scratch, try std.fmt.allocPrint(scratch, "expected the config to return a table, got {f}", .{described(root)}));
+            try errors.append(scratch, try scratch.print("expected the config to return a table, got {f}", .{described(root)}));
             return .{ .errors = errors.items, .warnings = warnings.items };
         },
     }
     for (root.table) |e| {
         if (e.key != .string) {
-            try warnings.append(scratch, try std.fmt.allocPrint(scratch, "[{f}]: unknown key, ignored", .{described(e.key)}));
+            try warnings.append(scratch, try scratch.print("[{f}]: unknown key, ignored", .{described(e.key)}));
             continue;
         }
         const sec = e.key.string;
@@ -282,7 +282,7 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
         // table: `controls.lua`'s own message covers it.
         if (own != null and own.?.eql(e.value) and e.value != .table) continue;
         if (e.value != .table) {
-            try errors.append(scratch, try std.fmt.allocPrint(scratch, "{s}: expected a table, got {f}", .{ sec, described(e.value) }));
+            try errors.append(scratch, try scratch.print("{s}: expected a table, got {f}", .{ sec, described(e.value) }));
             continue;
         }
         for (e.value.table) |f| {
@@ -291,10 +291,10 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
                 continue;
             };
             if (f.key != .string) {
-                try warnings.append(scratch, try std.fmt.allocPrint(scratch, "{s}[{f}]: unknown key, ignored", .{ sec, described(f.key) }));
+                try warnings.append(scratch, try scratch.print("{s}[{f}]: unknown key, ignored", .{ sec, described(f.key) }));
                 continue;
             }
-            const full = try std.fmt.allocPrint(scratch, "{s}.{s}", .{ sec, f.key.string });
+            const full = try scratch.print("{s}.{s}", .{ sec, f.key.string });
             const i = find(full) orelse {
                 try warnings.append(scratch, try unknownKey(scratch, full, full, &key_paths));
                 continue;
@@ -319,16 +319,16 @@ pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: 
     var own: Config.OwnControls = .initFill(null);
     defer cfg.controls_lua = own;
     if (root != .table) {
-        try errors.append(scratch, try std.fmt.allocPrint(scratch, controls_label ++ "expected the module to return a table of systems, such as {{ snes = {{ {s} }} }}, got {f}", .{ controller_example, described(root) }));
+        try errors.append(scratch, try scratch.print(controls_label ++ "expected the module to return a table of systems, such as {{ snes = {{ {s} }} }}, got {f}", .{ controller_example, described(root) }));
         return .{ .errors = errors.items, .warnings = warnings.items };
     }
     for (root.table) |e| {
         if (e.key != .string) {
-            try warnings.append(scratch, try std.fmt.allocPrint(scratch, controls_label ++ "[{f}]: unknown key, ignored", .{described(e.key)}));
+            try warnings.append(scratch, try scratch.print(controls_label ++ "[{f}]: unknown key, ignored", .{described(e.key)}));
             continue;
         }
         const sys = std.meta.stringToEnum(map.System, e.key.string) orelse {
-            try warnings.append(scratch, try unknownKey(scratch, try std.fmt.allocPrint(scratch, controls_label ++ "{s}", .{e.key.string}), e.key.string, &system_names));
+            try warnings.append(scratch, try unknownKey(scratch, try scratch.print(controls_label ++ "{s}", .{e.key.string}), e.key.string, &system_names));
             continue;
         };
         // Into a scratch config: only the mapping is kept.
@@ -424,7 +424,7 @@ pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]cons
         .{ .quick_load, .quick_save },
     };
     for (pairs) |p| if (cfg.input.get(p[0]).eql(cfg.input.get(p[1])))
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "input.{t}: the same key as input.{t} ({f}); they must differ", .{ p[0], p[1], cfg.input.get(p[0]) }));
+        try out.append(scratch, try scratch.print("input.{t}: the same key as input.{t} ({f}); they must differ", .{ p[0], p[1], cfg.input.get(p[0]) }));
     for (std.enums.values(map.System)) |sys| {
         if (cfg.controls_from.get(sys) == .config)
             try reservedIn(cfg, scratch, &out, "controls.", @tagName(sys), cfg.controlsFor(sys), "");
@@ -457,9 +457,9 @@ fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]cons
         // A reserved key set by a flag is named, as the clash may be the flag's.
         var flag: []const u8 = "";
         if (why.by) |w| if (cfg.source[reservedIndex(w)] == .flag) {
-            flag = try std.fmt.allocPrint(scratch, " (--input.{t})", .{w});
+            flag = try scratch.print(" (--input.{t})", .{w});
         };
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why.text, flag, suffix }));
+        try out.append(scratch, try scratch.print("{s}{s}[{d}].keys.{t}: {f} is {s}{s}{s}", .{ label, sys_name, n, b, gameName(k), why.text, flag, suffix }));
     };
 }
 
@@ -522,7 +522,7 @@ fn applyOne(
     errors: *std.ArrayList([]const u8),
     at: At,
 ) Allocator.Error!bool {
-    const prefix = if (at.path) |p| try std.fmt.allocPrint(scratch, "{s}{s}", .{ at.label, p }) else at.prefix;
+    const prefix = if (at.path) |p| try scratch.print("{s}{s}", .{ at.label, p }) else at.prefix;
     var ctx: Ctx = .{ .cfg = cfg, .scratch = scratch, .opts = opts, .path = at.path orelse keys[i].path, .label = at.label, .warnings = warnings };
     keys[i].apply(&ctx, v) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -534,9 +534,9 @@ fn applyOne(
             }
             const d = ctx.detail orelse Ctx.Detail{ .at = "", .expected = keys[i].expected, .got = v };
             try errors.append(scratch, if (d.why) |why|
-                try std.fmt.allocPrint(scratch, "{s}{s}: expected {s}, got {f} ({s})", .{ prefix, d.at, d.expected, described(d.got), why })
+                try scratch.print("{s}{s}: expected {s}, got {f} ({s})", .{ prefix, d.at, d.expected, described(d.got), why })
             else
-                try std.fmt.allocPrint(scratch, "{s}{s}: expected {s}, got {f}", .{ prefix, d.at, d.expected, described(d.got) }));
+                try scratch.print("{s}{s}: expected {s}, got {f}", .{ prefix, d.at, d.expected, described(d.got) }));
             return false;
         },
     };
@@ -563,8 +563,8 @@ const flag_paths = blk: {
 };
 
 fn unknownKey(scratch: Allocator, shown: []const u8, name: []const u8, candidates: []const []const u8) Allocator.Error![]const u8 {
-    if (suggest.nearest(name, candidates)) |s| return std.fmt.allocPrint(scratch, "{s}: unknown key, ignored (did you mean {s}?)", .{ shown, s });
-    return std.fmt.allocPrint(scratch, "{s}: unknown key, ignored", .{shown});
+    if (suggest.nearest(name, candidates)) |s| return scratch.print("{s}: unknown key, ignored (did you mean {s}?)", .{ shown, s });
+    return scratch.print("{s}: unknown key, ignored", .{shown});
 }
 
 // ---- Field access by path ------------------------------------------------------
@@ -760,8 +760,8 @@ fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
     var seen_default = false;
     for (v.table) |e| {
         if (e.key != .string or e.key.string.len == 0)
-            return ctx.invalid(try std.fmt.allocPrint(ctx.scratch, "[{f}]", .{described(e.key)}), "a terminal name as the key", e.key);
-        const at = try std.fmt.allocPrint(ctx.scratch, ".{s}", .{e.key.string});
+            return ctx.invalid(try ctx.scratch.print("[{f}]", .{described(e.key)}), "a terminal name as the key", e.key);
+        const at = try ctx.scratch.print(".{s}", .{e.key.string});
         const b = renderer(e.value) catch return ctx.invalid(at, renderer_names, e.value);
         // Names are matched case-insensitively, `default` too, so each may
         // appear once in any case.
@@ -847,7 +847,7 @@ fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
                     }
                 } else false;
                 if (!known) {
-                    const shown = try std.fmt.allocPrint(ctx.scratch, "{s}.{s}", .{ p, seg });
+                    const shown = try ctx.scratch.print("{s}.{s}", .{ p, seg });
                     try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, seg, segments));
                 }
             }
@@ -865,13 +865,13 @@ fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
 
 /// A list of component names, at `ctx.path ++ "." ++ seg`.
 fn components(ctx: *Ctx, seg: []const u8, v: Value) Fail![]const statusline.Component {
-    const at = try std.fmt.allocPrint(ctx.scratch, ".{s}", .{seg});
+    const at = try ctx.scratch.print(".{s}", .{seg});
     if (v != .table) return ctx.invalid(at, "a list of component names", v);
     const out = try ctx.cfg.allocator().alloc(statusline.Component, v.table.len);
     for (v.table, 0..) |e, i| {
         if (e.key != .integer or e.key.integer != @as(i64, @intCast(i)) + 1) return ctx.invalid(at, "a list of component names", v);
         const c = if (e.value == .string) std.meta.stringToEnum(statusline.Component, e.value.string) else null;
-        out[i] = c orelse return ctx.invalid(try std.fmt.allocPrint(ctx.scratch, "{s}[{d}]", .{ at, i + 1 }), component_expected, e.value);
+        out[i] = c orelse return ctx.invalid(try ctx.scratch.print("{s}[{d}]", .{ at, i + 1 }), component_expected, e.value);
     }
     return out;
 }
@@ -948,7 +948,7 @@ fn mapping(ctx: *Ctx, sys: map.System, v: Value) Fail!map.Mapping {
 
 /// Controller `port + 1` of `m`, from `v`.
 fn controller(ctx: *Ctx, m: *map.Mapping, port: u8, v: Value) Fail!void {
-    const at = try std.fmt.allocPrint(ctx.scratch, "[{d}]", .{port + 1});
+    const at = try ctx.scratch.print("[{d}]", .{port + 1});
     if (v != .table) return ctx.fail(at, "expected a controller such as {s}, got {f}", .{ controller_example, described(v) });
     for (v.table) |e| {
         if (e.key != .string) {
@@ -956,11 +956,11 @@ fn controller(ctx: *Ctx, m: *map.Mapping, port: u8, v: Value) Fail!void {
             continue;
         }
         if (!std.mem.eql(u8, e.key.string, "keys")) {
-            const shown = try std.fmt.allocPrint(ctx.scratch, "{s}{s}{s}.{s}", .{ ctx.label, ctx.path, at, e.key.string });
+            const shown = try ctx.scratch.print("{s}{s}{s}.{s}", .{ ctx.label, ctx.path, at, e.key.string });
             try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, e.key.string, &.{"keys"}));
             continue;
         }
-        const kat = try std.fmt.allocPrint(ctx.scratch, "{s}.keys", .{at});
+        const kat = try ctx.scratch.print("{s}.keys", .{at});
         if (e.value != .table) {
             try ctx.fail(kat, "expected a table of button = key name, such as {{ a = \"l\" }}, got {f}", .{described(e.value)});
             continue;
@@ -973,8 +973,8 @@ fn controller(ctx: *Ctx, m: *map.Mapping, port: u8, v: Value) Fail!void {
 fn binding(ctx: *Ctx, m: *map.Mapping, port: u8, kat: []const u8, e: lua.Entry) Fail!void {
     const sys = m.system;
     if (e.key != .string)
-        return ctx.fail(try std.fmt.allocPrint(ctx.scratch, "{s}[{f}]", .{ kat, described(e.key) }), "expected a button name ({s}) as the key", .{buttonList(sys)});
-    const at = try std.fmt.allocPrint(ctx.scratch, "{s}.{s}", .{ kat, e.key.string });
+        return ctx.fail(try ctx.scratch.print("{s}[{f}]", .{ kat, described(e.key) }), "expected a button name ({s}) as the key", .{buttonList(sys)});
+    const at = try ctx.scratch.print("{s}.{s}", .{ kat, e.key.string });
     const btn = std.meta.stringToEnum(map.Button, e.key.string) orelse
         return ctx.fail(at, "unknown button; {t} has {s}", .{ sys, buttonList(sys) });
     if (!sys.has(btn)) return ctx.fail(at, "{t} has no {t} button; it has {s}", .{ sys, btn, buttonList(sys) });
@@ -1332,7 +1332,7 @@ test "every flag key: valid and invalid text" {
         var cfg: Config = try .init(testing.allocator);
         defer cfg.deinit();
         const i = find(cs[0]).?;
-        const flag = try std.fmt.allocPrint(arena.allocator(), "--{s}", .{cs[0]});
+        const flag = try arena.allocator().print("--{s}", .{cs[0]});
         const msg = try applyText(&cfg, arena.allocator(), i, cs[1], flag, .{ .home = "/h", .os = .linux });
         if (cs[2]) |want| {
             if (msg) |m| std.debug.print("{s}\n", .{m});
@@ -1341,7 +1341,7 @@ test "every flag key: valid and invalid text" {
             try testing.expectEqual(Config.Source.flag, cfg.source[i]);
         } else {
             const m = msg orelse return error.TestUnexpectedResult;
-            try testing.expect(std.mem.startsWith(u8, m, try std.fmt.allocPrint(arena.allocator(), "--{s}: expected ", .{cs[0]})));
+            try testing.expect(std.mem.startsWith(u8, m, try arena.allocator().print("--{s}: expected ", .{cs[0]})));
             try testing.expectEqual(Config.Source.default, cfg.source[i]);
         }
     }
@@ -1557,7 +1557,7 @@ test "controls: a valid list replaces the defaults wholesale" {
     try testing.expect(c.cfg.controlsFor(.nes).eql(&nes));
     try testing.expectEqual(Config.Source.default, c.cfg.source[controlsIndex(.nes)]);
     // What `show` writes reads back as the same mapping.
-    var again = try checkForTest(try std.fmt.allocPrint(c.arena.allocator(), "return {{ controls = {{ snes = {s} }} }}", .{try showForTest(&c.cfg, "controls.snes")}), .{});
+    var again = try checkForTest(try c.arena.allocator().print("return {{ controls = {{ snes = {s} }} }}", .{try showForTest(&c.cfg, "controls.snes")}), .{});
     defer again.deinit();
     try expectReport(&again, &.{}, &.{});
     try testing.expect(again.cfg.controlsFor(.snes).eql(m));

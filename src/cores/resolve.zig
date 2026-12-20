@@ -219,7 +219,7 @@ const Fixture = struct {
     fn expectRefused(f: *Fixture, cores_: Cores, core_arg: []const u8, rom: []const u8, want: []const u8) !void {
         f.why.clear();
         try testing.expectError(error.Reported, resolve(testing.allocator, cores_, core_arg, rom, &f.why));
-        const got = try std.fmt.allocPrint(testing.allocator, "temui: {s}\n", .{f.why.message()});
+        const got = try testing.allocator.print("temui: {s}\n", .{f.why.message()});
         defer testing.allocator.free(got);
         try testing.expectEqualStrings(want, got);
     }
@@ -325,12 +325,12 @@ test "a modified, missing or broken core is refused with the update hint" {
     try s.dir.writeFile(testing.io, .{ .sub_path = s.libName(&lbuf, "snes9x"), .data = "tampered" });
     const lib = try s.libPath(testing.allocator, "snes9x");
     defer testing.allocator.free(lib);
-    const modified = try std.fmt.allocPrint(testing.allocator, "temui: {s} was modified since it was pinned (its sha256 no longer matches); run: temui core update snes9x\n", .{lib});
+    const modified = try testing.allocator.print("temui: {s} was modified since it was pinned (its sha256 no longer matches); run: temui core update snes9x\n", .{lib});
     defer testing.allocator.free(modified);
     try f.expectRefused(f.cores(), "", "g.sfc", modified);
 
     try s.dir.deleteFile(testing.io, s.libName(&lbuf, "snes9x"));
-    const missing = try std.fmt.allocPrint(testing.allocator, "temui: snes9x has a pin record but no library at {s}; run: temui core update snes9x\n", .{lib});
+    const missing = try testing.allocator.print("temui: snes9x has a pin record but no library at {s}; run: temui core update snes9x\n", .{lib});
     defer testing.allocator.free(missing);
     try f.expectRefused(f.cores(), "snes9x", "g.sfc", missing);
 
@@ -339,7 +339,7 @@ test "a modified, missing or broken core is refused with the update hint" {
     try s.dir.writeFile(testing.io, .{ .sub_path = "fceumm.json", .data = "{" });
     const pin_path = try s.pathOf(testing.allocator, "fceumm.json");
     defer testing.allocator.free(pin_path);
-    const broken = try std.fmt.allocPrint(testing.allocator, "temui: fceumm has a broken pin record ({s}); run: temui core update fceumm\n", .{pin_path});
+    const broken = try testing.allocator.print("temui: fceumm has a broken pin record ({s}); run: temui core update fceumm\n", .{pin_path});
     defer testing.allocator.free(broken);
     try f.expectRefused(f.cores(), "nes", "g.nes", broken);
 }

@@ -246,10 +246,10 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
     const name = std.fs.path.basename(lr.path);
     if (try missing(arena, io, lr.path)) |why| {
         log.warn("roms.open_last: the last ROM {f} {s}; opening its directory", .{ text.escaped(lr.path), why });
-        l.notice = try std.fmt.allocPrint(arena, "Last ROM {s} {s}; showing its directory", .{ name, why });
+        l.notice = try arena.print("Last ROM {s} {s}; showing its directory", .{ name, why });
     } else if (if (core_flag) null else try missing(arena, io, lr.core)) |why| {
         log.warn("roms.open_last: the core {f} of {f} {s}; opening its directory", .{ text.escaped(lr.core), text.escaped(lr.path), why });
-        l.notice = try std.fmt.allocPrint(arena, "Last ROM {s}: its core {s} {s}; showing its directory", .{ name, std.fs.path.basename(lr.core), why });
+        l.notice = try arena.print("Last ROM {s}: its core {s} {s}; showing its directory", .{ name, std.fs.path.basename(lr.core), why });
     } else l.launch = true;
     return l;
 }
@@ -258,7 +258,7 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
 fn missing(arena: Allocator, io: Io, p: []const u8) Allocator.Error!?[]const u8 {
     const st = Io.Dir.cwd().statFile(io, p, .{}) catch |err| return switch (err) {
         error.FileNotFound => "is missing",
-        else => try std.fmt.allocPrint(arena, "can't be opened ({s})", .{fs_reason.of(err)}),
+        else => try arena.print("can't be opened ({s})", .{fs_reason.of(err)}),
     };
     return if (st.kind == .directory) "is a directory" else null;
 }

@@ -144,7 +144,7 @@ pub const Options = struct {
 
     fn warn(self: *Options, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
         const a = self.arena.allocator();
-        try self.warnings.append(a, try std.fmt.allocPrint(a, fmt, args));
+        try self.warnings.append(a, try a.print(fmt, args));
     }
 };
 

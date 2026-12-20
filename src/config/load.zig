@@ -161,14 +161,14 @@ fn readFile(io: Io, arena: Allocator, p: []const u8) Allocator.Error!Read {
     const bytes = Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(max_bytes)) catch |err| return switch (err) {
         error.FileNotFound => .missing,
         error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => .{ .failed = try std.fmt.allocPrint(arena, "larger than {d} KiB", .{max_bytes / 1024}) },
+        error.StreamTooLong => .{ .failed = try arena.print("larger than {d} KiB", .{max_bytes / 1024}) },
         else => .{ .failed = fs_reason.of(err) },
     };
     return .{ .bytes = bytes };
 }
 
 fn failedRead(arena: Allocator, p: []const u8, why: []const u8) Allocator.Error!Loaded {
-    return .{ .failed = .{ .path = p, .output = "", .message = try std.fmt.allocPrint(arena, "{s}: {s}", .{ p, why }) } };
+    return .{ .failed = .{ .path = p, .output = "", .message = try arena.print("{s}: {s}", .{ p, why }) } };
 }
 
 // ---- Tests --------------------------------------------------------------------
@@ -296,7 +296,7 @@ test "a missing --config file is an error" {
     const p = try t.sub("nope.lua");
     const got = (try load(testing.io, t.a(), .{ .explicit = p, .env = .{} })).failed;
     try testing.expectEqualStrings(p, got.path);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.a(), "{s}: no such file", .{p}), got.message);
+    try testing.expectEqualStrings(try t.a().print("{s}: no such file", .{p}), got.message);
 }
 
 test "a directory where the file should be is an error" {

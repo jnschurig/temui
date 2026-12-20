@@ -311,7 +311,7 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
                 status = .interrupted;
             } else {
                 status = .failed;
-                reason = try std.fmt.allocPrint(arena, "reading the terminal failed (errno {d})", .{e});
+                reason = try arena.print("reading the terminal failed (errno {d})", .{e});
             }
             break;
         }
@@ -321,7 +321,7 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
             last_progress = now;
         } else if (base + sent > acks and now - last_progress > timeout_ns) {
             status = .failed;
-            reason = try std.fmt.allocPrint(arena, "no ack for {d} s", .{cfg.ack_timeout_s});
+            reason = try arena.print("no ack for {d} s", .{cfg.ack_timeout_s});
             break;
         }
         // Backpressure: wait while max_inflight frames are unacknowledged.

@@ -191,9 +191,9 @@ fn backup(io: Io, arena: Allocator, file: []const u8) ![]const u8 {
     var n: usize = 0;
     while (true) : (n += 1) {
         const bak = if (n == 0)
-            try std.fmt.allocPrint(arena, "{s}.bak", .{file})
+            try arena.print("{s}.bak", .{file})
         else
-            try std.fmt.allocPrint(arena, "{s}.{d}.bak", .{ file, n });
+            try arena.print("{s}.{d}.bak", .{ file, n });
         cwd.renamePreserve(file, cwd, bak, io) catch |e| switch (e) {
             error.PathAlreadyExists => continue,
             else => return e,
@@ -373,7 +373,7 @@ test "config path, init, check" {
     const p = try t.d.configPath();
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(), "{s}\n", .{p}), t.out.written());
+    try testing.expectEqualStrings(try t.d.a().print("{s}\n", .{p}), t.out.written());
     try testing.expect(std.mem.indexOf(u8, t.err.written(), "no file there") != null);
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
@@ -381,13 +381,13 @@ test "config path, init, check" {
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "init" }));
     const cp = try std.fs.path.join(t.d.a(), &.{ std.fs.path.dirname(p).?, "controls.lua" });
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(), "wrote {s}\nwrote {s}\n", .{ p, cp }), t.out.written());
+    try testing.expectEqualStrings(try t.d.a().print("wrote {s}\nwrote {s}\n", .{ p, cp }), t.out.written());
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
     try testing.expectEqualStrings("", t.err.written());
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     // Both files, ok, and no "doesn't require controls" note.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(), "{s} and {s}: ok\n", .{ p, cp }), t.out.written());
+    try testing.expectEqualStrings(try t.d.a().print("{s} and {s}: ok\n", .{ p, cp }), t.out.written());
 }
 
 var asked: ?[]const u8 = null;
@@ -410,19 +410,19 @@ test "config init: existing files are refused, or asked about, or forced; backup
 
     // No terminal: refused, naming the file, and nothing changes.
     try testing.expectEqual(1, try t.cmd(&.{ "config", "init" }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} already exists\ntemui: nothing written; --force replaces it (keeping a backup)\n", .{cp}), t.err.written());
+    try testing.expectEqualStrings(try a.print("{s} already exists\ntemui: nothing written; --force replaces it (keeping a backup)\n", .{cp}), t.err.written());
     try testing.expectEqualStrings("", t.out.written());
     try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua"));
 
     // Asked, and anything but yes: nothing changes.
     try testing.expectEqual(1, try t.cmdAsking(&.{ "config", "init" }, no));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} already exists\nReplace it? Each is kept as a backup first. [y/N] ", .{cp}), asked.?);
+    try testing.expectEqualStrings(try a.print("{s} already exists\nReplace it? Each is kept as a backup first. [y/N] ", .{cp}), asked.?);
     try testing.expectEqualStrings("temui: nothing written\n", t.err.written());
     try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua"));
 
     // Yes: the existing one is backed up, the missing one simply written.
     try testing.expectEqual(0, try t.cmdAsking(&.{ "config", "init" }, yes));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "wrote {s}\nbacked up {s} to {s}.bak\nwrote {s}\n", .{ p, cp, cp, cp }), t.out.written());
+    try testing.expectEqualStrings(try a.print("wrote {s}\nbacked up {s} to {s}.bak\nwrote {s}\n", .{ p, cp, cp, cp }), t.out.written());
     try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua.bak"));
     try testing.expect(std.mem.startsWith(u8, try t.d.read("temui/controls.lua"), controls_file.header));
 
@@ -434,7 +434,7 @@ test "config init: existing files are refused, or asked about, or forced; backup
     asked = null;
     try testing.expectEqual(0, try t.cmdAsking(&.{ "config", "init", "--force" }, no));
     try testing.expectEqual(null, asked);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "backed up {s} to {s}.bak\nwrote {s}\nbacked up {s} to {s}.1.bak\nwrote {s}\n", .{ p, p, p, cp, cp, cp }), t.out.written());
+    try testing.expectEqualStrings(try a.print("backed up {s} to {s}.bak\nwrote {s}\nbacked up {s} to {s}.1.bak\nwrote {s}\n", .{ p, p, p, cp, cp, cp }), t.out.written());
     try testing.expectEqual(0, try t.cmd(&.{ "config", "init", "--force" }));
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "controls.lua.2.bak\n") != null);
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "config.lua.1.bak\n") != null);
@@ -451,7 +451,7 @@ test "config check: controls.lua, alone and required" {
     try t.d.write("temui/controls.lua", "return { gb = { { keys = { x = 'm' } } } }");
     // No config.lua: the built-in config requires it; its error is reported once.
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a,
+    try testing.expectEqualStrings(try a.print(
         \\{s}: no file; built-in defaults apply
         \\error: controls.lua: gb[1].keys.x: gb has no x button; it has up, down, left, right, a, b, start or select
         \\{s}: 1 error
@@ -460,7 +460,7 @@ test "config check: controls.lua, alone and required" {
     // A config that requires it: the same, once.
     try t.d.write("temui/config.lua", "return { controls = require 'controls' }");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a,
+    try testing.expectEqualStrings(try a.print(
         \\error: controls.lua: gb[1].keys.x: gb has no x button; it has up, down, left, right, a, b, start or select
         \\{s} and {s}: 1 error
         \\
@@ -468,7 +468,7 @@ test "config check: controls.lua, alone and required" {
     // Fixed: ok, and one that doesn't require it gets a note.
     try t.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'm' } } } }");
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} and {s}: ok\n", .{ p, cp }), t.out.written());
+    try testing.expectEqualStrings(try a.print("{s} and {s}: ok\n", .{ p, cp }), t.out.written());
     try t.d.write("temui/config.lua", "return {}");
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "note: the config doesn't require \"controls\"") != null);
@@ -480,7 +480,7 @@ test "config check: output, warnings and errors; a file argument" {
     try t.d.write("a.lua", "print('hi')\nreturn { audio = { step = 0, volum = 1 } }");
     const a = try t.d.sub("a.lua");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check", a }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(),
+    try testing.expectEqualStrings(try t.d.a().print(
         \\output: hi
         \\warning: audio.volum: unknown key, ignored (did you mean audio.volume?)
         \\error: audio.step: expected an integer from 1 to 100, got 0

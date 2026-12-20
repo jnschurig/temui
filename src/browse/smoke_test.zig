@@ -46,10 +46,10 @@ const Tree = struct {
             .roms = try std.fs.path.joinZ(gpa, &.{ root, "roms" }),
             .log_path = try std.fs.path.joinZ(gpa, &.{ root, "temui.log" }),
             .env = .{
-                try std.fmt.allocPrintSentinel(gpa, "HOME={s}/home", .{root}, 0),
-                try std.fmt.allocPrintSentinel(gpa, "XDG_STATE_HOME={s}/state", .{root}, 0),
-                try std.fmt.allocPrintSentinel(gpa, "PWD={s}/roms", .{root}, 0),
-                try std.fmt.allocPrintSentinel(gpa, "XDG_CONFIG_HOME={s}/config", .{root}, 0),
+                try gpa.printSentinel("HOME={s}/home", .{root}, 0),
+                try gpa.printSentinel("XDG_STATE_HOME={s}/state", .{root}, 0),
+                try gpa.printSentinel("PWD={s}/roms", .{root}, 0),
+                try gpa.printSentinel("XDG_CONFIG_HOME={s}/config", .{root}, 0),
             },
         };
     }
@@ -64,9 +64,9 @@ const Tree = struct {
 
     /// The child's state directory, created. Close it.
     fn stateDir(t: *Tree, gpa: std.mem.Allocator) !std.Io.Dir {
-        const home = try std.fmt.allocPrint(gpa, "{s}/home", .{t.root});
+        const home = try gpa.print("{s}/home", .{t.root});
         defer gpa.free(home);
-        const xdg = try std.fmt.allocPrint(gpa, "{s}/state", .{t.root});
+        const xdg = try gpa.print("{s}/state", .{t.root});
         defer gpa.free(xdg);
         const sd = try dirs.stateDir(gpa, builtin.os.tag, .{ .home = home, .xdg_state_home = xdg });
         defer gpa.free(sd);
@@ -76,7 +76,7 @@ const Tree = struct {
 
     /// Whether `sub` exists under the child's data directory (its saves).
     fn savesHas(t: *Tree, gpa: std.mem.Allocator, sub: []const u8) !bool {
-        const home = try std.fmt.allocPrint(gpa, "{s}/home", .{t.root});
+        const home = try gpa.print("{s}/home", .{t.root});
         defer gpa.free(home);
         const dd = try dirs.dataDir(gpa, builtin.os.tag, .{ .home = home });
         defer gpa.free(dd);
@@ -185,7 +185,7 @@ test "browser: a saved directory that is gone opens the working directory with a
     const gpa = testing.allocator;
     var t: Tree = try .init(gpa);
     defer t.deinit(gpa);
-    const gone = try std.fmt.allocPrint(gpa, "{s}/gone", .{t.root});
+    const gone = try gpa.print("{s}/gone", .{t.root});
     defer gpa.free(gone);
     try t.saveState(gpa, .{ .dir = gone });
 
@@ -210,7 +210,7 @@ test "browser: roms.dir is the start directory without a saved one, and ~ goes b
     const gpa = testing.allocator;
     var t: Tree = try .init(gpa);
     defer t.deinit(gpa);
-    const beta = try std.fmt.allocPrintSentinel(gpa, "{s}/beta", .{t.roms}, 0);
+    const beta = try gpa.printSentinel("{s}/beta", .{t.roms}, 0);
     defer gpa.free(beta);
 
     // Starts in beta; `h` goes up to roms, `~` back to beta.
@@ -229,7 +229,7 @@ test "browser: roms.dir is the start directory without a saved one, and ~ goes b
     try expectContains(r.log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
 
     // Missing: the working directory, with a notice naming roms.dir.
-    const gone = try std.fmt.allocPrintSentinel(gpa, "{s}/gone", .{t.root}, 0);
+    const gone = try gpa.printSentinel("{s}/gone", .{t.root}, 0);
     defer gpa.free(gone);
     var m = try t.runWith(gpa, &.{ "--roms.dir", gone }, &.{
         .{ .bytes = " ", .log = read_done },
@@ -280,9 +280,9 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
 
     const log_text = r.log_text;
     var buf: [1024]u8 = undefined;
-    const mario = try std.fmt.allocPrint(gpa, "{s}/mario.nes", .{t.roms});
+    const mario = try gpa.print("{s}/mario.nes", .{t.roms});
     defer gpa.free(mario);
-    const inner = try std.fmt.allocPrint(gpa, "{s}/beta/inner.sfc", .{t.roms});
+    const inner = try gpa.print("{s}/beta/inner.sfc", .{t.roms});
     defer gpa.free(inner);
 
     try expectContains(log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{mario}));
@@ -315,7 +315,7 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
 
     const saved = try t.loadState(gpa);
     defer state.freeState(gpa, saved);
-    const beta = try std.fmt.allocPrint(gpa, "{s}/beta", .{t.roms});
+    const beta = try gpa.print("{s}/beta", .{t.roms});
     defer gpa.free(beta);
     try testing.expectEqualStrings(beta, saved.dir orelse return error.NothingSaved);
     try testing.expectEqualStrings(inner, (saved.last_rom orelse return error.NothingSaved).path);
@@ -339,7 +339,7 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     defer t.deinit(gpa);
     const core = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").test_core_path, gpa);
     defer gpa.free(core);
-    const mario = try std.fmt.allocPrint(gpa, "{s}/mario.nes", .{t.roms});
+    const mario = try gpa.print("{s}/mario.nes", .{t.roms});
     defer gpa.free(mario);
     try t.saveState(gpa, .{ .last_rom = .{ .path = mario, .core = core } });
 
@@ -383,7 +383,7 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try pty.expectCount(after, "info(saves): wrote states/nes/mario/resume.state (", 1);
 
     // A ROM that is gone: the browser in its directory, with a notice.
-    const gone = try std.fmt.allocPrint(gpa, "{s}/beta/gone.sfc", .{t.roms});
+    const gone = try gpa.print("{s}/beta/gone.sfc", .{t.roms});
     defer gpa.free(gone);
     try t.saveState(gpa, .{ .last_rom = .{ .path = gone, .core = core } });
     var m = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
