@@ -14,7 +14,7 @@ const Io = std.Io;
 const log_files = @import("log_files.zig");
 const time = @import("time.zig");
 
-pub const default_roll_bytes: u64 = 5 * 1000 * 1000;
+const default_roll_bytes: u64 = 5 * 1000 * 1000;
 
 /// The failure was printed and logged: the caller has nothing to add.
 pub const Reported = error{Reported};
@@ -28,7 +28,7 @@ pub fn report(comptime scope: @EnumLiteral(), w: *Io.Writer, comptime fmt: []con
     return error.Reported;
 }
 
-pub const Logger = struct {
+const Logger = struct {
     io: Io,
     gpa: std.mem.Allocator,
     mutex: Io.Mutex = .init,
@@ -189,7 +189,7 @@ pub const Logger = struct {
 };
 
 /// `2026-11-23T22:45:46.123Z info(scope): message\n`
-pub fn formatLine(
+fn formatLine(
     w: *Io.Writer,
     now: Io.Timestamp,
     comptime level: std.log.Level,
