@@ -872,6 +872,18 @@ fn liveCounter() u32 {
     return testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
 }
 
+/// Steps the paused engine `n` frames, ticking after each.
+fn stepFrames(h: *SaveHarness, n: usize) !void {
+    for (0..n) |_| {
+        h.g.engine.apply(.step, h.g.clock().now());
+        try h.tick();
+    }
+}
+
+fn ctrl(c: u21) keys.Event {
+    return .{ .key = .{ .char = c }, .mods = .{ .ctrl = true } };
+}
+
 test "SRAM is loaded before the first frame, --paused's included" {
     var h: SaveHarness = undefined;
     try h.init();
@@ -912,10 +924,7 @@ test "reset and stop write SRAM; stop waits for the write" {
     _ = h.g.applyEffects(&fx, h.g.clock().now());
     try testing.expectEqual(seq +% 1, h.g.saves.saving.?.sram.?.seq);
     // Two frames after the reset, then unload.
-    h.g.engine.apply(.step, h.g.clock().now());
-    try h.tick();
-    h.g.engine.apply(.step, h.g.clock().now());
-    try h.tick();
+    try stepFrames(&h, 2);
     const live = liveCounter();
     h.stop();
     const got = try h.sram("testcore.srm");
@@ -999,8 +1008,7 @@ test "a state saved and loaded through the game, with its notices" {
     try settleSaves(&h);
     try testing.expectEqualStrings("Saved slot 3", h.modes.view().notice.?);
     const saved = liveCounter();
-    h.g.engine.apply(.step, h.g.clock().now());
-    try h.tick();
+    try stepFrames(&h, 1);
     h.g.loadState(.{ .slot = 4 });
     try h.tick();
     try testing.expectEqualStrings("slot 4 is empty", h.modes.view().notice.?);
@@ -1017,17 +1025,13 @@ test "a load while paused shows the state and leaves it exact" {
     try h.start(.{});
     h.g.saves.save(.quick);
     const saved = liveCounter();
-    for (0..3) |_| {
-        h.g.engine.apply(.step, h.g.clock().now());
-        try h.tick();
-    }
+    try stepFrames(&h, 3);
     const seq = h.g.engine.frameSeq();
     h.g.loadState(.quick);
     // One frame ran to draw it, then the state was loaded again.
     try testing.expectEqual(seq + 1, h.g.engine.frameSeq());
     try testing.expectEqual(saved, liveCounter());
-    h.g.engine.apply(.step, h.g.clock().now());
-    try h.tick();
+    try stepFrames(&h, 1);
     try testing.expectEqual(saved + 1, liveCounter());
 }
 
@@ -1074,8 +1078,7 @@ test "Space s 3 then Space l 3 restores; the menus show the slot's time" {
     try settleSaves(&h);
     try testing.expectEqualStrings("Saved slot 3", h.modes.view().notice.?);
     const saved = liveCounter();
-    h.g.engine.apply(.step, h.g.clock().now());
-    try h.tick();
+    try stepFrames(&h, 1);
     try testing.expect(liveCounter() != saved);
     pressKey(&h, keys.Event.char(' '));
     pressKey(&h, keys.Event.char('l'));
@@ -1097,8 +1100,8 @@ test "quick keys through the game: no quick save, then Quick saved and Quick loa
     try h.init();
     defer h.deinit();
     try h.start(.{});
-    const ctrl_s: keys.Event = .{ .key = .{ .char = 's' }, .mods = .{ .ctrl = true } };
-    const ctrl_l: keys.Event = .{ .key = .{ .char = 'l' }, .mods = .{ .ctrl = true } };
+    const ctrl_s = ctrl('s');
+    const ctrl_l = ctrl('l');
     pressKey(&h, ctrl_l);
     try h.tick();
     try testing.expectEqualStrings("no quick save", h.modes.view().notice.?);
@@ -1106,8 +1109,7 @@ test "quick keys through the game: no quick save, then Quick saved and Quick loa
     try settleSaves(&h);
     try testing.expectEqualStrings("Quick saved", h.modes.view().notice.?);
     const saved = liveCounter();
-    h.g.engine.apply(.step, h.g.clock().now());
-    try h.tick();
+    try stepFrames(&h, 1);
     pressKey(&h, ctrl_l);
     try h.tick();
     try testing.expectEqualStrings("Quick loaded", h.modes.view().notice.?);
@@ -1146,8 +1148,7 @@ test "the explorer from game mode: opening pauses the game, a name saves that fr
 
     // Move on, then load it from the load explorer.
     h.g.engine.apply(.pause, h.g.clock().now());
-    h.g.engine.apply(.step, h.g.clock().now());
-    try h.tick();
+    try stepFrames(&h, 1);
     try testing.expect(liveCounter() != saved);
     typeKeys(&h, " le");
     try testing.expect(h.g.explorerOpen());
@@ -1170,7 +1171,7 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     h.g.saves.save(.{ .named = "alpha" });
     try settleSaves(&h);
     // The mode key: TUI mode, which pauses.
-    pressKey(&h, .{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } });
+    pressKey(&h, ctrl(']'));
     try testing.expectEqual(common.Mode.tui, h.modes.view().mode);
     try testing.expect(h.g.engine.paused());
 
@@ -1195,7 +1196,7 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     // Ctrl-C closes it and is handed to `Modes`: the quit prompt.
     typeKeys(&h, " se");
     try testing.expect(h.g.explorerOpen());
-    pressKey(&h, .{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true } });
+    pressKey(&h, ctrl('c'));
     try testing.expect(!h.g.explorerOpen());
     try testing.expect(h.modes.view().box != null);
 }
@@ -1207,7 +1208,7 @@ test "the quick keys in the explorer's list act on the game; it stays open" {
     try h.start(.{});
     typeKeys(&h, " le");
     try testing.expect(h.g.explorerOpen());
-    pressKey(&h, .{ .key = .{ .char = 's' }, .mods = .{ .ctrl = true } });
+    pressKey(&h, ctrl('s'));
     try testing.expect(h.g.explorerOpen());
     try settleSaves(&h);
     try testing.expectEqualStrings("Quick saved", h.modes.view().notice.?);
@@ -1228,13 +1229,6 @@ test "a core without save states opens no explorer" {
 // ---- Resume (roadmap 25, step 9) ------------------------------------------
 
 const resume_path = "states/other/testcore/resume.state";
-
-fn stepFrames(h: *SaveHarness, n: usize) !void {
-    for (0..n) |_| {
-        h.g.engine.apply(.step, h.g.clock().now());
-        try h.tick();
-    }
-}
 
 test "a resume state written at quit is loaded at the next start, after SRAM; it stays, and the next one keeps it as .bak" {
     var h: SaveHarness = undefined;

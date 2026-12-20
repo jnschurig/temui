@@ -298,37 +298,21 @@ const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 
 const Fixture = struct {
-    tmp: testing.TmpDir,
-    arena: std.heap.ArenaAllocator,
-    env: dirs.Env,
+    d: load.TestDir,
 
     fn init() !Fixture {
-        var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .env = undefined };
-        const base = try f.tmp.dir.realPathFileAlloc(testing.io, ".", f.arena.allocator());
-        f.env = if (builtin.os.tag == .windows) .{ .app_data = base, .home = base } else .{ .xdg_config_home = base, .home = base };
-        return f;
+        return .{ .d = try .init() };
     }
 
     fn deinit(f: *Fixture) void {
-        f.arena.deinit();
-        f.tmp.cleanup();
-    }
-
-    fn writeConfig(f: *Fixture, source: []const u8) !void {
-        try f.tmp.dir.createDirPath(testing.io, "temui");
-        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/config.lua", .data = source });
-    }
-
-    fn writeControls(f: *Fixture, source: []const u8) !void {
-        try f.tmp.dir.createDirPath(testing.io, "temui");
-        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/controls.lua", .data = source });
+        f.d.deinit();
     }
 
     fn run(f: *Fixture, args: []const [:0]const u8) !Result {
         const parsed = cli.parse(args);
         if (parsed == .err) return error.TestUnexpectedResult;
         // `resolve` keeps no pointer into the options past the call.
-        return resolve(testing.io, testing.allocator, f.arena.allocator(), &parsed.ok, .{ .env = f.env });
+        return resolve(testing.io, testing.allocator, f.d.a(), &parsed.ok, .{ .env = f.d.env() });
     }
 
     fn message(r: Result) ![]const u8 {
@@ -341,58 +325,49 @@ const Fixture = struct {
     }
 };
 
-fn showOf(cfg: *const Config, p: []const u8) ![]const u8 {
-    const S = struct {
-        var buf: [512]u8 = undefined;
-    };
-    var w: Writer = .fixed(&S.buf);
-    try schema.show(cfg, schema.find(p).?, &w);
-    return w.buffered();
-}
-
 test "no file: defaults" {
     var f: Fixture = try .init();
     defer f.deinit();
     var r = (try f.run(&.{ "play", "g" })).ok;
     defer r.deinit();
     try testing.expect(r.file.defaults == .missing);
-    try testing.expectEqualStrings("1", try showOf(&r.cfg, "emulation.speed"));
+    try testing.expectEqualStrings("1", try schema.showForTest(&r.cfg, "emulation.speed"));
 }
 
 test "flags beat the file, which beats the defaults" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("print('hello')\nreturn { emulation = { speed = 2 }, audio = { step = 30 }, nope = {} }");
+    try f.d.write("temui/config.lua", "print('hello')\nreturn { emulation = { speed = 2 }, audio = { step = 30 }, nope = {} }");
     var r = (try f.run(&.{ "play", "g", "--emulation.speed", "4", "-v" })).ok;
     defer r.deinit();
     try testing.expect(r.file == .read);
     try testing.expectEqualStrings("hello\n", r.output);
     try testing.expectEqual(1, r.warnings.len);
-    try testing.expectEqualStrings("4", try showOf(&r.cfg, "emulation.speed"));
-    try testing.expectEqualStrings("30", try showOf(&r.cfg, "audio.step"));
-    try testing.expectEqualStrings("\"debug\"", try showOf(&r.cfg, "log.level"));
+    try testing.expectEqualStrings("4", try schema.showForTest(&r.cfg, "emulation.speed"));
+    try testing.expectEqualStrings("30", try schema.showForTest(&r.cfg, "audio.step"));
+    try testing.expectEqualStrings("\"debug\"", try schema.showForTest(&r.cfg, "log.level"));
     try testing.expectEqual(Config.Source.flag, r.cfg.source[schema.find("emulation.speed").?]);
     try testing.expectEqual(Config.Source.config, r.cfg.source[schema.find("audio.step").?]);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("video.renderer").?]);
     // An alias is the same key.
     var a = (try f.run(&.{ "play", "g", "--speed", "max" })).ok;
     defer a.deinit();
-    try testing.expectEqualStrings("\"max\"", try showOf(&a.cfg, "emulation.speed"));
+    try testing.expectEqualStrings("\"max\"", try schema.showForTest(&a.cfg, "emulation.speed"));
 }
 
 test "--no-config and --config" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("return { audio = { step = 30 } }");
+    try f.d.write("temui/config.lua", "return { audio = { step = 30 } }");
     var n = (try f.run(&.{ "play", "g", "--no-config" })).ok;
     defer n.deinit();
     try testing.expect(n.file.defaults == .skipped);
-    try testing.expectEqualStrings("20", try showOf(&n.cfg, "audio.step"));
-    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "other.lua", .data = "return { audio = { step = 40 } }" });
-    const other = try std.fs.path.joinZ(f.arena.allocator(), &.{ f.env.home.?, "other.lua" });
+    try testing.expectEqualStrings("20", try schema.showForTest(&n.cfg, "audio.step"));
+    try f.d.write("other.lua", "return { audio = { step = 40 } }");
+    const other = try f.d.sub("other.lua");
     var c = (try f.run(&.{ "play", "g", "--config", other })).ok;
     defer c.deinit();
-    try testing.expectEqualStrings("40", try showOf(&c.cfg, "audio.step"));
+    try testing.expectEqualStrings("40", try schema.showForTest(&c.cfg, "audio.step"));
 }
 
 test "run keeps only the keys every command uses, and saves.dir" {
@@ -402,38 +377,38 @@ test "run keeps only the keys every command uses, and saves.dir" {
     const windows = builtin.os.tag == .windows;
     const dir_in = if (windows) "C:/s" else "/s";
     const dir_out = if (windows) "C:\\s" else "/s";
-    try f.writeConfig("return { emulation = { speed = 2 }, log = { level = 'warn' }, saves = { dir = '" ++ dir_in ++ "', resume = false } }");
+    try f.d.write("temui/config.lua", "return { emulation = { speed = 2 }, log = { level = 'warn' }, saves = { dir = '" ++ dir_in ++ "', resume = false } }");
     var r = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer r.deinit();
-    try testing.expectEqualStrings("1", try showOf(&r.cfg, "emulation.speed"));
+    try testing.expectEqualStrings("1", try schema.showForTest(&r.cfg, "emulation.speed"));
     // `saves.dir` too, to find `--state` by name; not the other saves keys.
-    try testing.expectEqualStrings(if (windows) "\"C:\\\\s\"" else "\"/s\"", try showOf(&r.cfg, "saves.dir"));
-    try testing.expectEqualStrings("true", try showOf(&r.cfg, "saves.resume"));
+    try testing.expectEqualStrings(if (windows) "\"C:\\\\s\"" else "\"/s\"", try schema.showForTest(&r.cfg, "saves.dir"));
+    try testing.expectEqualStrings("true", try schema.showForTest(&r.cfg, "saves.resume"));
     var opts = cli.parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }).ok;
     applyTo(&r, &opts);
     try testing.expectEqualStrings(dir_out, opts.run.saves_dir.?);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("emulation.speed").?]);
-    try testing.expectEqualStrings("\"warn\"", try showOf(&r.cfg, "log.level"));
+    try testing.expectEqualStrings("\"warn\"", try schema.showForTest(&r.cfg, "log.level"));
     // `core` reads the whole file.
     var c = (try f.run(&.{ "core", "list" })).ok;
     defer c.deinit();
-    try testing.expectEqualStrings("2", try showOf(&c.cfg, "emulation.speed"));
+    try testing.expectEqualStrings("2", try schema.showForTest(&c.cfg, "emulation.speed"));
 }
 
 test "detect and config read no file, but -v still applies" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("error('should not run')");
+    try f.d.write("temui/config.lua", "error('should not run')");
     var r = (try f.run(&.{ "detect", "-v" })).ok;
     defer r.deinit();
     try testing.expect(r.file == .not_read);
-    try testing.expectEqualStrings("\"debug\"", try showOf(&r.cfg, "log.level"));
+    try testing.expectEqualStrings("\"debug\"", try schema.showForTest(&r.cfg, "log.level"));
 }
 
 test "a Lua error names file:line" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("local x = 1\nerror('boom')");
+    try f.d.write("temui/config.lua", "local x = 1\nerror('boom')");
     const r = try f.run(&.{ "play", "g" });
     try testing.expectEqual(Failure.Kind.file, r.err.kind);
     const m = try Fixture.message(r);
@@ -451,7 +426,7 @@ test "a missing --config file" {
 test "validation errors are all reported" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("return { audio = { step = 0, volume = 'loud' } }");
+    try f.d.write("temui/config.lua", "return { audio = { step = 0, volume = 'loud' } }");
     const r = try f.run(&.{ "play", "g" });
     const m = try Fixture.message(r);
     try testing.expect(std.mem.indexOf(u8, m, "2 errors in config ") != null);
@@ -473,16 +448,16 @@ test "a bad flag value: the config's message, prefixed by the flag as typed" {
 test "the leader and mode key clash: in the file, or through a flag" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("return { input = { leader = 'ctrl-g' } }");
+    try f.d.write("temui/config.lua", "return { input = { leader = 'ctrl-g' } }");
     const fromFile = try f.run(&.{ "play", "g", "--input.leader", "ctrl-]" });
     try testing.expectEqual(Failure.Kind.flags, fromFile.err.kind);
-    try f.writeConfig("return { input = { leader = 'ctrl-]' } }");
+    try f.d.write("temui/config.lua", "return { input = { leader = 'ctrl-]' } }");
     const r = try f.run(&.{ "play", "g" });
     try testing.expectEqual(Failure.Kind.invalid, r.err.kind);
     // A flag can undo a clash in the file.
     var fixed = (try f.run(&.{ "play", "g", "--input.mode_key", "ctrl-g" })).ok;
     defer fixed.deinit();
-    try testing.expectEqualStrings("\"ctrl-]\"", try showOf(&fixed.cfg, "input.leader"));
+    try testing.expectEqualStrings("\"ctrl-]\"", try schema.showForTest(&fixed.cfg, "input.leader"));
     // `run` keeps neither key, so their clash doesn't stop it.
     var run = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer run.deinit();
@@ -514,16 +489,16 @@ test "help and version: valid flags apply, bad ones don't stop them" {
     var r = (try f.run(&.{ "--verbose", "--version", "--speed", "fast" })).ok;
     defer r.deinit();
     try testing.expect(r.file == .not_read);
-    try testing.expectEqualStrings("\"debug\"", try showOf(&r.cfg, "log.level"));
+    try testing.expectEqualStrings("\"debug\"", try schema.showForTest(&r.cfg, "log.level"));
     var h = (try f.run(&.{ "--help", "--emulation.speed=fast" })).ok;
     defer h.deinit();
-    try testing.expectEqualStrings("1", try showOf(&h.cfg, "emulation.speed"));
+    try testing.expectEqualStrings("1", try schema.showForTest(&h.cfg, "emulation.speed"));
 }
 
 test "applyTo: play and the browser get speed, present fps, mode key, quick keys, renderer, buildbot URL and the roms keys" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig(
+    try f.d.write("temui/config.lua",
         \\return {
         \\  emulation = { speed = 2 }, video = { present_fps = 30, renderer = { wezterm = 'halfblock', default = 'ascii' } },
         \\  input = { mode_key = 'ctrl-g', quick_save = 'f5', quick_load = 'f9' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
@@ -554,7 +529,7 @@ test "applyTo: play and the browser get speed, present fps, mode key, quick keys
 test "applyTo: the status line's layouts and icons, from config and the icons flag" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig(
+    try f.d.write("temui/config.lua",
         \\return { status_line = {
         \\  icons = 'nerdfont',
         \\  game = { left = { 'mode' }, right = { 'audio' } },
@@ -588,7 +563,7 @@ test "applyTo: the status line's layouts and icons, from config and the icons fl
 test "a renderer flag replaces the config's whole table" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeConfig("return { video = { renderer = { wezterm = 'halfblock', default = 'ascii' } } }");
+    try f.d.write("temui/config.lua", "return { video = { renderer = { wezterm = 'halfblock', default = 'ascii' } } }");
     for ([_][:0]const u8{ "--renderer", "--video.renderer" }) |flag| {
         const args: []const [:0]const u8 = &.{ "play", "g", flag, "kitty" };
         var r = (try f.run(args)).ok;
@@ -605,17 +580,17 @@ test "a renderer flag replaces the config's whole table" {
 test "startupNotice: unknown keys, then what the leader shadows; empty when neither" {
     var f: Fixture = try .init();
     defer f.deinit();
-    const a = f.arena.allocator();
+    const a = f.d.a();
     // The conflict is logged as a warning, which the test runner prints.
     const lv = logs.quiet();
     defer logs.restore(lv);
 
-    try f.writeConfig("return { input = { leader = ',' } }");
+    try f.d.write("temui/config.lua", "return { input = { leader = ',' } }");
     var clean = (try f.run(&.{ "play", "g" })).ok;
     defer clean.deinit();
     try testing.expectEqualStrings("", try startupNotice(a, &clean));
 
-    try f.writeConfig("return { input = { leader = 'q', leadr = 1 } }");
+    try f.d.write("temui/config.lua", "return { input = { leader = 'q', leadr = 1 } }");
     var both = (try f.run(&.{ "play", "g" })).ok;
     defer both.deinit();
     try testing.expectEqualStrings(
@@ -623,11 +598,11 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
         try startupNotice(a, &both),
     );
     // A default binding the leader shadows is a notice; a remapped one no longer is.
-    try f.writeConfig("return { input = { leader = 'g' }, controls = require 'controls' }");
+    try f.d.write("temui/config.lua", "return { input = { leader = 'g' }, controls = require 'controls' }");
     var shadow = (try f.run(&.{ "play", "g" })).ok;
     defer shadow.deinit();
     try testing.expect(std.mem.indexOf(u8, try startupNotice(a, &shadow), "select (game") != null);
-    try f.writeControls("return { snes = { { keys = { select = 'v' } } }, nes = { { keys = { select = 'v' } } }, gb = { { keys = { select = 'v' } } }, retropad = { { keys = { select = 'v' } } } }");
+    try f.d.write("temui/controls.lua", "return { snes = { { keys = { select = 'v' } } }, nes = { { keys = { select = 'v' } } }, gb = { { keys = { select = 'v' } } }, retropad = { { keys = { select = 'v' } } } }");
     var moved = (try f.run(&.{ "play", "g" })).ok;
     defer moved.deinit();
     try testing.expect(std.mem.indexOf(u8, try startupNotice(a, &moved), "select (game") == null);
@@ -650,7 +625,7 @@ test "controls.lua: picked up without a config.lua; --no-config ignores it; core
     try testing.expectEqual(null, none.cfg.controls_lua);
     try testing.expect(none.cfg.requires_controls);
 
-    try f.writeControls(gb_m);
+    try f.d.write("temui/controls.lua", gb_m);
     var r = (try f.run(&.{ "play", "g" })).ok;
     defer r.deinit();
     try testing.expect(r.file.defaults == .missing);
@@ -669,12 +644,12 @@ test "controls.lua: picked up without a config.lua; --no-config ignores it; core
     try testing.expectEqual(null, n.controls_path);
     try testing.expect(gbA(&n.cfg).?.eql(.{ .char = 'l' }));
 
-    try f.writeControls("error('broken')");
+    try f.d.write("temui/controls.lua", "error('broken')");
     var c = (try f.run(&.{ "core", "list" })).ok;
     defer c.deinit();
     // `run` reads it (and fails on it), but keeps nothing of the controls.
     try testing.expectEqual(Failure.Kind.file, (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).err.kind);
-    try f.writeControls(gb_m);
+    try f.d.write("temui/controls.lua", gb_m);
     var run = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer run.deinit();
     try testing.expect(gbA(&run.cfg).?.eql(.{ .char = 'l' }));
@@ -683,9 +658,9 @@ test "controls.lua: picked up without a config.lua; --no-config ignores it; core
 test "controls.lua: a broken file is exit 2 with file:line, required or not" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeControls("return {\n  gb = ,\n}");
+    try f.d.write("temui/controls.lua", "return {\n  gb = ,\n}");
     for ([_]?[]const u8{ null, "return {}", "return { controls = require 'controls' }" }) |config| {
-        if (config) |c| try f.writeConfig(c);
+        if (config) |c| try f.d.write("temui/config.lua", c);
         const r = try f.run(&.{ "play", "g" });
         try testing.expectEqual(Failure.Kind.file, r.err.kind);
         try testing.expect(std.mem.endsWith(u8, r.err.path, "controls.lua"));
@@ -696,10 +671,10 @@ test "controls.lua: a broken file is exit 2 with file:line, required or not" {
 test "controls.lua: an invalid value is reported once, against controls.lua, required or not" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeControls("return { gb = { { keys = { x = 'm' } } }, gbc = {} }");
+    try f.d.write("temui/controls.lua", "return { gb = { { keys = { x = 'm' } } }, gbc = {} }");
     const want_err = "controls.lua: gb[1].keys.x: gb has no x button; it has up, down, left, right, a, b, start or select";
     for ([_]?[]const u8{ null, "return { controls = require 'controls' }", "return {}" }) |config| {
-        if (config) |c| try f.writeConfig(c);
+        if (config) |c| try f.d.write("temui/config.lua", c);
         const r = try f.run(&.{ "play", "g" });
         try testing.expectEqual(Failure.Kind.invalid, r.err.kind);
         try testing.expectEqual(1, r.err.messages.len);
@@ -708,7 +683,7 @@ test "controls.lua: an invalid value is reported once, against controls.lua, req
         try testing.expectEqual(config == null, std.mem.endsWith(u8, r.err.path, "controls.lua"));
     }
     // Warnings once, too.
-    try f.writeControls("return { gbc = {} }");
+    try f.d.write("temui/controls.lua", "return { gbc = {} }");
     var w = (try f.run(&.{ "play", "g" })).ok;
     defer w.deinit();
     try testing.expectEqual(1, w.warnings.len);
@@ -718,8 +693,8 @@ test "controls.lua: an invalid value is reported once, against controls.lua, req
 test "controls.lua: not required, and overridden by the config" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeControls("return { gb = { { keys = { a = 'm' } } }, nes = { { keys = { a = 'n' } } } }");
-    try f.writeConfig("return { audio = { step = 30 } }");
+    try f.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'm' } } }, nes = { { keys = { a = 'n' } } } }");
+    try f.d.write("temui/config.lua", "return { audio = { step = 30 } }");
     var not_req = (try f.run(&.{ "play", "g" })).ok;
     defer not_req.deinit();
     try testing.expect(!not_req.cfg.requires_controls);
@@ -728,7 +703,7 @@ test "controls.lua: not required, and overridden by the config" {
     try testing.expect(!not_req.cfg.overridesControlsLua(.gb));
     try testing.expect(not_req.cfg.inControlsLua(.gb));
 
-    try f.writeConfig(
+    try f.d.write("temui/config.lua",
         \\local c = require "controls"
         \\c.gb = { { keys = { a = "z" } } }
         \\return { controls = c }
@@ -747,21 +722,21 @@ test "controls.lua: not required, and overridden by the config" {
 test "controls.lua: reserved keys, after the flags, are warnings; the config's are errors" {
     var f: Fixture = try .init();
     defer f.deinit();
-    try f.writeControls(gb_m);
+    try f.d.write("temui/controls.lua", gb_m);
     // A flag makes its binding the leader: a warning naming the flag.
     var r = (try f.run(&.{ "play", "g", "--input.leader", "m" })).ok;
     defer r.deinit();
     try testing.expectEqual(1, r.warnings.len);
     try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader (--input.leader), so it does nothing", r.warnings[0]);
     // A leader set in the config: still a warning, required or not.
-    try f.writeConfig("return { input = { leader = 'm' }, controls = require 'controls' }");
+    try f.d.write("temui/config.lua", "return { input = { leader = 'm' }, controls = require 'controls' }");
     var c = (try f.run(&.{ "play", "g" })).ok;
     defer c.deinit();
     try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader, so it does nothing", c.warnings[0]);
     // `run` keeps the default leader: Space bound in controls.lua while the
     // config's leader is another key doesn't stop it.
-    try f.writeConfig("return { input = { leader = ',' }, controls = require 'controls' }");
-    try f.writeControls("return { gb = { { keys = { a = 'space' } } } }");
+    try f.d.write("temui/config.lua", "return { input = { leader = ',' }, controls = require 'controls' }");
+    try f.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'space' } } } }");
     var play = (try f.run(&.{ "play", "g" })).ok;
     defer play.deinit();
     try testing.expectEqual(0, play.warnings.len);
@@ -769,13 +744,13 @@ test "controls.lua: reserved keys, after the flags, are warnings; the config's a
     defer run_.deinit();
     try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"space\" is the leader, so it does nothing", run_.warnings[0]);
     // A config binding of its own is named as the config's, and an error.
-    try f.writeConfig("return { input = { leader = 'm' }, controls = { snes = { { keys = { b = 'm' } } } } }");
-    try f.writeControls("return {}");
+    try f.d.write("temui/config.lua", "return { input = { leader = 'm' }, controls = { snes = { { keys = { b = 'm' } } } } }");
+    try f.d.write("temui/controls.lua", "return {}");
     const own = try f.run(&.{ "play", "g" });
     try testing.expectEqualStrings("controls.snes[1].keys.b: \"m\" is the leader", own.err.messages[0]);
     // The quick keys, from the config or a flag.
-    try f.writeConfig("return { input = { quick_save = 'f5' }, controls = require 'controls' }");
-    try f.writeControls("return { gb = { { keys = { a = 'f5', b = 'f9' } } } }");
+    try f.d.write("temui/config.lua", "return { input = { quick_save = 'f5' }, controls = require 'controls' }");
+    try f.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'f5', b = 'f9' } } } }");
     var q = (try f.run(&.{ "play", "g", "--input.quick_load", "f9" })).ok;
     defer q.deinit();
     try testing.expectEqual(2, q.warnings.len);

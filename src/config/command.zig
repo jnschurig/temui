@@ -256,25 +256,17 @@ const testing = std.testing;
 const lua = @import("lua.zig");
 const map = @import("../controls/map.zig");
 
-fn validates(source: []const u8) !Config {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    // `require "controls"` with no controls.lua: `{}`, as at startup.
+/// `source` as `config.lua`, with `require "controls"` as at startup
+/// without a `controls.lua`; fails unless it validates cleanly.
+fn validates(source: []const u8) !schema.Checked {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
-    const res = try lua.run(testing.io, arena.allocator(), .{ .source = source, .name = "config.lua", .module_dir = dir, .empty_modules = &.{load.controls_module} });
-    if (res.outcome == .failed) {
-        std.debug.print("{s}\n", .{res.outcome.failed});
-        return error.TestUnexpectedResult;
-    }
-    var cfg: Config = try .init(testing.allocator);
-    errdefer cfg.deinit();
-    const report = try schema.validate(&cfg, arena.allocator(), res.outcome.value, .{ .home = "/h" });
-    for (report.errors) |e| std.debug.print("error: {s}\n", .{e});
-    for (report.warnings) |e| std.debug.print("warning: {s}\n", .{e});
-    try testing.expectEqual(0, report.errors.len + report.warnings.len);
-    return cfg;
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    var c = try schema.checkForTest(source, .{ .module_dir = dir, .empty_modules = &.{load.controls_module} });
+    errdefer c.deinit();
+    try schema.expectReport(&c, &.{}, &.{});
+    return c;
 }
 
 test "the template carries the mode key's note, as comments after its doc line" {
@@ -333,39 +325,34 @@ test "the template is valid as written and with every key uncommented, and chang
     }
     // Every key but `controls.*`, which the template sets from controls.lua.
     try testing.expectEqual(schema.keys.len - std.enums.values(map.System).len, uncommented);
-    var cfg = try validates(un.items);
-    defer cfg.deinit();
+    var checked = try validates(un.items);
+    defer checked.deinit();
+
     const defaults: Config = .{};
     for (schema.keys, 0..) |_, i| {
         var a: [512]u8 = undefined;
         var b: [512]u8 = undefined;
         var wa: Writer = .fixed(&a);
         var wb: Writer = .fixed(&b);
-        try schema.show(&cfg, i, &wa);
+        try schema.show(&checked.cfg, i, &wa);
         try schema.show(&defaults, i, &wb);
         try testing.expectEqualStrings(wb.buffered(), wa.buffered());
     }
 }
 
 const Tmp = struct {
-    tmp: testing.TmpDir,
-    arena: std.heap.ArenaAllocator,
-    env: dirs.Env,
+    d: load.TestDir,
     out: Writer.Allocating,
     err: Writer.Allocating,
 
     fn init() !Tmp {
-        var t: Tmp = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .env = undefined, .out = .init(testing.allocator), .err = .init(testing.allocator) };
-        const base = try t.tmp.dir.realPathFileAlloc(testing.io, ".", t.arena.allocator());
-        t.env = if (builtin.os.tag == .windows) .{ .app_data = base, .home = base } else .{ .xdg_config_home = base, .home = base };
-        return t;
+        return .{ .d = try .init(), .out = .init(testing.allocator), .err = .init(testing.allocator) };
     }
 
     fn deinit(t: *Tmp) void {
         t.out.deinit();
         t.err.deinit();
-        t.arena.deinit();
-        t.tmp.cleanup();
+        t.d.deinit();
     }
 
     fn cmd(t: *Tmp, args: []const [:0]const u8) !u8 {
@@ -376,39 +363,31 @@ const Tmp = struct {
         t.out.clearRetainingCapacity();
         t.err.clearRetainingCapacity();
         const o = cli.parse(args).ok;
-        return run(testing.io, testing.allocator, t.arena.allocator(), &o, .{ .env = t.env, .confirm = confirm }, &t.out.writer, &t.err.writer);
-    }
-
-    fn read(t: *Tmp, sub: []const u8) ![]const u8 {
-        return t.tmp.dir.readFileAlloc(testing.io, sub, t.arena.allocator(), .limited(1 << 20));
-    }
-
-    fn configPath(t: *Tmp) ![]const u8 {
-        return std.fs.path.join(t.arena.allocator(), &.{ t.env.home.?, "temui", "config.lua" });
+        return run(testing.io, testing.allocator, t.d.a(), &o, .{ .env = t.d.env(), .confirm = confirm }, &t.out.writer, &t.err.writer);
     }
 };
 
 test "config path, init, check" {
     var t: Tmp = try .init();
     defer t.deinit();
-    const p = try t.configPath();
+    const p = try t.d.configPath();
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.arena.allocator(), "{s}\n", .{p}), t.out.written());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(), "{s}\n", .{p}), t.out.written());
     try testing.expect(std.mem.indexOf(u8, t.err.written(), "no file there") != null);
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     try testing.expect(std.mem.endsWith(u8, t.out.written(), ": no file; built-in defaults apply\n"));
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "init" }));
-    const cp = try std.fs.path.join(t.arena.allocator(), &.{ std.fs.path.dirname(p).?, "controls.lua" });
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.arena.allocator(), "wrote {s}\nwrote {s}\n", .{ p, cp }), t.out.written());
+    const cp = try std.fs.path.join(t.d.a(), &.{ std.fs.path.dirname(p).?, "controls.lua" });
+    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(), "wrote {s}\nwrote {s}\n", .{ p, cp }), t.out.written());
 
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
     try testing.expectEqualStrings("", t.err.written());
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     // Both files, ok, and no "doesn't require controls" note.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.arena.allocator(), "{s} and {s}: ok\n", .{ p, cp }), t.out.written());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(), "{s} and {s}: ok\n", .{ p, cp }), t.out.written());
 }
 
 var asked: ?[]const u8 = null;
@@ -424,29 +403,28 @@ fn no(_: Io, q: []const u8) bool {
 test "config init: existing files are refused, or asked about, or forced; backups never overwritten" {
     var t: Tmp = try .init();
     defer t.deinit();
-    const a = t.arena.allocator();
-    const p = try t.configPath();
+    const a = t.d.a();
+    const p = try t.d.configPath();
     const cp = try std.fs.path.join(a, &.{ std.fs.path.dirname(p).?, "controls.lua" });
-    try t.tmp.dir.createDirPath(testing.io, "temui");
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/controls.lua", .data = "-- mine\nreturn {}" });
+    try t.d.write("temui/controls.lua", "-- mine\nreturn {}");
 
     // No terminal: refused, naming the file, and nothing changes.
     try testing.expectEqual(1, try t.cmd(&.{ "config", "init" }));
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} already exists\ntemui: nothing written; --force replaces it (keeping a backup)\n", .{cp}), t.err.written());
     try testing.expectEqualStrings("", t.out.written());
-    try testing.expectError(error.FileNotFound, t.read("temui/config.lua"));
+    try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua"));
 
     // Asked, and anything but yes: nothing changes.
     try testing.expectEqual(1, try t.cmdAsking(&.{ "config", "init" }, no));
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} already exists\nReplace it? Each is kept as a backup first. [y/N] ", .{cp}), asked.?);
     try testing.expectEqualStrings("temui: nothing written\n", t.err.written());
-    try testing.expectEqualStrings("-- mine\nreturn {}", try t.read("temui/controls.lua"));
+    try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua"));
 
     // Yes: the existing one is backed up, the missing one simply written.
     try testing.expectEqual(0, try t.cmdAsking(&.{ "config", "init" }, yes));
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "wrote {s}\nbacked up {s} to {s}.bak\nwrote {s}\n", .{ p, cp, cp, cp }), t.out.written());
-    try testing.expectEqualStrings("-- mine\nreturn {}", try t.read("temui/controls.lua.bak"));
-    try testing.expect(std.mem.startsWith(u8, try t.read("temui/controls.lua"), controls_file.header));
+    try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua.bak"));
+    try testing.expect(std.mem.startsWith(u8, try t.d.read("temui/controls.lua"), controls_file.header));
 
     // Both exist now: asked about both; --force doesn't ask, and the next
     // backups are numbered (.bak exists for controls.lua).
@@ -460,18 +438,17 @@ test "config init: existing files are refused, or asked about, or forced; backup
     try testing.expectEqual(0, try t.cmd(&.{ "config", "init", "--force" }));
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "controls.lua.2.bak\n") != null);
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "config.lua.1.bak\n") != null);
-    try testing.expectEqualStrings("-- mine\nreturn {}", try t.read("temui/controls.lua.bak"));
+    try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua.bak"));
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
 }
 
 test "config check: controls.lua, alone and required" {
     var t: Tmp = try .init();
     defer t.deinit();
-    const a = t.arena.allocator();
-    const p = try t.configPath();
-    const cp = try std.fs.path.join(a, &.{ t.env.home.?, "temui", "controls.lua" });
-    try t.tmp.dir.createDirPath(testing.io, "temui");
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/controls.lua", .data = "return { gb = { { keys = { x = 'm' } } } }" });
+    const a = t.d.a();
+    const p = try t.d.configPath();
+    const cp = try std.fs.path.join(a, &.{ t.d.path, "temui", "controls.lua" });
+    try t.d.write("temui/controls.lua", "return { gb = { { keys = { x = 'm' } } } }");
     // No config.lua: the built-in config requires it; its error is reported once.
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
     try testing.expectEqualStrings(try std.fmt.allocPrint(a,
@@ -481,7 +458,7 @@ test "config check: controls.lua, alone and required" {
         \\
     , .{ p, cp }), t.out.written());
     // A config that requires it: the same, once.
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/config.lua", .data = "return { controls = require 'controls' }" });
+    try t.d.write("temui/config.lua", "return { controls = require 'controls' }");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
     try testing.expectEqualStrings(try std.fmt.allocPrint(a,
         \\error: controls.lua: gb[1].keys.x: gb has no x button; it has up, down, left, right, a, b, start or select
@@ -489,10 +466,10 @@ test "config check: controls.lua, alone and required" {
         \\
     , .{ p, cp }), t.out.written());
     // Fixed: ok, and one that doesn't require it gets a note.
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/controls.lua", .data = "return { gb = { { keys = { a = 'm' } } } }" });
+    try t.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'm' } } } }");
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} and {s}: ok\n", .{ p, cp }), t.out.written());
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui/config.lua", .data = "return {}" });
+    try t.d.write("temui/config.lua", "return {}");
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     try testing.expect(std.mem.indexOf(u8, t.out.written(), "note: the config doesn't require \"controls\"") != null);
 }
@@ -500,10 +477,10 @@ test "config check: controls.lua, alone and required" {
 test "config check: output, warnings and errors; a file argument" {
     var t: Tmp = try .init();
     defer t.deinit();
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.lua", .data = "print('hi')\nreturn { audio = { step = 0, volum = 1 } }" });
-    const a = try std.fs.path.joinZ(t.arena.allocator(), &.{ t.env.home.?, "a.lua" });
+    try t.d.write("a.lua", "print('hi')\nreturn { audio = { step = 0, volum = 1 } }");
+    const a = try t.d.sub("a.lua");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check", a }));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(t.arena.allocator(),
+    try testing.expectEqualStrings(try std.fmt.allocPrint(t.d.a(),
         \\output: hi
         \\warning: audio.volum: unknown key, ignored (did you mean audio.volume?)
         \\error: audio.step: expected an integer from 1 to 100, got 0
@@ -511,13 +488,13 @@ test "config check: output, warnings and errors; a file argument" {
         \\
     , .{a}), t.out.written());
 
-    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "b.lua", .data = "return {\n x = }" });
-    const b = try std.fs.path.joinZ(t.arena.allocator(), &.{ t.env.home.?, "b.lua" });
+    try t.d.write("b.lua", "return {\n x = }");
+    const b = try t.d.sub("b.lua");
     // --config names the file too.
     try testing.expectEqual(1, try t.cmd(&.{ "--config", b, "config", "check" }));
     try testing.expect(std.mem.startsWith(u8, t.out.written(), "error: b.lua:2: "));
 
-    const missing = try std.fs.path.joinZ(t.arena.allocator(), &.{ t.env.home.?, "nope.lua" });
+    const missing = try t.d.sub("nope.lua");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check", missing }));
     try testing.expect(std.mem.endsWith(u8, t.out.written(), ": failed\n"));
 }
@@ -525,7 +502,7 @@ test "config check: output, warnings and errors; a file argument" {
 test "config init writes where --config says" {
     var t: Tmp = try .init();
     defer t.deinit();
-    const p = try std.fs.path.joinZ(t.arena.allocator(), &.{ t.env.home.?, "sub", "dir", "mine.lua" });
+    const p = try t.d.sub("sub/dir/mine.lua");
     try testing.expectEqual(0, try t.cmd(&.{ "--config", p, "config", "init" }));
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check", p }));
 }

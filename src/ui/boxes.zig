@@ -118,33 +118,24 @@ fn drawOn(screen: *TestScreen, rect: Rect, lines: []const []const u8, basic: boo
     try screen.feed(w.buffered());
 }
 
-fn expectSolid(screen: *const TestScreen, rect: Rect) !void {
-    for (rect.row..rect.row + rect.rows) |r| for (rect.col..rect.col + rect.cols) |c| {
-        if (!screen.at(@intCast(r), @intCast(c)).bg) {
-            std.debug.print("cell {d},{d} has the default background\n", .{ r, c });
-            return error.TestUnexpectedResult;
-        }
-    };
-}
-
 test "drawn solid, border and padding included" {
     for ([_]bool{ false, true }) |basic| {
         var screen: TestScreen = .init(70, 24);
         const lines = [_][]const u8{ "Quit?", "", "Enter to confirm, any other key cancels" };
         const rect = layout(&lines, .center, image).?;
         try drawOn(&screen, rect, &lines, basic);
-        try expectSolid(&screen, rect);
+        try screen.expectSolid(rect);
         // Nothing outside it.
         try testing.expect(!screen.at(rect.row - 1, rect.col).bg);
         try testing.expect(!screen.at(rect.row, rect.col + rect.cols).bg);
         try testing.expect(!screen.at(rect.row + rect.rows, rect.col).bg);
 
         var buf: [512]u8 = undefined;
-        try testing.expectEqualStrings("┌─────────────────────────────────────────┐", trimmed(screen.line(&buf, rect.row), rect));
-        try testing.expectEqualStrings("│ Quit?                                   │", trimmed(screen.line(&buf, rect.row + 1), rect));
-        try testing.expectEqualStrings("│                                         │", trimmed(screen.line(&buf, rect.row + 2), rect));
-        try testing.expectEqualStrings("│ Enter to confirm, any other key cancels │", trimmed(screen.line(&buf, rect.row + 3), rect));
-        try testing.expectEqualStrings("└─────────────────────────────────────────┘", trimmed(screen.line(&buf, rect.row + 4), rect));
+        try testing.expectEqualStrings("┌─────────────────────────────────────────┐", screen.span(&buf, rect.row, rect.col, rect.cols));
+        try testing.expectEqualStrings("│ Quit?                                   │", screen.span(&buf, rect.row + 1, rect.col, rect.cols));
+        try testing.expectEqualStrings("│                                         │", screen.span(&buf, rect.row + 2, rect.col, rect.cols));
+        try testing.expectEqualStrings("│ Enter to confirm, any other key cancels │", screen.span(&buf, rect.row + 3, rect.col, rect.cols));
+        try testing.expectEqualStrings("└─────────────────────────────────────────┘", screen.span(&buf, rect.row + 4, rect.col, rect.cols));
     }
 }
 
@@ -155,11 +146,11 @@ test "clipped: long lines cut, extra lines dropped, still solid" {
     const rect = layout(&lines, .center, within).?;
     try testing.expectEqual(Rect{ .col = 2, .row = 2, .cols = 20, .rows = 4 }, rect);
     try drawOn(&screen, rect, &lines, false);
-    try expectSolid(&screen, rect);
+    try screen.expectSolid(rect);
     var buf: [512]u8 = undefined;
-    try testing.expectEqualStrings("│ a line much lon… │", trimmed(screen.line(&buf, 3), rect));
-    try testing.expectEqualStrings("│ two              │", trimmed(screen.line(&buf, 4), rect));
-    try testing.expectEqualStrings("└──────────────────┘", trimmed(screen.line(&buf, 5), rect));
+    try testing.expectEqualStrings("│ a line much lon… │", screen.span(&buf, 3, rect.col, rect.cols));
+    try testing.expectEqualStrings("│ two              │", screen.span(&buf, 4, rect.col, rect.cols));
+    try testing.expectEqualStrings("└──────────────────┘", screen.span(&buf, 5, rect.col, rect.cols));
 }
 
 test "lines are escaped, and sized by their escaped width" {
@@ -169,17 +160,7 @@ test "lines are escaped, and sized by their escaped width" {
     try testing.expectEqual(@as(u32, 10 + 4), rect.cols);
     try drawOn(&screen, rect, &lines, false);
     var buf: [512]u8 = undefined;
-    try testing.expectEqualStrings("│ Stop a\\eb? │", trimmed(screen.line(&buf, rect.row + 1), rect));
-}
-
-/// The part of a screen line inside `rect`'s columns.
-fn trimmed(line: []const u8, rect: Rect) []const u8 {
-    var it: std.unicode.Utf8Iterator = .{ .bytes = line, .i = 0 };
-    var c: u32 = 1;
-    while (c < rect.col) : (c += 1) _ = it.nextCodepointSlice();
-    const start = it.i;
-    while (c < rect.col + rect.cols) : (c += 1) _ = it.nextCodepointSlice();
-    return line[start..it.i];
+    try testing.expectEqualStrings("│ Stop a\\eb? │", screen.span(&buf, rect.row + 1, rect.col, rect.cols));
 }
 
 test "drawDimmed: the marked lines are faint, unless basic colour" {

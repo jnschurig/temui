@@ -294,24 +294,6 @@ const TestScreen = @import("../testing/TestScreen.zig");
 
 /// A listing of `names` in the order given: a trailing `/` makes a
 /// directory, a trailing `!` a ROM that shows its extension.
-fn fakeListing(names: []const []const u8) !Listing {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-    const entries = try a.alloc(Listing.Entry, names.len);
-    var dirs: usize = 0;
-    for (names, entries) |n, *e| {
-        if (std.mem.endsWith(u8, n, "/")) {
-            e.* = .{ .name = try a.dupe(u8, n[0 .. n.len - 1]), .system = null };
-            dirs += 1;
-        } else if (std.mem.endsWith(u8, n, "!")) {
-            const name = n[0 .. n.len - 1];
-            e.* = .{ .name = try a.dupe(u8, name), .system = catalog.systemForRom(name).?, .show_ext = true };
-        } else e.* = .{ .name = try a.dupe(u8, n), .system = catalog.systemForRom(n).? };
-    }
-    return .{ .arena = arena, .entries = entries, .dir_count = dirs, .truncated = false };
-}
-
 const Harness = struct {
     b: Browser,
     view: View,
@@ -336,7 +318,7 @@ const Harness = struct {
 
     fn start(h: *Harness, dir: []const u8, names: []const []const u8) !void {
         try h.b.open(dir, .first, 0, &h.out);
-        try h.b.listingReady(try fakeListing(names), &h.out);
+        try h.b.listingReady(try Listing.fakeForTest(names), &h.out);
         h.out.clear();
     }
 
@@ -496,7 +478,7 @@ test "list states: reading, cannot read, empty, no matches" {
 
     // Empty, with the hints.
     try h.key(.char('h'));
-    try h.b.listingReady(try fakeListing(&.{}), &h.out);
+    try h.b.listingReady(try Listing.fakeForTest(&.{}), &h.out);
     try h.render();
     try testing.expectEqualStrings(" " ++ empty_text, h.trimmed(2));
     try testing.expectEqualStrings(" " ++ empty_hint, h.trimmed(3));
@@ -504,7 +486,7 @@ test "list states: reading, cannot read, empty, no matches" {
 
     // No matches.
     try h.key(.char('R'));
-    try h.b.listingReady(try fakeListing(&tree), &h.out);
+    try h.b.listingReady(try Listing.fakeForTest(&tree), &h.out);
     try h.key(.char('/'));
     try h.typeStr("zzz");
     try h.render();
@@ -531,7 +513,7 @@ test "prompts: search and path rows, the cursor, completion candidates and messa
     try h.key(.char(':'));
     try h.typeStr("snes/Ma");
     try h.key(.named(.tab));
-    try h.b.listingReady(try fakeListing(&.{ "Mario Kart.sfc", "Mario World.sfc", "Metroid.sfc" }), &h.out);
+    try h.b.listingReady(try Listing.fakeForTest(&.{ "Mario Kart.sfc", "Mario World.sfc", "Metroid.sfc" }), &h.out);
     try h.render();
     try testing.expectEqualStrings(":snes/Mario", h.trimmed(7));
     try testing.expect(std.mem.startsWith(u8, h.line(8), " PATH "));
@@ -547,7 +529,7 @@ test "prompts: search and path rows, the cursor, completion candidates and messa
     // A message follows the text.
     try h.key(.char('x'));
     try h.key(.named(.tab));
-    try h.b.listingReady(try fakeListing(&.{"a.gb"}), &h.out);
+    try h.b.listingReady(try Listing.fakeForTest(&.{"a.gb"}), &h.out);
     try h.render();
     try testing.expectEqualStrings(":snes/Mario World.sfcx   no matches", h.trimmed(7));
 

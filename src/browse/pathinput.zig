@@ -258,54 +258,24 @@ test "deleteWord" {
     try testing.expectEqualStrings("", "a\\b"[0..deleteWord("a\\b", .linux)]);
 }
 
-/// A tmp tree, read with `Listing.read` the way the app reads completion
-/// directories.
-const Tree = struct {
-    tmp: testing.TmpDir,
-    path: [:0]u8,
+const Tree = Listing.TestTree;
 
-    fn init() !Tree {
-        var tmp = testing.tmpDir(.{ .iterate = true });
-        errdefer tmp.cleanup();
-        const p = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
-        return .{ .tmp = tmp, .path = p };
-    }
+fn sub(t: *const Tree, rel: []const u8) ![]u8 {
+    return path.join(testing.allocator, t.path, rel, native);
+}
 
-    fn deinit(t: *Tree) void {
-        testing.allocator.free(t.path);
-        t.tmp.cleanup();
-    }
-
-    fn files(t: *Tree, names: []const []const u8) !void {
-        for (names) |n| try t.tmp.dir.writeFile(testing.io, .{ .sub_path = n, .data = "" });
-    }
-
-    fn dirs(t: *Tree, names: []const []const u8) !void {
-        for (names) |n| try t.tmp.dir.createDirPath(testing.io, n);
-    }
-
-    fn sub(t: *Tree, rel: []const u8) ![]u8 {
-        return path.join(testing.allocator, t.path, rel, native);
-    }
-
-    /// Tab on `text`, typed with the tree as the current directory.
-    fn tab(t: *Tree, text: []const u8, home: ?[]const u8) !Completion {
-        const cd = try completionDir(testing.allocator, text, t.path, home, native);
-        defer testing.allocator.free(cd.dir);
-        var progress: std.atomic.Value(u32) = .init(0);
-        var cancel: std.atomic.Value(bool) = .init(false);
-        var listing = switch (Listing.read(testing.io, testing.allocator, cd.dir, .{ .include_hidden = true }, &progress, &cancel)) {
-            .done => |l| l,
-            .failed => |err| return err,
-            .canceled => return error.Canceled,
-        };
-        defer listing.deinit();
-        return complete(testing.allocator, text, cd.prefix, &listing, native);
-    }
-};
+/// Tab on `text`, typed with the tree as the current directory, read the
+/// way the app reads completion directories.
+fn tab(t: *const Tree, text: []const u8, home: ?[]const u8) !Completion {
+    const cd = try completionDir(testing.allocator, text, t.path, home, native);
+    defer testing.allocator.free(cd.dir);
+    var listing = try Listing.readForTest(cd.dir, .{ .include_hidden = true });
+    defer listing.deinit();
+    return complete(testing.allocator, text, cd.prefix, &listing, native);
+}
 
 fn expectTab(t: *Tree, text: []const u8, want_text: []const u8, want_cands: []const []const u8) !void {
-    var c = try t.tab(text, null);
+    var c = try tab(t, text, null);
     defer c.deinit();
     try testing.expectEqualStrings(want_text, c.text);
     try testing.expectEqual(want_cands.len, c.candidates.len);
@@ -315,7 +285,7 @@ fn expectTab(t: *Tree, text: []const u8, want_text: []const u8, want_cands: []co
 const sep_str = std.fs.path.sep_str;
 
 test "unique dir, unique file, common prefix and no match" {
-    var t = try Tree.init();
+    var t: Tree = try .init();
     defer t.deinit();
     try t.dirs(&.{ "snes", "gb/Pokemon" });
     try t.files(&.{ "Mario World.sfc", "Mario Kart.sfc", "Zelda.nes", "gb/Tetris.gb" });
@@ -332,7 +302,7 @@ test "unique dir, unique file, common prefix and no match" {
 }
 
 test "a completion keeps a UTF-8 sequence whole" {
-    var t = try Tree.init();
+    var t: Tree = try .init();
     defer t.deinit();
     // é is C3 A9, è is C3 A8: they share their first byte.
     try t.files(&.{ "caf\xc3\xa9.gb", "caf\xc3\xa8.gb" });
@@ -340,7 +310,7 @@ test "a completion keeps a UTF-8 sequence whole" {
 }
 
 test "hidden entries only for a typed dot" {
-    var t = try Tree.init();
+    var t: Tree = try .init();
     defer t.deinit();
     try t.dirs(&.{ ".config", "roms" });
     try t.files(&.{ ".hidden.gb", "real.gb" });
@@ -351,7 +321,7 @@ test "hidden entries only for a typed dot" {
 }
 
 test "non-ROM files are not offered" {
-    var t = try Tree.init();
+    var t: Tree = try .init();
     defer t.deinit();
     try t.files(&.{ "notes.txt", "game.zip", "game.sfc", "readme" });
     try expectTab(&t, "", "game.sfc", &.{"game.sfc"});
@@ -359,12 +329,12 @@ test "non-ROM files are not offered" {
 }
 
 test "relative to the current dir, and ~" {
-    var t = try Tree.init();
+    var t: Tree = try .init();
     defer t.deinit();
     try t.dirs(&.{ "home/roms", "cur" });
-    const cur = try t.sub("cur");
+    const cur = try sub(&t, "cur");
     defer testing.allocator.free(cur);
-    const home = try t.sub("home");
+    const home = try sub(&t, "home");
     defer testing.allocator.free(home);
 
     // `../h` from `cur` reads the tree's root.
@@ -374,18 +344,16 @@ test "relative to the current dir, and ~" {
     try testing.expectEqualStrings(t.path, cd.dir);
     try testing.expectEqualStrings("h", cd.prefix);
 
-    var c = try t.tab("~" ++ sep_str ++ "r", home);
+    var c = try tab(&t, "~" ++ sep_str ++ "r", home);
     defer c.deinit();
     try testing.expectEqualStrings("~" ++ sep_str ++ "roms" ++ sep_str, c.text);
 }
 
 test "Windows matches without case and keeps typed text" {
-    var t = try Tree.init();
+    var t: Tree = try .init();
     defer t.deinit();
     try t.files(&.{ "Mario.sfc", "MARS.nes", "metroid.gb" });
-    var progress: std.atomic.Value(u32) = .init(0);
-    var cancel: std.atomic.Value(bool) = .init(false);
-    var listing = (Listing.read(testing.io, testing.allocator, t.path, .{ .include_hidden = true }, &progress, &cancel)).done;
+    var listing = try t.read(.{ .include_hidden = true });
     defer listing.deinit();
 
     var c = try complete(testing.allocator, "mar", "mar", &listing, .windows);
@@ -403,11 +371,11 @@ test "Windows matches without case and keeps typed text" {
 }
 
 test "cycling forward and back" {
-    var t = try Tree.init();
+    var t: Tree = try .init();
     defer t.deinit();
     try t.dirs(&.{"Mega"});
     try t.files(&.{ "Mario.sfc", "Metroid.gb" });
-    var cy: Cycle = .init(try t.tab("M", null));
+    var cy: Cycle = .init(try tab(&t, "M", null));
     defer cy.deinit(testing.allocator);
     try testing.expect(cy.continues("M"));
     try testing.expect(!cy.continues("Ma"));
@@ -420,7 +388,7 @@ test "cycling forward and back" {
     try testing.expectEqualStrings("Mega" ++ sep_str, try cy.step(testing.allocator, .forward));
     try testing.expectEqualStrings("Metroid.gb", try cy.step(testing.allocator, .back));
 
-    var back: Cycle = .init(try t.tab("M", null));
+    var back: Cycle = .init(try tab(&t, "M", null));
     defer back.deinit(testing.allocator);
     try testing.expectEqualStrings("Metroid.gb", try back.step(testing.allocator, .back));
 }

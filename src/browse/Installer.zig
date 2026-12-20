@@ -217,6 +217,7 @@ pub fn join(i: *Installer) void {
 // ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
+const tmp_mod = @import("../testing/tmp.zig");
 const logs = @import("../testing/logs.zig");
 const builtin = @import("builtin");
 const TestServer = @import("../testing/HttpServer.zig");
@@ -290,10 +291,7 @@ const Harness = struct {
     }
 
     fn files(h: *Harness) !usize {
-        var n: usize = 0;
-        var it = h.tmp.dir.iterate();
-        while (try it.next(testing.io)) |_| n += 1;
-        return n;
+        return tmp_mod.countEntries(h.tmp.dir);
     }
 
     fn zipRoute(h: *Harness) *TestServer.Route {

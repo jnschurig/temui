@@ -1061,23 +1061,32 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
 
 const testing = std.testing;
 
-const Checked = struct {
+/// Test-only: what `checkForTest` returns.
+pub const Checked = struct {
     arena: std.heap.ArenaAllocator,
     cfg: Config,
     report: Report,
 
-    fn deinit(c: *Checked) void {
+    pub fn deinit(c: *Checked) void {
         c.cfg.deinit();
         c.arena.deinit();
     }
 };
 
-/// Runs `source` as `config.lua` and validates what it returns.
-fn check(source: []const u8) !Checked {
+/// Test-only: how `checkForTest` runs the source.
+pub const CheckOptions = struct {
+    /// `lua.Options`' fields of the same names.
+    module_dir: ?[]const u8 = null,
+    empty_modules: []const []const u8 = &.{},
+};
+
+/// Test-only: runs `source` as `config.lua` and validates what it returns,
+/// for Linux with home `/h`.
+pub fn checkForTest(source: []const u8, opts: CheckOptions) !Checked {
     var c: Checked = .{ .arena = .init(testing.allocator), .cfg = try .init(testing.allocator), .report = undefined };
     errdefer c.deinit();
     const a = c.arena.allocator();
-    const res = try lua.run(testing.io, a, .{ .source = source, .name = "config.lua" });
+    const res = try lua.run(testing.io, a, .{ .source = source, .name = "config.lua", .module_dir = opts.module_dir, .empty_modules = opts.empty_modules });
     const v = switch (res.outcome) {
         .value => |v| v,
         .failed => |m| {
@@ -1089,7 +1098,9 @@ fn check(source: []const u8) !Checked {
     return c;
 }
 
-fn showOf(cfg: *const Config, p: []const u8) ![]const u8 {
+/// Test-only: `show`'s text for the key at `p`, in a static buffer that the
+/// next call overwrites.
+pub fn showForTest(cfg: *const Config, p: []const u8) ![]const u8 {
     const S = struct {
         var buf: [512]u8 = undefined;
     };
@@ -1098,7 +1109,9 @@ fn showOf(cfg: *const Config, p: []const u8) ![]const u8 {
     return w.buffered();
 }
 
-fn expectReport(c: *const Checked, errors: []const []const u8, warnings: []const []const u8) !void {
+/// Test-only: fails, printing the report, unless it has exactly `errors`
+/// and `warnings`.
+pub fn expectReport(c: *const Checked, errors: []const []const u8, warnings: []const []const u8) !void {
     errdefer {
         for (c.report.errors) |e| std.debug.print("error: {s}\n", .{e});
         for (c.report.warnings) |e| std.debug.print("warning: {s}\n", .{e});
@@ -1148,12 +1161,12 @@ test "every key: its default" {
         .{ "controls.retropad", "{ { keys = { up = \"e\", down = \"d\", left = \"s\", right = \"f\", a = \"l\", b = \"k\", x = \"i\", y = \"j\", l = \"a\", r = \";\", start = \"h\", select = \"g\" } } }" },
     };
     try testing.expectEqual(keys.len, want.len);
-    for (want) |w| try testing.expectEqualStrings(w[1], try showOf(&c, w[0]));
+    for (want) |w| try testing.expectEqualStrings(w[1], try showForTest(&c, w[0]));
     // An empty config changes nothing.
-    var e = try check("return {}");
+    var e = try checkForTest("return {}", .{});
     defer e.deinit();
     try expectReport(&e, &.{}, &.{});
-    for (want) |w| try testing.expectEqualStrings(w[1], try showOf(&e.cfg, w[0]));
+    for (want) |w| try testing.expectEqualStrings(w[1], try showForTest(&e.cfg, w[0]));
 }
 
 test "every key: a valid value in the config" {
@@ -1203,10 +1216,10 @@ test "every key: a valid value in the config" {
     };
     for (cases) |cs| {
         var buf: [256]u8 = undefined;
-        var c = try check(try sourceFor(&buf, cs[0], cs[1]));
+        var c = try checkForTest(try sourceFor(&buf, cs[0], cs[1]), .{});
         defer c.deinit();
         try expectReport(&c, &.{}, &.{});
-        try testing.expectEqualStrings(cs[2], try showOf(&c.cfg, cs[0]));
+        try testing.expectEqualStrings(cs[2], try showForTest(&c.cfg, cs[0]));
         try testing.expectEqual(Config.Source.config, c.cfg.source[find(cs[0]).?]);
     }
 }
@@ -1259,7 +1272,7 @@ test "every key: an invalid value in the config" {
     };
     for (cases) |cs| {
         var buf: [256]u8 = undefined;
-        var c = try check(try sourceFor(&buf, cs[0], cs[1]));
+        var c = try checkForTest(try sourceFor(&buf, cs[0], cs[1]), .{});
         defer c.deinit();
         errdefer std.debug.print("case: {s} = {s}\n", .{ cs[0], cs[1] });
         try expectReport(&c, &.{cs[2]}, &.{});
@@ -1324,7 +1337,7 @@ test "every flag key: valid and invalid text" {
         if (cs[2]) |want| {
             if (msg) |m| std.debug.print("{s}\n", .{m});
             try testing.expectEqual(null, msg);
-            try testing.expectEqualStrings(want, try showOf(&cfg, cs[0]));
+            try testing.expectEqualStrings(want, try showForTest(&cfg, cs[0]));
             try testing.expectEqual(Config.Source.flag, cfg.source[i]);
         } else {
             const m = msg orelse return error.TestUnexpectedResult;
@@ -1359,7 +1372,7 @@ test "saves.dir on Windows: a drive letter is enough, a rooted path without one 
         const msg = try applyText(&cfg, arena.allocator(), find("saves.dir").?, cs[0], "--saves.dir", .{ .os = .windows });
         if (cs[1]) |want| {
             try testing.expectEqual(null, msg);
-            try testing.expectEqualStrings(want, try showOf(&cfg, "saves.dir"));
+            try testing.expectEqualStrings(want, try showForTest(&cfg, "saves.dir"));
         } else try testing.expect(msg != null);
     }
 }
@@ -1375,13 +1388,13 @@ test "only table-valued keys are not flags" {
 }
 
 test "all errors are reported together" {
-    var c = try check(
+    var c = try checkForTest(
         \\return {
         \\  audio = { step = 0, volume = 'loud' },
         \\  emulation = { speed = 'fast' },
         \\  video = 3,
         \\}
-    );
+    , .{});
     defer c.deinit();
     try expectReport(&c, &.{
         "audio.step: expected an integer from 1 to 100, got 0",
@@ -1392,7 +1405,7 @@ test "all errors are reported together" {
 }
 
 test "unknown keys are warnings, with the nearest key" {
-    var c = try check(
+    var c = try checkForTest(
         \\return {
         \\  audo = {},
         \\  audio = { volum = 50, step = 30, loudness = 1, [1] = 2 },
@@ -1400,7 +1413,7 @@ test "unknown keys are warnings, with the nearest key" {
         \\  newthing = { x = 1 },
         \\  'positional',
         \\}
-    );
+    , .{});
     defer c.deinit();
     try expectReport(&c, &.{}, &.{
         "[1]: unknown key, ignored",
@@ -1417,19 +1430,19 @@ test "unknown keys are warnings, with the nearest key" {
 }
 
 test "the config must return a table" {
-    var c = try check("local x = 1");
+    var c = try checkForTest("local x = 1", .{});
     defer c.deinit();
     try expectReport(&c, &.{"the config returned nothing: end it with `return { ... }`"}, &.{});
-    var d = try check("return 'x'");
+    var d = try checkForTest("return 'x'", .{});
     defer d.deinit();
     try expectReport(&d, &.{"expected the config to return a table, got \"x\""}, &.{});
 }
 
 test "the leader and the mode key must differ" {
-    var c = try check("return { input = { leader = 'ctrl-]' } }");
+    var c = try checkForTest("return { input = { leader = 'ctrl-]' } }", .{});
     defer c.deinit();
     try expectReport(&c, &.{"input.leader: the same key as input.mode_key (ctrl-]); they must differ"}, &.{});
-    var d = try check("return { input = { leader = 'ctrl-g', mode_key = 'ctrl-k' } }");
+    var d = try checkForTest("return { input = { leader = 'ctrl-g', mode_key = 'ctrl-k' } }", .{});
     defer d.deinit();
     try expectReport(&d, &.{}, &.{});
     // Checked again after flags.
@@ -1440,16 +1453,16 @@ test "the leader and the mode key must differ" {
 }
 
 test "the quick keys must differ from the leader, the mode key and each other" {
-    var c = try check("return { input = { leader = 'f5', quick_save = 'f5', quick_load = 'ctrl-]' } }");
+    var c = try checkForTest("return { input = { leader = 'f5', quick_save = 'f5', quick_load = 'ctrl-]' } }", .{});
     defer c.deinit();
     try expectReport(&c, &.{
         "input.quick_save: the same key as input.leader (f5); they must differ",
         "input.quick_load: the same key as input.mode_key (ctrl-]); they must differ",
     }, &.{});
-    var d = try check("return { input = { quick_save = 'ctrl-l' } }");
+    var d = try checkForTest("return { input = { quick_save = 'ctrl-l' } }", .{});
     defer d.deinit();
     try expectReport(&d, &.{"input.quick_load: the same key as input.quick_save (ctrl-l); they must differ"}, &.{});
-    var e = try check("return { input = { quick_save = 'f5', quick_load = 'f9' } }");
+    var e = try checkForTest("return { input = { quick_save = 'f5', quick_load = 'f9' } }", .{});
     defer e.deinit();
     try expectReport(&e, &.{}, &.{});
 }
@@ -1482,7 +1495,7 @@ test "controls: every error, with its key path" {
         .{ "{ snes = { { keys = { a = '=' } } } }", "controls.snes[1].keys.a: \"=\" is a speed key" },
     };
     // A configured quick key is reserved too.
-    var q = try check("return { input = { quick_save = 'f5', quick_load = 'ctrl-h' }, controls = { snes = { { keys = { a = 'f5', b = 'backspace' } } } } }");
+    var q = try checkForTest("return { input = { quick_save = 'f5', quick_load = 'ctrl-h' }, controls = { snes = { { keys = { a = 'f5', b = 'backspace' } } } } }", .{});
     defer q.deinit();
     try expectReport(&q, &.{
         "controls.snes[1].keys.a: \"f5\" is the quick-save key",
@@ -1490,7 +1503,7 @@ test "controls: every error, with its key path" {
     }, &.{});
     for (cases) |cs| {
         var buf: [256]u8 = undefined;
-        var c = try check(try std.fmt.bufPrint(&buf, "return {{ controls = {s} }}", .{cs[0]}));
+        var c = try checkForTest(try std.fmt.bufPrint(&buf, "return {{ controls = {s} }}", .{cs[0]}), .{});
         defer c.deinit();
         errdefer std.debug.print("case: {s}\n", .{cs[0]});
         try expectReport(&c, &.{cs[1]}, &.{});
@@ -1498,14 +1511,14 @@ test "controls: every error, with its key path" {
 }
 
 test "controls: one key reports every problem; warnings beside them" {
-    var c = try check(
+    var c = try checkForTest(
         \\return { controls = { nes = {
         \\  { keys = { x = 'l', a = 'ctrl-g', b = 'k' }, key = {} },
         \\  { keys = { up = 'k', start = '!' }, [2] = 1 },
         \\  3,
         \\  {}, {},
         \\} } }
-    );
+    , .{});
     defer c.deinit();
     try expectReport(&c, &.{
         "controls.nes: expected 1 to 4 controllers, got 5",
@@ -1523,11 +1536,11 @@ test "controls: one key reports every problem; warnings beside them" {
 }
 
 test "controls: a valid list replaces the defaults wholesale" {
-    var c = try check(
+    var c = try checkForTest(
         \\return { controls = {
         \\  snes = { { keys = { a = 'm' } }, { keys = { up = 'up', down = 'down', a = 'l' } }, {} },
         \\} }
-    );
+    , .{});
     defer c.deinit();
     try expectReport(&c, &.{}, &.{});
     const m = c.cfg.controlsFor(.snes);
@@ -1544,7 +1557,7 @@ test "controls: a valid list replaces the defaults wholesale" {
     try testing.expect(c.cfg.controlsFor(.nes).eql(&nes));
     try testing.expectEqual(Config.Source.default, c.cfg.source[controlsIndex(.nes)]);
     // What `show` writes reads back as the same mapping.
-    var again = try check(try std.fmt.allocPrint(c.arena.allocator(), "return {{ controls = {{ snes = {s} }} }}", .{try showOf(&c.cfg, "controls.snes")}));
+    var again = try checkForTest(try std.fmt.allocPrint(c.arena.allocator(), "return {{ controls = {{ snes = {s} }} }}", .{try showForTest(&c.cfg, "controls.snes")}), .{});
     defer again.deinit();
     try expectReport(&again, &.{}, &.{});
     try testing.expect(again.cfg.controlsFor(.snes).eql(m));
@@ -1553,7 +1566,7 @@ test "controls: a valid list replaces the defaults wholesale" {
 test "controls: reserved keys follow the leader and mode key, flags included" {
     // The config's own leader: `k` (a default binding) is only a notice,
     // but a binding the config writes on it is an error.
-    var c = try check("return { input = { leader = 'k', mode_key = 'ctrl-i' }, controls = { gb = { { keys = { a = 'k', b = 'tab' } } } } }");
+    var c = try checkForTest("return { input = { leader = 'k', mode_key = 'ctrl-i' }, controls = { gb = { { keys = { a = 'k', b = 'tab' } } } } }", .{});
     defer c.deinit();
     try expectReport(&c, &.{
         "controls.gb[1].keys.a: \"k\" is the leader",
@@ -1589,7 +1602,7 @@ test "video.renderer: a terminal or default given twice, in any case" {
         "return { video = { renderer = { WezTerm = 'halfblock', wezterm = 'ascii' } } }",
         "return { video = { renderer = { Default = 'ascii', default = 'kitty' } } }",
     }) |src| {
-        var c = try check(src);
+        var c = try checkForTest(src, .{});
         defer c.deinit();
         try testing.expectEqual(@as(usize, 1), c.report.errors.len);
         const m = c.report.errors[0];
@@ -1599,7 +1612,7 @@ test "video.renderer: a terminal or default given twice, in any case" {
 }
 
 test "long strings are cut in messages" {
-    var c = try check("return { log = { level = string.rep('x', 100) } }");
+    var c = try checkForTest("return { log = { level = string.rep('x', 100) } }", .{});
     defer c.deinit();
     try testing.expect(std.mem.endsWith(u8, c.report.errors[0], "got \"" ++ @as([40]u8, @splat('x')) ++ "\"..."));
 }

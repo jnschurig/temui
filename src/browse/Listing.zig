@@ -196,38 +196,67 @@ pub fn reason(err: anyerror) []const u8 {
 const testing = std.testing;
 const posix_fs = builtin.os.tag != .windows;
 
-const Tree = struct {
+/// Test-only: a listing of `names`, read from no directory. A name ending
+/// in `/` is a directory, one ending in `!` a ROM shown with its extension,
+/// anything else a ROM.
+pub fn fakeForTest(names: []const []const u8) !Listing {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const entries = try a.alloc(Entry, names.len);
+    var dirs: usize = 0;
+    for (names, entries) |n, *e| {
+        if (std.mem.endsWith(u8, n, "/")) {
+            e.* = .{ .name = try a.dupe(u8, n[0 .. n.len - 1]), .system = null };
+            dirs += 1;
+        } else if (std.mem.endsWith(u8, n, "!")) {
+            const name = n[0 .. n.len - 1];
+            e.* = .{ .name = try a.dupe(u8, name), .system = catalog.systemForRom(name).?, .show_ext = true };
+        } else e.* = .{ .name = try a.dupe(u8, n), .system = catalog.systemForRom(n).? };
+    }
+    return .{ .arena = arena, .entries = entries, .dir_count = dirs, .truncated = false };
+}
+
+/// Test-only: reads `path` as the reader thread does, on this thread.
+pub fn readForTest(path: []const u8, opts: Options) !Listing {
+    var progress: std.atomic.Value(u32) = .init(0);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    return switch (Listing.read(testing.io, testing.allocator, path, opts, &progress, &cancel)) {
+        .done => |l| l,
+        .failed => |err| err,
+        .canceled => error.Canceled,
+    };
+}
+
+/// Test-only: a temporary directory to list.
+pub const TestTree = struct {
     tmp: testing.TmpDir,
+    /// Its absolute path.
     path: [:0]u8,
 
-    fn init() !Tree {
+    pub fn init() !TestTree {
         var tmp = testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
-        const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
-        return .{ .tmp = tmp, .path = path };
+        const p = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        return .{ .tmp = tmp, .path = p };
     }
 
-    fn deinit(t: *Tree) void {
+    pub fn deinit(t: *TestTree) void {
         testing.allocator.free(t.path);
         t.tmp.cleanup();
     }
 
-    fn file(t: *Tree, name: []const u8) !void {
-        try t.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
+    /// Empty files, at paths relative to the tree.
+    pub fn files(t: *TestTree, names: []const []const u8) !void {
+        for (names) |n| try t.tmp.dir.writeFile(testing.io, .{ .sub_path = n, .data = "" });
     }
 
-    fn dir(t: *Tree, name: []const u8) !void {
-        try t.tmp.dir.createDirPath(testing.io, name);
+    pub fn dirs(t: *TestTree, names: []const []const u8) !void {
+        for (names) |n| try t.tmp.dir.createDirPath(testing.io, n);
     }
 
-    fn read(t: *Tree, opts: Options) !Listing {
-        var progress: std.atomic.Value(u32) = .init(0);
-        var cancel: std.atomic.Value(bool) = .init(false);
-        return switch (Listing.read(testing.io, testing.allocator, t.path, opts, &progress, &cancel)) {
-            .done => |l| l,
-            .failed => |err| err,
-            .canceled => error.Canceled,
-        };
+    pub fn read(t: *const TestTree, opts: Options) !Listing {
+        return readForTest(t.path, opts);
     }
 };
 
@@ -237,10 +266,10 @@ fn expectNames(l: Listing, want: []const []const u8) !void {
 }
 
 test "directories first, then ROMs, case-insensitive then by bytes" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
-    for ([_][]const u8{ "b.gb", "B.nes", "a.sfc", "Zelda.smc", "c.gbc" }) |n| try t.file(n);
-    for ([_][]const u8{ "snes", "GB", "nes" }) |n| try t.dir(n);
+    try t.files(&[_][]const u8{ "b.gb", "B.nes", "a.sfc", "Zelda.smc", "c.gbc" });
+    try t.dirs(&[_][]const u8{ "snes", "GB", "nes" });
     var l = try t.read(.{});
     defer l.deinit();
     try expectNames(l, &.{ "GB", "nes", "snes", "a.sfc", "b.gb", "B.nes", "c.gbc", "Zelda.smc" });
@@ -257,12 +286,12 @@ test "directories first, then ROMs, case-insensitive then by bytes" {
 }
 
 test "an empty directory, or one with nothing shown, lists nothing" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
     var empty = try t.read(.{});
     defer empty.deinit();
     try expectNames(empty, &.{});
-    try t.file("notes.txt");
+    try t.files(&.{"notes.txt"});
     var none = try t.read(.{});
     defer none.deinit();
     try expectNames(none, &.{});
@@ -270,10 +299,10 @@ test "an empty directory, or one with nothing shown, lists nothing" {
 }
 
 test "hidden, non-ROM and zip entries are skipped" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
-    for ([_][]const u8{ ".hidden.sfc", "notes.txt", "game.zip", "game.sfc", "noext" }) |n| try t.file(n);
-    try t.dir(".git");
+    try t.files(&[_][]const u8{ ".hidden.sfc", "notes.txt", "game.zip", "game.sfc", "noext" });
+    try t.dirs(&.{".git"});
     var l = try t.read(.{});
     defer l.deinit();
     try expectNames(l, &.{"game.sfc"});
@@ -284,11 +313,11 @@ test "hidden, non-ROM and zip entries are skipped" {
 
 test "symlinks are followed, broken ones skipped" {
     if (!posix_fs) return error.SkipZigTest;
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
-    try t.dir("real");
-    try t.file("real/game.gb");
-    try t.file("notes.txt");
+    try t.dirs(&.{"real"});
+    try t.files(&.{"real/game.gb"});
+    try t.files(&.{"notes.txt"});
     const d = t.tmp.dir;
     try d.symLink(testing.io, "real", "linkdir", .{ .is_directory = true });
     try d.symLink(testing.io, "real/game.gb", "link.gb", .{});
@@ -304,10 +333,10 @@ test "symlinks are followed, broken ones skipped" {
 }
 
 test "the extension is shown for ROMs sharing a stem and system" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
-    for ([_][]const u8{ "Game.sfc", "Game.smc", "Game.sfc.gb", "Game.gb", "Other.nes", "Game.nes" }) |n| try t.file(n);
-    try t.dir("Game");
+    try t.files(&[_][]const u8{ "Game.sfc", "Game.smc", "Game.sfc.gb", "Game.gb", "Other.nes", "Game.nes" });
+    try t.dirs(&.{"Game"});
     var l = try t.read(.{});
     defer l.deinit();
     try expectNames(l, &.{ "Game", "Game.gb", "Game.nes", "Game.sfc", "Game.sfc.gb", "Game.smc", "Other.nes" });
@@ -316,9 +345,9 @@ test "the extension is shown for ROMs sharing a stem and system" {
 }
 
 test "the read stops at the cap" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
-    for ([_][]const u8{ "a.gb", "b.gb", "c.gb", "d.gb", "e.gb" }) |n| try t.file(n);
+    try t.files(&[_][]const u8{ "a.gb", "b.gb", "c.gb", "d.gb", "e.gb" });
     var l = try t.read(.{ .max_entries = 3 });
     defer l.deinit();
     try testing.expectEqual(@as(usize, 3), l.entries.len);
@@ -330,9 +359,9 @@ test "the read stops at the cap" {
 }
 
 test "progress counts entries, and cancel stops the read" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
-    for ([_][]const u8{ "a.gb", "b.txt", ".c" }) |n| try t.file(n);
+    try t.files(&[_][]const u8{ "a.gb", "b.txt", ".c" });
     var progress: std.atomic.Value(u32) = .init(0);
     var cancel: std.atomic.Value(bool) = .init(false);
     var out = Listing.read(testing.io, testing.allocator, t.path, .{}, &progress, &cancel);
@@ -344,7 +373,7 @@ test "progress counts entries, and cancel stops the read" {
 }
 
 test "a missing directory or a file fails with a reason" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
     var progress: std.atomic.Value(u32) = .init(0);
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -356,7 +385,7 @@ test "a missing directory or a file fails with a reason" {
     try testing.expectEqual(error.FileNotFound, out.failed);
     try testing.expectEqualStrings("no such directory", reason(out.failed));
 
-    try t.file("file.gb");
+    try t.files(&.{"file.gb"});
     const file = try std.mem.concat(testing.allocator, u8, &.{ t.path, std.fs.path.sep_str, "file.gb" });
     defer testing.allocator.free(file);
     const out2 = Listing.read(testing.io, testing.allocator, file, .{}, &progress, &cancel);
@@ -368,11 +397,11 @@ test "an unreadable directory fails with a reason" {
     // Root reads anything, so the permission check needs a normal user.
     if (!posix_fs) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
     var progress: std.atomic.Value(u32) = .init(0);
     var cancel: std.atomic.Value(bool) = .init(false);
-    try t.dir("locked");
+    try t.dirs(&.{"locked"});
     const locked = try std.mem.concat(testing.allocator, u8, &.{ t.path, "/locked" });
     defer testing.allocator.free(locked);
     try t.tmp.dir.setFilePermissions(testing.io, "locked", .fromMode(0o000), .{});
@@ -381,10 +410,10 @@ test "an unreadable directory fails with a reason" {
 }
 
 test "find" {
-    var t = try Tree.init();
+    var t: TestTree = try .init();
     defer t.deinit();
-    try t.file("a.gb");
-    try t.dir("x");
+    try t.files(&.{"a.gb"});
+    try t.dirs(&.{"x"});
     var l = try t.read(.{});
     defer l.deinit();
     try testing.expectEqual(@as(?usize, 1), l.find("a.gb"));

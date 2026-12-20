@@ -1444,21 +1444,6 @@ const ms = std.time.ns_per_ms;
 
 /// A listing of `names`, in the order given: a trailing `/` makes a
 /// directory (the `/` is dropped), anything else a ROM.
-fn fakeListing(names: []const []const u8) !Listing {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-    const entries = try a.alloc(Listing.Entry, names.len);
-    var dirs: usize = 0;
-    for (names, entries) |n, *e| {
-        if (std.mem.endsWith(u8, n, "/")) {
-            e.* = .{ .name = try a.dupe(u8, n[0 .. n.len - 1]), .system = null };
-            dirs += 1;
-        } else e.* = .{ .name = try a.dupe(u8, n), .system = catalog.systemForRom(n).? };
-    }
-    return .{ .arena = arena, .entries = entries, .dir_count = dirs, .truncated = false };
-}
-
 const Harness = struct {
     b: Browser,
     out: Effects = .{},
@@ -1514,7 +1499,7 @@ const Harness = struct {
     /// Answers the pending read with `names`.
     fn ready(h: *Harness, names: []const []const u8) !void {
         h.out.clear();
-        try h.b.listingReady(try fakeListing(names), &h.out);
+        try h.b.listingReady(try Listing.fakeForTest(names), &h.out);
     }
 
     fn expectAsked(h: *const Harness, want: []const u8) !void {
@@ -1861,7 +1846,7 @@ test "a truncated listing shows a notice" {
     var h: Harness = .init();
     defer h.deinit();
     try h.b.open("/big", .first, 0, &h.out);
-    var l = try fakeListing(&.{"a.gb"});
+    var l = try Listing.fakeForTest(&.{"a.gb"});
     l.truncated = true;
     const lv = logs.quiet();
     defer logs.restore(lv);

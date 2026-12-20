@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const text = @import("../term/text.zig");
+const Rect = @import("../render/layout.zig").Rect;
 const TestScreen = @This();
 
 /// The second cell of a wide character; `line` leaves it out.
@@ -134,8 +135,13 @@ fn csi(s: *TestScreen, params: []const u8, final: u8) !void {
 
 /// Row `row` as text, trailing spaces kept.
 pub fn line(s: *const TestScreen, buf: []u8, row: u32) []const u8 {
+    return s.span(buf, row, 1, s.cols);
+}
+
+/// Columns `col` to `col + cols - 1` of row `row` as text.
+pub fn span(s: *const TestScreen, buf: []u8, row: u32, col: u32, cols: u32) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    for (1..s.cols + 1) |c| {
+    for (col..col + cols) |c| {
         const cp = s.at(row, @intCast(c)).cp;
         if (cp == wide_tail) continue;
         var tmp: [4]u8 = undefined;
@@ -143,6 +149,29 @@ pub fn line(s: *const TestScreen, buf: []u8, row: u32) []const u8 {
         w.writeAll(tmp[0..k]) catch break;
     }
     return w.buffered();
+}
+
+/// Fails unless every cell of `rect` has a non-default background.
+pub fn expectSolid(s: *const TestScreen, rect: Rect) !void {
+    for (rect.row..rect.row + rect.rows) |r| for (rect.col..rect.col + rect.cols) |c| {
+        if (!s.at(@intCast(r), @intCast(c)).bg) {
+            std.debug.print("cell {d},{d} has the default background\n", .{ r, c });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+/// Fails unless `got` agrees with `want` on every cell of the top
+/// `cols`×`rows`.
+pub fn expectSame(want: *const TestScreen, got: *const TestScreen, cols: u32, rows: u32) !void {
+    for (1..rows + 1) |r| for (1..cols + 1) |c| {
+        const a = want.at(@intCast(r), @intCast(c));
+        const b = got.at(@intCast(r), @intCast(c));
+        if (a.cp != b.cp or a.bg != b.bg) {
+            std.debug.print("cell {d},{d}: want '{u}' bg {any}, got '{u}' bg {any}\n", .{ r, c, a.cp, a.bg, b.cp, b.bg });
+            return error.TestUnexpectedResult;
+        }
+    };
 }
 
 test "CUP, SGR and ECH" {

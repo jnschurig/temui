@@ -118,6 +118,30 @@ fn testRun(frames: u64) cli.Run {
     return .{ .core = o.test_core_path, .rom = o.testcore_rom, .frames = frames };
 }
 
+/// `run`, by a name that `Captured.run` doesn't hide.
+const run_fn = run;
+
+/// What a run printed, and its diagnostic.
+const Captured = struct {
+    out_buf: [512]u8 = undefined,
+    err_buf: [512]u8 = undefined,
+    out: []const u8 = "",
+    err: []const u8 = "",
+    diag: host.Diagnostic = .{},
+
+    /// Runs `opts`, keeping what this run printed.
+    fn run(c: *Captured, opts: *const cli.Run) Error!void {
+        var out: std.Io.Writer = .fixed(&c.out_buf);
+        var err: std.Io.Writer = .fixed(&c.err_buf);
+        defer {
+            c.out = out.buffered();
+            c.err = err.buffered();
+        }
+        c.diag = .{};
+        return run_fn(testing.allocator, testing.io, opts, &out, &err, &c.diag);
+    }
+};
+
 test "run dumps every K-th frame and the last, and prints a summary" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -128,15 +152,11 @@ test "run dumps every K-th frame and the last, and prints a summary" {
     opts.dump_ppm = out_dir;
     opts.dump_every = 2;
 
-    var out_buf: [256]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var err_buf: [256]u8 = undefined;
-    var err: std.Io.Writer = .fixed(&err_buf);
-    var diag: host.Diagnostic = .{};
-    try run(testing.allocator, testing.io, &opts, &out, &err, &diag);
+    var cap: Captured = .{};
+    try cap.run(&opts);
     try testing.expect(!host.isLoaded());
-    try testing.expectEqualStrings("temui test core 1: 5 frames, 256x224, XRGB8888\n", out.buffered());
-    try testing.expectEqualStrings("", err.buffered());
+    try testing.expectEqualStrings("temui test core 1: 5 frames, 256x224, XRGB8888\n", cap.out);
+    try testing.expectEqualStrings("", cap.err);
 
     var dir = try tmp.dir.openDir(testing.io, "dumps/nested", .{ .iterate = true });
     defer dir.close(testing.io);
@@ -167,11 +187,7 @@ test "run dumps every K-th frame and the last, and prints a summary" {
 }
 
 test "run reports option warnings on stderr and fails cleanly on a bad core" {
-    var out_buf: [256]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var err_buf: [512]u8 = undefined;
-    var err: std.Io.Writer = .fixed(&err_buf);
-    var diag: host.Diagnostic = .{};
+    var cap: Captured = .{};
 
     const lv = logs.quiet(); // the option warning is expected
 
@@ -179,16 +195,16 @@ test "run reports option warnings on stderr and fails cleanly on a bad core" {
     var opts = testRun(1);
     opts.option_buf[0] = .{ .key = "temui_test_nope", .value = "1" };
     opts.option_len = 1;
-    try run(testing.allocator, testing.io, &opts, &out, &err, &diag);
+    try cap.run(&opts);
     try testing.expectEqualStrings(
         "temui: warning: option \"temui_test_nope\" is not declared by the core; ignored\n",
-        err.buffered(),
+        cap.err,
     );
 
     var bad = testRun(1);
     bad.core = bad.rom;
-    try testing.expectError(error.CoreOpenFailed, run(testing.allocator, testing.io, &bad, &out, &err, &diag));
-    try testing.expect(std.mem.startsWith(u8, diag.message(), "cannot load core "));
+    try testing.expectError(error.CoreOpenFailed, cap.run(&bad));
+    try testing.expect(std.mem.startsWith(u8, cap.diag.message(), "cannot load core "));
     try testing.expect(!host.isLoaded());
 }
 
@@ -204,12 +220,8 @@ test "frame 60 matches the committed golden for each pixel format" {
         opts.option_buf[0] = .{ .key = testcore.pixel_format_key, .value = format };
         opts.option_len = 1;
 
-        var out_buf: [256]u8 = undefined;
-        var out: std.Io.Writer = .fixed(&out_buf);
-        var err_buf: [256]u8 = undefined;
-        var err: std.Io.Writer = .fixed(&err_buf);
-        var diag: host.Diagnostic = .{};
-        try run(testing.allocator, testing.io, &opts, &out, &err, &diag);
+        var cap: Captured = .{};
+        try cap.run(&opts);
 
         const got = try tmp.dir.readFileAlloc(testing.io, "out/frame-000060.ppm", testing.allocator, .limited(1 << 20));
         defer testing.allocator.free(got);
@@ -228,17 +240,7 @@ fn writeTestState(dir: std.Io.Dir, sub: []const u8, frames: u64, hash_delta: u64
     try host.loadTestCore(&.{});
     defer host.unload();
     for (0..frames) |_| try host.runFrame();
-    const payload = try testing.allocator.alloc(u8, host.serializeSize());
-    defer testing.allocator.free(payload);
-    try host.serialize(payload);
-    const si = host.systemInfo();
-    const bytes = try @import("saves/state_file.zig").encodeAlloc(testing.allocator, .{
-        .time = 1,
-        .rom_hash = (try States.romHash(testing.io)) +% hash_delta,
-        .payload_len = payload.len,
-        .core_name = si.name,
-        .core_version = si.version,
-    }, payload);
+    const bytes = try States.stateBytesForTest(.{ .rom_hash = (try States.romHash(testing.io)) +% hash_delta });
     defer testing.allocator.free(bytes);
     try dir.writeFile(testing.io, .{ .sub_path = sub, .data = bytes });
 }
@@ -248,12 +250,8 @@ fn lastFrame(tmp: *const testing.TmpDir, opts: *cli.Run, sub: []const u8) ![]u8 
     var dump: PathBuf = undefined;
     opts.dump_ppm = tmpPath(&dump, tmp, sub);
     opts.dump_every = opts.frames;
-    var out_buf: [256]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var err_buf: [256]u8 = undefined;
-    var err: std.Io.Writer = .fixed(&err_buf);
-    var diag: host.Diagnostic = .{};
-    try run(testing.allocator, testing.io, opts, &out, &err, &diag);
+    var cap: Captured = .{};
+    try cap.run(opts);
     var pb: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&pb, "{s}/frame-{d:0>6}.ppm", .{ sub, opts.frames });
     return tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .limited(1 << 20));
@@ -298,10 +296,7 @@ test "run --state: a missing or refused state fails with the reason" {
     try writeTestState(tmp.dir, "other.state", 3, 1);
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir);
-    var out_buf: [256]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    var err_buf: [256]u8 = undefined;
-    var err: std.Io.Writer = .fixed(&err_buf);
+    var cap: Captured = .{};
     for ([_]struct { []const u8, []const u8 }{
         .{ "other.state", "other.state: from a different ROM" },
         .{ "gone.state", "gone.state: there is no such file" },
@@ -310,10 +305,9 @@ test "run --state: a missing or refused state fails with the reason" {
         defer testing.allocator.free(file);
         var opts = testRun(1);
         opts.state_file = file;
-        var diag: host.Diagnostic = .{};
-        try testing.expectError(error.StateLoadFailed, run(testing.allocator, testing.io, &opts, &out, &err, &diag));
-        try testing.expectStringStartsWith(diag.message(), "cannot load the state ");
-        try testing.expectStringEndsWith(diag.message(), c[1]);
+        try testing.expectError(error.StateLoadFailed, cap.run(&opts));
+        try testing.expectStringStartsWith(cap.diag.message(), "cannot load the state ");
+        try testing.expectStringEndsWith(cap.diag.message(), c[1]);
         try testing.expect(!host.isLoaded());
     }
 }

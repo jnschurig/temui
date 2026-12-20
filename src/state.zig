@@ -75,7 +75,12 @@ pub const Store = struct {
     /// and loads the state. Never fails: without a directory nothing is
     /// remembered (logged).
     pub fn open(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) Store {
-        const dir = openDir(gpa, io, env);
+        return .openIn(gpa, io, openDir(gpa, io, env));
+    }
+
+    /// As `open`, in `dir` (opened with `.iterate`; null: none), which the
+    /// store then owns.
+    pub fn openIn(gpa: Allocator, io: Io, dir: ?Io.Dir) Store {
         if (dir) |d| {
             if (atomic.sweepTemps(io, d, Io.Clock.real.now(io), atomic.default_temp_max_age)) |n| {
                 if (n > 0) log.info("removed {d} stale temporary file(s) from the state directory", .{n});
@@ -334,6 +339,12 @@ pub fn write(io: Io, gpa: Allocator, dir: Io.Dir, st: State) !void {
 
 const testing = std.testing;
 const logs = @import("testing/logs.zig");
+const tmp_mod = @import("testing/tmp.zig");
+
+/// A handle of its own on `tmp`'s directory, for a `Store` to own.
+fn ownDir(tmp: *const testing.TmpDir) !Io.Dir {
+    return tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+}
 
 fn writeFile(dir: Io.Dir, name: []const u8, data: []const u8) !void {
     try dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
@@ -364,7 +375,8 @@ inline fn js(comptime s: []const u8) []const u8 {
 test "round trip, one file, no temporaries left" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var s: Store = .init(testing.allocator, testing.io, tmp.dir);
+    var s: Store = .init(testing.allocator, testing.io, try ownDir(&tmp));
+    defer s.deinit();
     s.launched(abs, abs_rom, abs_core);
     s.setAudio(.{ .volume_pct = 60, .muted = true }, 0);
     s.flush();
@@ -374,19 +386,14 @@ test "round trip, one file, no temporaries left" {
     try expectStr(abs_rom, st.last_rom.?.path);
     try expectStr(abs_core, st.last_rom.?.core);
     try testing.expectEqual(Audio{ .volume_pct = 60, .muted = true }, st.audio.?);
-    var it = tmp.dir.iterate();
-    var n: usize = 0;
-    while (try it.next(testing.io)) |_| n += 1;
-    try testing.expectEqual(@as(usize, 1), n);
-    // `init` borrowed `tmp.dir`: the cleanup closes it.
-    freeState(testing.allocator, s.state);
+    try testing.expectEqual(@as(usize, 1), try tmp_mod.countEntries(tmp.dir));
 }
 
 test "play's launch keeps the browser's directory" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s: Store = .init(testing.allocator, testing.io, tmp.dir);
-    defer freeState(testing.allocator, s.state);
+    var s: Store = .init(testing.allocator, testing.io, try ownDir(&tmp));
+    defer s.deinit();
     s.launched(abs, abs_rom, abs_core);
     s.launched(null, abs_core, abs_core);
     const st = loadTest(tmp.dir);
@@ -440,8 +447,8 @@ test "browser-state.json gives the directory when state.json has none, and isn't
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, legacy_file_name, "{\"version\":1,\"dir\":" ++ js(abs) ++ "}");
-    var s: Store = .init(testing.allocator, testing.io, tmp.dir);
-    defer freeState(testing.allocator, s.state);
+    var s: Store = .init(testing.allocator, testing.io, try ownDir(&tmp));
+    defer s.deinit();
     try expectStr(abs, s.state.dir);
     s.setAudio(.{ .volume_pct = 20 }, 0);
     s.flush();
@@ -464,8 +471,8 @@ test "a path that isn't absolute or valid UTF-8 isn't remembered; the rest is" {
     defer logs.restore(lv);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s: Store = .init(testing.allocator, testing.io, tmp.dir);
-    defer freeState(testing.allocator, s.state);
+    var s: Store = .init(testing.allocator, testing.io, try ownDir(&tmp));
+    defer s.deinit();
     s.launched(abs, abs_rom, abs_core);
     const bad = if (os == .windows) "C:\\roms\\\xff" else "/roms/\xff\xfe";
     s.launched(bad, "relative.sfc", abs_core);
@@ -478,8 +485,8 @@ test "a path that isn't absolute or valid UTF-8 isn't remembered; the rest is" {
 test "audio: saved once, a second after the first unsaved change; nothing when unchanged" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s: Store = .init(testing.allocator, testing.io, tmp.dir);
-    defer freeState(testing.allocator, s.state);
+    var s: Store = .init(testing.allocator, testing.io, try ownDir(&tmp));
+    defer s.deinit();
     const ms = std.time.ns_per_ms;
     s.setAudio(.{ .volume_pct = 80 }, 0);
     try testing.expectEqual(@as(?i96, audio_delay_ns), s.deadline());
@@ -515,16 +522,20 @@ test "startAudio: a number unmuted; last is the saved level, else full volume" {
     s.deinit();
 }
 
-test "sweep removes stale temp files of state.json" {
+test "openIn sweeps stale temp files of state.json, then loads" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
+    try writeFile(tmp.dir, file_name, "{\"version\":1,\"dir\":" ++ js(abs) ++ "}");
     var old = try atomic.createTemp(testing.io, tmp.dir, file_name);
     try old.close();
-    const now = Io.Timestamp.now(testing.io, .real);
     {
         const f = try tmp.dir.openFile(testing.io, old.name(), .{ .mode = .read_write });
         defer f.close(testing.io);
-        try f.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = now.subDuration(.fromSeconds(2 * 60 * 60)) } });
+        const two_hours_ago = Io.Timestamp.now(testing.io, .real).subDuration(.fromSeconds(2 * 60 * 60));
+        try f.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = two_hours_ago } });
     }
-    try testing.expectEqual(@as(u32, 1), try atomic.sweepTemps(testing.io, tmp.dir, now, atomic.default_temp_max_age));
+    var s: Store = .openIn(testing.allocator, testing.io, try ownDir(&tmp));
+    defer s.deinit();
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, old.name(), .{}));
+    try expectStr(abs, s.state.dir);
 }
