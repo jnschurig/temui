@@ -939,7 +939,7 @@ test "an unusable save directory turns saving off with a notice; the game runs" 
     const lv = logs.quiet(); // the warning is expected
     defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const bad = try std.mem.print(&pb, "{s}{c}file{c}saves", .{ h.dir, std.Io.Dir.path.sep, std.Io.Dir.path.sep });
     try h.start(.{ .dir = bad });
     try testing.expect(h.g.saves.saving == null);
@@ -1052,7 +1052,7 @@ test "a core without save states, and saving off, say so" {
 
     defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try h.start(.{ .dir = try std.mem.print(&pb, "{s}{c}file", .{ h.dir, std.Io.Dir.path.sep }) });
     h.g.saves.save(.quick);
     try h.tick();
