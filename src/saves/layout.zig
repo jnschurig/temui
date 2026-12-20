@@ -52,7 +52,7 @@ pub const System = enum {
 /// The longest ROM stem saves are kept for: `<rom>.srm.bak` and the
 /// temporary name of `<rom>.srm` stay within `atomic.max_name` and the
 /// usual 255-byte file name limit.
-pub const max_stem = 180;
+const max_stem = 180;
 
 /// Room for any relative path made here.
 pub const max_path = 512;

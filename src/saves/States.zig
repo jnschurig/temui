@@ -22,7 +22,7 @@ const log = std.log.scoped(.saves);
 const States = @This();
 
 /// The largest state file read: far above any real core's state.
-pub const max_file = 256 << 20;
+const max_file = 256 << 20;
 
 /// Room for a notice about one state.
 pub const Notice = [names.max_bytes + 96]u8;

@@ -15,15 +15,15 @@
 const std = @import("std");
 const Io = std.Io;
 
-pub const magic = "TEMUISTA";
-pub const version: u32 = 1;
+const magic = "TEMUISTA";
+const version: u32 = 1;
 
 /// Magic to payload length.
 const fixed_len = magic.len + 4 + 4 + 8 + 8 + 8;
 /// Core names and versions longer than this are cut short.
-pub const max_text = 255;
+const max_text = 255;
 /// The longest version-1 header.
-pub const max_header = fixed_len + 2 * (2 + max_text);
+const max_header = fixed_len + 2 * (2 + max_text);
 /// Headers longer than this are refused as bad (a corrupt length).
 const max_header_read = 64 * 1024;
 
@@ -36,7 +36,7 @@ pub const Header = struct {
 };
 
 /// Writes `h`'s header (its `payload_len` is `payload.len`) then `payload`.
-pub fn encode(w: *Io.Writer, h: Header, payload: []const u8) Io.Writer.Error!void {
+fn encode(w: *Io.Writer, h: Header, payload: []const u8) Io.Writer.Error!void {
     var hp = h;
     hp.payload_len = payload.len;
     try encodeHeader(w, hp);
@@ -65,7 +65,7 @@ pub fn headerLen(h: Header) usize {
 }
 
 /// The encoded size of a state with `h`'s core strings and `payload_len`.
-pub fn encodedLen(h: Header, payload_len: usize) usize {
+fn encodedLen(h: Header, payload_len: usize) usize {
     return fixed_len + 2 + @min(h.core_name.len, max_text) + 2 + @min(h.core_version.len, max_text) + payload_len;
 }
 
