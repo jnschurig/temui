@@ -17,7 +17,7 @@ const text = @import("text.zig");
 
 const log = std.log.scoped(.cores);
 
-pub const max_redirects = 3;
+const max_redirects = 3;
 /// Longer URLs (ours or a redirect's) are refused.
 const max_url_len = 2048;
 /// How often the caller checks timeouts and redraws progress (≤ 10 a second).
@@ -396,7 +396,7 @@ fn resolve(base: []const u8, location: []const u8, out: *[max_url_len]u8) ?[]con
 
 /// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) in seconds since the
 /// epoch, or null for anything else.
-pub fn parseHttpDate(s: []const u8) ?u64 {
+fn parseHttpDate(s: []const u8) ?u64 {
     var it = std.mem.tokenizeScalar(u8, s, ' ');
     _ = it.next() orelse return null; // day name
     const day = std.fmt.parseInt(u8, it.next() orelse return null, 10) catch return null;

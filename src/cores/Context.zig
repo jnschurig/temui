@@ -62,7 +62,7 @@ pub const Limits = struct {
     sig_bytes: u64 = 4 * 1024,
 };
 
-pub const default_base_url = "https://buildbot.libretro.com/nightly";
+const default_base_url = "https://buildbot.libretro.com/nightly";
 pub const base_url_env = "TEMUI_BUILDBOT_URL";
 
 pub fn now(c: *const Context) Io.Timestamp {

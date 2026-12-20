@@ -5,7 +5,7 @@
 const std = @import("std");
 const catalog = @import("catalog.zig");
 
-pub const current_version = 1;
+const current_version = 1;
 
 pub const Verification = union(enum) {
     /// Verified against the built-in key with this id (16 hex characters).
