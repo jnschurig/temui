@@ -107,7 +107,7 @@ const rom_extensions = [_]struct { []const u8, System }{
 
 /// The system a ROM's extension maps to (case-insensitive), or null.
 pub fn systemForRom(path: []const u8) ?System {
-    const ext = std.fs.path.extension(path);
+    const ext = std.Io.Dir.path.extension(path);
     for (rom_extensions) |m| if (std.ascii.eqlIgnoreCase(ext, m[0])) return m[1];
     return null;
 }
@@ -188,7 +188,7 @@ pub const LibNameBuf = [max_core_name + "_libretro.dylib".len]u8;
 /// `{core}_libretro.{ext}`. `core` must be a valid core name.
 pub fn libFileName(buf: *LibNameBuf, core: []const u8, platform: Platform) []const u8 {
     std.debug.assert(validCoreName(core));
-    return std.fmt.bufPrint(buf, "{s}_libretro.{s}", .{ core, platform.libExt() }) catch unreachable;
+    return std.mem.print(buf, "{s}_libretro.{s}", .{ core, platform.libExt() }) catch unreachable;
 }
 
 // ---------------------------------------------------------------- tests

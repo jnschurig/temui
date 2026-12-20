@@ -152,7 +152,7 @@ fn addCheckTests(b: *std.Build) *std.Build.Step {
 fn addBench(b: *std.Build, target: std.Build.ResolvedTarget, check_tests: *std.Build.Step) void {
     // Measurements need optimized code, so the bench has its own optimize
     // option; `-Doptimize` (temui's) does not apply to it.
-    const optimize = b.option(std.builtin.OptimizeMode, "bench-optimize", "Optimize mode for temui-bench (default fast)") orelse .fast;
+    const optimize = b.option(std.lang.Optimize, "bench-optimize", "Optimize mode for temui-bench (default fast)") orelse .fast;
     const testcore = makeTestCore(b, target, optimize);
     const options = b.addOptions();
     options.addOption([]const u8, "optimize", @tagName(optimize));
@@ -177,7 +177,7 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget, check_tests: *std.B
 fn benchModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     options: *std.Build.Step.Options,
 ) *std.Build.Module {
     return b.createModule(.{
@@ -195,7 +195,7 @@ fn benchModule(
 fn makeExe(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     return b.addExecutable(.{ .name = "temui", .root_module = makeModule(b, target, optimize, "src/main.zig") });
 }
@@ -204,7 +204,7 @@ fn makeExe(
 fn libretroModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Module {
     return b.addTranslateC(.{
         .root_source_file = b.path("vendor/libretro/libretro.h"),
@@ -217,7 +217,7 @@ fn libretroModule(
 fn makeTestCore(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     return b.addLibrary(.{
         .name = "temui_test_libretro",
@@ -243,7 +243,7 @@ fn testCoreFileName(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 
 fn makeModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     root: []const u8,
 ) *std.Build.Module {
     const options = b.addOptions();
@@ -291,8 +291,8 @@ fn cachedLib(
     b: *std.Build,
     name: []const u8,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    make: *const fn (*std.Build, std.Build.ResolvedTarget, std.builtin.OptimizeMode) *std.Build.Step.Compile,
+    optimize: std.lang.Optimize,
+    make: *const fn (*std.Build, std.Build.ResolvedTarget, std.lang.Optimize) *std.Build.Step.Compile,
 ) *std.Build.Step.Compile {
     const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
     const key = b.fmt("{s}/{s}/{s}/{s}", .{ name, triple, target.result.cpu.model.name, @tagName(optimize) });
@@ -307,7 +307,7 @@ fn cachedLib(
 fn lua(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     return cachedLib(b, "lua", target, optimize, makeLua);
 }
@@ -315,7 +315,7 @@ fn lua(
 fn makeLua(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .target = target,
@@ -340,7 +340,7 @@ fn makeLua(
 fn miniaudio(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     return cachedLib(b, "miniaudio", target, optimize, makeMiniaudio);
 }
@@ -348,7 +348,7 @@ fn miniaudio(
 fn makeMiniaudio(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step.Compile {
     const mod = b.createModule(.{
         .target = target,

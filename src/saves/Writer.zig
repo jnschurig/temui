@@ -299,7 +299,7 @@ test "deinit finishes pending jobs" {
     try w.start();
     for (0..20) |i| {
         var nb: [16]u8 = undefined;
-        try w.submit(testTag(@intCast(i)), "s", try std.fmt.bufPrint(&nb, "f{d}", .{i}), try dupe("data"), false);
+        try w.submit(testTag(@intCast(i)), "s", try std.mem.print(&nb, "f{d}", .{i}), try dupe("data"), false);
     }
     w.deinit();
     try expectFile(tmp.dir, "s/f0", "data");

@@ -60,7 +60,7 @@ pub fn deinit(s: *Server) void {
 
 /// `http://127.0.0.1:<port><path>`.
 pub fn url(s: *const Server, buf: []u8, path: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}{s}", .{ s.port, path }) catch unreachable;
+    return std.mem.print(buf, "http://127.0.0.1:{d}{s}", .{ s.port, path }) catch unreachable;
 }
 
 /// How many requests `path` has received (0 for an unknown path).

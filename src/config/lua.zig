@@ -180,7 +180,7 @@ pub fn run(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
         .empty_modules = opts.empty_modules,
         .deadline = Io.Timestamp.now(io, .awake).addDuration(opts.budget),
     };
-    const name_z = try std.fmt.allocPrintSentinel(arena, "@{s}", .{opts.name}, 0);
+    const name_z = try arena.printSentinel("@{s}", .{opts.name}, 0);
     const cfg: CConfig = .{
         .user = &r,
         .chunk = opts.source.ptr,
@@ -408,26 +408,26 @@ fn findModule(r: *Run, name: []const u8) error{OutOfMemory}!Found {
     const rel = try r.arena.dupe(u8, name);
     std.mem.replaceScalar(u8, rel, '.', '/');
     const candidates = [_][]const u8{
-        try std.fmt.allocPrint(r.arena, "{s}.lua", .{rel}),
-        try std.fmt.allocPrint(r.arena, "{s}/init.lua", .{rel}),
+        try r.arena.print("{s}.lua", .{rel}),
+        try r.arena.print("{s}/init.lua", .{rel}),
     };
     for (candidates) |c| {
         const native = try r.arena.dupe(u8, c);
-        if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, native, '/', std.fs.path.sep);
-        const path = try std.fs.path.join(r.arena, &.{ dir, native });
+        if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, native, '/', Io.Dir.path.sep);
+        const path = try Io.Dir.path.join(r.arena, &.{ dir, native });
         const bytes = Io.Dir.cwd().readFileAlloc(r.io, path, r.arena, .limited(max_module_bytes)) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: module is larger than {d} KiB", .{ c, max_module_bytes / 1024 }) },
-            else => return .{ .unreadable = try std.fmt.allocPrint(r.arena, "{s}: {s}", .{ c, fs_reason.of(err) }) },
+            error.StreamTooLong => return .{ .unreadable = try r.arena.print("{s}: module is larger than {d} KiB", .{ c, max_module_bytes / 1024 }) },
+            else => return .{ .unreadable = try r.arena.print("{s}: {s}", .{ c, fs_reason.of(err) }) },
         };
-        return .{ .source = .{ .bytes = bytes, .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{c}, 0) } };
+        return .{ .source = .{ .bytes = bytes, .name = try r.arena.printSentinel("@{s}", .{c}, 0) } };
     }
     for (r.empty_modules) |m| if (std.mem.eql(u8, m, name)) return .{ .source = .{
         .bytes = "return {}",
-        .name = try std.fmt.allocPrintSentinel(r.arena, "@{s}", .{candidates[0]}, 0),
+        .name = try r.arena.printSentinel("@{s}", .{candidates[0]}, 0),
     } };
-    return .{ .not_found = try std.fmt.allocPrint(r.arena, "no file '{s}' or '{s}' in the config directory", .{ candidates[0], candidates[1] }) };
+    return .{ .not_found = try r.arena.print("no file '{s}' or '{s}' in the config directory", .{ candidates[0], candidates[1] }) };
 }
 
 /// Dot-separated parts, each non-empty, of ASCII letters, digits, `_`, `-`:
@@ -540,7 +540,7 @@ test "syntax and runtime errors carry file:line" {
     try testing.expect(std.mem.startsWith(u8, syntax, "config.lua:2: "));
     const runtime = try expectFailed(try runSource(a, "local t = nil\n\nreturn t.x"));
     try testing.expect(std.mem.startsWith(u8, runtime, "config.lua:3: "));
-    try testing.expect(std.mem.indexOf(u8, runtime, "attempt to index") != null);
+    try testing.expect(std.mem.find(u8, runtime, "attempt to index") != null);
     const thrown = try expectFailed(try runSource(a, "error('nope')"));
     try testing.expectEqualStrings("config.lua:1: nope", thrown);
     const table_err = try expectFailed(try runSource(a, "error({})"));
@@ -551,7 +551,7 @@ test "precompiled chunks are refused" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const msg = try expectFailed(try runSource(arena.allocator(), "\x1bLua\x55\x00"));
-    try testing.expect(std.mem.indexOf(u8, msg, "binary") != null);
+    try testing.expect(std.mem.find(u8, msg, "binary") != null);
 }
 
 test "an endless loop stops at the budget" {
@@ -570,7 +570,7 @@ test "an endless loop stops at the budget" {
         const res = try run(testing.io, a, .{ .source = src, .name = "config.lua", .budget = .fromMilliseconds(100) });
         const msg = try expectFailed(res);
         try testing.expect(std.mem.startsWith(u8, msg, "config.lua:"));
-        try testing.expect(std.mem.indexOf(u8, msg, "100 ms limit") != null);
+        try testing.expect(std.mem.find(u8, msg, "100 ms limit") != null);
     }
 }
 
@@ -609,7 +609,7 @@ test "a table that contains itself is an error" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const msg = try expectFailed(try runSource(arena.allocator(), "local t = {}\nt.self = t\nreturn t"));
-    try testing.expect(std.mem.indexOf(u8, msg, "nested more than 64 levels") != null);
+    try testing.expect(std.mem.find(u8, msg, "nested more than 64 levels") != null);
 }
 
 test "require finds sibling modules and nothing else" {
@@ -635,8 +635,8 @@ test "require finds sibling modules and nothing else" {
     try testing.expectEqual(true, v.get("same").?.boolean);
 
     const missing = try expectFailed(try run(testing.io, a, .{ .source = "require('nope')", .name = "config.lua", .module_dir = dir }));
-    try testing.expect(std.mem.indexOf(u8, missing, "module 'nope' not found") != null);
-    try testing.expect(std.mem.indexOf(u8, missing, "nope.lua") != null);
+    try testing.expect(std.mem.find(u8, missing, "module 'nope' not found") != null);
+    try testing.expect(std.mem.find(u8, missing, "nope.lua") != null);
 
     const bad = try expectFailed(try run(testing.io, a, .{ .source = "require('theme.bad')", .name = "config.lua", .module_dir = dir }));
     try testing.expect(std.mem.startsWith(u8, bad, "theme/bad.lua:3: "));
@@ -644,7 +644,7 @@ test "require finds sibling modules and nothing else" {
     // Nothing outside the directory, and no C modules.
     for ([_][]const u8{ "require('..keys')", "require('/etc/passwd')", "require('a\\\\b')" }) |src| {
         const m = try expectFailed(try run(testing.io, a, .{ .source = src, .name = "config.lua", .module_dir = dir }));
-        try testing.expect(std.mem.indexOf(u8, m, "not a module name") != null);
+        try testing.expect(std.mem.find(u8, m, "not a module name") != null);
     }
     const loadlib = try expectValue(try run(testing.io, a, .{
         .source = "return { loadlib = package.loadlib == nil, cpath = package.cpath, n = #package.searchers }",
@@ -680,7 +680,7 @@ test "require: an empty module when its file is missing, and the names asked for
     var plain = opts;
     plain.empty_modules = &.{};
     plain.source = "require('controls')";
-    try testing.expect(std.mem.indexOf(u8, try expectFailed(try run(testing.io, a, plain)), "module 'controls' not found") != null);
+    try testing.expect(std.mem.find(u8, try expectFailed(try run(testing.io, a, plain)), "module 'controls' not found") != null);
 
     // The file wins when it exists.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "controls.lua", .data = "return { x = 1 }" });
@@ -728,7 +728,7 @@ test "a config dir with non-ASCII characters and ';' works" {
     try d.writeFile(testing.io, .{ .sub_path = "config.lua", .data = src });
     try d.writeFile(testing.io, .{ .sub_path = "mod.lua", .data = "return { x = 'é' }" });
     const dir = try d.realPathFileAlloc(testing.io, ".", a);
-    const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ dir, "config.lua" }), a, .limited(1024));
+    const bytes = try Io.Dir.cwd().readFileAlloc(testing.io, try Io.Dir.path.join(a, &.{ dir, "config.lua" }), a, .limited(1024));
     const v = try expectValue(try run(testing.io, a, .{ .source = bytes, .name = "config.lua", .module_dir = dir }));
     try testing.expectEqualStrings("é", v.get("m").?.string);
 }

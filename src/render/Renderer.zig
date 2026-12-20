@@ -136,7 +136,7 @@ fn draw(r: *Renderer, frame: Frame, rect: Rect) ![]u8 {
 /// Whether `out` contains an ECH (`CSI n X`), i.e. a margin clear.
 fn hasEch(out: []const u8) bool {
     var rest = out;
-    while (std.mem.indexOf(u8, rest, "\x1b[")) |at| {
+    while (std.mem.find(u8, rest, "\x1b[")) |at| {
         var j = at + 2;
         while (j < rest.len and std.ascii.isDigit(rest[j])) j += 1;
         if (j < rest.len and j > at + 2 and rest[j] == 'X') return true;
@@ -190,8 +190,8 @@ test "present twice: cell backends write nothing; kitty sends the next id" {
         defer gpa.free(again);
         switch (b) {
             .kitty => {
-                try testing.expect(std.mem.indexOf(u8, again, "a=T,i=42,") != null);
-                try testing.expect(std.mem.indexOf(u8, again, "a=d,d=i,i=41,") != null);
+                try testing.expect(std.mem.find(u8, again, "a=T,i=42,") != null);
+                try testing.expect(std.mem.find(u8, again, "a=d,d=i,i=41,") != null);
                 // No margin clear: the rect didn't change.
                 try testing.expect(!hasEch(again));
             },
@@ -233,7 +233,7 @@ test "rect change, aspect change and resize force a full redraw with margin clea
         for (outs) |out| {
             try testing.expect(std.mem.startsWith(u8, out, sgr.reset) and hasEch(out));
             switch (b) {
-                .kitty => try testing.expect(std.mem.indexOf(u8, out, "a=T,") != null),
+                .kitty => try testing.expect(std.mem.find(u8, out, "a=T,") != null),
                 // 55×24 at 8:7; 4:3 at 10×20 px cells fits 64×24.
                 .halfblock, .ascii => try testing.expect((try golden.scan(out)).glyphs >= 55 * 24),
             }
@@ -445,8 +445,8 @@ test "kitty: placements carry the choice's z-index" {
         const out = try draw(&r, frame, .{ .cols = 2, .rows = 1 });
         defer gpa.free(out);
         var buf: [32]u8 = undefined;
-        const key = try std.fmt.bufPrint(&buf, ",z={d},", .{z});
-        try testing.expectEqual(z != 0, std.mem.indexOf(u8, out, key) != null);
-        try testing.expectEqual(z != 0, std.mem.indexOf(u8, out, ",z=") != null);
+        const key = try std.mem.print(&buf, ",z={d},", .{z});
+        try testing.expectEqual(z != 0, std.mem.find(u8, out, key) != null);
+        try testing.expectEqual(z != 0, std.mem.find(u8, out, ",z=") != null);
     }
 }

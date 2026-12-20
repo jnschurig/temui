@@ -80,7 +80,7 @@ pub fn list(ctx: *const Context) !u8 {
                 log.warn("list: cannot check {s}: {t}", .{ core, err });
                 var r: Row = @splat(ascii("-"));
                 r[0] = ascii(core);
-                r[6] = ascii(try std.fmt.allocPrint(arena, "unreadable ({t})", .{err}));
+                r[6] = ascii(try arena.print("unreadable ({t})", .{err}));
                 break :blk r;
             },
         };
@@ -261,12 +261,12 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     var lbuf: catalog.LibNameBuf = undefined;
     const lib_name = r.store.libName(&lbuf, core);
     const dir = ctx.source.platform.buildbotDir().?;
-    const zip_url = try std.fmt.allocPrint(gpa, "{s}/{s}/latest/{s}.zip", .{ ctx.source.base_url, dir, lib_name });
+    const zip_url = try gpa.print("{s}/{s}/latest/{s}.zip", .{ ctx.source.base_url, dir, lib_name });
     errdefer gpa.free(zip_url);
 
     // 1. The zip, to a temporary file that is always deleted.
     var zbuf: [@sizeOf(catalog.LibNameBuf) + ".zip".len]u8 = undefined;
-    const zip_name = std.fmt.bufPrint(&zbuf, "{s}.zip", .{lib_name}) catch unreachable;
+    const zip_name = std.mem.print(&zbuf, "{s}.zip", .{lib_name}) catch unreachable;
     var zip_tmp = try r.store.createTemp(zip_name);
     defer zip_tmp.discard();
     log.info("downloading {f}", .{text.redacted(zip_url)});
@@ -389,7 +389,7 @@ const max_sig_bytes = 4096;
 /// without the flag, a network error or a malformed file is reported.
 fn fetchSig(r: *Run, core: []const u8, lib_name: []const u8, buf: *[max_sig_bytes]u8) !?sig.Sig {
     const ctx = r.ctx;
-    const url = try std.fmt.allocPrint(ctx.gpa, "{s}/{s}/latest/{s}.sig", .{ ctx.source.base_url, ctx.source.platform.buildbotDir().?, lib_name });
+    const url = try ctx.gpa.print("{s}/{s}/latest/{s}.sig", .{ ctx.source.base_url, ctx.source.platform.buildbotDir().?, lib_name });
     defer ctx.gpa.free(url);
     var out: Writer = .fixed(buf);
     var diag: Fetcher.Diagnostic = .{};

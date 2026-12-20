@@ -108,7 +108,7 @@ pub fn run(
     });
     defer s.controls.deinit();
     log.info("controls: {t}", .{p.system});
-    const name = std.fs.path.stem(p.rom);
+    const name = std.Io.Dir.path.stem(p.rom);
     s.modes = .init(.{ .path = term.path, .keys = p.tuning.keys, .mapping = s.controls.mapping(p.system), .game_name = name, .paused = p.paused, .quit_resumes = game.quitResumes() });
     if (opts.startup_notice.len > 0) s.modes.showNotice(opts.startup_notice, clock.now());
     const start = clock.now();

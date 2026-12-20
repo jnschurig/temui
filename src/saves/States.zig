@@ -211,7 +211,7 @@ pub const Loaded = struct {
 /// game and unserializes it. Every refusal leaves the core as it was.
 pub fn load(s: *States, which: layout.Which) LoadError!Loaded {
     var lb: [names.max_bytes + 16]u8 = undefined;
-    const label = std.fmt.bufPrint(&lb, "{f}", .{which}) catch unreachable;
+    const label = std.mem.print(&lb, "{f}", .{which}) catch unreachable;
     if (!supported()) return refuseUnsupported(label);
     s.writer.drain();
     var db: layout.PathBuf = undefined;
@@ -473,7 +473,7 @@ pub fn deleteNamed(s: *States, name: []const u8) !void {
     var nb: layout.PathBuf = undefined;
     const file = layout.stateName(&nb, .{ .named = name });
     var bb: [layout.max_path + 4]u8 = undefined;
-    const bak = std.fmt.bufPrint(&bb, "{s}.bak", .{file}) catch unreachable;
+    const bak = std.mem.print(&bb, "{s}.bak", .{file}) catch unreachable;
     dir.rename(file, dir, bak, s.root.io) catch |err| switch (err) {
         error.FileNotFound => return error.Empty,
         else => {

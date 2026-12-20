@@ -33,7 +33,7 @@ pub fn loadFrame60(gpa: std.mem.Allocator) !layout.Frame {
 /// update can never pass silently.
 pub fn check(name: []const u8, got: []const u8) !void {
     const gpa = testing.allocator;
-    const path = try std.fs.path.join(gpa, &.{ test_options.golden_dir, name });
+    const path = try std.Io.Dir.path.join(gpa, &.{ test_options.golden_dir, name });
     defer gpa.free(path);
     const cwd = std.Io.Dir.cwd();
     const want: ?[]u8 = cwd.readFileAlloc(testing.io, path, gpa, .limited(16 << 20)) catch |err| switch (err) {
@@ -49,7 +49,7 @@ pub fn check(name: []const u8, got: []const u8) !void {
         return error.GoldenUpdated;
     }
     if (want) |w| {
-        const at = std.mem.indexOfDiff(u8, w, got) orelse @min(w.len, got.len);
+        const at = std.mem.findDiff(u8, w, got) orelse @min(w.len, got.len);
         std.debug.print("golden {s}: differs at byte {d} (want {d} bytes, got {d}); regenerate with `zig build test -Dupdate-goldens` if intended\n", .{ name, at, w.len, got.len });
         return error.GoldenMismatch;
     }
@@ -87,7 +87,7 @@ const Walker = struct {
         w.i = end + 1;
         if (w.out[end] != 'H') return .other;
         const params = w.out[start..end];
-        const semi = std.mem.indexOfScalar(u8, params, ';') orelse return error.BadCup;
+        const semi = std.mem.findScalar(u8, params, ';') orelse return error.BadCup;
         return .{ .cup = .{
             .row = try std.fmt.parseInt(u32, params[0..semi], 10),
             .col = try std.fmt.parseInt(u32, params[semi + 1 ..], 10),

@@ -429,7 +429,7 @@ test "validation errors are all reported" {
     try f.d.write("temui/config.lua", "return { audio = { step = 0, volume = 'loud' } }");
     const r = try f.run(&.{ "play", "g" });
     const m = try Fixture.message(r);
-    try testing.expect(std.mem.indexOf(u8, m, "2 errors in config ") != null);
+    try testing.expect(std.mem.find(u8, m, "2 errors in config ") != null);
     try testing.expect(std.mem.endsWith(u8, m, ":\n  audio.step: expected an integer from 1 to 100, got 0\n  audio.volume: expected \"last\" or an integer from 0 to 100, got \"loud\"\n"));
 }
 
@@ -480,7 +480,7 @@ test "a named mode key from a flag, as ctrl+ too" {
     }
     const bad = try f.run(&.{ "play", "g", "--mode-key", "ctrl-c" });
     try testing.expectEqual(Failure.Kind.flags, bad.err.kind);
-    try testing.expect(std.mem.indexOf(u8, bad.err.messages[0], "reserved for quitting; it can't be used") != null);
+    try testing.expect(std.mem.find(u8, bad.err.messages[0], "reserved for quitting; it can't be used") != null);
 }
 
 test "help and version: valid flags apply, bad ones don't stop them" {
@@ -601,11 +601,11 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
     try f.d.write("temui/config.lua", "return { input = { leader = 'g' }, controls = require 'controls' }");
     var shadow = (try f.run(&.{ "play", "g" })).ok;
     defer shadow.deinit();
-    try testing.expect(std.mem.indexOf(u8, try startupNotice(a, &shadow), "select (game") != null);
+    try testing.expect(std.mem.find(u8, try startupNotice(a, &shadow), "select (game") != null);
     try f.d.write("temui/controls.lua", "return { snes = { { keys = { select = 'v' } } }, nes = { { keys = { select = 'v' } } }, gb = { { keys = { select = 'v' } } }, retropad = { { keys = { select = 'v' } } } }");
     var moved = (try f.run(&.{ "play", "g" })).ok;
     defer moved.deinit();
-    try testing.expect(std.mem.indexOf(u8, try startupNotice(a, &moved), "select (game") == null);
+    try testing.expect(std.mem.find(u8, try startupNotice(a, &moved), "select (game") == null);
 }
 
 const gb_m = "return { gb = { { keys = { a = 'm' } } } }";
@@ -664,7 +664,7 @@ test "controls.lua: a broken file is exit 2 with file:line, required or not" {
         const r = try f.run(&.{ "play", "g" });
         try testing.expectEqual(Failure.Kind.file, r.err.kind);
         try testing.expect(std.mem.endsWith(u8, r.err.path, "controls.lua"));
-        try testing.expect(std.mem.indexOf(u8, try Fixture.message(r), "\n  controls.lua:2: ") != null);
+        try testing.expect(std.mem.find(u8, try Fixture.message(r), "\n  controls.lua:2: ") != null);
     }
 }
 

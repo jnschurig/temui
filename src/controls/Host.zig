@@ -174,7 +174,7 @@ fn apply(h: *Host, t: i96) Outcome {
 fn save(h: *Host, sys: map.System) void {
     log.info("controls.{t} changed", .{sys});
     h.store.save(h.io, h.gpa) catch |err| {
-        const first = std.fmt.bufPrint(&h.err_buf, "Could not save controls.lua: {t}", .{err}) catch &h.err_buf;
+        const first = std.mem.print(&h.err_buf, "Could not save controls.lua: {t}", .{err}) catch &h.err_buf;
         h.screen.showError(&.{ first, "The change lasts until temui quits." }, &h.fx);
     };
 }
@@ -212,7 +212,7 @@ const Fixture = struct {
         errdefer tmp.cleanup();
         const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
         defer testing.allocator.free(dir);
-        f.* = .{ .tmp = tmp, .path = try std.fs.path.join(testing.allocator, &.{ dir, "controls.lua" }) };
+        f.* = .{ .tmp = tmp, .path = try Io.Dir.path.join(testing.allocator, &.{ dir, "controls.lua" }) };
         var store: Store = .init(&f.cfg, f.path);
         store.required = true;
         f.h.init(testing.allocator, testing.io, store, .{}, .{ .cols = 80, .rows = 24 });
@@ -249,7 +249,7 @@ const Fixture = struct {
 
     /// Selects button `b`'s row in the open system's view.
     fn selectRow(f: *Fixture, b: map.Button) void {
-        f.h.screen.row = @intCast(std.mem.indexOfScalar(map.Button, f.h.screen.system.buttons(), b).?);
+        f.h.screen.row = @intCast(std.mem.findScalar(map.Button, f.h.screen.system.buttons(), b).?);
     }
 };
 
@@ -276,7 +276,7 @@ test "a rebind reaches the running core on the next frame, and is saved" {
     // Saved at once.
     const saved = try f.tmp.dir.readFileAlloc(testing.io, "controls.lua", testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(saved);
-    try testing.expect(std.mem.indexOf(u8, saved, "a = \"m\"") != null);
+    try testing.expect(std.mem.find(u8, saved, "a = \"m\"") != null);
 
     // The leader closes it: back to game mode, running again.
     const c = f.char(' ');
@@ -345,8 +345,8 @@ test "a failed save keeps the change and shows a box" {
     defer f.destroy();
     // A path under a file: the directory can't be created, even as root.
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
-    const dir = std.fs.path.dirname(f.path).?;
-    const bad = try std.fs.path.join(testing.allocator, &.{ dir, "file", "controls.lua" });
+    const dir = Io.Dir.path.dirname(f.path).?;
+    const bad = try Io.Dir.path.join(testing.allocator, &.{ dir, "file", "controls.lua" });
     defer testing.allocator.free(bad);
     f.h.store.path = bad;
     // The failure is logged as a warning, which this test expects.

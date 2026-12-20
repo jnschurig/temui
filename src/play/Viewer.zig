@@ -249,7 +249,7 @@ fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
             const slot = src.slots[item.key - '1'];
             if (slot == .empty and view.state_menu == .load) faint |= @as(u64, 1) << @intCast(n);
             break :blk slotLine(buf, item.key, slot);
-        } else std.fmt.bufPrint(buf, "{c}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
+        } else std.mem.print(buf, "{c}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
         n += 1;
     }
     return .{ .lines = v.menu_lines[0..n], .dim = faint };
@@ -263,12 +263,12 @@ fn slotLine(buf: *[menu_line_len]u8, key: u8, slot: States.Slot) []const u8 {
         .unreadable => "unreadable",
         .saved => |t| localtime.format(&tb, t),
     };
-    return std.fmt.bufPrint(buf, "{c}  {s}", .{ key, what }) catch unreachable; // short
+    return std.mem.print(buf, "{c}  {s}", .{ key, what }) catch unreachable; // short
 }
 
 fn audioHeader(buf: *[menu_header_len]u8, a: AudioStatus) []const u8 {
     return switch (a) {
-        .on => |s| std.fmt.bufPrint(buf, "volume {d} %{s}", .{ s.volume, if (s.muted) " · muted" else "" }) catch unreachable,
+        .on => |s| std.mem.print(buf, "volume {d} %{s}", .{ s.volume, if (s.muted) " · muted" else "" }) catch unreachable,
         // A long reason is cut; the box truncates to the screen anyway.
         .none => |why| blk: {
             const prefix = "no audio: ";
@@ -709,7 +709,7 @@ fn viewSource(seq: u64, view: Modes.View) Source {
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, hay, needle) != null;
+    return std.mem.find(u8, hay, needle) != null;
 }
 
 test "the first update presents; an unchanged frame is not re-sent" {
@@ -1117,7 +1117,7 @@ test "the state menus: a header, each slot's time or empty, empty slots faint in
     var want: [32]u8 = undefined;
     try testing.expectEqualStrings("load state", m.lines[0]);
     try testing.expectEqualStrings("1  empty", m.lines[1]);
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "3  {s}", .{localtime.format(&tb, t)}), m.lines[3]);
+    try testing.expectEqualStrings(try std.mem.print(&want, "3  {s}", .{localtime.format(&tb, t)}), m.lines[3]);
     try testing.expectEqualStrings("5  unreadable", m.lines[5]);
     try testing.expectEqualStrings("e  named states…", m.lines[10]);
     // Faint: the empty slots only.

@@ -112,5 +112,5 @@ test "format: the UI's names" {
         .{ "f1", "F1" },                         .{ "F12", "F12" },              .{ "ctrl-g", "Ctrl-G" },
         .{ "ctrl-]", "Ctrl-]" },                 .{ "ctrl-tab", "Ctrl-Tab" },    .{ "ctrl+enter", "Ctrl-Enter" },
         .{ "ctrl-backspace", "Ctrl-Backspace" }, .{ "ctrl-escape", "Ctrl-Esc" },
-    }) |c| try testing.expectEqualStrings(c[1], try std.fmt.bufPrint(&buf, "{f}", .{fmt(parse(c[0]))}));
+    }) |c| try testing.expectEqualStrings(c[1], try std.mem.print(&buf, "{f}", .{fmt(parse(c[0]))}));
 }

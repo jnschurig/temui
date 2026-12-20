@@ -97,7 +97,7 @@ pub const Rom = struct {
 
     /// `rom_path`'s file name without its extension.
     pub fn init(rom_path: []const u8, system: System) Error!Rom {
-        const s = std.fs.path.stem(rom_path);
+        const s = Io.Dir.path.stem(rom_path);
         if (s.len == 0) return error.EmptyName;
         if (s.len > max_stem) return error.NameTooLong;
         var r: Rom = .{ .system = system, .stem_len = s.len };
@@ -111,23 +111,23 @@ pub const Rom = struct {
 
     /// `saves/<system>`: SRAM, and the core's own files (`GET_SAVE_DIRECTORY`).
     pub fn sramDir(r: *const Rom, buf: *PathBuf) []const u8 {
-        return std.fmt.bufPrint(buf, "saves/{t}", .{r.system}) catch unreachable;
+        return std.mem.print(buf, "saves/{t}", .{r.system}) catch unreachable;
     }
 
     /// `<rom>.srm`.
     pub fn sramName(r: *const Rom, buf: *PathBuf) []const u8 {
-        return std.fmt.bufPrint(buf, "{s}.srm", .{r.stem()}) catch unreachable;
+        return std.mem.print(buf, "{s}.srm", .{r.stem()}) catch unreachable;
     }
 
     /// `<rom>.srm.bak`.
     pub fn sramBakName(r: *const Rom, buf: *PathBuf) []const u8 {
-        return std.fmt.bufPrint(buf, "{s}.srm.bak", .{r.stem()}) catch unreachable;
+        return std.mem.print(buf, "{s}.srm.bak", .{r.stem()}) catch unreachable;
     }
 
     /// `states/<system>/<rom>`, or its `named` directory for a named state.
     pub fn stateDir(r: *const Rom, buf: *PathBuf, which: Which) []const u8 {
         const tail: []const u8 = if (which == .named) "/named" else "";
-        return std.fmt.bufPrint(buf, "states/{t}/{s}{s}", .{ r.system, r.stem(), tail }) catch unreachable;
+        return std.mem.print(buf, "states/{t}/{s}{s}", .{ r.system, r.stem(), tail }) catch unreachable;
     }
 
     /// `states/<system>/<rom>/named`.
@@ -143,16 +143,16 @@ pub const state_ext = ".state";
 /// `<name>.state`.
 pub fn stateName(buf: *PathBuf, which: Which) []const u8 {
     return switch (which) {
-        .slot => |n| std.fmt.bufPrint(buf, "slot{d}" ++ state_ext, .{n}),
-        .quick => std.fmt.bufPrint(buf, "quick" ++ state_ext, .{}),
-        .@"resume" => std.fmt.bufPrint(buf, "resume" ++ state_ext, .{}),
-        .named => |n| std.fmt.bufPrint(buf, "{s}" ++ state_ext, .{n}),
+        .slot => |n| std.mem.print(buf, "slot{d}" ++ state_ext, .{n}),
+        .quick => std.mem.print(buf, "quick" ++ state_ext, .{}),
+        .@"resume" => std.mem.print(buf, "resume" ++ state_ext, .{}),
+        .named => |n| std.mem.print(buf, "{s}" ++ state_ext, .{n}),
     } catch unreachable;
 }
 
 /// `dir/name` in `buf`.
 pub fn join(buf: *PathBuf, dir: []const u8, name: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
+    return std.mem.print(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
 }
 
 /// `--state`'s value: a state file, or one of the ROM's states.
@@ -180,10 +180,10 @@ pub const StateArg = union(enum) {
             }
         }.f;
         if (text.len > 0 and text[0] == '~' and (text.len == 1 or isSep(text[1], win))) return .{ .path = text };
-        const abs = if (win) std.fs.path.isAbsoluteWindows(text) else std.fs.path.isAbsolutePosix(text);
+        const abs = if (win) Io.Dir.path.isAbsoluteWindows(text) else Io.Dir.path.isAbsolutePosix(text);
         if (abs) return .{ .path = text };
         const seps: []const u8 = if (win) "/\\:" else "/\\";
-        if (std.mem.indexOfAny(u8, text, seps) != null or std.mem.endsWith(u8, text, state_ext)) return error.RelativePath;
+        if (std.mem.findAny(u8, text, seps) != null or std.mem.endsWith(u8, text, state_ext)) return error.RelativePath;
         if (text.len == 1 and text[0] >= '1' and text[0] <= '9') return .{ .which = .{ .slot = text[0] - '0' } };
         if (std.mem.eql(u8, text, "quick")) return .{ .which = .quick };
         if (names.validate(text) != null) return error.BadName;
@@ -196,7 +196,7 @@ pub const StateArg = union(enum) {
 pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, which: Which) error{OutOfMemory}![]u8 {
     var db: PathBuf = undefined;
     var nb: PathBuf = undefined;
-    return std.fs.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
+    return Io.Dir.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
 }
 
 /// The save directory: `configured` (`saves.dir`, absolute) if set, else
@@ -363,8 +363,8 @@ test "a state name's file for a ROM" {
 
 test "which formats for notices" {
     var buf: [32]u8 = undefined;
-    try testing.expectEqualStrings("slot 3", try std.fmt.bufPrint(&buf, "{f}", .{Which{ .slot = 3 }}));
-    try testing.expectEqualStrings("'boss'", try std.fmt.bufPrint(&buf, "{f}", .{Which{ .named = "boss" }}));
+    try testing.expectEqualStrings("slot 3", try std.mem.print(&buf, "{f}", .{Which{ .slot = 3 }}));
+    try testing.expectEqualStrings("'boss'", try std.mem.print(&buf, "{f}", .{Which{ .named = "boss" }}));
     try testing.expect((Which{ .named = "a" }).eql(.{ .named = "a" }));
     try testing.expect(!(Which{ .slot = 1 }).eql(.{ .slot = 2 }));
 }

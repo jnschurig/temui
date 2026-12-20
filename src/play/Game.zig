@@ -181,7 +181,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.saves = .init(gpa, io, &g.notice);
     g.output = cfg.output orelse .{ .writeFn = writeTerminal };
     g.window = cfg.window;
-    const rom_dir = std.fs.path.dirname(cfg.rom_path) orelse ".";
+    const rom_dir = std.Io.Dir.path.dirname(cfg.rom_path) orelse ".";
     // The core's own files go under `saves/<system>/` too.
     const core_save_dir = if (cfg.saves) |sc| try g.saves.open(sc, cfg.rom_path) else null;
     defer if (core_save_dir) |d| gpa.free(d);
@@ -208,7 +208,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     });
 
     const si = host.systemInfo();
-    g.label = try std.fmt.allocPrint(gpa, "{s} · {s} {s}", .{ std.fs.path.stem(cfg.rom_path), si.name, si.version });
+    g.label = try gpa.print("{s} · {s} {s}", .{ std.Io.Dir.path.stem(cfg.rom_path), si.name, si.version });
     errdefer gpa.free(g.label);
 
     g.viewer = Viewer.init(gpa, io, cfg.choice, clk, g.output, .{
@@ -235,7 +235,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
                 .layout = cfg.panel_layout,
                 .icons = cfg.icons,
             },
-            .game = g.label[0..std.fs.path.stem(cfg.rom_path).len],
+            .game = g.label[0..std.Io.Dir.path.stem(cfg.rom_path).len],
         },
         .out = .init(gpa),
     };
@@ -939,8 +939,8 @@ test "an unusable save directory turns saving off with a notice; the game runs" 
     const lv = logs.quiet(); // the warning is expected
     defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
-    const bad = try std.fmt.bufPrint(&pb, "{s}{c}file{c}saves", .{ h.dir, std.fs.path.sep, std.fs.path.sep });
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bad = try std.mem.print(&pb, "{s}{c}file{c}saves", .{ h.dir, std.Io.Dir.path.sep, std.Io.Dir.path.sep });
     try h.start(.{ .dir = bad });
     try testing.expect(h.g.saves.saving == null);
     try h.tick();
@@ -1052,8 +1052,8 @@ test "a core without save states, and saving off, say so" {
 
     defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "" });
-    var pb: [std.fs.max_path_bytes]u8 = undefined;
-    try h.start(.{ .dir = try std.fmt.bufPrint(&pb, "{s}{c}file", .{ h.dir, std.fs.path.sep }) });
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try h.start(.{ .dir = try std.mem.print(&pb, "{s}{c}file", .{ h.dir, std.Io.Dir.path.sep }) });
     h.g.saves.save(.quick);
     try h.tick();
     try testing.expectStringEndsWith(h.modes.view().notice.?, "Can't save: saving is off (see the log)");
@@ -1307,7 +1307,7 @@ test "--state loads in place of the resume state, which is left as it is" {
     const before = try h.tmp.dir.readFileAlloc(testing.io, resume_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(before);
 
-    const file = try std.fs.path.join(testing.allocator, &.{ h.dir, "states/other/testcore/slot3.state" });
+    const file = try std.Io.Dir.path.join(testing.allocator, &.{ h.dir, "states/other/testcore/slot3.state" });
     defer testing.allocator.free(file);
     try h.start(.{ .state = .{ .path = file, .arg = .{ .which = .{ .slot = 3 } } } });
     // The state, then `--paused`'s step.
@@ -1330,7 +1330,7 @@ test "a --state that fails its checks fails the start, and nothing stays loaded"
     const lv = logs.quiet(); // the refusal is logged as a warning
     defer logs.restore(lv);
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "not a state" });
-    const file = try std.fs.path.join(testing.allocator, &.{ h.dir, "bad.state" });
+    const file = try std.Io.Dir.path.join(testing.allocator, &.{ h.dir, "bad.state" });
     defer testing.allocator.free(file);
     var diag: host.Diagnostic = .{};
     try testing.expectError(error.StateLoadFailed, h.start(.{ .state = .{ .path = file, .arg = .{ .path = file } }, .diag = &diag }));

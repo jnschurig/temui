@@ -130,7 +130,7 @@ fn expectCode(h: *Harness, want: u8, got: u8) !void {
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, haystack, needle) == null) {
+    if (std.mem.find(u8, haystack, needle) == null) {
         std.debug.print("expected to find '{s}' in:\n{s}\n", .{ needle, haystack });
         return error.TestUnexpectedResult;
     }
@@ -191,14 +191,14 @@ test "list: every status, aligned, version sanitized" {
     try expectContains(lines.items[1], " nes ");
 
     // The escape is replaced, so nothing reaches the terminal raw.
-    try testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
+    try testing.expect(std.mem.findScalar(u8, out, 0x1b) == null);
     try expectContains(lines.items[2], "v0.5.0?[2J");
 
     // Columns line up: every row's status starts where the header's does.
-    const col = std.mem.indexOf(u8, lines.items[0], "status").?;
+    const col = std.mem.find(u8, lines.items[0], "status").?;
     for (lines.items[1..]) |l| try testing.expect(l[col - 1] == ' ' and l[col] != ' ');
     // A broken record has no pin to show.
-    try testing.expect(std.mem.indexOf(u8, lines.items[3], "signed") == null);
+    try testing.expect(std.mem.find(u8, lines.items[3], "signed") == null);
 }
 
 test "list: no network" {
@@ -264,7 +264,7 @@ test "install: first install, then a no-op, even after upstream changes" {
     var lib_hash: [32]u8 = undefined;
     Sha256.hash(h.served.lib, &lib_hash, .{});
     const key_hex = testKeyHex();
-    const want = try std.fmt.allocPrint(gpa, "installed temui_test: temui test core 1, built 2026-11-27, signed (key {s}\u{2026}), sha256 {s}\n", .{ key_hex[0..8], &text.hexPrefix(lib_hash) });
+    const want = try gpa.print("installed temui_test: temui test core 1, built 2026-11-27, signed (key {s}\u{2026}), sha256 {s}\n", .{ key_hex[0..8], &text.hexPrefix(lib_hash) });
     defer gpa.free(want);
     try testing.expectEqualStrings(want, h.out.written());
     try testing.expectEqualStrings("", h.err.written());
@@ -392,7 +392,7 @@ test "install: a core the buildbot doesn't build, with the system's alternative"
     defer h.deinit();
     try h.serve(signed_platform);
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{ "gb", "nestopia" }, .{}));
-    const want = try std.fmt.allocPrint(testing.allocator,
+    const want = try testing.allocator.print(
         \\temui: gambatte is not available for {0s} on the buildbot; try: temui core install sameboy
         \\temui: nestopia is not available for {0s} on the buildbot
         \\
@@ -519,7 +519,7 @@ test "update: replaces the library and rewrites the pin" {
     try h.served.setUpstream(test_core, v2, build_time + day);
 
     try expectCode(&h, 0, try commands.update(&h.ctx, &.{test_core}, .{}));
-    const want = try std.fmt.allocPrint(testing.allocator, "updated temui_test: 2026-11-27 {s} \u{2192} 2026-11-28 {s}\n", .{
+    const want = try testing.allocator.print("updated temui_test: 2026-11-27 {s} \u{2192} 2026-11-28 {s}\n", .{
         &text.hexPrefix(hashOf(h.served.lib)), &text.hexPrefix(hashOf(v2)),
     });
     defer testing.allocator.free(want);
@@ -646,7 +646,7 @@ test "update repairs modified, missing and broken records" {
         // --check says so without changing anything.
         h.reset();
         try expectCode(&h, 10, try commands.update(&h.ctx, &.{test_core}, .{ .check = true }));
-        const want = try std.fmt.allocPrint(testing.allocator, "temui_test: {s}; temui core update temui_test would reinstall it\n", .{c[0]});
+        const want = try testing.allocator.print("temui_test: {s}; temui core update temui_test would reinstall it\n", .{c[0]});
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, h.out.written());
 

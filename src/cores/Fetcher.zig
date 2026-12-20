@@ -526,7 +526,7 @@ test "a body over the cap" {
     try h.start(&routes);
     defer h.deinit();
     try testing.expectError(error.TooLarge, h.get("/big", 64 * 1024));
-    try testing.expect(std.mem.indexOf(u8, h.diag.message(), "larger than 65536 bytes") != null);
+    try testing.expect(std.mem.find(u8, h.diag.message(), "larger than 65536 bytes") != null);
     _ = try h.get("/big", big.len);
     try testing.expectEqual(big.len, h.out.written().len);
 }
@@ -555,7 +555,7 @@ test "redirects: followed on loopback, refused off it, at most 3" {
     try testing.expectEqual(1, h.server.hits("/end"));
 
     try testing.expectError(error.RedirectRefused, h.get("/off", 1024));
-    try testing.expect(std.mem.indexOf(u8, h.diag.message(), "/off to http://example.com/x") != null);
+    try testing.expect(std.mem.find(u8, h.diag.message(), "/off to http://example.com/x") != null);
     try testing.expectError(error.RedirectRefused, h.get("/tls", 1024));
 }
 
@@ -586,7 +586,7 @@ test "a stalled body hits the stall timeout" {
     // Not early. No upper bound: the route stalls for an hour, so without
     // the timeout the test would hang until --test-timeout (D14).
     try testing.expect(elapsed >= 200);
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "stall timeout") != null);
+    try testing.expect(std.mem.find(u8, diag.message(), "stall timeout") != null);
 }
 
 test "a status reason with ESC is sanitized; credentials are redacted" {
@@ -600,14 +600,14 @@ test "a status reason with ESC is sanitized; credentials are redacted" {
     defer h.deinit();
     try testing.expectError(error.HttpStatus, h.get("/500", 1024));
     const msg = h.diag.message();
-    try testing.expect(std.mem.indexOfScalar(u8, msg, 0x1b) == null);
-    try testing.expect(std.mem.indexOfScalar(u8, msg, 0x07) == null);
+    try testing.expect(std.mem.findScalar(u8, msg, 0x1b) == null);
+    try testing.expect(std.mem.findScalar(u8, msg, 0x07) == null);
     try testing.expect(std.mem.endsWith(u8, msg, "HTTP 500 Bad?]52;c;AAAA? Thing"));
 
     var url_buf: [256]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://user:secret@127.0.0.1:{d}/500", .{h.server.port});
+    const url = try std.mem.print(&url_buf, "http://user:secret@127.0.0.1:{d}/500", .{h.server.port});
     try testing.expectError(error.HttpStatus, h.fetcher.get(url, &h.out.writer, 1024, null, &h.diag));
-    try testing.expect(std.mem.indexOf(u8, h.diag.message(), "secret") == null);
+    try testing.expect(std.mem.find(u8, h.diag.message(), "secret") == null);
     try testing.expect(std.mem.startsWith(u8, h.diag.message(), "http://127.0.0.1:"));
 }
 
@@ -618,7 +618,7 @@ test "a refused URL is reported without contacting anything" {
     var diag: Diagnostic = .{};
     var sink: Writer.Discarding = .init(&.{});
     try testing.expectError(error.UrlRefused, f.get("http://localhost:1/x", &sink.writer, 1, null, &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.message(), url_rule) != null);
+    try testing.expect(std.mem.find(u8, diag.message(), url_rule) != null);
 }
 
 test "progress draws on the given writer and is cleared" {
@@ -640,7 +640,7 @@ test "progress draws on the given writer and is cleared" {
     var buf: [256]u8 = undefined;
     try testing.expectError(error.StallTimeout, f.get(server.url(&buf, "/p"), &sink.writer, 1 << 20, .{ .line = .{ .out = &term.writer, .label = "x.zip" } }, &diag));
     const shown = term.written();
-    try testing.expect(std.mem.indexOf(u8, shown, "downloading x.zip  2 KiB / 8 KiB") != null);
+    try testing.expect(std.mem.find(u8, shown, "downloading x.zip  2 KiB / 8 KiB") != null);
     try testing.expect(std.mem.endsWith(u8, shown, "\r\x1b[2K"));
 }
 

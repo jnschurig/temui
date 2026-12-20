@@ -38,7 +38,7 @@ pub const Entry = struct {
     /// directory.
     pub fn stem(e: Entry) []const u8 {
         if (e.isDir()) return e.name;
-        return e.name[0 .. e.name.len - std.fs.path.extension(e.name).len];
+        return e.name[0 .. e.name.len - Io.Dir.path.extension(e.name).len];
     }
 };
 
@@ -377,7 +377,7 @@ test "a missing directory or a file fails with a reason" {
     defer t.deinit();
     var progress: std.atomic.Value(u32) = .init(0);
     var cancel: std.atomic.Value(bool) = .init(false);
-    const missing = try std.mem.concat(testing.allocator, u8, &.{ t.path, std.fs.path.sep_str, "nope" });
+    const missing = try std.mem.concat(testing.allocator, u8, &.{ t.path, Io.Dir.path.sep_str, "nope" });
     defer testing.allocator.free(missing);
     const out = Listing.read(testing.io, testing.allocator, missing, .{}, &progress, &cancel);
     // The path prompt's Enter tells a missing path and a file apart by
@@ -386,7 +386,7 @@ test "a missing directory or a file fails with a reason" {
     try testing.expectEqualStrings("no such directory", reason(out.failed));
 
     try t.files(&.{"file.gb"});
-    const file = try std.mem.concat(testing.allocator, u8, &.{ t.path, std.fs.path.sep_str, "file.gb" });
+    const file = try std.mem.concat(testing.allocator, u8, &.{ t.path, Io.Dir.path.sep_str, "file.gb" });
     defer testing.allocator.free(file);
     const out2 = Listing.read(testing.io, testing.allocator, file, .{}, &progress, &cancel);
     try testing.expectEqual(error.NotDir, out2.failed);

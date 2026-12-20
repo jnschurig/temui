@@ -81,7 +81,7 @@ pub fn name(pid: i32, buf: *[64]u8) ?[]const u8 {
     const n = proc_name(pid, buf, buf.len);
     if (n > 0) return buf[0..@intCast(n)];
     const info = shortInfo(pid) orelse return null;
-    const len = std.mem.indexOfScalar(u8, &info.comm, 0) orelse info.comm.len;
+    const len = std.mem.findScalar(u8, &info.comm, 0) orelse info.comm.len;
     @memcpy(buf[0..len], info.comm[0..len]);
     return buf[0..len];
 }

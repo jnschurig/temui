@@ -63,7 +63,7 @@ comptime {
 pub const VkToChar = *const fn (vk: u16) u21;
 
 /// Which keys are down, by `downIndex`.
-pub const DownSet = std.StaticBitSet(256);
+pub const DownSet = std.bit_set.Static(256);
 
 const RIGHT_ALT_PRESSED: u32 = 0x0001;
 const LEFT_ALT_PRESSED: u32 = 0x0002;

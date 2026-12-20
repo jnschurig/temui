@@ -282,7 +282,7 @@ fn expectTab(t: *Tree, text: []const u8, want_text: []const u8, want_cands: []co
     for (want_cands, c.candidates) |w, got| try testing.expectEqualStrings(w, got.name);
 }
 
-const sep_str = std.fs.path.sep_str;
+const sep_str = std.Io.Dir.path.sep_str;
 
 test "unique dir, unique file, common prefix and no match" {
     var t: Tree = try .init();

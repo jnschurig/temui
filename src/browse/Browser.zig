@@ -550,7 +550,7 @@ pub fn setNoticeFor(b: *Browser, msg: []const u8, now: i96, duration: i96) void 
 /// Asks before installing `core` for a launch: Enter emits `install`, any
 /// other key `install_declined`. `unsigned` adds the macOS note (D4).
 pub fn askInstall(b: *Browser, core: []const u8, unsigned: bool, out: *Effects) Allocator.Error!void {
-    const first = try std.fmt.allocPrint(b.gpa, "Install {s} from the libretro buildbot?", .{core});
+    const first = try b.gpa.print("Install {s} from the libretro buildbot?", .{core});
     if (unsigned) {
         b.openBox(.install, &.{ first, unsigned_note, install_hint }, first, out);
     } else b.openBox(.install, &.{ first, install_hint }, first, out);
@@ -559,7 +559,7 @@ pub fn askInstall(b: *Browser, core: []const u8, unsigned: bool, out: *Effects) 
 /// The install has started: a progress box until `installEnded`. Esc on it
 /// emits `cancel_install` and closes it at once.
 pub fn installStarted(b: *Browser, core: []const u8, out: *Effects) Allocator.Error!void {
-    const first = try std.fmt.allocPrint(b.gpa, "Installing {s}", .{core});
+    const first = try b.gpa.print("Installing {s}", .{core});
     b.openBox(.{ .installing = .{} }, &.{ first, "", installing_hint }, first, out);
     try b.formatProgress();
 }
@@ -1021,7 +1021,7 @@ fn emitLaunch(b: *Browser, rom: []u8, out: *Effects) void {
 /// Takes ownership of `rom`.
 fn openSwitchConfirm(b: *Browser, rom: []u8, other: []const u8, out: *Effects) Allocator.Error!void {
     errdefer b.gpa.free(rom);
-    const buf = try std.fmt.allocPrint(b.gpa, "Stop {s} and launch {s}? Unsaved progress is lost.", .{ b.loaded.?.name, other });
+    const buf = try b.gpa.print("Stop {s} and launch {s}? Unsaved progress is lost.", .{ b.loaded.?.name, other });
     b.openBox(.{ .switch_game = rom }, &.{ buf, common.confirm_hint }, buf, out);
 }
 
@@ -1173,7 +1173,7 @@ fn noBaseDir(b: *Browser, out: *Effects) Allocator.Error!void {
 
 fn setPromptMsg(b: *Browser, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
     const pp = &b.path_prompt.?;
-    const m = try std.fmt.allocPrint(b.gpa, fmt, args);
+    const m = try b.gpa.print(fmt, args);
     if (pp.msg) |old| b.gpa.free(old);
     pp.msg = m;
 }
@@ -1371,9 +1371,9 @@ fn formatProgress(b: *Browser) Allocator.Error!void {
     const p = b.box.?.installing;
     var tmp: [64]u8 = undefined;
     const progress = (if (p.total) |t|
-        std.fmt.bufPrint(&tmp, "{d} KiB of {d} KiB", .{ p.received / 1024, t / 1024 })
+        std.mem.print(&tmp, "{d} KiB of {d} KiB", .{ p.received / 1024, t / 1024 })
     else
-        std.fmt.bufPrint(&tmp, "{d} KiB", .{p.received / 1024})) catch unreachable; // u64s fit
+        std.mem.print(&tmp, "{d} KiB", .{p.received / 1024})) catch unreachable; // u64s fit
     // The first line slices the old buffer: copy it before freeing.
     const first = b.box_lines[0];
     const buf = try std.mem.concat(b.gpa, u8, &.{ first, progress });
@@ -1433,7 +1433,7 @@ fn freeSelect(b: *Browser, s: Select) void {
 /// The ROM's name without its directory or extension.
 fn romStem(rom: []const u8, os: Os) []const u8 {
     const name = if (path.parent(rom, os)) |p| p.child_name else rom;
-    return name[0 .. name.len - std.fs.path.extension(name).len];
+    return name[0 .. name.len - std.Io.Dir.path.extension(name).len];
 }
 
 // ---- Tests -------------------------------------------------------------
@@ -2523,10 +2523,10 @@ test "key tables: each entry dispatches to its action, and help lists it" {
                 var w: std.Io.Writer = .fixed(&name);
                 try k.write(.space, &w);
                 const is_common = actionFor(&common_keys, eventFor(k)) != null;
-                if (!is_common) try testing.expect(std.mem.indexOf(u8, help, w.buffered()) != null);
+                if (!is_common) try testing.expect(std.mem.find(u8, help, w.buffered()) != null);
             }
             const is_common = b.action == .ctrl_c;
-            if (!is_common) try testing.expect(std.mem.indexOf(u8, help, b.label) != null);
+            if (!is_common) try testing.expect(std.mem.find(u8, help, b.label) != null);
         }
     }
 }

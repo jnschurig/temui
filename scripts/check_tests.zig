@@ -86,7 +86,7 @@ fn testedImports(arena: Allocator, src: []const u8) !std.StringHashMapUnmanaged(
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         const decl = cut(line, "pub const ") orelse cut(line, "const ") orelse continue;
-        const eq = std.mem.indexOf(u8, decl, " = ") orelse continue;
+        const eq = std.mem.find(u8, decl, " = ") orelse continue;
         const path = importPath(decl[eq + " = ".len ..]) orelse continue;
         try consts.put(arena, decl[0..eq], path);
     }
@@ -105,7 +105,7 @@ fn testedImports(arena: Allocator, src: []const u8) !std.StringHashMapUnmanaged(
             continue;
         }
         const stmt = std.mem.trim(u8, line, " ");
-        if (std.mem.indexOf(u8, stmt, "refAllDecls(@This())") != null) {
+        if (std.mem.find(u8, stmt, "refAllDecls(@This())") != null) {
             var it = consts.valueIterator();
             while (it.next()) |path| try imported.put(arena, path.*, {});
             continue;
@@ -123,7 +123,7 @@ fn testedImports(arena: Allocator, src: []const u8) !std.StringHashMapUnmanaged(
 /// `path` from `@import("path");`, or null.
 fn importPath(s: []const u8) ?[]const u8 {
     const rest = cut(s, "@import(\"") orelse return null;
-    const end = std.mem.indexOf(u8, rest, "\");") orelse return null;
+    const end = std.mem.find(u8, rest, "\");") orelse return null;
     return rest[0..end];
 }
 

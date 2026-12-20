@@ -101,7 +101,7 @@ pub const Kitty = struct {
             if (t == .zlib or posix) order.buf[order.len] = t else continue;
             order.len += 1;
         }
-        std.debug.assert(std.mem.indexOfScalar(Transport, order.slice(), .zlib) != null);
+        std.debug.assert(std.mem.findScalar(Transport, order.slice(), .zlib) != null);
 
         const tmp_dir = try gpa.dupe(u8, std.mem.trimEnd(u8, opts.tmp_dir orelse kitty_objects.defaultTmpDir(), "/"));
         errdefer gpa.free(tmp_dir);
@@ -342,11 +342,11 @@ const Command = struct { keys: []const u8, payload: []const u8 };
 fn commands(out: []const u8, buf: []Command) ![]Command {
     var n: usize = 0;
     var rest = out;
-    while (std.mem.indexOf(u8, rest, "\x1b_G")) |at| {
+    while (std.mem.find(u8, rest, "\x1b_G")) |at| {
         rest = rest[at + 3 ..];
-        const end = std.mem.indexOf(u8, rest, "\x1b\\") orelse return error.Unterminated;
+        const end = std.mem.find(u8, rest, "\x1b\\") orelse return error.Unterminated;
         const body = rest[0..end];
-        const semi = std.mem.indexOfScalar(u8, body, ';');
+        const semi = std.mem.findScalar(u8, body, ';');
         buf[n] = .{ .keys = body[0 .. semi orelse body.len], .payload = if (semi) |s| body[s + 1 ..] else "" };
         n += 1;
         rest = rest[end + 2 ..];
@@ -387,9 +387,9 @@ fn describe(gpa: std.mem.Allocator, out: []const u8) ![]u8 {
     var i: usize = 0;
     while (i < out.len) {
         if (std.mem.startsWith(u8, out[i..], "\x1b_G")) {
-            const end = i + std.mem.indexOf(u8, out[i..], "\x1b\\").?;
+            const end = i + std.mem.find(u8, out[i..], "\x1b\\").?;
             const body = out[i + 3 .. end];
-            const semi = std.mem.indexOfScalar(u8, body, ';');
+            const semi = std.mem.findScalar(u8, body, ';');
             const keys = body[0 .. semi orelse body.len];
             if (!std.mem.eql(u8, keys, "m=1")) {
                 try w.print("APC G {s}{s}\n", .{ keys, if (semi != null) ";…" else "" });
@@ -491,7 +491,7 @@ test "file transport: escape, file contents, reap and deinit unlink" {
     try testing.expectEqualStrings("a=T,i=7,p=1,q=2,C=1,c=2,r=1,f=32,s=2,v=1,t=t", cs[0].keys);
     const path = try payloadOf(gpa, cs);
     defer gpa.free(path);
-    const want_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-0.rgba", .{ dir, k.pid });
+    const want_path = try gpa.print("{s}/tty-graphics-protocol-t-{d}-3-0.rgba", .{ dir, k.pid });
     defer gpa.free(want_path);
     try testing.expectEqualStrings(want_path, path);
     const got = try Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(64));
@@ -510,7 +510,7 @@ test "file transport: escape, file contents, reap and deinit unlink" {
 
     // deinit unlinks whatever is left.
     gpa.free(try render(&k, frame, .{ .cols = 2, .rows = 1 }));
-    const last_path = try std.fmt.allocPrint(gpa, "{s}/tty-graphics-protocol-t-{d}-3-2.rgba", .{ dir, k.pid });
+    const last_path = try gpa.print("{s}/tty-graphics-protocol-t-{d}-3-2.rgba", .{ dir, k.pid });
     defer gpa.free(last_path);
     try Io.Dir.cwd().access(testing.io, last_path, .{});
     k.deinit();
@@ -530,7 +530,7 @@ test "shm transport: escape, object contents, deinit unlinks" {
     try testing.expectEqualStrings("a=T,i=11,p=1,q=2,C=1,c=2,r=1,f=32,s=2,v=1,t=s,S=8", cs[0].keys);
     const name = try payloadOf(gpa, cs);
     defer gpa.free(name);
-    const want = try std.fmt.allocPrint(gpa, "/tt-{d}-5-0", .{k.pid});
+    const want = try gpa.print("/tt-{d}-5-0", .{k.pid});
     defer gpa.free(want);
     try testing.expectEqualStrings(want, name);
 

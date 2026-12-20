@@ -10,7 +10,7 @@ pub const PathBuf = [128]u8;
 /// working directory, where `std.testing.tmpDir` puts it.
 pub fn tmpPath(buf: *PathBuf, tmp: *const std.testing.TmpDir, sub: []const u8) []const u8 {
     const sep = if (sub.len == 0) "" else "/";
-    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}{s}{s}", .{ tmp.sub_path, sep, sub }) catch unreachable;
+    return std.mem.print(buf, ".zig-cache/tmp/{s}{s}{s}", .{ tmp.sub_path, sep, sub }) catch unreachable;
 }
 
 /// How many entries `dir` (opened with `.iterate`) holds.

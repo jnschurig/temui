@@ -621,7 +621,7 @@ const testcore = @import("testcore_spec");
 
 fn testConfig(options: []const env.Override) Config {
     const opts = @import("test_options");
-    const dir = std.fs.path.dirname(opts.testcore_rom) orelse ".";
+    const dir = std.Io.Dir.path.dirname(opts.testcore_rom) orelse ".";
     return .{
         .core_path = opts.test_core_path,
         .rom_path = opts.testcore_rom,
@@ -672,7 +672,7 @@ test "load errors: missing file, not a library, missing symbol" {
     cfg.core_path = "does-not-exist/temui_nope_libretro.so";
     try testing.expectError(error.CoreOpenFailed, load(testing.allocator, testing.io, cfg, &diag));
     try testing.expect(std.mem.startsWith(u8, diag.message(), "cannot load core does-not-exist/"));
-    try testing.expect(std.mem.indexOfScalar(u8, diag.message(), '\n') == null);
+    try testing.expect(std.mem.findScalar(u8, diag.message(), '\n') == null);
     try testing.expect(!isLoaded());
 
     cfg.core_path = cfg.rom_path;

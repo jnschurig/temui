@@ -96,7 +96,7 @@ fn writeSpeed(w: *std.Io.Writer, speed: Pacer.Speed, paused: bool) !void {
         .x => |x| {
             // Up to two decimals, trailing zeros dropped: 1×, 0.25×, 1.5×.
             var tmp: [32]u8 = undefined;
-            var s: []const u8 = std.fmt.bufPrint(&tmp, "{d:.2}", .{clampRate(x)}) catch unreachable;
+            var s: []const u8 = std.mem.print(&tmp, "{d:.2}", .{clampRate(x)}) catch unreachable;
             s = std.mem.trimEnd(u8, s, "0");
             s = std.mem.trimEnd(u8, s, ".");
             try w.print("{s}×", .{s});
@@ -163,9 +163,9 @@ test "speeds" {
     for (cases) |c| {
         var buf: [max_len]u8 = undefined;
         const line = format(&buf, .{ .rates = steady, .speed = c[0], .paused = c[1], .rebases = 0 }, 200);
-        const want = try std.fmt.allocPrint(testing.allocator, " · {s} · ", .{c[2]});
+        const want = try testing.allocator.print(" · {s} · ", .{c[2]});
         defer testing.allocator.free(want);
-        try testing.expect(std.mem.indexOf(u8, line, want) != null);
+        try testing.expect(std.mem.find(u8, line, want) != null);
     }
 }
 

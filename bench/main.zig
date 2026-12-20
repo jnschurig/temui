@@ -89,7 +89,7 @@ const Options = struct {
 };
 
 fn parseDims(s: []const u8) ?[2]u32 {
-    const x = std.mem.indexOfScalar(u8, s, 'x') orelse return null;
+    const x = std.mem.findScalar(u8, s, 'x') orelse return null;
     const a = std.fmt.parseInt(u32, s[0..x], 10) catch return null;
     const b = std.fmt.parseInt(u32, s[x + 1 ..], 10) catch return null;
     if (a == 0 or b == 0 or a > 8192 or b > 8192) return null;
@@ -101,15 +101,15 @@ fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, e
     if (args.len == 0) return .{ .err = "missing mode (encode, live or wake)" };
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .help;
     var o: Options = .{ .mode = std.meta.stringToEnum(Mode, args[0]) orelse
-        return .{ .err = std.fmt.bufPrint(err_buf, "unknown mode '{s}'", .{args[0]}) catch "unknown mode" } };
+        return .{ .err = std.mem.print(err_buf, "unknown mode '{s}'", .{args[0]}) catch "unknown mode" } };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .help;
-        if (i + 1 >= args.len) return .{ .err = std.fmt.bufPrint(err_buf, "unknown option or missing value: {s}", .{a}) catch "bad option" };
+        if (i + 1 >= args.len) return .{ .err = std.mem.print(err_buf, "unknown option or missing value: {s}", .{a}) catch "bad option" };
         const v = args[i + 1];
         i += 1;
-        const bad: @TypeOf(parse(args, err_buf)) = .{ .err = std.fmt.bufPrint(err_buf, "invalid value for {s}: {s}", .{ a, v }) catch "invalid value" };
+        const bad: @TypeOf(parse(args, err_buf)) = .{ .err = std.mem.print(err_buf, "invalid value for {s}: {s}", .{ a, v }) catch "invalid value" };
         if (std.mem.eql(u8, a, "--source")) {
             o.source = std.meta.stringToEnum(scene.Source, v) orelse return bad;
         } else if (std.mem.eql(u8, a, "--size")) {
@@ -146,7 +146,7 @@ fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, e
             if (o.term_pid_count == o.term_pids.len) return bad;
             o.term_pids[o.term_pid_count] = std.fmt.parseInt(i32, v, 10) catch return bad;
             o.term_pid_count += 1;
-        } else return .{ .err = std.fmt.bufPrint(err_buf, "unknown option: {s}", .{a}) catch "unknown option" };
+        } else return .{ .err = std.mem.print(err_buf, "unknown option: {s}", .{a}) catch "unknown option" };
     }
     return .{ .ok = o };
 }
@@ -387,7 +387,7 @@ fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options
 
         var tbuf: [32]u8 = undefined;
         const tgt = if (target(c)) |t|
-            std.fmt.bufPrint(&tbuf, "<= {d} ms: {s}", .{ t, if (res.ms_per_frame <= t) "ok" else "MISS" }) catch ""
+            std.mem.print(&tbuf, "<= {d} ms: {s}", .{ t, if (res.ms_per_frame <= t) "ok" else "MISS" }) catch ""
         else
             "-";
         const variant = if (c.transport) |t| @tagName(t) else if (c.backend == .ascii) @tagName(c.ascii_color) else "truecolor";

@@ -69,7 +69,7 @@ pub const Run = struct {
 
     /// Where the child left the alternate screen.
     pub fn leaveAt(r: *const Run) error{NoAltScreenLeave}!usize {
-        return std.mem.indexOf(u8, r.out.items, "\x1b[?1049l") orelse error.NoAltScreenLeave;
+        return std.mem.find(u8, r.out.items, "\x1b[?1049l") orelse error.NoAltScreenLeave;
     }
 };
 
@@ -113,7 +113,7 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     };
     if (grantpt(master) != 0 or unlockpt(master) != 0) return error.PtyFailed;
     var slave_buf: [128]u8 = undefined;
-    const slave = try std.fmt.bufPrintSentinel(&slave_buf, "{s}", .{ptsname(master) orelse return error.PtyFailed}, 0);
+    const slave = try std.mem.printSentinel(&slave_buf, "{s}", .{ptsname(master) orelse return error.PtyFailed}, 0);
     var ws: c.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
 
     const pid = c.fork();
@@ -164,13 +164,13 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             });
             return error.Timeout;
         }
-        if (out_mark == null) out_mark = std.mem.indexOf(u8, out.items, "\x1b[?1049h");
+        if (out_mark == null) out_mark = std.mem.find(u8, out.items, "\x1b[?1049h");
         if (!exited and next_step < script.len) if (out_mark) |om| {
             const st = script[next_step];
-            const out_ok = if (st.out) |want| std.mem.indexOf(u8, out.items[om..], want) != null else true;
+            const out_ok = if (st.out) |want| std.mem.find(u8, out.items[om..], want) != null else true;
             const log_now: ?[]u8 = if (out_ok) try readLog(gpa, spawn.log_path) else null;
             defer if (log_now) |l| gpa.free(l);
-            const log_ok = if (log_now) |l| if (st.log) |want| std.mem.indexOf(u8, l[@min(log_mark, l.len)..], want) != null else true else false;
+            const log_ok = if (log_now) |l| if (st.log) |want| std.mem.find(u8, l[@min(log_mark, l.len)..], want) != null else true else false;
             if (out_ok and log_ok) {
                 // Marked before writing: the reply may come at once.
                 out_mark = out.items.len;
@@ -232,7 +232,7 @@ fn readLog(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 /// `needle` occurs in `out[from..to]`.
 pub fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8) !void {
     const end = @min(to, out.len);
-    if (std.mem.indexOf(u8, out[from..end], needle) != null) return;
+    if (std.mem.find(u8, out[from..end], needle) != null) return;
     std.debug.print("pty output lacks {f} in [{d}, {d}):\n{f}\n", .{ std.ascii.hexEscape(needle, .lower), from, end, std.ascii.hexEscape(out, .lower) });
     return error.TestUnexpectedResult;
 }
@@ -246,7 +246,7 @@ pub fn expectCount(log_text: []const u8, needle: []const u8, n: usize) !void {
 }
 
 pub fn expectContains(log_text: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, log_text, needle) != null) return;
+    if (std.mem.find(u8, log_text, needle) != null) return;
     std.debug.print("log lacks \"{s}\":\n{s}\n", .{ needle, log_text });
     return error.TestUnexpectedResult;
 }

@@ -243,13 +243,13 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
     };
     const dir = (path.parent(lr.path, os) orelse return null).dir;
     var l: OpenLast = .{ .dir = try arena.dupe(u8, dir), .rom = try arena.dupe(u8, lr.path), .core = try arena.dupe(u8, lr.core), .launch = false };
-    const name = std.fs.path.basename(lr.path);
+    const name = Io.Dir.path.basename(lr.path);
     if (try missing(arena, io, lr.path)) |why| {
         log.warn("roms.open_last: the last ROM {f} {s}; opening its directory", .{ text.escaped(lr.path), why });
-        l.notice = try std.fmt.allocPrint(arena, "Last ROM {s} {s}; showing its directory", .{ name, why });
+        l.notice = try arena.print("Last ROM {s} {s}; showing its directory", .{ name, why });
     } else if (if (core_flag) null else try missing(arena, io, lr.core)) |why| {
         log.warn("roms.open_last: the core {f} of {f} {s}; opening its directory", .{ text.escaped(lr.core), text.escaped(lr.path), why });
-        l.notice = try std.fmt.allocPrint(arena, "Last ROM {s}: its core {s} {s}; showing its directory", .{ name, std.fs.path.basename(lr.core), why });
+        l.notice = try arena.print("Last ROM {s}: its core {s} {s}; showing its directory", .{ name, Io.Dir.path.basename(lr.core), why });
     } else l.launch = true;
     return l;
 }
@@ -258,7 +258,7 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
 fn missing(arena: Allocator, io: Io, p: []const u8) Allocator.Error!?[]const u8 {
     const st = Io.Dir.cwd().statFile(io, p, .{}) catch |err| return switch (err) {
         error.FileNotFound => "is missing",
-        else => try std.fmt.allocPrint(arena, "can't be opened ({s})", .{fs_reason.of(err)}),
+        else => try arena.print("can't be opened ({s})", .{fs_reason.of(err)}),
     };
     return if (st.kind == .directory) "is a directory" else null;
 }
@@ -583,7 +583,7 @@ const App = struct {
             const msg = if (diag.len > 0) diag.message() else @errorName(e);
             return a.launchFailed(rom, msg, stopped);
         };
-        const stem = a.gpa.dupe(u8, std.fs.path.stem(rom)) catch |e| {
+        const stem = a.gpa.dupe(u8, Io.Dir.path.stem(rom)) catch |e| {
             a.sess.game.stop();
             return e;
         };
@@ -684,7 +684,7 @@ const App = struct {
     fn launchFailed(a: *App, rom: []const u8, reason: []const u8, stopped: bool) !void {
         log.err("cannot launch {f}: {f}", .{ text.escaped(rom), text.escaped(reason) });
         var first: text.Message(256) = .{};
-        first.set("Cannot launch {s}", .{std.fs.path.stem(rom)});
+        first.set("Cannot launch {s}", .{Io.Dir.path.stem(rom)});
         if (stopped) {
             try a.browser.showError(&.{ first.message(), reason, "No game is loaded." }, &a.fx);
         } else try a.browser.showError(&.{ first.message(), reason }, &a.fx);
@@ -1063,9 +1063,9 @@ test "openLast: nothing played; the ROM or its core missing; --core skips the co
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "game.sfc", .data = "rom" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "core.so", .data = "core" });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const rom = try std.fs.path.join(arena, &.{ root, "game.sfc" });
-    const core = try std.fs.path.join(arena, &.{ root, "core.so" });
-    const gone = try std.fs.path.join(arena, &.{ root, "gone.sfc" });
+    const rom = try Io.Dir.path.join(arena, &.{ root, "game.sfc" });
+    const core = try Io.Dir.path.join(arena, &.{ root, "core.so" });
+    const gone = try Io.Dir.path.join(arena, &.{ root, "gone.sfc" });
 
     try testing.expectEqual(null, try openLast(arena, testing.io, null, false));
 

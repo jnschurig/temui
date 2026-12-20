@@ -587,7 +587,7 @@ pub fn parse(args: []const [:0]const u8) Result {
                     } else opts.run.dump_every = n;
                 },
                 .option => {
-                    const eq = std.mem.indexOfScalar(u8, value, '=') orelse 0;
+                    const eq = std.mem.findScalar(u8, value, '=') orelse 0;
                     if (eq == 0) return .{ .err = .{ .kind = .malformed_option, .arg = name, .value = value } };
                     if (opts.run.option_len == max_core_options) return .{ .err = .{ .kind = .too_many_options, .arg = name } };
                     opts.run.option_buf[opts.run.option_len] = .{ .key = value[0..eq], .value = value[eq + 1 ..] };
@@ -667,7 +667,7 @@ pub fn parse(args: []const [:0]const u8) Result {
     if (misplaced) |m| return .{ .err = .{ .kind = m[0].misplaced(), .arg = m[1].name } };
     // Dotted flags (aliases have a `Where`, checked above).
     for (opts.sets()) |st| {
-        if (std.mem.indexOfScalar(u8, st.flag, '.') == null) continue;
+        if (std.mem.findScalar(u8, st.flag, '.') == null) continue;
         if (!keyUsedBy(cmd, st.key)) return .{ .err = .{ .kind = .key_not_used, .arg = st.flag, .value = @tagName(cmd) } };
     }
 
@@ -796,9 +796,9 @@ const Dotted = struct {
 /// `--a.b` or `--a.b=value`: a config key as a flag.
 fn dottedFlag(arg: []const u8) ?Dotted {
     if (!std.mem.startsWith(u8, arg, "--")) return null;
-    const end = std.mem.indexOfScalar(u8, arg, '=') orelse arg.len;
+    const end = std.mem.findScalar(u8, arg, '=') orelse arg.len;
     const p = arg[2..end];
-    if (std.mem.indexOfScalar(u8, p, '.') == null) return null;
+    if (std.mem.findScalar(u8, p, '.') == null) return null;
     return .{ .path = p, .flag = arg[0..end], .inline_value = if (end < arg.len) arg[end + 1 ..] else null };
 }
 
@@ -1059,7 +1059,7 @@ fn usageText(buf: *[16384]u8) ![]const u8 {
 fn expectUsageHas(wants: []const []const u8) !void {
     var buf: [16384]u8 = undefined;
     const text = try usageText(&buf);
-    for (wants) |want| if (std.mem.indexOf(u8, text, want) == null) {
+    for (wants) |want| if (std.mem.find(u8, text, want) == null) {
         std.debug.print("usage lacks '{s}'\n", .{want});
         return error.TestUnexpectedResult;
     };
@@ -1074,7 +1074,7 @@ fn expectMessages(cases: []const MessageCase) !void {
         var w: std.Io.Writer = .fixed(&buf);
         try c[0].write(&w);
         const out = w.buffered();
-        try testing.expectEqualStrings(c[1], out[0 .. std.mem.indexOfScalar(u8, out, '\n').? + 1]);
+        try testing.expectEqualStrings(c[1], out[0 .. std.mem.findScalar(u8, out, '\n').? + 1]);
     }
 }
 
@@ -1240,7 +1240,7 @@ test "detect: command, --json and --renderer" {
     try testing.expectEqual(@as(?Backend, .halfblock), r.ok.renderer);
     for ([_]struct { [:0]const u8, ?Backend }{ .{ "kitty", .kitty }, .{ "ascii", .ascii }, .{ "auto", null } }) |c| {
         var buf: [32]u8 = undefined;
-        const arg = try std.fmt.bufPrintSentinel(&buf, "--renderer={s}", .{c[0]}, 0);
+        const arg = try std.mem.printSentinel(&buf, "--renderer={s}", .{c[0]}, 0);
         const rr = parse(&.{ "detect", arg });
         try testing.expectEqual(c[1], rr.ok.renderer);
     }
@@ -1409,9 +1409,9 @@ test "usage's game keys are controls/map.zig's defaults" {
     // The two "Game:" lines: groups set apart by two or more spaces, keys
     // then their names ("e s d f  Up Left Down Right").
     const out = try usageText(&buf);
-    const start = std.mem.indexOf(u8, out, "  Game:").? + "  Game:".len;
-    const first_end = std.mem.indexOfScalarPos(u8, out, start, '\n').?;
-    const end = std.mem.indexOfScalarPos(u8, out, first_end + 1, '\n').?;
+    const start = std.mem.find(u8, out, "  Game:").? + "  Game:".len;
+    const first_end = std.mem.findScalarPos(u8, out, start, '\n').?;
+    const end = std.mem.findScalarPos(u8, out, first_end + 1, '\n').?;
     var groups: std.ArrayList([]const u8) = .empty;
     defer groups.deinit(testing.allocator);
     for ([_][]const u8{ out[start..first_end], out[first_end + 1 .. end] }) |line| {
@@ -1480,10 +1480,10 @@ test "browse: defaults and every allowed option" {
 test "browse: play-only and run-only options are refused, naming the command" {
     for ([_][]const [:0]const u8{
         &.{"--paused"}, &.{ "--duration", "5" },
-    }) |args| try expectErr(args, .play_only, args[0][0 .. std.mem.indexOfScalar(u8, args[0], '=') orelse args[0].len]);
+    }) |args| try expectErr(args, .play_only, args[0][0 .. std.mem.findScalar(u8, args[0], '=') orelse args[0].len]);
     for ([_][]const [:0]const u8{
         &.{ "--option", "a=1" }, &.{ "--system-dir", "s" }, &.{"--save-dir=d"},
-    }) |args| try expectErr(args, .run_only, args[0][0 .. std.mem.indexOfScalar(u8, args[0], '=') orelse args[0].len]);
+    }) |args| try expectErr(args, .run_only, args[0][0 .. std.mem.findScalar(u8, args[0], '=') orelse args[0].len]);
     try expectErr(&.{ "--frames", "1" }, .run_only, "--frames");
     try expectErr(&.{"--json"}, .detect_only, "--json");
     try expectErr(&.{"--allow-unsigned"}, .core_only, "--allow-unsigned");
@@ -1492,7 +1492,7 @@ test "browse: play-only and run-only options are refused, naming the command" {
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try (Error{ .kind = if (whereOf(name).? == .play) .play_only else .run_only, .arg = name }).write(&w);
-        try testing.expect(std.mem.indexOf(u8, w.buffered(), "'play'") != null);
+        try testing.expect(std.mem.find(u8, w.buffered(), "'play'") != null);
     }
     // A positional is still an error, and help and version win.
     try expectErr(&.{"g.sfc"}, .unexpected_argument, "g.sfc");
@@ -1736,7 +1736,7 @@ test "saves import: arguments, --force and the keys it takes" {
     try testing.expect(std.mem.startsWith(u8, w.buffered(), "temui: unknown saves command 'export'; expected import\n"));
     w = .fixed(&buf);
     try (Error{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "saves" }).write(&w);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "which takes only --log.level, --cores.buildbot_url and --saves.dir") != null);
+    try testing.expect(std.mem.find(u8, w.buffered(), "which takes only --log.level, --cores.buildbot_url and --saves.dir") != null);
     // `saves` is a ROM after `play`.
     try testing.expectEqualStrings("saves", (try expectCommand(&.{ "play", "saves" }, .play)).play.rom);
 }
@@ -1745,5 +1745,5 @@ test "usage lists the config flags and commands" {
     try expectUsageHas(&.{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "'run' and\n'saves' take --log.level, --cores.buildbot_url and --saves.dir; 'core' takes --log.level and --cores.buildbot_url", "temui saves import <rom> [<srm>] [--force]", "  import <rom> [<srm>]    Copy an SRAM file", "      --saves.dir         Where saves", "      --input.quick_save  Writes the quick save state", "      --saves.autosave_interval Seconds" });
     // Table-valued keys aren't flags.
     var buf: [16384]u8 = undefined;
-    try testing.expect(std.mem.indexOf(u8, try usageText(&buf), "--status_line.game") == null);
+    try testing.expect(std.mem.find(u8, try usageText(&buf), "--status_line.game") == null);
 }

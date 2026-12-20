@@ -164,7 +164,7 @@ fn listRow(l: *panel.Line, b: *const Browser, fill: Fill, r: usize, rows: usize)
         .blank => {},
         .reading => |n| if (r == 0) {
             var buf: [64]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "Reading… {d} entries (Esc cancels)", .{n}) catch unreachable;
+            const msg = std.mem.print(&buf, "Reading… {d} entries (Esc cancels)", .{n}) catch unreachable;
             try l.plain(" ");
             try l.plain(msg);
         },
@@ -253,7 +253,7 @@ fn drawLayers(v: *View, w: *Writer, b: *Browser) Writer.Error![]const []const u8
 fn menuLines(v: *View, items: []const Browser.MenuItem) []const []const u8 {
     std.debug.assert(items.len <= max_menu);
     for (items, 0..) |item, i| {
-        v.menu_lines[i] = std.fmt.bufPrint(&v.menu_text[i], "{u}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
+        v.menu_lines[i] = std.mem.print(&v.menu_text[i], "{u}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
     }
     return v.menu_lines[0..items.len];
 }
@@ -352,7 +352,7 @@ const Harness = struct {
     }
 
     fn lineHas(h: *Harness, row: u32, needle: []const u8) bool {
-        return std.mem.indexOf(u8, h.line(row), needle) != null;
+        return std.mem.find(u8, h.line(row), needle) != null;
     }
 
     fn rowSelected(h: *const Harness, row: u32) bool {
@@ -664,7 +664,7 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     // Something on screen already, standing for the dimmed game.
     for (1..24) |r| {
         var buf: [16]u8 = undefined;
-        try h.screen.feed(try std.fmt.bufPrint(&buf, "\x1b[{d};1H", .{r}));
+        try h.screen.feed(try std.mem.print(&buf, "\x1b[{d};1H", .{r}));
         try h.screen.feed(&hashes);
     }
     try h.render();
@@ -678,7 +678,7 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     try h.expectLine(p.row + 1, hashes[0..10] ++ "│ Hacks/" ++ sp(51) ++ "│" ++ hashes[0..10]);
     try h.expectLine(p.row + 3, hashes[0..10] ++ "│ Super Mario Kart" ++ sp(36) ++ "SNES │" ++ hashes[0..10]);
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
-    try testing.expect(std.mem.indexOf(u8, h.line(24), "Tetris · paused") != null);
+    try testing.expect(std.mem.find(u8, h.line(24), "Tetris · paused") != null);
     // A kept filter shows near the border's right end; the prompt is the
     // panel's last inside row.
     try h.key(.char('/'));

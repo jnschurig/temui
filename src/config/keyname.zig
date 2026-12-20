@@ -124,7 +124,7 @@ pub const expected_game = blk: {
     var list: []const []const u8 = &.{ "\"space\"", "one printable character" };
     var seen: []const keys.Named = &.{.escape}; // parses, but can't be bound
     for (game_words) |g| {
-        if (std.mem.indexOfScalar(keys.Named, seen, g[1]) != null) continue;
+        if (std.mem.findScalar(keys.Named, seen, g[1]) != null) continue;
         seen = seen ++ &[_]keys.Named{g[1]};
         if (g[1] == .left_shift) list = list ++ &[_][]const u8{"\"f1\" to \"f12\""};
         list = list ++ &[_][]const u8{"\"" ++ g[0] ++ "\""};
@@ -305,7 +305,7 @@ fn takes(r: Key, k: keys.Key) ?enum { itself, legacy } {
 /// character, so a binding on one fires only where the terminal reports
 /// that character unshifted; config warns about it.
 pub fn usShifted(k: keys.Key) bool {
-    return k == .char and k.char < 0x80 and std.mem.indexOfScalar(u8, "~!@#$%^&*()_+{}|:\"<>?", @intCast(k.char)) != null;
+    return k == .char and k.char < 0x80 and std.mem.findScalar(u8, "~!@#$%^&*()_+{}|:\"<>?", @intCast(k.char)) != null;
 }
 
 const testing = std.testing;
@@ -328,7 +328,7 @@ test "parse and format round-trip" {
         const k = parse(c[0]) orelse return error.TestUnexpectedResult;
         try testing.expect(k.eql(c[1]));
         var buf: [16]u8 = undefined;
-        try testing.expectEqualStrings(c[2], try std.fmt.bufPrint(&buf, "{f}", .{k}));
+        try testing.expectEqualStrings(c[2], try std.mem.print(&buf, "{f}", .{k}));
     }
 }
 
@@ -356,7 +356,7 @@ test "ctrl+ and named keys" {
         };
         try testing.expect(k.eql(c[1]));
         var buf: [16]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buf, "{f}", .{k});
+        const name = try std.mem.print(&buf, "{f}", .{k});
         try testing.expectEqualStrings(c[2], name);
         try testing.expect(parse(name).?.eql(k));
     }
@@ -390,7 +390,7 @@ test "parse refuses" {
 }
 
 fn gameName(k: keys.Key, buf: []u8) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{f}", .{gameFmt(k)});
+    return std.mem.print(buf, "{f}", .{gameFmt(k)});
 }
 
 test "parseGame and formatGame round-trip" {

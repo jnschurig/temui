@@ -41,7 +41,7 @@ pub const Event = struct {
     body: []const u8,
 
     pub fn kittyOk(e: Event) bool {
-        const semi = std.mem.indexOfScalar(u8, e.body, ';') orelse return false;
+        const semi = std.mem.findScalar(u8, e.body, ';') orelse return false;
         return std.mem.eql(u8, e.body[semi + 1 ..], "OK");
     }
 

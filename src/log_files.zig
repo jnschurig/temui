@@ -55,7 +55,7 @@ pub const Name = struct {
         if (hour > 23 or minute > 59 or second > 59) return null;
 
         const rest = mid[17..];
-        const dot = std.mem.indexOfScalar(u8, rest, '.');
+        const dot = std.mem.findScalar(u8, rest, '.');
         const pid = digits(rest[0 .. dot orelse rest.len]) orelse return null;
         const seq = if (dot) |d| digits(rest[d + 1 ..]) orelse return null else 0;
         if (pid > std.math.maxInt(u32) or seq > std.math.maxInt(u32)) return null;
