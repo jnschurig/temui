@@ -476,6 +476,7 @@ test {
     _ = @import("control/registry.zig");
     _ = @import("control/LineBuf.zig");
     _ = @import("control/proto.zig");
+    _ = @import("control/InputQueue.zig");
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
