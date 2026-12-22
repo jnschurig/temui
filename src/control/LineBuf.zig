@@ -32,7 +32,7 @@ pub fn deinit(l: *LineBuf, gpa: Allocator) void {
 
 /// Room for at least `min` more bytes. Lines `next` returned are gone.
 pub fn space(l: *LineBuf, gpa: Allocator, min: usize) Allocator.Error![]u8 {
-    const left = l.buf.items.len - l.start;
+    const left = l.pending();
     if (left == 0 and l.buf.capacity > keep_capacity) {
         l.buf.clearAndFree(gpa);
         l.start = 0;
@@ -61,13 +61,18 @@ pub fn next(l: *LineBuf) error{LineTooLong}!?[]const u8 {
     const items = l.buf.items;
     const end = std.mem.findScalarPos(u8, items, l.searched, '\n') orelse {
         l.searched = items.len;
-        return if (items.len - l.start > l.limit) error.LineTooLong else null;
+        return if (l.pending() > l.limit) error.LineTooLong else null;
     };
     const line = items[l.start..end];
     if (line.len > l.limit) return error.LineTooLong;
     l.start = end + 1;
     l.searched = l.start;
     return line;
+}
+
+/// Bytes held that no line returned so far covers.
+pub fn pending(l: *const LineBuf) usize {
+    return l.buf.items.len - l.start;
 }
 
 // ---- Tests -------------------------------------------------------------

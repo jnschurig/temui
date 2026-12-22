@@ -478,6 +478,7 @@ test {
     _ = @import("control/proto.zig");
     _ = @import("control/InputQueue.zig");
     _ = @import("control/FrameShm.zig");
+    _ = @import("control/Server.zig");
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
