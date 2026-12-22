@@ -497,22 +497,23 @@ const Run = struct {
         thread.detach();
 
         var each: std.heap.ArenaAllocator = .init(r.arena);
-        var answered: u64 = 0;
         var refusals = false;
         while (c.line() catch |err| return r.lost(err)) |l| {
             _ = each.reset(.retain_capacity);
+            var is_reply = false;
             switch (proto.parseMessage(each.allocator(), l) catch |err| return r.lost(err)) {
                 .event, .unknown_event => {},
                 .reply => |reply| {
+                    is_reply = true;
                     if (reply.id) |id| if (id.eql(.{ .string = Lines.end_id })) break;
-                    answered += 1;
                     if (reply.outcome == .failed) refusals = true;
                 },
             }
             try r.stdout.print("{s}\n", .{l});
             try r.stdout.flush();
+            if (is_reply and lines.answer()) break;
         } else {
-            const left = lines.sent.load(.acquire) -| answered;
+            const left = lines.sent.load(.seq_cst) -| lines.answered.load(.seq_cst);
             if (left > 0) return r.fail("instance {f} closed the connection with {d} line{s} unanswered", .{ Which{ .meta = r.meta }, left, if (left == 1) "" else "s" });
         }
         if (lines.failed.load(.acquire)) return r.fail("can't read stdin", .{});
@@ -525,12 +526,24 @@ const Lines = struct {
     io: Io,
     socket: sock.Handle,
     sent: std.atomic.Value(u64) = .init(0),
+    /// Every line gets one reply.
+    answered: std.atomic.Value(u64) = .init(0),
+    /// Stdin has ended, and `sent` is final.
+    ended: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
 
-    /// Replies come in order, so the answer to this last request says that
-    /// everything before it is answered.
+    /// Sent when stdin ends with every line answered already, as the other
+    /// side then waits for a line that nothing else would bring. Not
+    /// otherwise: behind a `kill` it would arrive at a closed connection,
+    /// and Windows may then throw away the reply to the `kill`.
     const end_id = "temui ctl: end of input";
     const end_request = "{\"id\":\"" ++ end_id ++ "\",\"cmd\":\"info\"}\n";
+
+    /// Counts a reply. Whether it was the last.
+    fn answer(l: *Lines) bool {
+        const n = l.answered.fetchAdd(1, .seq_cst) + 1;
+        return l.ended.load(.seq_cst) and n >= l.sent.load(.seq_cst);
+    }
 
     fn send(l: *Lines) void {
         var buf: [64 * 1024]u8 = undefined;
@@ -546,15 +559,18 @@ const Lines = struct {
             };
             if (n == 0) continue;
             // Before sending: the answers may be there at once.
-            _ = l.sent.fetchAdd(std.mem.countScalar(u8, buf[0..n], '\n'), .release);
+            _ = l.sent.fetchAdd(std.mem.countScalar(u8, buf[0..n], '\n'), .seq_cst);
             last = buf[n - 1];
             if (!l.write(buf[0..n])) return;
         }
         if (last != '\n') {
-            _ = l.sent.fetchAdd(1, .release);
+            _ = l.sent.fetchAdd(1, .seq_cst);
             if (!l.write("\n")) return;
         }
-        _ = l.write(end_request);
+        // One of the two sees the other's change, so either this wakes the
+        // reading side or it stops by itself.
+        l.ended.store(true, .seq_cst);
+        if (l.answered.load(.seq_cst) >= l.sent.load(.seq_cst)) _ = l.write(end_request);
     }
 
     /// False once the instance is gone, which the reading side reports.

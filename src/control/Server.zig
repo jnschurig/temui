@@ -30,8 +30,10 @@ const Server = @This();
 
 /// One more is refused with `too_many_clients`.
 pub const max_clients = 16;
+/// Refused connections kept at a time until they can be closed (`Refused`).
+const max_refused = 16;
 /// The most `pollFds` fills in.
-pub const max_poll_fds = max_clients + 1;
+pub const max_poll_fds = max_clients + max_refused + 1;
 
 /// What one client gets of one `service`, so none holds up the game for
 /// long. What is left over is served right after the next frame.
@@ -44,6 +46,8 @@ const keep_capacity = 256 * 1024;
 /// How long a listener that failed is left alone. Its connection stays
 /// queued, so asking again at once would spin.
 const accept_retry_ns = std.time.ns_per_s;
+/// How long a refused connection has to say something.
+const refused_ns = std.time.ns_per_s;
 /// How often `dueForPoll` says yes.
 const poll_interval_ns = std.time.ns_per_ms;
 
@@ -78,6 +82,15 @@ const View = struct {
     fn period(v: View) i96 {
         return @trunc(std.time.ns_per_s / v.fps);
     }
+};
+
+/// One client too many, which has been told so. It is closed once its
+/// `hello` is here: Windows throws away what a client hasn't read when it
+/// sends to a closed connection, and it would never learn why.
+const Refused = struct {
+    socket: sock.Handle,
+    /// Closed by then at the latest.
+    until_ns: i96,
 };
 
 const Client = struct {
@@ -149,6 +162,7 @@ listener: sock.Handle,
 /// Until `farewell`.
 listening: bool = true,
 clients: [max_clients]?Client = @splat(null),
+refused: [max_refused]?Refused = @splat(null),
 /// Connections so far, refused ones included.
 connections: u32 = 0,
 /// Set after the listener failed: when to try it again.
@@ -176,6 +190,7 @@ pub fn init(gpa: Allocator, path: []const u8) (sock.Error || error{SystemResourc
 /// Disconnects everyone; what they haven't been sent is lost.
 pub fn deinit(s: *Server) void {
     for (0..max_clients) |i| if (s.clients[i] != null) s.drop(i);
+    for (s.refused) |slot| if (slot) |x| sock.close(x.socket);
     if (s.listening) sock.close(s.listener);
     s.ready.deinit();
     s.arena.deinit();
@@ -201,6 +216,10 @@ pub fn pollFds(s: *const Server, fds: *[max_poll_fds]c.pollfd) usize {
         fds[n] = .{ .fd = cl.socket, .events = events, .revents = 0 };
         n += 1;
     }
+    for (s.refused) |slot| if (slot) |x| {
+        fds[n] = .{ .fd = x.socket, .events = c.POLL.IN, .revents = 0 };
+        n += 1;
+    };
     return n;
 }
 
@@ -208,6 +227,9 @@ pub fn pollFds(s: *const Server, fds: *[max_poll_fds]c.pollfd) usize {
 /// `Io.Clock.awake`; the past: now).
 pub fn nextDeadline(s: *const Server) ?i96 {
     var at = s.accept_after;
+    for (s.refused) |slot| if (slot) |x| {
+        at = @min(at orelse x.until_ns, x.until_ns);
+    };
     for (&s.clients) |*slot| {
         const cl = &(slot.* orelse continue);
         // Not the least i96: callers subtract from it.
@@ -235,6 +257,7 @@ pub fn service(s: *Server, now_ns: i96, handler: Handler) void {
         s.accept_after = null;
     };
     if (s.accept_after == null) s.acceptAll(now_ns);
+    s.closeRefused(now_ns);
     for (0..max_clients) |i| if (s.clients[i] != null) s.serve(i, handler);
     // Last: a request may have ended another client's.
     for (0..max_clients) |i| if (s.clients[i]) |cl| if (cl.dead) s.drop(i);
@@ -253,7 +276,7 @@ fn acceptAll(s: *Server, now_ns: i96) void {
             if (slot.* == null) break slot;
         } else {
             log.info("connection {d} refused: {d} clients already", .{ s.connections, max_clients });
-            refuse(socket);
+            s.refuse(socket, now_ns);
             continue;
         };
         slot.* = .{ .socket = socket, .number = s.connections };
@@ -261,8 +284,7 @@ fn acceptAll(s: *Server, now_ns: i96) void {
     }
 }
 
-fn refuse(socket: sock.Handle) void {
-    defer sock.close(socket);
+fn refuse(s: *Server, socket: sock.Handle, now_ns: i96) void {
     var buf: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     proto.writeError(&w, null, .{
@@ -270,8 +292,25 @@ fn refuse(socket: sock.Handle) void {
         .message = std.fmt.comptimePrint("the instance already has {d} clients", .{max_clients}),
     }) catch unreachable; // it fits
     _ = sock.write(socket, w.buffered());
-    // Closing with its `hello` unread would look like a broken connection.
-    _ = sock.read(socket, &buf);
+    for (&s.refused) |*slot| if (slot.* == null) {
+        slot.* = .{ .socket = socket, .until_ns = now_ns + refused_ns };
+        return;
+    };
+    // Too many of those too: this one may not hear why.
+    sock.close(socket);
+}
+
+/// Closes the refused connections that have said something, are gone or have
+/// had their time.
+fn closeRefused(s: *Server, now_ns: i96) void {
+    for (&s.refused) |*slot| {
+        const x = slot.* orelse continue;
+        var buf: [1024]u8 = undefined;
+        // Also arms the wait for it again.
+        if (sock.read(x.socket, &buf) == .would_block and now_ns < x.until_ns) continue;
+        sock.close(x.socket);
+        slot.* = null;
+    }
 }
 
 fn drop(s: *Server, i: usize) void {
@@ -759,10 +798,43 @@ test "one client too many is refused, until another leaves" {
     defer for (all[0..n]) |*t| t.close();
     while (n < max_clients) : (n += 1) all[n] = try f.client();
 
-    var extra = try f.connect();
-    defer extra.close();
-    try extra.expect("{\"id\":null,\"ok\":false,\"error\":{\"code\":\"too_many_clients\"");
-    try extra.expectClosed();
+    {
+        // It hears so even when its first request comes late.
+        var extra = try f.connect();
+        defer extra.close();
+        f.service();
+        try testing.expect(f.server.refused[0] != null);
+        try extra.send(TestClient.hello);
+        const d: wait.Deadline = .start(testing.io, "the refused connection to be closed");
+        while (f.server.refused[0] != null) {
+            f.service();
+            if (f.server.refused[0] != null) try d.tick();
+        }
+        try extra.expect("{\"id\":null,\"ok\":false,\"error\":{\"code\":\"too_many_clients\"");
+        try extra.expectClosed();
+    }
+    {
+        // One that says nothing is closed in the end.
+        var silent = try f.connect();
+        defer silent.close();
+        try testing.expectEqual(f.now + refused_ns, f.server.nextDeadline().?);
+        f.now += refused_ns;
+        f.service();
+        try testing.expectEqual(null, f.server.nextDeadline());
+        try silent.expect("\"too_many_clients\"");
+        try silent.expectClosed();
+    }
+    {
+        // Many at once: no more are kept than there is room for.
+        var many: [max_refused + 2]TestClient = undefined;
+        var m: usize = 0;
+        defer for (many[0..m]) |*t| t.close();
+        while (m < many.len) : (m += 1) many[m] = try f.connect();
+        for (f.server.refused) |x| try testing.expect(x != null);
+        f.now += refused_ns;
+        f.service();
+        for (f.server.refused) |x| try testing.expect(x == null);
+    }
 
     n -= 1;
     all[n].close();
