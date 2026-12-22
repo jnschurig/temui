@@ -4,8 +4,9 @@
 //! loaded game.
 //!
 //! The host calls `service` when its wait reports `Wake.control`, and `tick`
-//! after every `Engine.tick`. Both run on the loop's thread, so a command
-//! always finds the game between two frames.
+//! in every turn of its loop, after `GameSaves.tick` and `Engine.tick` (also
+//! while the game is covered and the engine isn't ticked). All run on the
+//! loop's thread, so a command always finds the game between two frames.
 //!
 //! An `Instance` must not move once started: the engine and the loop's wait
 //! point into it.
@@ -17,11 +18,13 @@ const lr = @import("libretro");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const host = @import("../libretro/host.zig");
+const env = @import("../libretro/env.zig");
 const dirs = @import("../fs/dirs.zig");
 const fs_path = @import("../fs/path.zig");
 const reason = @import("../fs/reason.zig");
 const temui_log = @import("../log.zig");
 const layout = @import("../saves/layout.zig");
+const States = @import("../saves/States.zig");
 const Engine = @import("../play/Engine.zig");
 const GameSaves = @import("../play/GameSaves.zig");
 const rundir = @import("rundir.zig");
@@ -30,6 +33,7 @@ const proto = @import("proto.zig");
 const FrameShm = @import("FrameShm.zig");
 const InputQueue = @import("InputQueue.zig");
 const Server = @import("Server.zig");
+const term_text = @import("../term/text.zig");
 
 const log = std.log.scoped(.control);
 
@@ -71,6 +75,19 @@ const Step = struct {
     cut: u64,
 };
 
+/// A `save_state` that is answered once its file is written.
+const Save = struct {
+    from: Server.Ref,
+    token: GameSaves.Token,
+    /// The file, as the reply gives it; owned.
+    path: []const u8,
+    /// The last frame run when the state was taken.
+    frame: u64,
+};
+
+/// Room in a reply line for all but an inline frame's pixels.
+const inline_overhead = 1024;
+
 gpa: Allocator,
 io: Io,
 engine: *Engine,
@@ -87,6 +104,15 @@ shm: ?FrameShm.Writer,
 queue: InputQueue = .{},
 /// By the client's slot.
 steps: [Server.max_clients]?Step = @splat(null),
+/// By the client's slot.
+state_saves: [Server.max_clients]?Save = @splat(null),
+last_token: GameSaves.Token = 0,
+/// The `Engine.frameSeq` of the last picture attached clients were owed.
+shown: u64 = 0,
+/// The frame last put into shared memory, by its `Engine.frameSeq`.
+published: ?struct { seq: u64, at: proto.ShmFrame } = null,
+/// The last frame for an event couldn't be put there (logged).
+publish_failed: bool = false,
 /// Something is over the game, so it doesn't run (`setCovered`).
 covered: bool = false,
 /// On the engine's clock.
@@ -188,9 +214,13 @@ fn utf8(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
 }
 
 /// Tells the clients the game has ended, disconnects them, and removes the
-/// entry: a client that sees the end finds it gone. The engine stays usable.
+/// entry: a client that sees the end finds it gone. Waits for saves under
+/// way, to answer them, so `GameSaves` must still be open. The engine stays
+/// usable.
 pub fn stop(i: *Instance, why: proto.ExitReason) void {
     i.settleSteps(.exiting);
+    i.saves.settle();
+    i.settleSaves();
     i.server.farewell(i.io, .{ .reason = why, .frame = i.engine.frame_number }, farewell_patience);
     i.engine.queue = null;
     i.engine.socket_input = @splat(@splat(false));
@@ -212,9 +242,12 @@ pub fn service(i: *Instance, now: i96) void {
     i.server.service(now, .{ .ctx = i, .handleFn = handle });
 }
 
-/// After every `Engine.tick`: answers what the frames it ran have finished.
-pub fn tick(i: *Instance) void {
+/// Every turn of the loop: answers what has finished since the last one, and
+/// sends attached clients the frames they are due.
+pub fn tick(i: *Instance, now: i96) void {
     i.settleSteps(.running);
+    i.settleSaves();
+    i.sendFrames(now);
 }
 
 /// Something covers the game (the browser, say) or no longer does. The host
@@ -253,6 +286,53 @@ fn settleSteps(i: *Instance, end: enum { running, exiting }) void {
     }
 }
 
+/// Answers the saves whose files are written, or couldn't be.
+fn settleSaves(i: *Instance) void {
+    while (i.saves.takeResult()) |r| {
+        const slot = for (&i.state_saves) |*slot| {
+            if (slot.*) |s| if (s.token == r.token) break slot;
+        } else continue; // its client left, and another took the slot
+        const s = slot.*.?;
+        defer {
+            i.gpa.free(s.path);
+            slot.* = null;
+        }
+        if (r.err) |err| {
+            var buf: [256]u8 = undefined;
+            const message = std.mem.print(&buf, "the file couldn't be written: {s}", .{reason.of(err)}) catch "the file couldn't be written";
+            i.server.finish(s.from, refuse(.io_error, message));
+        } else i.server.finish(s.from, .{ .ok = .{ .save_state = .{ .path = s.path, .frame = s.frame } } });
+    }
+}
+
+/// A frame is copied only here, when a client is due one, and for
+/// `grab_frame`.
+fn sendFrames(i: *Instance, now: i96) void {
+    const seq = i.engine.frameSeq();
+    if (seq != i.shown and i.engine.frame().rgb.len > 0) {
+        i.shown = seq;
+        i.server.newPicture();
+    }
+    if (!i.server.frameDue(now)) return;
+    const at_slot: ?proto.ShmFrame = i.publish() catch |err| failed: {
+        // Once, not for every frame.
+        if (!i.publish_failed) log.warn("no frame events: can't put the frame into shared memory: {s}", .{reason.of(err)});
+        break :failed null;
+    };
+    i.publish_failed = at_slot == null;
+    i.server.sendFrame(now, at_slot);
+}
+
+/// Puts the latest frame into shared memory, unless it is there already.
+fn publish(i: *Instance) !proto.ShmFrame {
+    const shm = if (i.shm) |*s| s else return error.NoFrameFile;
+    const seq = i.engine.frameSeq();
+    if (i.published) |p| if (p.seq == seq) return p.at;
+    const new = try shm.publish(i.engine.frame(), i.engine.frame_number);
+    i.published = .{ .seq = seq, .at = new };
+    return new;
+}
+
 // ---- Commands ------------------------------------------------------------
 
 fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args) Allocator.Error!Server.Answer {
@@ -289,12 +369,40 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             return .{ .ok = .{ .set_input = .{ .frame = a.frame orelse e.frame_number + 1 } } };
         },
         .kill => |a| return i.kill(arena, from, a.force),
-        // Roadmap 12, step 10.
-        .save_state, .load_state, .memory, .read_ram, .write_ram, .grab_frame, .attach, .set_viewer_fps, .detach => return refuse(.unsupported, "not served yet"),
+        .save_state => |a| return i.saveState(arena, from, a.target()),
+        .load_state => |a| return i.loadState(arena, a.target()),
+        .memory => return .{ .ok = .{ .memory = .{ .spaces = try spaces(arena) } } },
+        .read_ram => |a| switch (try region(arena, a.space, a.addr, a.len)) {
+            .refused => |r| return r,
+            // Written out before the next frame runs.
+            .bytes => |b| return .{ .ok = .{ .read_ram = .{ .frame = e.frame_number, .data = .{ .bytes = b } } } },
+        },
+        .write_ram => |a| switch (try region(arena, a.space, a.addr, a.data.bytes.len)) {
+            .refused => |r| return r,
+            .bytes => |b| {
+                @memcpy(b, a.data.bytes);
+                return .{ .ok = .{ .write_ram = i.at() } };
+            },
+        },
+        .grab_frame => |a| return i.grab(arena, a.transport),
+        .attach => |a| {
+            if (i.shm == null) return refuse(.unsupported, no_shm_text);
+            i.server.attach(from, a.fps, i.now);
+            return .{ .ok = .{ .attach = .{ .fps = a.fps, .viewers = i.server.viewers() } } };
+        },
+        .set_viewer_fps => |a| {
+            if (!i.server.setFps(from, a.fps, i.now)) return refuse(.invalid_state, "this connection isn't attached");
+            return .{ .ok = .{ .set_viewer_fps = .{ .fps = a.fps, .viewers = i.server.viewers() } } };
+        },
+        .detach => {
+            i.server.detach(from);
+            return .{ .ok = .{ .detach = .{ .viewers = i.server.viewers() } } };
+        },
     }
 }
 
 const covered_text = "the game is covered by another screen, so it can't run";
+const no_shm_text = "the instance has no shared-memory frame file; use grab_frame with \"inline\"";
 
 fn refuse(code: proto.ErrorCode, message: []const u8) Server.Answer {
     return .{ .failed = .{ .code = code, .message = message } };
@@ -321,6 +429,91 @@ fn step(i: *Instance, from: Server.Ref, n: u64) Server.Answer {
     if (target <= e.frame_number) return .{ .ok = .{ .step = i.at() } };
     i.steps[from.slot] = .{ .from = from, .target = target, .cut = e.pacer.steps_cut };
     return .later;
+}
+
+fn saveState(i: *Instance, arena: Allocator, from: Server.Ref, target: layout.StateArg) Allocator.Error!Server.Answer {
+    const file = i.saves.statePath(arena, target) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir, error.SavingOff => |e| nowhere(e),
+    };
+    const shown_path = try utf8(i.gpa, file);
+    var kept = false;
+    defer if (!kept) i.gpa.free(shown_path);
+    i.last_token += 1;
+    i.saves.saveTo(target, i.last_token) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir, error.SavingOff => |e| nowhere(e),
+        error.Unsupported => |e| refuse(.unsupported, States.saveFailedReason(e)),
+        error.SerializeFailed, error.NoDirectory => |e| stateFailed(arena, shown_path, States.saveFailedReason(e)),
+    };
+    const slot = &i.state_saves[from.slot];
+    // One whose client has left.
+    if (slot.*) |old| i.gpa.free(old.path);
+    slot.* = .{ .from = from, .token = i.last_token, .path = shown_path, .frame = i.engine.frame_number };
+    kept = true;
+    return .later;
+}
+
+fn loadState(i: *Instance, arena: Allocator, target: layout.StateArg) Allocator.Error!Server.Answer {
+    const file = i.saves.statePath(arena, target) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir, error.SavingOff => |e| nowhere(e),
+    };
+    const shown_path = try utf8(arena, file);
+    i.saves.loadFrom(target, i.engine) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir, error.SavingOff => |e| nowhere(e),
+        error.Unsupported => |e| refuse(.unsupported, States.loadFailedReason(e)),
+        else => |e| stateFailed(arena, shown_path, States.loadFailedReason(e)),
+    };
+    return .{ .ok = .{ .load_state = .{ .path = shown_path, .frame = i.engine.frame_number } } };
+}
+
+fn nowhere(err: error{ NoSaveDir, SavingOff }) Server.Answer {
+    return switch (err) {
+        error.NoSaveDir => refuse(.no_save_dir, "this run has no save directory: give a 'path', or start it with --persist"),
+        error.SavingOff => refuse(.io_error, "saving is off for this game; the instance's log says why"),
+    };
+}
+
+fn stateFailed(arena: Allocator, path: []const u8, why: []const u8) Allocator.Error!Server.Answer {
+    return refuse(.io_error, try arena.print("{s}: {s}", .{ path, why }));
+}
+
+/// `len` bytes at `addr` of the core's memory `space`.
+fn region(arena: Allocator, space: []const u8, addr: u64, len: u64) Allocator.Error!union(enum) { bytes: []u8, refused: Server.Answer } {
+    const m = (if (std.meta.stringToEnum(proto.Space, space)) |s| memoryOf(s) else null) orelse
+        return .{ .refused = refuse(.unsupported, try arena.print("there is no memory space '{s}' here", .{term_text.utf8Cut(space, 64)})) };
+    if (addr > m.len or len > m.len - addr)
+        return .{ .refused = refuse(.out_of_range, try arena.print("{s} has {d} bytes; {d} at {d} go past its end", .{ space, m.len, len, addr })) };
+    return .{ .bytes = m[@intCast(addr)..][0..@intCast(len)] };
+}
+
+fn grab(i: *Instance, arena: Allocator, transport: proto.Transport) Allocator.Error!Server.Answer {
+    const f = i.engine.frame();
+    if (f.rgb.len == 0) return refuse(.invalid_state, "the game hasn't shown a frame yet");
+    switch (transport) {
+        .@"inline" => return inlineFrame(f, i.engine.frame_number),
+        .shm => {
+            if (i.shm == null) return refuse(.unsupported, no_shm_text);
+            const new = i.publish() catch |err|
+                return refuse(.io_error, try arena.print("can't put the frame into shared memory: {s}", .{reason.of(err)}));
+            return .{ .ok = .{ .grab_frame = .{ .shm = new } } };
+        },
+    }
+}
+
+/// The reply with the pixels in it, unless that is more than a client may
+/// be owed: it would be disconnected.
+fn inlineFrame(f: host.Frame, number: u64) Server.Answer {
+    if (std.base64.standard.Encoder.calcSize(f.rgb.len) > proto.max_output - inline_overhead)
+        return refuse(.unsupported, "the frame is too big for an inline reply; use \"shm\"");
+    return .{ .ok = .{ .grab_frame = .{ .@"inline" = .{
+        .frame = number,
+        .width = @intCast(f.width),
+        .height = @intCast(f.height),
+        .data = .{ .bytes = f.rgb },
+    } } } };
 }
 
 fn kill(i: *Instance, arena: Allocator, from: Server.Ref, force: bool) Allocator.Error!Server.Answer {
@@ -419,6 +612,9 @@ const Fixture = struct {
         name: ?[]const u8 = null,
         paused: bool = true,
         frame_limit: ?u64 = null,
+        /// Saving to `saves` in the temporary directory, or only reading it.
+        saves: enum { off, on, read_only } = .off,
+        core: []const env.Override = &.{},
     };
 
     fn init(f: *Fixture, o: Options) !void {
@@ -428,11 +624,19 @@ const Fixture = struct {
         defer testing.allocator.free(root);
         f.dir = try Io.Dir.path.join(testing.allocator, &.{ root, "r" });
         errdefer testing.allocator.free(f.dir);
-        try host.loadTestCore(&.{});
+        try host.loadTestCore(o.core);
         errdefer host.unload();
         f.engine = .init(f.fc.clock(), .{ .paused = o.paused });
         f.engine.frame_limit = o.frame_limit;
         f.saves = .init(testing.allocator, testing.io, &f.notice);
+        errdefer f.saves.close();
+        if (o.saves != .off) {
+            const dir = try Io.Dir.path.join(testing.allocator, &.{ root, "saves" });
+            defer testing.allocator.free(dir);
+            const core_dir = try f.saves.open(.{ .dir = dir, .system = .snes, .read_only = o.saves == .read_only }, "/r/Game.sfc");
+            if (core_dir) |d| testing.allocator.free(d);
+            try f.saves.start(f.fc.t);
+        }
         try f.begin(o.name);
     }
 
@@ -475,9 +679,25 @@ const Fixture = struct {
     fn turn(ctx: *anyopaque) anyerror!void {
         const f: *Fixture = @ptrCast(@alignCast(ctx));
         f.i.service(f.fc.t);
-        if (!f.ticking) return;
-        _ = try f.engine.tick(f.fc.t, 4 * ms);
-        f.i.tick();
+        f.saves.tick(f.fc.t);
+        if (f.ticking) _ = try f.engine.tick(f.fc.t, 4 * ms);
+        f.i.tick(f.fc.t);
+    }
+
+    /// `sub` in the temporary directory, as JSON text; free it.
+    fn jsonPath(f: *Fixture, sub: []const u8) ![]u8 {
+        const root = Io.Dir.path.dirname(f.dir).?;
+        const p = try fs_path.join(testing.allocator, root, sub, builtin.os.tag);
+        defer testing.allocator.free(p);
+        return std.json.Stringify.valueAlloc(testing.allocator, p, .{});
+    }
+
+    /// Sends a printed request and checks for `part` in the reply.
+    fn askf(_: *Fixture, c: *Client, comptime fmt: []const u8, args: anytype, part: []const u8) !void {
+        const r = try testing.allocator.print(fmt ++ "\n", args);
+        defer testing.allocator.free(r);
+        try c.send(r);
+        try c.expect(part);
     }
 
     fn client(f: *Fixture) !Client {
@@ -548,7 +768,8 @@ test "info" {
     defer c.close();
     try c.ask("{\"id\":1,\"cmd\":\"step\",\"n\":2}", "{\"id\":1,\"ok\":true,\"result\":{\"frame\":2}}");
     f.fc.t += 1500 * ms;
-    f.i.server.attach(.{ .slot = 0, .number = c.number }, 60, f.fc.t);
+    try c.ask("{\"id\":9,\"cmd\":\"attach\",\"fps\":60}", "{\"id\":9,\"ok\":true,\"result\":{\"fps\":60,\"viewers\":1}}");
+    try c.expect("{\"event\":\"frame\"");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     try c.send("{\"id\":2,\"cmd\":\"info\"}\n");
@@ -726,7 +947,7 @@ test "a client that leaves during its step takes nobody's answer along" {
 
 test "covered: nothing runs, everything else answers" {
     var f: Fixture = undefined;
-    try f.init(.{});
+    try f.init(.{ .saves = .on });
     defer f.deinit();
     var c = try f.client();
     defer c.close();
@@ -741,6 +962,7 @@ test "covered: nothing runs, everything else answers" {
     try c.ask("{\"id\":4,\"cmd\":\"pause\"}", "{\"id\":4,\"ok\":true,\"result\":{\"frame\":0}}");
     try c.ask("{\"id\":5,\"cmd\":\"set_speed\",\"speed\":2}", "{\"id\":5,\"ok\":true,\"result\":{\"speed\":2}}");
     try c.ask("{\"id\":6,\"cmd\":\"set_input\",\"port\":0,\"buttons\":[]}", "{\"id\":6,\"ok\":true,\"result\":{\"frame\":1}}");
+    try f.askf(&c, "{{\"id\":8,\"cmd\":\"save_state\",\"slot\":1}}", .{}, "\"ok\":true");
     f.i.setCovered(false, f.fc.t);
     f.ticking = true;
     try c.ask("{\"id\":7,\"cmd\":\"step\",\"n\":1}", "{\"id\":7,\"ok\":true,\"result\":{\"frame\":1}}");
@@ -755,7 +977,8 @@ test "kill: refused while another client watches, unless forced" {
     var b = try f.client();
     defer b.close();
     try a.ask("{\"id\":1,\"cmd\":\"step\",\"n\":3}", "{\"id\":1,\"ok\":true,\"result\":{\"frame\":3}}");
-    f.i.server.attach(.{ .slot = 1, .number = b.number }, 60, f.fc.t);
+    try b.ask("{\"id\":1,\"cmd\":\"attach\",\"fps\":60}", "{\"id\":1,\"ok\":true,\"result\":{\"fps\":60,\"viewers\":1}}");
+    try b.expect("{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":3,");
     try a.ask("{\"id\":2,\"cmd\":\"kill\"}", "{\"id\":2,\"ok\":false,\"error\":{\"code\":\"in_use\",\"message\":\"1 other client is watching it; send \\\"force\\\": true to end it anyway\",\"viewers\":1}}");
     try testing.expectEqual(0, f.kills);
     // Its own watching doesn't count.
@@ -768,6 +991,301 @@ test "kill: refused while another client watches, unless forced" {
     try b.expect("{\"event\":\"exit\",\"reason\":\"kill\",\"frame\":3}");
     try b.expectClosed();
     try a.expectClosed();
+}
+
+test "save_state answers once the file is written; load_state goes back to it" {
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    const slot = try f.jsonPath("saves/states/snes/Game/slot1.state");
+    defer testing.allocator.free(slot);
+    const by_path = try f.jsonPath("x.state");
+    defer testing.allocator.free(by_path);
+
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":3}}", .{}, "\"frame\":3}");
+    const want = try testing.allocator.print("{{\"id\":2,\"ok\":true,\"result\":{{\"path\":{s},\"frame\":3}}}}", .{slot});
+    defer testing.allocator.free(want);
+    try c.ask("{\"id\":2,\"cmd\":\"save_state\",\"slot\":1}", want);
+    // It is there already.
+    const parsed = try std.json.parseFromSlice([]const u8, testing.allocator, slot, .{});
+    defer parsed.deinit();
+    _ = try Io.Dir.cwd().statFile(testing.io, parsed.value, .{});
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"save_state\",\"name\":\"boss\"}}", .{}, "boss.state");
+    try f.askf(&c, "{{\"id\":4,\"cmd\":\"step\",\"n\":2}}", .{}, "\"frame\":5}");
+    try f.askf(&c, "{{\"id\":5,\"cmd\":\"save_state\",\"path\":{s}}}", .{by_path}, "\"frame\":5}");
+
+    // The core goes back; the frame number doesn't.
+    for ([_]struct { []const u8, u32 }{ .{ "\"slot\":1", 3 }, .{ "\"name\":\"boss\"", 3 } }) |case| {
+        try f.askf(&c, "{{\"id\":6,\"cmd\":\"load_state\",{s}}}", .{case[0]}, "\"frame\":5}");
+        try testing.expectEqual(case[1], testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?));
+    }
+    try f.askf(&c, "{{\"id\":7,\"cmd\":\"load_state\",\"path\":{s}}}", .{by_path}, "\"frame\":5}");
+    try testing.expectEqual(5, testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?));
+    try testing.expectEqual(null, f.saves.takeResult());
+}
+
+test "states that can't be saved or loaded" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    {
+        var f: Fixture = undefined;
+        try f.init(.{ .saves = .on });
+        defer f.deinit();
+        var c = try f.client();
+        defer c.close();
+        try f.askf(&c, "{{\"id\":1,\"cmd\":\"load_state\",\"slot\":\"quick\"}}", .{}, "quick.state: there is no such file\"");
+        const nowhere_path = try f.jsonPath("no/x.state");
+        defer testing.allocator.free(nowhere_path);
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"save_state\",\"path\":{s}}}", .{nowhere_path}, "its directory can't be opened");
+        const not_state = try f.jsonPath("bad.state");
+        defer testing.allocator.free(not_state);
+        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.state", .data = "no" });
+        try f.askf(&c, "{{\"id\":3,\"cmd\":\"load_state\",\"path\":{s}}}", .{not_state}, "\"io_error\"");
+        // Only the writer finds this one: a file where the directory goes.
+        try f.tmp.dir.deleteTree(testing.io, "saves/states");
+        try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/states", .data = "" });
+        try f.askf(&c, "{{\"id\":4,\"cmd\":\"save_state\",\"slot\":1}}", .{}, "\"io_error\",\"message\":\"the file couldn't be written: ");
+    }
+    {
+        // Without a save directory of its own, by path only.
+        var f: Fixture = undefined;
+        try f.init(.{ .saves = .read_only });
+        defer f.deinit();
+        var c = try f.client();
+        defer c.close();
+        for ([_][]const u8{ "\"slot\":1", "\"slot\":\"quick\"", "\"name\":\"a\"" }) |which| {
+            try f.askf(&c, "{{\"id\":1,\"cmd\":\"save_state\",{s}}}", .{which}, "\"no_save_dir\"");
+        }
+        const file = try f.jsonPath("x.state");
+        defer testing.allocator.free(file);
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"save_state\",\"path\":{s}}}", .{file}, "\"ok\":true");
+        try f.askf(&c, "{{\"id\":3,\"cmd\":\"load_state\",\"path\":{s}}}", .{file}, "\"ok\":true");
+        try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "saves", .{}));
+    }
+    {
+        var f: Fixture = undefined;
+        try f.init(.{ .saves = .on, .core = &.{.{ .key = testcore.serialize_key, .value = "off" }} });
+        defer f.deinit();
+        var c = try f.client();
+        defer c.close();
+        try f.askf(&c, "{{\"id\":1,\"cmd\":\"save_state\",\"slot\":1}}", .{}, "\"unsupported\"");
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"load_state\",\"slot\":1}}", .{}, "\"unsupported\"");
+    }
+    {
+        var f: Fixture = undefined;
+        try f.init(.{ .saves = .off });
+        defer f.deinit();
+        var c = try f.client();
+        defer c.close();
+        try f.askf(&c, "{{\"id\":1,\"cmd\":\"save_state\",\"slot\":1}}", .{}, "saving is off");
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"load_state\",\"slot\":1}}", .{}, "saving is off");
+    }
+}
+
+test "a save's client may leave before it is written, and is answered though the instance stops" {
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    // Its results aren't taken in while this turns.
+    const Late = struct {
+        fn turn(ctx: *anyopaque) anyerror!void {
+            const fx: *Fixture = @ptrCast(@alignCast(ctx));
+            fx.i.service(fx.fc.t);
+        }
+    };
+    const d: @import("../testing/wait.zig").Deadline = .start(testing.io, "the saves to be asked for");
+    var a = try f.client();
+    f.loop.turnFn = Late.turn;
+    try a.send("{\"id\":1,\"cmd\":\"save_state\",\"slot\":1}\n");
+    while (f.i.last_token < 1) {
+        try f.loop.turn();
+        if (f.i.last_token < 1) try d.tick();
+    }
+    a.close();
+    f.saves.settle();
+    f.i.tick(f.fc.t);
+    for (f.i.state_saves) |s| try testing.expectEqual(null, s);
+    var b = try f.client();
+    defer b.close();
+    try b.send("{\"id\":2,\"cmd\":\"save_state\",\"slot\":2}\n");
+    while (f.i.last_token < 2) {
+        try f.loop.turn();
+        if (f.i.last_token < 2) try d.tick();
+    }
+    f.stop(.kill);
+    try b.expect("{\"id\":2,\"ok\":true,\"result\":{\"path\":");
+    try b.expectClosed();
+}
+
+test "memory: listed, read and written, within its bounds" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try c.ask("{\"id\":1,\"cmd\":\"memory\"}", std.fmt.comptimePrint(
+        "{{\"id\":1,\"ok\":true,\"result\":{{\"spaces\":[{{\"space\":\"save_ram\",\"size\":{d}}},{{\"space\":\"system_ram\",\"size\":{d}}}]}}}}",
+        .{ testcore.sram_size, testcore.ram_size },
+    ));
+    try c.ask("{\"id\":2,\"cmd\":\"write_ram\",\"space\":\"system_ram\",\"addr\":0,\"data\":\"/wEC\"}", "{\"id\":2,\"ok\":true,\"result\":{\"frame\":0}}");
+    try c.ask("{\"id\":3,\"cmd\":\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":4}", "{\"id\":3,\"ok\":true,\"result\":{\"frame\":0,\"data\":\"/wECAA==\"}}");
+    // The game sees it: the row the core draws from byte 0 is no longer black.
+    try f.askf(&c, "{{\"id\":4,\"cmd\":\"step\",\"n\":1}}", .{}, "\"ok\":true");
+    const row = f.engine.frame().rgb[testcore.ram_row * testcore.width * 3 ..][0..3];
+    try testing.expect(!std.mem.allEqual(u8, row, 0));
+
+    const size = testcore.ram_size;
+    for ([_]struct { []const u8, u64, u64, []const u8 }{
+        .{ "system_ram", size - 1, 1, "\"ok\":true" },
+        .{ "system_ram", size, 0, "\"data\":\"\"" },
+        .{ "system_ram", size, 1, "\"out_of_range\"" },
+        .{ "system_ram", size - 1, 2, "\"out_of_range\"" },
+        .{ "system_ram", size + 1, 0, "\"out_of_range\"" },
+        .{ "system_ram", std.math.maxInt(u64), 2, "\"out_of_range\"" },
+        .{ "system_ram", 0, proto.max_ram, "\"out_of_range\"" },
+        .{ "system_ram", 0, proto.max_ram + 1, "\"invalid_request\"" },
+        .{ "video_ram", 0, 1, "\"unsupported\"" },
+        .{ "bus", 0, 1, "\"unsupported\"" },
+    }) |case| {
+        errdefer std.debug.print("{s} {d} {d}\n", .{ case[0], case[1], case[2] });
+        try f.askf(&c, "{{\"id\":5,\"cmd\":\"read_ram\",\"space\":\"{s}\",\"addr\":{d},\"len\":{d}}}", .{ case[0], case[1], case[2] }, case[3]);
+    }
+    // Refused whole: nothing of it is written.
+    try f.askf(&c, "{{\"id\":6,\"cmd\":\"write_ram\",\"space\":\"system_ram\",\"addr\":{d},\"data\":\"AQI=\"}}", .{size - 1}, "\"out_of_range\"");
+    try testing.expectEqual(0, host.memory(lr.RETRO_MEMORY_SYSTEM_RAM).?[size - 1]);
+    try f.askf(&c, "{{\"id\":7,\"cmd\":\"write_ram\",\"space\":\"rtc\",\"addr\":0,\"data\":\"AQI=\"}}", .{}, "\"unsupported\"");
+}
+
+test "grab_frame: the latest frame, the same over both transports" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    for ([_][]const u8{ "shm", "inline" }) |t| {
+        try f.askf(&c, "{{\"id\":1,\"cmd\":\"grab_frame\",\"transport\":\"{s}\"}}", .{t}, "\"invalid_state\",\"message\":\"the game hasn't shown a frame yet\"");
+    }
+    try f.askf(&c, "{{\"id\":2,\"cmd\":\"step\",\"n\":5}}", .{}, "\"ok\":true");
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const want = f.engine.frame();
+    try c.send("{\"id\":3,\"cmd\":\"grab_frame\",\"transport\":\"inline\"}\n");
+    const in = (try grabbed(&c, arena.allocator())).@"inline";
+    try testing.expectEqual(5, in.frame);
+    try testing.expectEqual(want.width, in.width);
+    try testing.expectEqual(want.height, in.height);
+    try testing.expectEqualSlices(u8, want.rgb, in.data.bytes);
+
+    try c.send("{\"id\":4,\"cmd\":\"grab_frame\"}\n");
+    const at_slot = (try grabbed(&c, arena.allocator())).shm;
+    var dir = try Io.Dir.cwd().openDir(testing.io, f.dir, .{});
+    defer dir.close(testing.io);
+    var r: FrameShm.Reader = try .open(testing.io, dir, &f.i.claim.fileName(.frame));
+    defer r.close();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    const got = try r.read(testing.allocator, &buf, at_slot.slot, at_slot.seq);
+    try testing.expectEqual(5, got.number);
+    try testing.expectEqualSlices(u8, want.rgb, got.image.rgb);
+
+    // The same frame isn't copied again; the next one is.
+    try c.send("{\"id\":5,\"cmd\":\"grab_frame\"}\n");
+    try testing.expectEqual(at_slot, (try grabbed(&c, arena.allocator())).shm);
+    try f.askf(&c, "{{\"id\":6,\"cmd\":\"step\",\"n\":1}}", .{}, "\"ok\":true");
+    try c.send("{\"id\":7,\"cmd\":\"grab_frame\"}\n");
+    const next = (try grabbed(&c, arena.allocator())).shm;
+    try testing.expectEqual(6, next.frame);
+    try testing.expect(next.slot != at_slot.slot);
+}
+
+fn grabbed(c: *Client, arena: Allocator) !proto.Grab {
+    const m = try proto.parseMessage(arena, try arena.dupe(u8, (try c.line()).?));
+    return proto.parseResult(.grab_frame, arena, m.reply.outcome.ok);
+}
+
+test "an inline frame too big for the output cap is refused, the biggest that isn't fits" {
+    const room = std.base64.standard.Decoder.calcSizeUpperBound(proto.max_output - inline_overhead) catch unreachable;
+    const width = room / 3;
+    const rgb = try testing.allocator.alloc(u8, (width + 1) * 3);
+    defer testing.allocator.free(rgb);
+    @memset(rgb, 0xff);
+    try testing.expectEqual(.unsupported, inlineFrame(.{ .width = width + 1, .height = 1, .rgb = rgb }, 1).failed.code);
+    const fits = inlineFrame(.{ .width = width, .height = 1, .rgb = rgb[0 .. width * 3] }, std.math.maxInt(u64));
+    var line: Io.Writer.Discarding = .init(&.{});
+    try proto.writeReply(&line.writer, .{ .integer = std.math.minInt(i64) }, fits.ok);
+    try testing.expect(line.fullCount() <= proto.max_output);
+}
+
+test "attach: frame events until detached, then the rate can't be set" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    const not_attached = "\"invalid_state\",\"message\":\"this connection isn't attached\"";
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"set_viewer_fps\",\"fps\":5}}", .{}, not_attached);
+    // Nothing to show yet, and nothing to wake the loop for.
+    try c.ask("{\"id\":2,\"cmd\":\"attach\",\"fps\":240}", "{\"id\":2,\"ok\":true,\"result\":{\"fps\":240,\"viewers\":1}}");
+    try testing.expectEqual(null, f.i.server.nextDeadline());
+
+    // The reply comes before its last frame's event.
+    try c.ask("{\"id\":3,\"cmd\":\"step\",\"n\":1}", "{\"id\":3,\"ok\":true,\"result\":{\"frame\":1}}");
+    try c.expect("{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":1,\"width\":256,\"height\":224,\"slot\":0,\"seq\":2}");
+    // While nothing changes, nothing is sent.
+    f.fc.t += 1000 * ms;
+    try Fixture.turn(&f);
+    try testing.expectEqual(null, f.i.server.nextDeadline());
+
+    try c.ask("{\"id\":4,\"cmd\":\"set_viewer_fps\",\"fps\":0.5}", "{\"id\":4,\"ok\":true,\"result\":{\"fps\":0.5,\"viewers\":1}}");
+    try c.ask("{\"id\":5,\"cmd\":\"detach\"}", "{\"id\":5,\"ok\":true,\"result\":{\"viewers\":0}}");
+    try c.ask("{\"id\":6,\"cmd\":\"step\",\"n\":1}", "{\"id\":6,\"ok\":true,\"result\":{\"frame\":2}}");
+    // No event in between.
+    try c.ask("{\"id\":7,\"cmd\":\"detach\"}", "{\"id\":7,\"ok\":true,\"result\":{\"viewers\":0}}");
+    try f.askf(&c, "{{\"id\":8,\"cmd\":\"set_viewer_fps\",\"fps\":5}}", .{}, not_attached);
+}
+
+test "attach: a running game's events keep to the rate, and copy no other frame" {
+    var f: Fixture = undefined;
+    try f.init(.{ .paused = false });
+    defer f.deinit();
+    f.engine.apply(.{ .set_speed = .max }, f.fc.t);
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"attach\",\"fps\":10}}", .{}, "\"ok\":true");
+    // 1 s of 1 ms frames, as the engine's clock counts them.
+    const start_t = f.fc.t;
+    while (f.fc.t < start_t + 1000 * ms) try Fixture.turn(&f);
+    try testing.expect(f.engine.frame_number >= 900);
+    // Two slots in turn, each one's `seq` 2 more every time.
+    const last = f.i.published.?.at;
+    const copies = (last.seq / 2 - 1) * 2 + last.slot + 1;
+    try testing.expect(copies <= 11);
+}
+
+test "without a frame file only inline frames work" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":0,\"cmd\":\"attach\",\"fps\":60}}", .{}, "\"ok\":true");
+    f.i.shm.?.close();
+    f.i.shm = null;
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":1}}", .{}, "\"ok\":true");
+    // Its event couldn't be sent, and isn't tried again and again.
+    try testing.expect(f.i.publish_failed);
+    f.fc.t += 1000 * ms;
+    try Fixture.turn(&f);
+    try testing.expectEqual(null, f.i.server.nextDeadline());
+    try f.askf(&c, "{{\"id\":2,\"cmd\":\"info\"}}", .{}, "\"transports\":[\"inline\"]");
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"grab_frame\"}}", .{}, "\"unsupported\"");
+    try f.askf(&c, "{{\"id\":4,\"cmd\":\"attach\",\"fps\":60}}", .{}, "\"unsupported\"");
+    try f.askf(&c, "{{\"id\":5,\"cmd\":\"grab_frame\",\"transport\":\"inline\"}}", .{}, "\"ok\":true");
 }
 
 test "what keeps an instance from starting is said, and leaves nothing behind" {

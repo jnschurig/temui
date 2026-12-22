@@ -138,7 +138,7 @@ const Client = struct {
     /// other, so what it then gets is the newest.
     fn eventDue(cl: *const Client, picture: u64) ?i96 {
         const v = cl.view orelse return null;
-        if (cl.dead or cl.closing or v.seen == picture or cl.event_end > cl.sent) return null;
+        if (picture == 0 or cl.dead or cl.closing or v.seen == picture or cl.event_end > cl.sent) return null;
         return v.next_ns;
     }
 };
@@ -153,7 +153,8 @@ clients: [max_clients]?Client = @splat(null),
 connections: u32 = 0,
 /// Set after the listener failed: when to try it again.
 accept_after: ?i96 = null,
-/// Counts the pictures the game has shown (`newPicture`).
+/// Counts the pictures the game has shown (`newPicture`); 0: none yet, so
+/// no event is due.
 picture: u64 = 0,
 poll_after: i96 = 0,
 /// Holds one request at a time.
@@ -369,7 +370,7 @@ pub fn finish(s: *Server, ref: Ref, answer: Answer) void {
 }
 
 /// Subscribes to frame events, at most `fps` a second (`proto.Fps`), or
-/// changes the rate. The first is due at once.
+/// changes the rate. The first is due at once, if there is a picture.
 pub fn attach(s: *Server, ref: Ref, fps: f64, now_ns: i96) void {
     if (s.setFps(ref, fps, now_ns)) return;
     const cl = s.find(ref) orelse return;
@@ -419,8 +420,9 @@ pub fn frameDue(s: *const Server, now_ns: i96) bool {
     return false;
 }
 
-/// Sends the current picture's event to the clients that are due it.
-pub fn sendFrame(s: *Server, now_ns: i96, frame: proto.ShmFrame) void {
+/// Sends the current picture's event to the clients that are due it. Null:
+/// it can't be had, so they wait for the next picture.
+pub fn sendFrame(s: *Server, now_ns: i96, frame: ?proto.ShmFrame) void {
     for (&s.clients) |*slot| if (slot.*) |*cl| {
         const due = cl.eventDue(s.picture) orelse continue;
         if (now_ns < due) continue;
@@ -428,7 +430,7 @@ pub fn sendFrame(s: *Server, now_ns: i96, frame: proto.ShmFrame) void {
         v.seen = s.picture;
         // Keeps the rate's beat, unless it is a beat or more behind.
         v.next_ns = if (now_ns - due < v.period()) due + v.period() else now_ns + v.period();
-        s.queueEvent(cl, .{ .frame = frame });
+        s.queueEvent(cl, .{ .frame = frame orelse continue });
         cl.event_end = cl.sent + cl.unsent().len;
     };
 }
@@ -547,6 +549,7 @@ const Fixture = struct {
         errdefer f.tmp.cleanup();
         f.path = tmp_paths.tmpPath(&f.path_buf, &f.tmp, "s.sock");
         f.server = try .init(testing.allocator, f.path);
+        f.server.newPicture();
         f.loop = .{ .server = &f.server, .ctx = f, .turnFn = turn };
     }
 
@@ -873,6 +876,26 @@ test "frame events: at most the rate asked for, and one per picture" {
     try testing.expect(!f.server.attached(ref));
     try testing.expect(!f.server.setFps(ref, 10, f.now));
     try testing.expect(!f.server.frameDue(f.now + std.time.ns_per_s));
+}
+
+test "no frame event before the first picture, or for one that can't be had" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    f.server.picture = 0;
+    try sendAttach(&a, "60");
+    try testing.expect(!f.server.frameDue(f.now));
+    try testing.expectEqual(null, f.server.nextDeadline());
+    f.server.newPicture();
+    try testing.expect(f.server.frameDue(f.now));
+    f.server.sendFrame(f.now, null);
+    f.now += std.time.ns_per_s;
+    try testing.expectEqual(null, f.server.nextDeadline());
+    f.server.newPicture();
+    f.server.sendFrame(f.now, testFrame(2));
+    try a.expect("\"frame\":2,");
 }
 
 test "a client that falls behind gets the newest frame only" {

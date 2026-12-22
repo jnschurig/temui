@@ -235,6 +235,21 @@ pub fn writeSram(gs: *GameSaves) void {
 /// Takes in the writer's results, and checks SRAM when it is due.
 pub fn tick(gs: *GameSaves, now: i96) void {
     const s = if (gs.saving) |*x| x else return;
+    gs.takeIn(s);
+    const due = s.next_check orelse return;
+    if (now < due) return;
+    gs.writeSram();
+    s.next_check = now + s.interval_ns;
+}
+
+/// Waits for the writes under way and takes their results in.
+pub fn settle(gs: *GameSaves) void {
+    const s = if (gs.saving) |*x| x else return;
+    s.writer.drain();
+    gs.takeIn(s);
+}
+
+fn takeIn(gs: *GameSaves, s: *Saving) void {
     while (s.writer.poll()) |r| {
         if (s.sram) |*sr| sr.onResult(&r);
         // The writer logged failures.
@@ -251,10 +266,6 @@ pub fn tick(gs: *GameSaves, now: i96) void {
             .sram_bak => if (r.err) |err| gs.notice.set("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
         }
     }
-    const due = s.next_check orelse return;
-    if (now < due) return;
-    gs.writeSram();
-    s.next_check = now + s.interval_ns;
 }
 
 /// The next autosave check, if any.
@@ -364,7 +375,8 @@ pub fn saveTo(gs: *GameSaves, target: layout.StateArg, token: ?Token) SaveError!
     };
 }
 
-/// The oldest finished save that had a token, if any (`tick` takes them in).
+/// The oldest finished save that had a token, if any (`tick` and `settle`
+/// take them in).
 pub fn takeResult(gs: *GameSaves) ?Result {
     if (gs.results.items.len == 0) return null;
     return gs.results.orderedRemove(0);
@@ -488,12 +500,6 @@ const Harness = struct {
         try h.gs.start(0);
     }
 
-    /// Waits for the writes and takes their results in.
-    fn settle(h: *Harness) void {
-        h.gs.saving.?.writer.drain();
-        h.gs.tick(0);
-    }
-
     /// A user's saves: SRAM at 500 frames, and a state in slot 1 and the
     /// resume state after 3 frames.
     fn writeUserSaves(h: *Harness) !void {
@@ -557,7 +563,7 @@ test "read-only: starts without the user's SRAM, reads their states, writes noth
     try testing.expect(!h.gs.quitResumes());
     h.gs.writeResume();
     h.gs.writeSram();
-    h.settle();
+    h.gs.settle();
     try testing.expectEqual(@as(?Result, null), h.gs.takeResult());
     h.gs.close();
     try testing.expectEqual(before, try h.files());
@@ -589,7 +595,7 @@ test "read-only: a state saved by path is that file alone, and loads" {
     for ([_]Token{ 7, 8 }) |t| {
         try run(2);
         try h.gs.saveTo(.{ .path = file }, t);
-        h.settle();
+        h.gs.settle();
         try testing.expectEqual(Result{ .token = t, .err = null }, h.gs.takeResult().?);
         try testing.expectEqualStrings("Saved x.state", h.notice.take().?);
     }
@@ -640,7 +646,7 @@ test "a save's token comes back once it is written, or has failed" {
     h.gs.save(.quick); // the player's: no token
     try h.gs.saveTo(.{ .which = .{ .named = "boss" } }, 42);
     try testing.expectEqual(@as(?Result, null), h.gs.takeResult());
-    h.settle();
+    h.gs.settle();
     try testing.expectEqual(Result{ .token = 41, .err = null }, h.gs.takeResult().?);
     try testing.expectEqual(Result{ .token = 42, .err = null }, h.gs.takeResult().?);
     try testing.expectEqual(@as(?Result, null), h.gs.takeResult());
@@ -654,7 +660,7 @@ test "a save's token comes back once it is written, or has failed" {
     try h.tmp.dir.deleteTree(testing.io, "d/states");
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "d/states", .data = "" });
     try h.gs.saveTo(.{ .which = .quick }, 43);
-    h.settle();
+    h.gs.settle();
     const r = h.gs.takeResult().?;
     try testing.expectEqual(@as(Token, 43), r.token);
     try testing.expect(r.err != null);

@@ -212,15 +212,20 @@ pub fn onResult(s: *States, r: *const Writer.Result, out: *Notice) ?Saved {
 
 /// The notice for a failed `save`.
 pub fn saveFailedText(out: *Notice, target: layout.StateArg, err: SaveError) []const u8 {
+    if (err == error.Unsupported) return "Can't save: this core doesn't support save states";
     var w: Io.Writer = .fixed(out);
-    const why = switch (err) {
-        error.Unsupported => return "Can't save: this core doesn't support save states",
+    w.print("Can't save {f}: {s}", .{ Label{ .t = target }, saveFailedReason(err) }) catch {};
+    return w.buffered();
+}
+
+/// Why a save failed, for a message that names the state itself.
+pub fn saveFailedReason(err: SaveError) []const u8 {
+    return switch (err) {
+        error.Unsupported => "this core doesn't support save states",
         error.SerializeFailed => "the core couldn't save its state",
         error.NoDirectory => "its directory can't be opened",
         error.OutOfMemory => "out of memory",
     };
-    w.print("Can't save {f}: {s}", .{ Label{ .t = target }, why }) catch {};
-    return w.buffered();
 }
 
 // ---- Loading -----------------------------------------------------------
