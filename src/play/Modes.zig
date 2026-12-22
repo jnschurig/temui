@@ -36,7 +36,9 @@
 //! toggles `held_pause`, which takes effect on the return to game mode;
 //! Space `p` in game mode toggles it and the engine together. With game
 //! input disabled there is no game mode, so TUI mode doesn't pause and `p`
-//! pauses the engine directly. While paused, `.` steps one frame in either
+//! pauses the engine directly. A client of the control socket can run the
+//! game in TUI mode (`pausedOutside`); `p` then pauses it at once. While
+//! paused, `.` steps one frame in either
 //! mode, on presses and repeats, and is never sent to the game.
 //!
 //! Save states (item 25): leader `s` and `l` open the save and load menus
@@ -395,6 +397,15 @@ pub fn showNotice(m: *Modes, text: []const u8, now: i96) void {
     m.notice = .{ .text = text, .until = now + status_notice_ns };
 }
 
+/// The engine was paused or resumed by something other than the player's
+/// keys (a client of the control socket): the game stays so on the return
+/// to game mode, as if `p` had asked for it.
+pub fn pausedOutside(m: *Modes, paused: bool, out: *Effects) void {
+    m.held_pause = paused;
+    log.info("{s} from outside", .{if (paused) "paused" else "resumed"});
+    out.push(.layers_changed);
+}
+
 /// Expires the transient box, the notice and, on the legacy path, fixed
 /// holds.
 pub fn tick(m: *Modes, now: i96, out: *Effects) void {
@@ -729,9 +740,10 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
     log.debug("action: {t}", .{a});
     switch (a) {
         // In TUI mode the game is paused anyway: `p` only decides whether
-        // it stays paused in game mode. Elsewhere (game mode's menu, or no
-        // game mode at all) it pauses or resumes the engine.
-        .toggle_pause => if (m.mode == .tui and m.path != .disabled) {
+        // it stays paused in game mode. Elsewhere (game mode's menu, no
+        // game mode at all, or a client has resumed the game) it pauses or
+        // resumes the engine.
+        .toggle_pause => if (m.mode == .tui and m.path != .disabled and paused) {
             m.held_pause = !m.held_pause;
             log.info("pause {s} game mode", .{if (m.held_pause) "held into" else "released for"});
         } else {
@@ -2338,6 +2350,44 @@ test "p in TUI mode holds the pause into game mode; Space p in game mode toggles
     try testing.expect(!h.m.view().held_pause);
     _ = h.key(named(.escape), 100);
     try testing.expect(!h.paused);
+}
+
+test "a pause or resume from outside acts in either mode, and holds on the return to game mode" {
+    var h: Harness = .init(.{ .path = .kitty });
+    // Game mode: paused, and still so after a visit to TUI mode.
+    h.paused = true;
+    h.out.clear();
+    h.m.pausedOutside(true, &h.out);
+    try testing.expect(has(h.out.slice(), .layers_changed) and h.m.view().held_pause);
+    toTui(&h);
+    var fx = h.key(named(.escape), 10);
+    try testing.expect(!has(fx, .{ .engine = .@"resume" }) and h.paused);
+    // Resumed.
+    h.paused = false;
+    h.m.pausedOutside(false, &h.out);
+    try testing.expect(!h.m.view().held_pause);
+    // TUI mode: resumed there, the game runs on into game mode.
+    toTui(&h);
+    try testing.expect(h.paused);
+    h.paused = false;
+    h.m.pausedOutside(false, &h.out);
+    fx = h.key(named(.escape), 20);
+    try testing.expectEqual(Mode.game, h.m.view().mode);
+    try testing.expect(!has(fx, .{ .engine = .@"resume" }) and !h.paused and !h.m.view().held_pause);
+    // Paused there, it stays paused.
+    toTui(&h);
+    h.m.pausedOutside(true, &h.out);
+    _ = h.key(named(.escape), 30);
+    try testing.expect(h.paused and h.m.view().held_pause);
+}
+
+test "p in TUI mode pauses at once a game resumed from outside" {
+    var h: Harness = .init(.{ .path = .kitty });
+    toTui(&h);
+    h.paused = false;
+    h.m.pausedOutside(false, &h.out);
+    const fx = h.key(press('p'), 10);
+    try testing.expect(has(fx, .{ .engine = .pause }) and h.paused and h.m.view().held_pause);
 }
 
 test "p is never a direct key in game mode" {

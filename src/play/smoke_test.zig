@@ -9,6 +9,8 @@ const posix = std.posix;
 const testing = std.testing;
 const pty = @import("../testing/pty.zig");
 
+const Instances = @import("../testing/Instances.zig");
+
 const Step = pty.Step;
 const Run = pty.Run;
 const runTemui = pty.runTemui;
@@ -30,6 +32,10 @@ fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const 
 }
 
 fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8, script: []const Step) !Run {
+    return runPlayEnv(gpa, &.{}, audio, extra, script);
+}
+
+fn runPlayEnv(gpa: std.mem.Allocator, env: []const [:0]const u8, audio: bool, extra: []const [:0]const u8, script: []const Step) !Run {
     const o = @import("test_options");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -52,7 +58,7 @@ fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8,
     } else false;
     if (!names_config) try args.append(gpa, "--no-config");
     try args.appendSlice(gpa, extra);
-    return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, script);
+    return runTemui(gpa, .{ .args = args.items, .log_path = log_path, .env = env }, script);
 }
 
 test "play runs the test core on a pty for --duration and exits cleanly; core stdout goes to the log" {
@@ -565,6 +571,121 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
     // The game's menu offers the state items.
     try expectContains(second.out.items, "save state");
     try expectContains(second.out.items, "load state");
+}
+
+/// A step's act: `f` on the test's runtime directory.
+fn act(in: *const Instances, comptime f: fn (in: *const Instances) anyerror!void) pty.Act {
+    return .{ .ctx = in, .func = struct {
+        fn call(ctx: *const anyopaque) anyerror!void {
+            return f(@ptrCast(@alignCast(ctx)));
+        }
+    }.call };
+}
+
+fn listedAndPaused(in: *const Instances) !void {
+    const listed = try in.run(&.{ "ls", "--json" });
+    defer listed.deinit();
+    try expectContains(listed.stdout, "\"kind\": \"play\"");
+    try expectContains(listed.stdout, "\"paused\": false");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":false");
+    try in.expectCtl(&.{"pause"}, 0, "");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"paused\":true");
+    try in.expectCtl(&.{ "step", "3" }, 0, "");
+}
+
+fn coveredAnswers(in: *const Instances) !void {
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":true");
+    try in.expectCtl(&.{ "step", "1" }, 1, "covered");
+    try in.expectCtl(&.{"resume"}, 1, "covered");
+    // Answered once written, though the game isn't ticked.
+    try in.expectCtl(&.{ "save-state", "4" }, 0, "slot4.state");
+}
+
+fn coveredPause(in: *const Instances) !void {
+    try coveredAnswers(in);
+    try in.expectCtl(&.{"pause"}, 0, "");
+}
+
+fn resumed(in: *const Instances) !void {
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":false");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"paused\":true");
+    try in.expectCtl(&.{"resume"}, 0, "");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"paused\":false");
+}
+
+fn killed(in: *const Instances) !void {
+    try in.expectCtl(&.{"kill"}, 0, "");
+}
+
+test "play: an instance that ls lists and ctl drives, also behind the controls screen and the explorer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var in: Instances = try .init();
+    defer in.deinit();
+    const env = try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0);
+    defer gpa.free(env);
+    // `legacy`: game mode without detection. The one-second stats come
+    // once it runs.
+    var r = try runPlayEnv(gpa, &.{env}, false, &.{ "--saves.dir", sd.path, "--keyboard", "legacy" }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .act = act(&in, listedAndPaused) },
+        // The status line says so. Then the controls screen, whose close
+        // leaves the game paused.
+        .{ .bytes = " ", .out = "(p)" },
+        .{ .bytes = "c", .log = "info(input): menu opened" },
+        .{ .bytes = "", .log = "info(controls): controls opened from game_mode", .act = act(&in, coveredAnswers) },
+        .{ .bytes = "h\x1b" },
+        .{ .bytes = "", .log = "info(controls): controls closed: back to game_mode\n", .act = act(&in, resumed) },
+        // Paused while the explorer is over the running game: it stays so.
+        .{ .bytes = " " },
+        .{ .bytes = "l", .log = "info(input): menu opened" },
+        .{ .bytes = "e", .log = "info(input): load_menu opened" },
+        .{ .bytes = "", .log = "info(play): saves: load explorer opened: game paused", .act = act(&in, coveredPause) },
+        .{ .bytes = "\x1b" },
+        .{ .bytes = "", .log = "info(play): saves: explorer closed\n", .act = act(&in, resumed) },
+        // A graceful quit.
+        .{ .bytes = " " },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
+    });
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, ": gone (quit, frame ");
+    try in.expectNoFiles();
+    try sd.expectSaved(&r);
+    _ = try summaryFrames(r.out.items, try r.leaveAt());
+}
+
+test "play: kill quits as the player would" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var in: Instances = try .init();
+    defer in.deinit();
+    const env = try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0);
+    defer gpa.free(env);
+    var r = try runPlayEnv(gpa, &.{env}, false, &.{ "--saves.dir", sd.path }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .act = act(&in, killed) },
+    });
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, ": gone (kill, frame ");
+    try in.expectNoFiles();
+    try sd.expectSaved(&r);
+    _ = try summaryFrames(r.out.items, try r.leaveAt());
+}
+
+test "play: without a usable runtime directory it says so and plays on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var r = try runPlayEnv(gpa, &.{"TEMUI_RUNTIME_DIR=not/absolute"}, false, &.{ "--duration", "1.5" }, &.{});
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, "warning(play): no control socket: TEMUI_RUNTIME_DIR must be an absolute path");
+    try expectContains(r.out.items, "No control socket");
+    try expectContains(r.log_text, "info(play): stats: emu ");
 }
 
 /// Runs `temui run --headless` on the test core for one frame on a pty,

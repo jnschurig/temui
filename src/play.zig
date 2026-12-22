@@ -81,6 +81,8 @@ pub fn run(
         .panel_layout = opts.status_line.browser,
         .save_dir = save_dir,
         .save_system = p.save_system,
+        .kind = .play,
+        .env = env,
     }, &p.tuning, &term, level);
     cfg.system_dir = p.system_dir;
     cfg.save_dir = p.save_dir;
@@ -181,7 +183,9 @@ const Loop = struct {
             deadline = time.earliest(deadline, s.store.deadline());
             if (!is_windows) deadline = time.earliest(deadline, s.term.decoder.deadline());
 
-            const wake = try s.wait(deadline, log) orelse return;
+            const wake = try s.wait(deadline, &s.game, true, log) orelse return;
+            const served = s.game.clock().now();
+            if (l.finish(s.serve(&s.game, wake, served), served)) return;
             if (wake.resized) try s.resized(s.term.events.winSize(), true);
 
             const t = s.game.clock().now();

@@ -8,8 +8,14 @@
 //! recheck and answers: `applyEffects` reports a recheck rather than
 //! writing to the terminal itself.
 //!
-//! A `Game` must not move once started: its notices and the saves explorer
-//! point into it.
+//! With `Config.serve` the game is also an instance other programs can find
+//! and drive (`control/Instance.zig`), from the end of `start` to `stop`.
+//! `beforeWait` and `serve` are its part of a loop's iteration, on either
+//! side of the wait, also while something covers the game and it isn't
+//! ticked.
+//!
+//! A `Game` must not move once started: its notices, the saves explorer and
+//! the instance point into it.
 
 const std = @import("std");
 const time = @import("../time.zig");
@@ -34,6 +40,11 @@ const States = @import("../saves/States.zig");
 const Explorer = @import("../saves/Explorer.zig");
 const ExplorerView = @import("../saves/ExplorerView.zig");
 const GameSaves = @import("GameSaves.zig");
+const Instance = @import("../control/Instance.zig");
+const Server = @import("../control/Server.zig");
+const registry = @import("../control/registry.zig");
+const proto = @import("../control/proto.zig");
+const dirs = @import("../fs/dirs.zig");
 const panel = @import("../ui/panel.zig");
 
 const Game = @This();
@@ -82,6 +93,16 @@ pub const Config = struct {
     /// The explorer's status line (`status_line.browser`, as the controls
     /// screen's).
     panel_layout: statusline.Layout = statusline.browser_layout,
+    /// Register the game and serve its control socket; null: neither.
+    serve: ?Serve = null,
+};
+
+pub const Serve = struct {
+    /// `play` ends when a client kills the game; the browser unloads it.
+    kind: registry.Kind,
+    system: layout.System,
+    /// Where the runtime directory is found.
+    env: dirs.Env,
 };
 
 /// What the caller does after effects are applied.
@@ -97,6 +118,8 @@ pub const Outcome = struct {
     recheck_keyboard: bool = false,
     /// The volume or mute changed: `audioLevel` has the new one, to save.
     audio_changed: bool = false,
+    /// A client paused the game: whatever covers it doesn't resume it.
+    stay_paused: bool = false,
 
     fn merge(a: *Outcome, b: Outcome) void {
         inline for (@typeInfo(Outcome).@"struct".field_names) |name| @field(a, name) = @field(a, name) or @field(b, name);
@@ -133,6 +156,20 @@ window: caps.WinSize,
 /// The named-state explorer, hosted here so `play` and the app route to it
 /// through `handle`, `tick` and `resize` as they do to the game.
 ex: ExplorerHost,
+/// The game as an instance, if `serving`.
+instance: Instance,
+serving: bool,
+/// What clients did in the current `serve`.
+remote: Remote,
+/// `writeResume` was called: the game ends on purpose, not on an error.
+ending: bool,
+
+const Remote = struct {
+    /// `kill`. Stays set.
+    kill: ?registry.Kind = null,
+    /// The last `pause` (true) or `resume`.
+    paused: ?bool = null,
+};
 
 /// The explorer over this game (D15, roadmap 25). Opening it pauses a
 /// running game and lets go of every button; its backdrop is the dimmed
@@ -249,24 +286,125 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     // `--paused` shows the first frame: one step, presented at once.
     if (cfg.paused) g.engine.apply(.step, clk.now());
     g.next_log = clk.now() + ns_per_s;
+    g.remote = .{};
+    g.ending = false;
+    g.serving = false;
+    // Last: whoever finds it finds a game that is ready.
+    if (cfg.serve) |sv| try g.startServing(sv, clk.now());
+}
+
+/// Registers the game. Failing that it is played without, with a notice.
+fn startServing(g: *Game, sv: Serve, now: i96) error{OutOfMemory}!void {
+    var why: host.Diagnostic = .{};
+    g.instance.start(g.gpa, g.io, &g.engine, &g.saves, .{
+        .kind = sv.kind,
+        .system = sv.system,
+        .env = sv.env,
+        .hooks = .{ .ctx = g, .statusChangedFn = remoteChange, .killFn = remoteKill },
+    }, now, &why) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Neither has a name of its own to be taken.
+        error.NameTaken, error.CantServe => {
+            log.warn("no control socket: {s}", .{why.message()});
+            const text = "No control socket: other programs can't reach this game (see the log)";
+            const before = g.notice;
+            if (before.pending) g.notice.set("{s}; {s}", .{ text, before.msg.message() }) else g.notice.set(text, .{});
+            return;
+        },
+    };
+    g.serving = true;
 }
 
 /// Queues SRAM's last write, removes the image, fades the audio out and
-/// closes its device, unloads the core (cores print in `retro_deinit` too),
+/// closes its device, says goodbye to the control socket's clients (once all
+/// is written), unloads the core (cores print in `retro_deinit` too),
 /// flushes C stdio and drains the pipe into the log, then waits for the
-/// writes still pending. The caller stops the watchdog first.
+/// writes still pending. The caller stops the watchdog first, and stops
+/// waiting on `controlServer`.
 pub fn stop(g: *Game) void {
     g.ex.x.deinit();
     g.ex.out.deinit();
     g.saves.writeSram();
     g.viewer.deinit(g.engine.stats());
     g.closeAudio();
+    if (g.serving) g.instance.stop(g.exitReason());
     host.unload();
     session.flushContained();
     if (g.drain) |d| d.drain(stdio.LogSink{});
     g.saves.close();
     g.gpa.free(g.label);
     g.* = undefined;
+}
+
+/// Why the game ends, for the control socket's clients.
+fn exitReason(g: *const Game) proto.ExitReason {
+    if (g.remote.kill != null) return .kill;
+    if (session.terminationRequested()) return .signal;
+    return if (g.ending) .quit else .@"error";
+}
+
+// ---- The control socket ----------------------------------------------------
+
+/// What the loop's wait listens to, if the game has a socket.
+pub fn controlServer(g: *const Game) ?*const Server {
+    return if (g.serving) &g.instance.server else null;
+}
+
+/// The last thing before the loop waits: answers clients whose steps and
+/// saves are done, and sends them the frames due. `covered`: a screen of
+/// the caller's is over the game, which isn't ticked. Returns when to come
+/// back at the latest.
+pub fn beforeWait(g: *Game, covered: bool) ?i96 {
+    if (!g.serving) return null;
+    const i = &g.instance;
+    const now = g.clock().now();
+    const over = covered or g.explorerOpen();
+    if (i.covered != over) i.setCovered(over, now);
+    // Nothing else takes a client's save in then.
+    if (covered and g.saves.writerPending()) g.saves.tick(now);
+    i.tick(now);
+    // A client may be waiting for its state to be written.
+    return if (g.saves.writerPending()) now + writer_poll_ns else null;
+}
+
+/// Runs the commands clients have sent (`Wake.control`).
+pub fn serve(g: *Game, modes: *Modes, t: i96, fx: *Modes.Effects) Outcome {
+    if (!g.serving) return .{};
+    g.remote.paused = null;
+    g.instance.service(t);
+    var out: Outcome = .{};
+    if (g.remote.paused) |paused| {
+        modes.pausedOutside(paused, fx);
+        if (paused) {
+            g.ex.was_running = false;
+            out.stay_paused = true;
+        }
+    }
+    out.merge(g.applyEffects(fx, t));
+    if (g.remote.kill) |kind| switch (kind) {
+        .browser => out.close_game = true,
+        .play, .run => out.quit = true,
+    };
+    return out;
+}
+
+/// `Instance.Hooks`: the engine has done it already.
+fn remoteChange(ctx: *anyopaque, change: Instance.Change) void {
+    const g: *Game = @ptrCast(@alignCast(ctx));
+    switch (change) {
+        .paused => g.remote.paused = true,
+        .resumed => g.remote.paused = false,
+        // Its frames are presented at the usual rate, however fast a client
+        // steps, and the status line shows nothing new.
+        .stepped => return,
+        .speed => {},
+    }
+    g.viewer.statusChanged();
+}
+
+fn remoteKill(ctx: *anyopaque) void {
+    const g: *Game = @ptrCast(@alignCast(ctx));
+    g.remote.kill = g.instance.meta.kind;
 }
 
 // ---- Saves ---------------------------------------------------------------
@@ -281,6 +419,7 @@ pub fn quitResumes(g: *const Game) bool {
 /// Every graceful exit or unload calls it before `stop`, which then writes
 /// SRAM and waits for both; an exit on an error doesn't.
 pub fn writeResume(g: *Game) void {
+    g.ending = true;
     g.saves.writeResume();
 }
 
@@ -809,6 +948,7 @@ const SaveHarness = struct {
         @"resume": bool = true,
         state: ?GameSaves.StartState = null,
         diag: ?*host.Diagnostic = null,
+        serve: ?Serve = null,
     }) !void {
         const opts = @import("test_options");
         var own_diag: host.Diagnostic = .{};
@@ -824,6 +964,7 @@ const SaveHarness = struct {
             .saves = .{ .dir = o.dir orelse h.dir, .system = .other, .load_resume = o.@"resume", .write_resume = o.@"resume" },
             .output = .{ .writeFn = discard },
             .state = o.state,
+            .serve = o.serve,
         }, diag);
         h.started = true;
         // The first iteration: a paused start's step runs.
@@ -1160,6 +1301,99 @@ test "the explorer from game mode: opening pauses the game, a name saves that fr
     try h.tick();
     try testing.expectEqualStrings("Loaded 'boss'", h.modes.view().notice.?);
     try testing.expectEqual(saved, liveCounter());
+}
+
+/// A host's loop over the harness's game, for a client of its socket.
+const Served = struct {
+    h: *SaveHarness,
+    /// A screen of the host's is over the game.
+    covered: bool = false,
+    out: Outcome = .{},
+
+    fn turn(ctx: *anyopaque) anyerror!void {
+        const s: *Served = @ptrCast(@alignCast(ctx));
+        const g = &s.h.g;
+        if (!s.covered) try s.h.tick();
+        _ = g.beforeWait(s.covered);
+        var fx: Modes.Effects = .{};
+        s.out.merge(g.serve(&s.h.modes, g.clock().now(), &fx));
+    }
+};
+
+test "a served game: pause and resume reach the modes, a covered one still answers, kill ends it" {
+    const wait = @import("../testing/wait.zig");
+    const Client = @import("../testing/ControlClient.zig");
+    const Instances = @import("../testing/Instances.zig");
+    var in: Instances = try .init();
+    defer in.deinit();
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .paused = false, .serve = .{ .kind = .browser, .system = .other, .env = in.env() } });
+    try testing.expect(h.g.controlServer() != null);
+    var s: Served = .{ .h = &h };
+    var loop: Client.Loop = .{ .server = &h.g.instance.server, .ctx = &s, .turnFn = Served.turn };
+    var c: Client = try .open(&loop, h.g.instance.meta.socket);
+    defer c.close();
+
+    try c.send("{\"id\":1,\"cmd\":\"pause\"}\n");
+    try c.expect("\"ok\":true");
+    try testing.expect(h.g.engine.paused() and h.modes.view().held_pause and s.out.stay_paused);
+    try c.send("{\"id\":2,\"cmd\":\"step\",\"n\":2}\n");
+    try c.expect("\"ok\":true");
+    try c.send("{\"id\":3,\"cmd\":\"resume\"}\n");
+    try c.expect("\"ok\":true");
+    try testing.expect(!h.g.engine.paused() and !h.modes.view().held_pause);
+
+    // The explorer: a pause meanwhile outlasts it.
+    typeKeys(&h, " le");
+    try testing.expect(h.g.explorerOpen());
+    try c.send("{\"id\":4,\"cmd\":\"resume\"}\n");
+    try c.expect("covered");
+    try c.send("{\"id\":5,\"cmd\":\"pause\"}\n");
+    try c.expect("\"ok\":true");
+    while (h.g.explorerOpen()) pressKey(&h, keys.Event.named(.escape));
+    try testing.expect(h.g.engine.paused() and h.modes.view().held_pause);
+
+    // A step under way when a screen of the host's covers the game.
+    try c.send("{\"id\":6,\"cmd\":\"step\",\"n\":1000000}\n");
+    const stepping: wait.Deadline = .start(testing.io, "the step to begin");
+    while (h.g.engine.pacer.step_credit == 0) {
+        try Served.turn(&s);
+        try stepping.tick();
+    }
+    s.covered = true;
+    try c.expect("covered before the step's last frame");
+    // Its state is written though the game isn't ticked.
+    try c.send("{\"id\":7,\"cmd\":\"save_state\",\"slot\":4}\n");
+    try c.expect("slot4.state");
+
+    try testing.expect(!s.out.close_game);
+    try c.send("{\"id\":8,\"cmd\":\"attach\",\"fps\":60}\n");
+    try c.expect("\"ok\":true");
+    try c.send("{\"id\":9,\"cmd\":\"kill\",\"force\":true}\n");
+    const dying: wait.Deadline = .start(testing.io, "the kill to arrive");
+    while (!s.out.close_game) {
+        try Served.turn(&s);
+        try dying.tick();
+    }
+    try testing.expect(!s.out.quit);
+    h.g.writeResume();
+    loop.server = null;
+    h.stop();
+    try c.expectLast("\"reason\":\"kill\"");
+    try in.expectNoFiles();
+}
+
+test "a game that can't be served is played with a notice, after another one" {
+    const lv = logs.quiet(); // the warning is expected
+    defer logs.restore(lv);
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .serve = .{ .kind = .play, .system = .other, .env = .{ .temui_runtime_dir = "relative" } } });
+    try testing.expect(h.g.controlServer() == null);
+    try testing.expectStringStartsWith(h.modes.view().notice.?, "No control socket");
 }
 
 test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit prompt" {

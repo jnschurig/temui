@@ -674,7 +674,14 @@ pub const Viewing = struct {
     viewers: u32,
 };
 
-pub const ExitReason = enum { frame_limit, kill, signal, @"error" };
+pub const ExitReason = enum {
+    frame_limit,
+    kill,
+    signal,
+    /// The player quit or closed the game, or `play --duration` ended.
+    quit,
+    @"error",
+};
 
 pub const EventKind = enum { frame, exit };
 

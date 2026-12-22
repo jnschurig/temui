@@ -389,7 +389,9 @@ const App = struct {
             deadline = time.earliest(deadline, sess.store.deadline());
             if (!is_windows) deadline = time.earliest(deadline, sess.term.decoder.deadline());
 
-            const wake = try sess.wait(deadline, log) orelse return;
+            const wake = try sess.wait(deadline, a.game(), a.gameShown(), log) orelse return;
+            const served = a.now();
+            if (try a.gameOutcome(sess.serve(a.game(), wake, served), served)) return;
             if (wake.resized) if (sess.term.events.winSize()) |s| {
                 a.view.frame.resize(s.cols, s.rows);
                 if (!a.gameShown()) {
@@ -438,6 +440,9 @@ const App = struct {
         const o = a.sess.outcome(o_in, t);
         if (o.audio_changed) if (a.sess.game.audioLevel()) |l| {
             a.audio_level = l;
+        };
+        if (o.stay_paused) if (a.loaded) |*l| {
+            l.was_running = false;
         };
         if (o.quit) {
             a.quit = true;
@@ -579,6 +584,8 @@ const App = struct {
             .panel_layout = a.view.frame.layout,
             .save_dir = a.save_dir,
             .save_system = .forRom(rom, a.opts.core),
+            .kind = .browser,
+            .env = a.env,
         }, &a.opts.tuning, a.sess.term, level), &diag) catch |e| {
             if (e == error.OutOfMemory) return e;
             const msg = if (diag.len > 0) diag.message() else @errorName(e);
@@ -648,11 +655,22 @@ const App = struct {
         };
     }
 
-    /// Leader `q` `r`: write the resume state, unload the game, and show the
-    /// browser in the ROM's directory with the ROM selected.
+    /// Leader `q` `r`, or a client's `kill`: write the resume state, unload
+    /// the game, and show the browser in the ROM's directory with the ROM
+    /// selected. A browser that is over the game already (a `kill` only)
+    /// stays where it is, and an open controls screen stays open.
     fn closeGame(a: *App, t: i96) !void {
         const l = a.loaded orelse return;
         log.info("closing {f}", .{text.escaped(l.rom)});
+        if (a.sess.controls.isOpen()) {
+            a.sess.controls.gameGone();
+            a.sess.controls_dirty = true;
+        }
+        if (!l.shown) {
+            a.sess.game.writeResume();
+            a.backdrop_stale = true;
+            return a.stopGame();
+        }
         // `stopGame` frees the ROM's path.
         const p = path.parent(l.rom, os);
         const dir = if (p) |x| try a.gpa.dupe(u8, x.dir) else null;

@@ -240,6 +240,27 @@ pub fn expectRun(in: *const Instances, args: []const []const u8, code: u8, stdou
     try testing.expectEqual(std.process.Child.Term{ .exited = code }, r.term);
 }
 
+/// Runs `ctl` with `args` on the one instance there is, and checks its exit
+/// status and for `part` in what it printed.
+pub fn expectCtl(in: *const Instances, args: []const []const u8, code: u8, part: []const u8) !void {
+    const id = id: {
+        var l = try in.list();
+        defer l.deinit();
+        try testing.expectEqual(1, l.entries.len);
+        break :id try testing.allocator.dupe(u8, l.entries[0].meta.id);
+    };
+    defer testing.allocator.free(id);
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(testing.allocator);
+    try argv.appendSlice(testing.allocator, &.{ "ctl", id });
+    try argv.appendSlice(testing.allocator, args);
+    const r = try in.run(argv.items);
+    defer r.deinit();
+    errdefer std.debug.print("ctl {s}: {any}, not {d} with {s}\nstdout: {s}\nstderr: {s}\n", .{ args[0], r.term, code, part, r.stdout, r.stderr });
+    try testing.expectEqual(std.process.Child.Term{ .exited = code }, r.term);
+    try testing.expect(std.mem.find(u8, if (code == 0) r.stdout else r.stderr, part) != null);
+}
+
 const is_windows = @import("builtin").os.tag == .windows;
 
 const Interrupt = struct {

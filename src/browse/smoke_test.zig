@@ -9,6 +9,7 @@ const testing = std.testing;
 const dirs = @import("../fs/dirs.zig");
 const state = @import("../state.zig");
 const pty = @import("../testing/pty.zig");
+const Instances = @import("../testing/Instances.zig");
 
 const Step = pty.Step;
 /// Logged when a directory read ends.
@@ -25,7 +26,9 @@ const Tree = struct {
     root: [:0]u8,
     roms: [:0]u8,
     log_path: [:0]u8,
-    env: [4][:0]u8,
+    env: [5][:0]u8,
+    /// The runtime directory of the child, for `ctl`.
+    in: Instances,
 
     fn init(gpa: std.mem.Allocator) !Tree {
         var tmp = testing.tmpDir(.{});
@@ -40,8 +43,11 @@ const Tree = struct {
             try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "temui smoke test rom\n" });
         const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
         errdefer gpa.free(root);
+        var in: Instances = try .init();
+        errdefer in.deinit();
         return .{
             .tmp = tmp,
+            .in = in,
             .root = root,
             .roms = try std.Io.Dir.path.joinZ(gpa, &.{ root, "roms" }),
             .log_path = try std.Io.Dir.path.joinZ(gpa, &.{ root, "temui.log" }),
@@ -50,6 +56,7 @@ const Tree = struct {
                 try gpa.printSentinel("XDG_STATE_HOME={s}/state", .{root}, 0),
                 try gpa.printSentinel("PWD={s}/roms", .{root}, 0),
                 try gpa.printSentinel("XDG_CONFIG_HOME={s}/config", .{root}, 0),
+                try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0),
             },
         };
     }
@@ -60,6 +67,7 @@ const Tree = struct {
         gpa.free(t.roms);
         gpa.free(t.root);
         t.tmp.cleanup();
+        t.in.deinit();
     }
 
     /// The child's state directory, created. Close it.
@@ -115,7 +123,7 @@ const Tree = struct {
         var args: [base.len + 2][:0]const u8 = undefined;
         @memcpy(args[0..extra.len], extra);
         @memcpy(args[extra.len..][0..base.len], &base);
-        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3] };
+        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3], t.env[4] };
         return pty.runTemui(gpa, .{ .args = args[0 .. extra.len + base.len], .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
@@ -330,6 +338,65 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try again.expectExit(0);
     try expectContains(again.log_text, try std.mem.print(&buf, "info(app): starting in the saved directory {s}\n", .{beta}));
     try expectContains(again.log_text, try std.mem.print(&buf, "info(app): read {s}: 1 entries", .{beta}));
+}
+
+/// A step's act: `f` on the tree's runtime directory.
+fn act(t: *const Tree, comptime f: fn (in: *const Instances) anyerror!void) pty.Act {
+    return .{ .ctx = &t.in, .func = struct {
+        fn call(ctx: *const anyopaque) anyerror!void {
+            return f(@ptrCast(@alignCast(ctx)));
+        }
+    }.call };
+}
+
+fn noGame(in: *const Instances) !void {
+    try in.expectNoFiles();
+}
+
+fn killShown(in: *const Instances) !void {
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"kind\":\"browser\"");
+    try in.expectCtl(&.{"kill"}, 0, "");
+}
+
+fn killCovered(in: *const Instances) !void {
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":true");
+    try in.expectCtl(&.{ "step", "1" }, 1, "covered");
+    try in.expectCtl(&.{"kill"}, 0, "");
+}
+
+test "browser: a game is an instance while it is loaded; kill unloads it and leaves the browser, or the controls screen, open" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+    const gone = ": gone (kill, frame ";
+    var r = try t.runWithCore(gpa, &.{
+        .{ .bytes = "jj", .log = read_done },
+        .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
+        // The game is on screen: back to the browser, on its ROM.
+        .{ .bytes = "", .log = "info(input): new game: tui mode", .act = act(&t, killShown) },
+        .{ .bytes = "", .log = read_done, .act = act(&t, noGame) },
+        // The browser is over it.
+        .{ .bytes = "\r" },
+        .{ .bytes = "e", .log = "info(input): new game: tui mode" },
+        .{ .bytes = "", .log = read_done, .act = act(&t, killCovered) },
+        // The controls screen is over it, which then closes to the browser.
+        .{ .bytes = "\r", .log = gone },
+        .{ .bytes = " ", .log = "info(input): new game: tui mode" },
+        .{ .bytes = "c", .log = "info(input): menu opened" },
+        .{ .bytes = "", .log = "info(controls): controls opened from tui_mode", .act = act(&t, killCovered) },
+        .{ .bytes = " ", .log = gone },
+        .{ .bytes = " ", .log = "info(controls): controls closed: back to browser" },
+        .{ .bytes = "q", .log = "info(browse): menu opened" },
+        .{ .bytes = "\r", .log = "info(browse): box: quit" },
+    });
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try pty.expectCount(r.log_text, gone, 3);
+    try pty.expectCount(r.log_text, "info(app): launched ", 3);
+    try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
+    try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
+    try t.in.expectNoFiles();
 }
 
 test "browser: roms.open_last launches the last ROM played; a missing one opens its directory with a notice" {

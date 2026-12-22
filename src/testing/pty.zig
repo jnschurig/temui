@@ -8,6 +8,9 @@ const builtin = @import("builtin");
 const c = std.c;
 const posix = std.posix;
 const testing = std.testing;
+const Instances = @import("Instances.zig");
+
+const runtime_var = "TEMUI_RUNTIME_DIR=";
 
 // libc, not `openpty`: that needs libutil on glibc 2.28.
 extern "c" fn posix_openpt(flags: c_int) c_int;
@@ -41,6 +44,31 @@ pub const Step = struct {
     /// child's controlling terminal. Reads and writes failing are then all
     /// that tells it, as they do for a moment before a SIGHUP.
     no_hup: bool = false,
+    /// Run after `bytes`, on a thread of its own, as the child must not
+    /// wait for its output to be read meanwhile. The next step (or the end)
+    /// waits until it is done.
+    act: ?Act = null,
+};
+
+/// Something a test does to the child from outside its terminal.
+pub const Act = struct {
+    ctx: *const anyopaque,
+    func: *const fn (ctx: *const anyopaque) anyerror!void,
+};
+
+/// The step's `Act` under way.
+const Acting = struct {
+    act: Act,
+    thread: std.Thread = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+    err: ?anyerror = null,
+
+    fn main(a: *Acting) void {
+        a.act.func(a.act.ctx) catch |err| {
+            a.err = err;
+        };
+        a.done.store(true, .release);
+    }
 };
 
 pub const Run = struct {
@@ -82,7 +110,8 @@ pub const Spawn = struct {
     args: []const [:0]const u8,
     /// The `--log-file` given in `args` (absolute): read after the run.
     log_path: [:0]const u8,
-    /// `NAME=value` entries besides `TERM`.
+    /// `NAME=value` entries besides `TERM`. Without a `TEMUI_RUNTIME_DIR`
+    /// the child gets one of its own, so it never registers in the user's.
     env: []const [:0]const u8 = &.{},
     /// The child's working directory (absolute), if not this one.
     cwd: ?[:0]const u8 = null,
@@ -105,10 +134,21 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     argv_buf[spawn.args.len + 1] = null;
     const argv: [*:null]const ?[*:0]const u8 = &argv_buf;
     var envp: [16:null]?[*:0]const u8 = undefined;
-    std.debug.assert(spawn.env.len + 1 < envp.len);
+    std.debug.assert(spawn.env.len + 2 < envp.len);
     envp[0] = "TERM=xterm-256color";
     for (spawn.env, 1..) |e, i| envp[i] = e.ptr;
     envp[spawn.env.len + 1] = null;
+    const has_runtime = for (spawn.env) |e| {
+        if (std.mem.startsWith(u8, e, runtime_var)) break true;
+    } else false;
+    var own: ?Instances = if (has_runtime) null else try .init();
+    defer if (own) |*in| in.deinit();
+    const own_var: ?[:0]u8 = if (own) |in| try gpa.printSentinel(runtime_var ++ "{s}", .{in.path}, 0) else null;
+    defer if (own_var) |v| gpa.free(v);
+    if (own_var) |v| {
+        envp[spawn.env.len + 1] = v.ptr;
+        envp[spawn.env.len + 2] = null;
+    }
 
     const ctty = for (script) |st| {
         if (st.no_hup) break false;
@@ -155,8 +195,27 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     // mark is null until the alternate screen is entered.
     var out_mark: ?usize = null;
     var log_mark: usize = 0;
+    var acting: ?Acting = null;
+    // An act that still runs ends by its own deadlines.
+    defer if (acting) |*a| a.thread.join();
     while (true) {
-        if (now() - since > timeout_ns) {
+        if (acting) |*a| if (a.done.load(.acquire)) {
+            const err = a.err;
+            a.thread.join();
+            acting = null;
+            since = now();
+            if (err) |e| {
+                if (!exited) {
+                    _ = c.kill(pid, .KILL);
+                    _ = c.waitpid(pid, &status, 0);
+                }
+                const log_text = try readLog(gpa, spawn.log_path);
+                defer gpa.free(log_text);
+                std.debug.print("the act of script step {d} failed: {t}; log:\n{s}\n", .{ next_step - 1, e, log_text });
+                return e;
+            }
+        };
+        if (acting == null and now() - since > timeout_ns) {
             _ = c.kill(pid, .KILL);
             _ = c.waitpid(pid, &status, 0);
             const log_text = try readLog(gpa, spawn.log_path);
@@ -173,7 +232,7 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             return error.Timeout;
         }
         if (out_mark == null) out_mark = std.mem.find(u8, out.items, "\x1b[?1049h");
-        if (!exited and next_step < script.len) if (out_mark) |om| {
+        if (!exited and acting == null and next_step < script.len) if (out_mark) |om| {
             const st = script[next_step];
             const out_ok = if (st.out) |want| std.mem.find(u8, out.items[om..], want) != null else true;
             const log_now: ?[]u8 = if (out_ok) try readLog(gpa, spawn.log_path) else null;
@@ -189,13 +248,18 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
                     _ = c.close(master);
                     master = -1;
                 }
+                if (st.act) |act| {
+                    acting = .{ .act = act };
+                    errdefer acting = null;
+                    acting.?.thread = try std.Thread.spawn(.{}, Acting.main, .{&acting.?});
+                }
                 next_step += 1;
                 since = now();
             }
         };
         if (master < 0) {
             // The terminal is gone: only the exit is left to wait for.
-            if (c.waitpid(pid, &status, c.W.NOHANG) == pid) break;
+            if (acting == null and c.waitpid(pid, &status, c.W.NOHANG) == pid) break;
             std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
             continue;
         }
@@ -211,7 +275,11 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             }
         }
         if (got) continue;
-        if (exited) break;
+        if (exited) {
+            if (acting == null) break;
+            std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+            continue;
+        }
         if (c.waitpid(pid, &status, c.W.NOHANG) == pid) {
             exited = true;
             continue; // drain what's left

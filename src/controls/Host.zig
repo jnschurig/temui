@@ -144,6 +144,15 @@ pub fn resize(h: *Host, cols: u32, rows: u32) void {
     h.backdrop_stale = true;
 }
 
+/// The game it is open over was unloaded: closing it returns to the browser.
+pub fn gameGone(h: *Host) void {
+    h.engine = null;
+    h.was_running = false;
+    h.view.game = "";
+    h.origin = .browser;
+    h.backdrop_stale = true;
+}
+
 /// Draws the screen: a panel over `game`'s dimmed still frame, or the
 /// whole window (no game, or a window too small for a panel).
 pub fn draw(h: *Host, game: ?*Game, ws: ?caps.WinSize) !void {
