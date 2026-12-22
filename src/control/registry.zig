@@ -284,7 +284,7 @@ const Ext = enum {
     frame,
 };
 
-fn FileName(comptime ext: Ext) type {
+pub fn FileName(comptime ext: Ext) type {
     return [id_len + 1 + @tagName(ext).len]u8;
 }
 
@@ -292,7 +292,7 @@ fn nameOf(id: Id, comptime ext: Ext) FileName(ext) {
     return id ++ ("." ++ @tagName(ext)).*;
 }
 
-const private_file: Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
+pub const private_file: Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
 
 /// Removes every entry whose lock is free, and returns the ids of the rest,
 /// listed or not. Under the guard.
