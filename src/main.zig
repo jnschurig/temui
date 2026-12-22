@@ -472,6 +472,8 @@ test {
     _ = @import("play/stdio.zig");
     _ = @import("play/events.zig");
     _ = @import("control/sock.zig");
+    _ = @import("control/rundir.zig");
+    _ = @import("control/registry.zig");
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
