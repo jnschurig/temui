@@ -288,7 +288,7 @@ pub fn FileName(comptime ext: Ext) type {
     return [id_len + 1 + @tagName(ext).len]u8;
 }
 
-fn nameOf(id: Id, comptime ext: Ext) FileName(ext) {
+pub fn nameOf(id: Id, comptime ext: Ext) FileName(ext) {
     return id ++ ("." ++ @tagName(ext)).*;
 }
 

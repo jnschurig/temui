@@ -15,13 +15,14 @@ const SaveSystem = @import("saves/layout.zig").System;
 const StateArg = @import("saves/layout.zig").StateArg;
 const state_names = @import("saves/names.zig");
 const registry = @import("control/registry.zig");
+const ctl_cmd = @import("control/ctl.zig");
 const builtin = @import("builtin");
 const term_text = @import("term/text.zig");
 const System = map.System;
 
 /// `browse` is bare `temui` (no command word): the ROM browser. `none` is
 /// only the default before parsing decides.
-pub const Command = enum { none, help, version, browse, run, detect, play, core, config, saves };
+pub const Command = enum { none, help, version, browse, run, detect, play, core, config, saves, ls, ctl };
 
 /// `temui core <sub>`.
 pub const CoreSub = enum { install, list, update, remove };
@@ -75,7 +76,7 @@ pub const Options = struct {
     /// Set by `main` for `play` and `browse`: unknown config keys and what
     /// the leader shadows, shown once on the status line; empty if none.
     startup_notice: []const u8 = "",
-    /// `detect --json`.
+    /// `detect --json`, `ls --json`.
     json: bool = false,
     /// Set when `command == .run`.
     run: Run = .{},
@@ -89,6 +90,8 @@ pub const Options = struct {
     config: ConfigCmd = .{},
     /// Set when `command == .saves`.
     saves: SavesCmd = .{},
+    /// Set when `command == .ctl`.
+    ctl: ctl_cmd.Ctl = .{},
     set_buf: [max_sets]Set = undefined,
     set_len: usize = 0,
 
@@ -102,7 +105,7 @@ pub const Options = struct {
     pub fn readsConfig(self: *const Options) bool {
         return switch (self.command) {
             .browse, .play, .run, .core, .saves => true,
-            .none, .help, .version, .detect, .config => false,
+            .none, .help, .version, .detect, .config, .ls, .ctl => false,
         };
     }
 };
@@ -299,6 +302,8 @@ pub const Error = struct {
     arg: []const u8,
     /// The offending value, for kinds that have one.
     value: []const u8 = "",
+    /// `invalid_value`: what it must be instead.
+    wants: []const u8 = "",
 
     pub const Kind = enum {
         unknown_option,
@@ -316,7 +321,7 @@ pub const Error = struct {
         core_only,
         /// `arg` (`--config`, `--no-config`) with a command that reads no config.
         config_only,
-        /// `arg` (`core` or `config`) without a known subcommand; `value` is
+        /// `arg` (`core`, say) without a known subcommand; `value` is
         /// what was given (empty when nothing was).
         invalid_subcommand,
         /// `arg` is `--<a.b>` for no config key; `value` is the nearest key
@@ -352,6 +357,8 @@ pub const Error = struct {
         relative_state,
         /// `--state`'s `value` is not a usable state name.
         invalid_state,
+        /// `arg`'s `value` isn't `wants`.
+        invalid_value,
     };
 
     pub fn write(e: Error, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -362,7 +369,7 @@ pub const Error = struct {
             .run_only, .detect_only, .play_only, .core_only, .config_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
             .invalid_choice => try w.print("temui: option '{s}' needs one of " ++ comptime term_text.joinList(std.meta.fieldNames(Backend) ++ .{"auto"}, ", ") ++ "; got '{s}'\n", .{ e.arg, e.value }),
             .invalid_subcommand => {
-                const subs = if (eql(e.arg, "config")) subList(ConfigSub) else if (eql(e.arg, "saves")) subList(SavesSub) else subList(CoreSub);
+                const subs = if (eql(e.arg, "config")) subList(ConfigSub) else if (eql(e.arg, "saves")) subList(SavesSub) else if (eql(e.arg, "ctl")) subList(ctl_cmd.Sub) else subList(CoreSub);
                 if (e.value.len == 0)
                     try w.print("temui: {s} needs one of {s}\n", .{ e.arg, subs })
                 else
@@ -392,6 +399,7 @@ pub const Error = struct {
             .invalid_state => try w.print("temui: option '{s}': '{s}' is not a state name: {s}\n", .{
                 e.arg, e.value, if (state_names.validate(e.value)) |p| p.message() else "use 1-9, quick, a name or an absolute path",
             }),
+            .invalid_value => try w.print("temui: {s} must be {s}; got '{s}'\n", .{ e.arg, e.wants, e.value }),
         }
         try w.writeAll("Try 'temui --help' for more information.\n");
     }
@@ -417,7 +425,7 @@ const OptInfo = struct {
 
 const opt_table: std.EnumArray(Opt, OptInfo) = .init(.{
     .headless = .{ .where = .run },
-    .json = .{ .where = .detect },
+    .json = .{ .where = .detect_ls },
     .overlay = .{ .where = .play_browse },
     .paused = .{ .where = .run_play },
     .no_audio = .{ .where = .play_browse },
@@ -470,7 +478,7 @@ const Where = enum {
     play_browse,
     run_play,
     run_play_browse,
-    detect,
+    detect_ls,
     detect_play_browse,
     /// `core install` and `core update`; the subcommand is checked after parsing.
     core_install_update,
@@ -491,7 +499,7 @@ const Where = enum {
             .play_browse => c == .play or c == .none,
             .run_play => c == .run or c == .play,
             .run_play_browse => c == .run or c == .play or c == .none,
-            .detect => c == .detect,
+            .detect_ls => c == .detect or c == .ls,
             .detect_play_browse => c == .detect or c == .play or c == .none,
             .core_install_update, .core_update => c == .core,
             .force => c == .config or c == .saves,
@@ -513,7 +521,7 @@ const Where = enum {
         return switch (w) {
             .run, .run_play, .run_play_browse => .run_only,
             .play, .play_browse => .play_only,
-            .detect, .detect_play_browse => .detect_only,
+            .detect_ls, .detect_play_browse => .detect_only,
             .core_install_update, .core_update => .core_only,
             .config_path, .reads_config, .force => .config_only,
         };
@@ -534,7 +542,7 @@ fn validWith(name: []const u8) []const u8 {
         .play_browse => "'play' or bare 'temui'",
         .run_play => "'run' or 'play'",
         .run_play_browse => "'run', 'play' or bare 'temui'",
-        .detect => "'detect'",
+        .detect_ls => "'detect', 'ls' or 'ctl'",
         .detect_play_browse => "'detect', 'play' or bare 'temui'",
         .core_install_update => "'core install' or 'core update'",
         .core_update => "'core update'",
@@ -655,7 +663,32 @@ pub fn parse(args: []const [:0]const u8) Result {
             if (addSet(&opts, k, value, d.flag)) |e| return .{ .err = e };
         } else if (arg.len > 1 and arg[0] == '-') {
             return .{ .err = .{ .kind = .unknown_option, .arg = arg } };
-        } else if (cmd == .none and (eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core") or eql(arg, "config") or eql(arg, "saves"))) {
+        } else if (cmd == .none and eql(arg, "ctl")) {
+            // Two of its commands go by another name too.
+            const next: []const u8 = if (i + 1 < args.len) args[i + 1] else "";
+            if (eql(next, "list")) {
+                cmd = .ls;
+                i += 1;
+                continue;
+            }
+            if (eql(next, "spawn")) {
+                cmd = .run;
+                headless = true;
+                opts.run.detach = true;
+                i += 1;
+                continue;
+            }
+            cmd = .ctl;
+            const p = switch (ctl_cmd.parse(args[i + 1 ..])) {
+                .ok => |p| p,
+                .err => |e| return .{ .err = e },
+            };
+            opts.ctl = p.ctl;
+            if (p.help) opts.command = .help;
+            if (p.verbose) if (addSet(&opts, key_log_level, "debug", "--verbose")) |e| return .{ .err = e };
+            if (p.log_file) |f| opts.log_file = f;
+            break;
+        } else if (cmd == .none and (eql(arg, "ls") or eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core") or eql(arg, "config") or eql(arg, "saves"))) {
             cmd = std.meta.stringToEnum(Command, arg).?;
             continue;
         } else if (cmd == .saves and saves_sub == null) {
@@ -724,6 +757,8 @@ pub fn parse(args: []const [:0]const u8) Result {
             opts.command = .browse;
         },
         .detect => opts.command = .detect,
+        .ls => opts.command = .ls,
+        .ctl => opts.command = .ctl,
         .run => {
             if (!headless) return .{ .err = .{ .kind = .headless_required, .arg = "run" } };
             if (opts.run.rom.len == 0) return missingRequired("--rom", "run");
@@ -819,7 +854,7 @@ fn keyUsedBy(cmd: Command, key: usize) bool {
         .none, .play => true,
         .run, .saves => schema.keys[key].all_commands or schema.keys[key].run_too,
         .core => schema.keys[key].all_commands,
-        .help, .version, .browse, .detect, .config => false,
+        .help, .version, .browse, .detect, .config, .ls, .ctl => false,
     };
 }
 
@@ -881,6 +916,9 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\Usage: temui [--core <name|path>] [browser options]
         \\       temui play <rom> [--core <name|path>] [play options]
         \\       temui run --headless [--core <name|path>] --rom <path> [--frames <N>] [run options]
+        \\       temui ls [--json]
+        \\       temui ctl <instance> <command> [args] [--json]
+        \\       temui ctl spawn --rom <path> [run options] | ctl list [--json]
         \\       temui detect [--json] [--renderer <name>]
         \\       temui core install <system|core>... [--allow-unsigned]
         \\       temui core update [<system|core>...] [--check] [--allow-downgrade] [--allow-unsigned]
@@ -980,6 +1018,31 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\                          quick, resume, a named state (under --persist, else
         \\                          saves.dir, for this ROM), or an absolute path to a state
         \\                          file
+        \\
+        \\Running instances ('ls' lists them; 'ctl' drives one, named by its id, the
+        \\start of its id, its name or its pid):
+        \\  info                    What it runs and how it is doing
+        \\  pause, resume           Pause it, let it run
+        \\  step <n>                Run n frames while paused, then answer
+        \\  speed <x>               A multiple, max, faster or slower
+        \\  input <button>...       Hold these buttons and no others: up down left right a b x y
+        \\                          l r start select ..., or none, until the next input
+        \\      --port <p>          For this controller port (default 0)
+        \\      --frame <n>         From this frame on (default: the next one)
+        \\  save-state <state>      Save to 1-9, quick, a name or an absolute path
+        \\  load-state <state>      Load one of these, or resume
+        \\  memory                  List its memory spaces and their sizes
+        \\  read-ram <space> <address> <length>
+        \\  write-ram <space> <address> <hex>
+        \\                          Bytes at an offset in a space: system_ram 0x10 00ff
+        \\  grab-frame --out <file> Write the last frame as a PPM image
+        \\      --inline            Get it over the socket, not through shared memory
+        \\  kill                    End it, saving as it does on a normal exit
+        \\      --force             Even while other clients watch it
+        \\  raw                     Send stdin's lines (docs/protocol.md) and print the answers
+        \\      --json              Print the instance's answer as it came; ls: a JSON array
+        \\'ctl spawn' is 'run --headless --detach', 'ctl list' is 'ls'. Exit status: 0; 1 when
+        \\the instance refuses or can't be reached; 2 for a mistake on the command line.
         \\
         \\Core commands (libretro cores from the nightly buildbot, pinned by SHA-256):
         \\  install <name>...       Download, verify and pin. <name> is a system (snes, nes,
@@ -1119,7 +1182,7 @@ fn expectCommand(args: []const [:0]const u8, cmd: Command) !Options {
 }
 
 /// `usage`, with dirs `/logs`, `/cores` and `/cfg`, written into `buf`.
-fn usageText(buf: *[16384]u8) ![]const u8 {
+fn usageText(buf: *[32768]u8) ![]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     try usage(&w, "/logs", "/cores", "/cfg");
     return w.buffered();
@@ -1127,7 +1190,7 @@ fn usageText(buf: *[16384]u8) ![]const u8 {
 
 /// `usageText` has each of `wants`.
 fn expectUsageHas(wants: []const []const u8) !void {
-    var buf: [16384]u8 = undefined;
+    var buf: [32768]u8 = undefined;
     const text = try usageText(&buf);
     for (wants) |want| if (std.mem.find(u8, text, want) == null) {
         std.debug.print("usage lacks '{s}'\n", .{want});
@@ -1501,7 +1564,7 @@ test "play: error messages" {
         .{ .{ .kind = .run_only, .arg = "--core" }, "temui: option '--core' is only valid with 'run', 'play' or bare 'temui'\n" },
         .{ .{ .kind = .run_only, .arg = "--frames" }, "temui: option '--frames' is only valid with 'run'\n" },
         .{ .{ .kind = .detect_only, .arg = "--renderer" }, "temui: option '--renderer' is only valid with 'detect', 'play' or bare 'temui'\n" },
-        .{ .{ .kind = .detect_only, .arg = "--json" }, "temui: option '--json' is only valid with 'detect'\n" },
+        .{ .{ .kind = .detect_only, .arg = "--json" }, "temui: option '--json' is only valid with 'detect', 'ls' or 'ctl'\n" },
         .{ .{ .kind = .invalid_positive, .arg = "--duration", .value = "x" }, "temui: option '--duration' needs a number from 0.001 to 1000000, got 'x'\n" },
         .{ .{ .kind = .invalid_keyboard, .arg = "--keyboard", .value = "x" }, "temui: option '--keyboard' needs one of auto, kitty, legacy; got 'x'\n" },
     };
@@ -1513,7 +1576,7 @@ test "usage documents play" {
 }
 
 test "usage's game keys are controls/map.zig's defaults" {
-    var buf: [16384]u8 = undefined;
+    var buf: [32768]u8 = undefined;
     // The two "Game:" lines: groups set apart by two or more spaces, keys
     // then their names ("e s d f  Up Left Down Right").
     const out = try usageText(&buf);
@@ -1852,6 +1915,39 @@ test "saves import: arguments, --force and the keys it takes" {
 test "usage lists the config flags and commands" {
     try expectUsageHas(&.{ "temui config path | check [<file>] | init [--force]", "--force             init: replace", "--config <file>", "--no-config", "      --emulation.speed   Starting speed", "      --cores.buildbot_url Where cores", "'run' and\n'saves' take --log.level, --cores.buildbot_url and --saves.dir; 'core' takes --log.level and --cores.buildbot_url", "temui saves import <rom> [<srm>] [--force]", "  import <rom> [<srm>]    Copy an SRAM file", "      --saves.dir         Where saves", "      --input.quick_save  Writes the quick save state", "      --saves.autosave_interval Seconds" });
     // Table-valued keys aren't flags.
-    var buf: [16384]u8 = undefined;
+    var buf: [32768]u8 = undefined;
     try testing.expect(std.mem.find(u8, try usageText(&buf), "--status_line.game") == null);
+}
+
+test "ls and ctl" {
+    try testing.expect(!(try expectCommand(&.{"ls"}, .ls)).json);
+    try testing.expect((try expectCommand(&.{ "ls", "--json" }, .ls)).json);
+    try testing.expect((try expectCommand(&.{ "ctl", "list", "--json" }, .ls)).json);
+    try expectErr(&.{ "ls", "bot" }, .unexpected_argument, "bot");
+    try expectErr(&.{ "ls", "--force" }, .config_only, "--force");
+
+    const c = try expectCommand(&.{ "--log-file", "a", "ctl", "bot", "kill", "--force", "-v", "--log-file=b" }, .ctl);
+    try testing.expectEqualStrings("bot", c.ctl.instance);
+    try testing.expect(c.ctl.action.ask.kill.force);
+    try testing.expect(isVerbose(&c));
+    try testing.expectEqualStrings("b", c.log_file.?);
+    try expectErr(&.{ "ctl", "bot", "step" }, .missing_required, "<n>");
+    try expectErr(&.{"ctl"}, .missing_required, "<instance>");
+    // Given before `ctl`, where only options of every command go.
+    try expectErr(&.{ "--paused", "ctl", "bot", "info" }, .run_only, "--paused");
+    try expectOk(&.{ "ctl", "bot", "--help" }, .{ .command = .help });
+    try expectOk(&.{ "--version", "ctl", "bot", "info" }, .{ .command = .version });
+}
+
+test "ctl spawn is run --headless --detach" {
+    const r = (try expectCommand(&.{ "ctl", "spawn", "--rom", "g.sfc", "--name", "bot" }, .run)).run;
+    try testing.expect(r.detach and !r.detached_child);
+    try testing.expectEqualStrings("bot", r.name.?);
+    try expectErr(&.{ "ctl", "spawn" }, .missing_required, "--rom");
+}
+
+test "usage documents ls and ctl" {
+    try expectUsageHas(&.{ "temui ls [--json]", "temui ctl <instance> <command>", "ctl spawn --rom" });
+    // Every command.
+    for (std.meta.fieldNames(ctl_cmd.Sub)) |name| try expectUsageHas(&.{name});
 }

@@ -1,7 +1,7 @@
 //! The `temui` executable: parses the arguments, builds the config
 //! (`config/startup.zig`), starts logging (to a file, D13) and dispatches
-//! to the command: bare `temui` (the browser), `play`, `run`, `detect`,
-//! `core`, `config` or `saves`. Its exit status is the command's.
+//! to the command: bare `temui` (the browser), `play`, `run`, `ls`, `ctl`,
+//! `detect`, `core`, `config` or `saves`. Its exit status is the command's.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,6 +11,8 @@ const dirs = @import("fs/dirs.zig");
 const log = @import("log.zig");
 const run = @import("run.zig");
 const detach = @import("control/detach.zig");
+const ctl = @import("control/ctl.zig");
+const ls = @import("control/ls.zig");
 const host = @import("libretro/host.zig");
 const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
@@ -99,7 +101,13 @@ pub fn main(init: std.process.Init) !u8 {
     // summary's write to the gone terminal fails.
     defer session.reraiseTermination();
 
-    log.init(init.gpa, io, .{
+    // Scripts call these by the thousand: a log file each would push the logs
+    // of games out of the directory, so they keep one only when asked.
+    const logs = switch (opts.command) {
+        .ls, .ctl => opts.log_file != null or opts.set_len > 0,
+        else => true,
+    };
+    if (logs) log.init(init.gpa, io, .{
         .level = cfg.log.level,
         .log_file = opts.log_file,
         .log_dir = log_dir,
@@ -194,6 +202,8 @@ pub fn main(init: std.process.Init) !u8 {
             const dir = try layout.saveDir(arena, opts.saves.dir, init.environ_map);
             break :blk try saves_import.run(io, arena, &opts.saves, dir, try confirmer(io), stdout, stderr);
         },
+        .ls => try ls.run(init.gpa, io, env, opts.json, stdout, stderr),
+        .ctl => try ctl.run(init.arena.allocator(), io, env, &opts.ctl, stdout, stderr),
         .core => try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr),
         .run => blk: {
             const arena = init.arena.allocator();
@@ -471,6 +481,7 @@ test {
     _ = @import("ui/leader.zig");
     _ = @import("config/conflicts.zig");
     _ = @import("term/text.zig");
+    _ = @import("term/table.zig");
     _ = @import("ui/statusline.zig");
     _ = @import("ui/boxes.zig");
     _ = @import("ui/panel.zig");
@@ -498,6 +509,8 @@ test {
     _ = @import("control/Server.zig");
     _ = @import("control/Instance.zig");
     _ = @import("control/client.zig");
+    _ = ls;
+    _ = ctl;
     _ = detach;
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");
