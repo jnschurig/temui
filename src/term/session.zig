@@ -494,6 +494,9 @@ fn onSignal(sig: posix.SIG) callconv(.c) void {
 // signal. A second termination signal, or the alarm (a loop stuck in a
 // core), takes today's path: restore and die at once. Crash signals never
 // come here.
+//
+// A headless run has no session: `enableHeadlessTermination` does the same
+// for it, for SIGINT (Ctrl-C) too.
 
 /// The termination being handled: a POSIX signal number, or a Windows
 /// console control type plus one; 0 for none. Set once, by the handler.
@@ -551,6 +554,60 @@ pub fn disableGracefulTermination() void {
     graceful.store(false, .release);
 }
 
+/// What ends a run without a terminal session.
+const headless_signals = if (is_windows) [_]void{} else [_]posix.SIG{ .INT, .TERM, .HUP, .ALRM };
+/// Their actions before `enableHeadlessTermination`.
+var headless_previous: [headless_signals.len]posix.Sigaction = undefined;
+
+/// As `enableGracefulTermination`, for a run without a terminal session,
+/// where Ctrl-C is a signal too: SIGINT, SIGTERM and SIGHUP (Windows:
+/// Ctrl-C, Ctrl-Break, console close, logoff and shutdown). A second one
+/// ends the process at once. Undo with `disableHeadlessTermination` before
+/// `wake` is closed.
+pub fn enableHeadlessTermination(wake: Fd) void {
+    std.debug.assert(!isActive());
+    wake_fd = wake;
+    graceful.store(true, .release);
+    if (is_windows) {
+        if (done_event == null) done_event = CreateEventW(null, .TRUE, .FALSE, null);
+        _ = SetConsoleCtrlHandler(onHeadlessCtrl, .TRUE);
+        return;
+    }
+    for (headless_signals, &headless_previous) |sig, *prev| {
+        const act: posix.Sigaction = .{
+            .handler = .{ .handler = if (sig == .ALRM) onAlarm else onHeadlessTerminate },
+            .mask = posix.sigemptyset(),
+            // As in `enableGracefulTermination`.
+            .flags = if (sig == .ALRM) 0 else posix.SA.RESTART,
+        };
+        posix.sigaction(sig, null, prev);
+        if (sig == .ALRM or prev.handler.handler != posix.SIG.IGN) posix.sigaction(sig, &act, null);
+    }
+}
+
+/// Puts the actions from before `enableHeadlessTermination` back. A
+/// termination already taken stays recorded, and its alarm set.
+pub fn disableHeadlessTermination() void {
+    graceful.store(false, .release);
+    if (is_windows) {
+        _ = SetConsoleCtrlHandler(onHeadlessCtrl, .FALSE);
+        return;
+    }
+    for (headless_signals, headless_previous) |sig, prev| {
+        if (sig == .ALRM and terminationRequested()) continue;
+        posix.sigaction(sig, &prev, null);
+    }
+}
+
+fn onHeadlessTerminate(sig: posix.SIG) callconv(.c) void {
+    const saved_errno = c._errno().*;
+    defer c._errno().* = saved_errno;
+    if (!claimTermination(@intCast(@backingInt(sig)))) dieBy(sig);
+    // A full pipe: a wake is pending already.
+    _ = c.write(wake_fd, "t", 1);
+    _ = alarm(1);
+}
+
 /// Whether a termination signal (Windows: a console close) asked the run
 /// to end. The loop stops at once and tears down; `main` then calls
 /// `reraiseTermination`.
@@ -592,6 +649,9 @@ pub fn reraiseTermination() void {
     if (n == 0) return;
     if (is_windows) {
         if (done_event) |e| _ = SetEvent(e);
+        // Its handler has returned, so the process ends here, with the
+        // status that Ctrl-C's default gives.
+        if (n == CTRL_C_EVENT + 1 or n == CTRL_BREAK_EVENT + 1) ExitProcess(STATUS_CONTROL_C_EXIT);
         return;
     }
     _ = alarm(0);
@@ -690,11 +750,16 @@ fn enterWindows(vt_input: bool) EnterError!void {
     _ = SetConsoleOutputCP(CP_UTF8);
 }
 
+const CTRL_C_EVENT: win.DWORD = 0;
+const CTRL_BREAK_EVENT: win.DWORD = 1;
 const CTRL_CLOSE_EVENT: win.DWORD = 2;
 const CTRL_LOGOFF_EVENT: win.DWORD = 5;
 const CTRL_SHUTDOWN_EVENT: win.DWORD = 6;
 
 extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: win.BOOL, initial: win.BOOL, name: ?[*:0]const u16) callconv(.winapi) ?win.HANDLE;
+const STATUS_CONTROL_C_EXIT: win.UINT = 0xC000013A;
+
+extern "kernel32" fn ExitProcess(code: win.UINT) callconv(.winapi) noreturn;
 extern "kernel32" fn SetEvent(event: win.HANDLE) callconv(.winapi) win.BOOL;
 extern "kernel32" fn WaitForSingleObject(handle: win.HANDLE, ms: win.DWORD) callconv(.winapi) win.DWORD;
 
@@ -716,6 +781,17 @@ fn onCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
         if (done_event) |e| _ = WaitForSingleObject(e, 1000);
     }
     restore();
+    return .FALSE;
+}
+
+/// `enableHeadlessTermination`'s: the first event wakes the loop. After a
+/// close, logoff or shutdown the process ends when this returns, so it
+/// waits for the teardown, up to 1 s.
+fn onHeadlessCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
+    if (!claimTermination(ctrl + 1)) return .FALSE; // the default: end now
+    _ = SetEvent(wake_fd);
+    if (!ctrlTerminates(ctrl)) return .TRUE;
+    if (done_event) |e| _ = WaitForSingleObject(e, 1000);
     return .FALSE;
 }
 
@@ -960,8 +1036,8 @@ test "ctrlTerminates: close, logoff and shutdown, not Ctrl-C or Ctrl-Break" {
     try testing.expect(ctrlTerminates(CTRL_CLOSE_EVENT));
     try testing.expect(ctrlTerminates(CTRL_LOGOFF_EVENT));
     try testing.expect(ctrlTerminates(CTRL_SHUTDOWN_EVENT));
-    try testing.expect(!ctrlTerminates(0)); // CTRL_C_EVENT
-    try testing.expect(!ctrlTerminates(1)); // CTRL_BREAK_EVENT
+    try testing.expect(!ctrlTerminates(CTRL_C_EVENT));
+    try testing.expect(!ctrlTerminates(CTRL_BREAK_EVENT));
 }
 
 /// What a forked child running a graceful session reports back.
@@ -1079,6 +1155,87 @@ test "graceful termination disabled: SIGTERM restores and ends at once" {
 }
 
 extern "c" fn pause() c_int;
+
+/// As `runGraceful`, without a session: `body` gets the wake pipe's write
+/// end. Returns the raw status and what the pipe got.
+fn runHeadless(body: *const fn (wake: c.fd_t) void, buf: []u8) !struct { u32, []u8 } {
+    var wake: [2]c.fd_t = undefined;
+    if (c.pipe(&wake) != 0) return error.PipeFailed;
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.close(wake[0]);
+        // Whatever the tests were started with (ignored, in a background job).
+        const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+        for ([_]posix.SIG{ .INT, .TERM, .HUP }) |sig| posix.sigaction(sig, &dfl, null);
+        enableHeadlessTermination(wake[1]);
+        body(wake[1]);
+        c._exit(3);
+    }
+    _ = c.close(wake[1]);
+    defer _ = c.close(wake[0]);
+    var status: c_int = 0;
+    if (c.waitpid(pid, &status, 0) != pid) return error.WaitFailed;
+    return .{ @bitCast(status), try readToEof(wake[0], buf) };
+}
+
+test "headless termination: SIGINT is recorded and wakes the loop; the re-raise ends by it" {
+    if (is_windows) return error.SkipZigTest;
+    var buf: [64]u8 = undefined;
+    const status, const wake = try runHeadless(struct {
+        fn body(report: c.fd_t) void {
+            _ = c.raise(.INT);
+            _ = c.write(report, if (terminationRequested()) "|ok" else "|no", 3);
+            disableHeadlessTermination();
+            reraiseTermination();
+        }
+    }.body, &buf);
+    try expectKilledBy(.INT, status);
+    try testing.expectEqualStrings("t|ok", wake);
+}
+
+test "headless termination: a second signal, or a teardown that takes too long, ends at once" {
+    if (is_windows) return error.SkipZigTest;
+    var buf: [64]u8 = undefined;
+    const second, const wake = try runHeadless(struct {
+        fn body(report: c.fd_t) void {
+            _ = c.raise(.HUP);
+            _ = c.write(report, "|1", 2);
+            _ = c.raise(.INT);
+            _ = c.write(report, "|2", 2);
+        }
+    }.body, &buf);
+    try expectKilledBy(.INT, second);
+    try testing.expectEqualStrings("t|1", wake);
+
+    const stuck, _ = try runHeadless(struct {
+        fn body(_: c.fd_t) void {
+            _ = c.raise(.TERM);
+            // The alarm outlives this.
+            disableHeadlessTermination();
+            while (true) _ = pause();
+        }
+    }.body, &buf);
+    try expectKilledBy(.TERM, stuck);
+}
+
+test "headless termination, disabled again: the signals do what they did before" {
+    if (is_windows) return error.SkipZigTest;
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer for (fds) |fd| {
+        _ = c.close(fd);
+    };
+    var before: [headless_signals.len]posix.Sigaction = undefined;
+    for (headless_signals, &before) |sig, *b| posix.sigaction(sig, null, b);
+    enableHeadlessTermination(fds[1]);
+    disableHeadlessTermination();
+    for (headless_signals, before) |sig, b| {
+        var now: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &now);
+        try testing.expectEqual(b.handler.handler, now.handler.handler);
+    }
+}
 
 test "restore without a session does nothing" {
     try testing.expect(!isActive());

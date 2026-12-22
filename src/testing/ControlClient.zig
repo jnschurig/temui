@@ -59,6 +59,46 @@ pub fn open(loop: *const Loop, path: []const u8) !ControlClient {
     return t;
 }
 
+const elsewhere: Loop = .{ .server = null, .ctx = undefined, .turnFn = undefined };
+
+/// Past the handshake with an instance that runs elsewhere: on another
+/// thread, or in another process.
+pub fn remote(path: []const u8) !ControlClient {
+    var t: ControlClient = .{ .loop = &elsewhere, .socket = try sock.connect(path, wait.default_timeout), .number = 0 };
+    errdefer t.close();
+    try t.send(hello);
+    try t.expect("\"ok\":true");
+    return t;
+}
+
+/// Asks for `info` until frame `n` has run.
+pub fn waitForFrame(t: *ControlClient, n: u64) !void {
+    const d: wait.Deadline = .start(testing.io, "the instance to run");
+    while (true) {
+        try t.send("{\"id\":\"frame\",\"cmd\":\"info\"}\n");
+        const l = try t.line() orelse return error.Disconnected;
+        const Reply = struct { result: struct { frame: u64 } };
+        const r = try std.json.parseFromSlice(Reply, testing.allocator, l, .{ .ignore_unknown_fields = true });
+        defer r.deinit();
+        if (r.value.result.frame >= n) return;
+        try d.tick();
+    }
+}
+
+/// Reads to the end, and checks for `part` in the last line.
+pub fn expectLast(t: *ControlClient, part: []const u8) !void {
+    var last: [512]u8 = undefined;
+    var len: usize = 0;
+    while (try t.line()) |l| {
+        len = @min(l.len, last.len);
+        @memcpy(last[0..len], l[0..len]);
+    }
+    if (std.mem.find(u8, last[0..len], part) == null) {
+        std.debug.print("no {s} in the last line: {s}\n", .{ part, last[0..len] });
+        return error.TestUnexpectedResult;
+    }
+}
+
 pub fn close(t: *ControlClient) void {
     sock.close(t.socket);
     t.lines.deinit(testing.allocator);

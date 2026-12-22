@@ -227,7 +227,7 @@ From the save menu it opens with a name prompt: type a name and press Enter (it 
 temui play game.sfc --state 3             # slot 3
 temui play game.sfc --state boss          # the named state "boss"
 temui play game.sfc --state ~/states/x.state
-temui run --headless --rom game.sfc --frames 60 --state quick   # run reads states, never writes them
+temui run --headless --rom game.sfc --frames 60 --state quick
 ```
 
 A missing or refused state is an error (exit 1), never a silent fresh start.
@@ -363,14 +363,18 @@ return { controls = controls }
 
 ## Running a core headless
 
-`temui run --headless` loads a core and a ROM, runs a fixed number of frames as fast as possible, and can write frames out as PPM images. It is a test harness for the libretro host. `--core` works as for `play`.
+`temui run --headless` runs a game without a display, sound or keyboard, as fast as possible unless `--speed` says otherwise (unthrottled, it keeps one CPU core busy; try `--speed 1`). With `--frames N` it ends after N frames, else it runs until it is killed or interrupted (Ctrl-C). It can write frames out as PPM images. `--core` works as for `play`.
 
 ```sh
 temui run --headless --core snes9x --rom game.sfc --frames 600 \
     --dump-ppm frames/ --dump-every 60 --option snes9x_region=ntsc
 ```
 
-`--state <state>` starts it in a save state, as for `play`; `run` never reads or writes game saves or the resume state. It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
+While it runs it listens on a control socket in a per-user runtime directory (`--name` gives it a name there, `--paused` starts it before the first frame, `--no-server` turns this off). Without a usable runtime directory it warns and runs on.
+
+By default it saves nothing. `--persist <name|dir>` (or `TEMUI_PERSIST`) gives it saves of its own, in a directory or in `runs/<name>` under the save directory: it loads and saves SRAM there, and writes a resume state when it ends. It resumes only with `--state resume`, so that runs start alike. `--state <state>` starts it in a save state, as for `play`; without `--persist` it finds yours by name, and never writes them.
+
+It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
 
 ## Detecting the terminal
 

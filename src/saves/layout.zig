@@ -238,6 +238,19 @@ pub const PersistError = error{
     OutOfMemory,
 };
 
+/// The environment variable that stands in for `--persist`.
+pub const persist_env = "TEMUI_PERSIST";
+
+/// What is wrong with the value, for the user; null for OutOfMemory.
+pub fn persistFailedText(err: PersistError) ?[]const u8 {
+    return switch (err) {
+        error.BadPersistName => std.fmt.comptimePrint("a name is at most {d} of a-z, 0-9, _ and -; a directory needs a separator in it", .{registry.max_name}),
+        error.RelativePersistDir => "a relative directory (or no home directory for ~); use an absolute path or a name",
+        error.NoSaveDir => "a name needs a save directory, but saves.dir isn't set and there is no home directory",
+        error.OutOfMemory => null,
+    };
+}
+
 /// The directory a headless run saves to, allocated with `gpa`: `--persist`
 /// (`flag`), else `TEMUI_PERSIST` (`env_value`; empty counts as unset), or
 /// null when neither is given and the run saves nothing. A value with a

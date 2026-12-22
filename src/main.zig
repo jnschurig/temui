@@ -191,13 +191,23 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .core => try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr),
         .run => blk: {
-            if (opts.run.state) |st| switch (try resolveState(init, env, st, opts.run.rom, opts.run.core, opts.run.saves_dir, stderr)) {
-                .file => |f| opts.run.state_file = f,
+            const arena = init.arena.allocator();
+            const r = &opts.run;
+            r.save_system = .forRom(r.rom, r.core);
+            r.saves_dir = try layout.saveDir(arena, r.saves_dir, init.environ_map);
+            r.persist_dir = layout.persistDir(arena, r.persist, init.environ_map.get(layout.persist_env), r.saves_dir, dirs.homeDir(builtin.os.tag, env), builtin.os.tag) catch |err| {
+                const why = layout.persistFailedText(err) orelse return err;
+                try stderr.print("temui: {s}: {s}\n", .{ if (r.persist != null) "option '--persist'" else layout.persist_env, why });
+                try stderr.flush();
+                return 2;
+            };
+            if (r.state) |st| switch (try resolveState(init, env, st, r.rom, r.core, r.persist_dir orelse r.saves_dir, stderr)) {
+                .file => |f| r.state_file = f,
                 .exit => |code| return code,
             };
             opts.run.core = try resolveCore(init, cores_dir, opts.run.core, opts.run.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
-            run.run(init.gpa, io, &opts.run, stdout, stderr, &diag) catch |err| {
+            run.run(init.gpa, io, &opts.run, env, stdout, stderr, &diag) catch |err| {
                 // What the run printed first, then why it stopped.
                 try stdout.flush();
                 return commandFailed(stderr, "run", &diag, err);
@@ -378,6 +388,7 @@ test {
     _ = @import("testing/wait.zig");
     _ = @import("testing/tmp.zig");
     _ = @import("testing/strings.zig");
+    _ = @import("testing/Instances.zig");
     _ = @import("testing/logs.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");

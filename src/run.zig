@@ -1,74 +1,249 @@
-//! `temui run --headless`: load a core, run N frames as fast as possible,
-//! optionally dump frames as PPM, print one summary line.
+//! `temui run --headless`: a game without a display, sound or keyboard. It
+//! loads a core, runs frames (as fast as possible, unless told otherwise)
+//! until `--frames`, a `kill` or a signal ends it, and serves the control
+//! socket meanwhile (`control/Instance.zig`). It can dump frames as PPM, and
+//! ends with one summary line.
+//!
+//! It saves nothing unless it has a persist directory (D11).
 
 const std = @import("std");
 const cli = @import("cli.zig");
+const dirs = @import("fs/dirs.zig");
+const time = @import("time.zig");
 const host = @import("libretro/host.zig");
 const ppm = @import("ppm.zig");
+const proto = @import("control/proto.zig");
+const session = @import("term/session.zig");
 const States = @import("saves/States.zig");
+const Engine = @import("play/Engine.zig");
+const Events = @import("play/events.zig");
+const GameSaves = @import("play/GameSaves.zig");
+const Instance = @import("control/Instance.zig");
 
 const log = std.log.scoped(.run);
 
-pub const Error = host.LoadError || std.Io.Writer.Error || error{ DumpFailed, StateLoadFailed, OutOfMemory };
+pub const Error = host.LoadError || std.Io.Writer.Error || error{ DumpFailed, StateLoadFailed, CantPersist, WaitFailed, OutOfMemory };
+
+/// How long one turn of the loop runs frames for: what a client waits for
+/// an answer, at most, besides the frame under way.
+const turn_budget_ns = std.time.ns_per_ms;
+/// How often a loop with nothing else to do looks for finished writes.
+const writer_poll_ns = 5 * std.time.ns_per_ms;
 
 /// Runs `opts`. On error, `diag` holds a one-line reason for the user.
-/// stdout gets only the summary line (`WriteFailed` if it can't be
-/// written); warnings go to `stderr`, best effort, and the log.
+/// `env` says where the runtime directory is. stdout gets only the summary
+/// line (`WriteFailed` if it can't be written); warnings go to `stderr`,
+/// best effort, and the log.
+///
+/// A termination signal ends it gracefully; the caller then calls
+/// `session.reraiseTermination`.
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
     opts: *const cli.Run,
+    env: dirs.Env,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     diag: *host.Diagnostic,
 ) Error!void {
-    const rom_dir = std.Io.Dir.path.dirname(opts.rom) orelse ".";
+    // First, and so until everything is written: a signal must not cut the
+    // teardown short.
+    var events = Events.init(io, .{ .in = null, .out = undefined }) catch |err| {
+        diag.set("cannot set up the wait for events: {t}", .{err});
+        return error.WaitFailed;
+    };
+    defer events.deinit();
+    session.enableHeadlessTermination(events.wakeFd());
+    defer session.disableHeadlessTermination();
+
+    var notice: GameSaves.Notice = .{};
+    var saves: GameSaves = .init(gpa, io, &notice);
+    const core_saves = try saves.open(.{
+        .dir = opts.persist_dir orelse opts.saves_dir,
+        .system = opts.save_system,
+        .load_resume = false,
+        .read_only = opts.persist_dir == null,
+    }, opts.rom);
+    defer if (core_saves) |d| gpa.free(d);
+    defer saves.close();
+    if (opts.persist_dir) |d| if (saves.saving == null) {
+        diag.set("cannot save to {s} (the log says why)", .{d});
+        return error.CantPersist;
+    };
+
     try host.load(gpa, io, .{
         .core_path = opts.core,
         .rom_path = opts.rom,
-        .system_dir = opts.system_dir orelse rom_dir,
-        .save_dir = opts.save_dir orelse rom_dir,
+        .system_dir = opts.system_dir orelse std.Io.Dir.path.dirname(opts.rom) orelse ".",
+        .save_dir = GameSaves.coreSaveDir(opts.save_dir, core_saves, opts.rom),
         .options = opts.options(),
     }, diag);
     defer host.unload();
-
-    // The stderr warnings are best effort: each is in the log too.
     for (host.optionWarnings()) |w| {
         log.warn("{s}", .{w});
-        stderr.print("temui: warning: {s}\n", .{w}) catch {};
+        warn(stderr, "{s}", .{w});
     }
-    if (opts.state_file) |p| try loadState(gpa, io, p, stderr, diag);
-    stderr.flush() catch {};
 
-    var dump_dir: ?std.Io.Dir = if (opts.dump_ppm) |path|
-        std.Io.Dir.cwd().createDirPathOpen(io, path, .{}) catch |err| {
+    const clock = time.awake(io);
+    var r: Run = .{
+        .clock = clock,
+        .events = &events,
+        .engine = .init(clock, .{ .speed = opts.speed, .paused = opts.paused }),
+        .saves = &saves,
+        .diag = diag,
+    };
+    r.engine.frame_limit = opts.frames;
+    try saves.start(clock.now());
+    if (opts.state_file) |p| try loadState(gpa, io, p, stderr, diag);
+    // About its SRAM.
+    if (opts.persist_dir != null) if (notice.take()) |n| warn(stderr, "{s}", .{n});
+
+    if (opts.dump_ppm) |path| r.dump = .{
+        .io = io,
+        .path = path,
+        .every = opts.dump_every,
+        .dir = std.Io.Dir.cwd().createDirPathOpen(io, path, .{}) catch |err| {
             diag.set("cannot create {s}: {t}", .{ path, err });
             return error.DumpFailed;
-        }
-    else
-        null;
-    defer if (dump_dir) |*d| d.close(io);
+        },
+    };
+    defer if (r.dump) |*d| d.dir.close(io);
 
-    var i: u64 = 1;
-    while (i <= opts.frames) : (i += 1) {
-        try host.runFrame();
-        // Headless: the audio is drained, not played, so memory stays flat.
-        _ = host.drainAudio();
-        if (dump_dir) |d| {
-            if (i % opts.dump_every == 0 or i == opts.frames) try dumpFrame(io, d, opts.dump_ppm.?, i, diag);
+    var instance: Instance = undefined;
+    if (opts.server) {
+        var why: host.Diagnostic = .{};
+        if (instance.start(gpa, io, &r.engine, &saves, .{
+            .kind = .run,
+            .name = opts.name,
+            .system = opts.save_system,
+            .env = env,
+            .hooks = .{ .ctx = &r, .statusChangedFn = Run.statusChanged, .killFn = Run.kill },
+        }, clock.now(), &why)) {
+            r.instance = &instance;
+            events.opts.control = &instance.server;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CantServe => {
+                log.warn("no control socket: {s}", .{why.message()});
+                warn(stderr, "no control socket: {s}", .{why.message()});
+            },
         }
     }
+    stderr.flush() catch {};
+
+    const reason = r.loop() catch |err| {
+        r.finish(.@"error");
+        return err;
+    };
+    // Before `finish`: once a client sees the end, all of it is written.
+    saves.writeResume();
+    const dumped = if (r.dump) |*d| d.last(&r.engine, diag) else {};
+    r.finish(reason);
+    try dumped;
 
     const info = host.systemInfo();
     const f = host.frame();
-    log.info("ran {d} frames", .{opts.frames});
+    log.info("ran {d} frames ({t})", .{ r.engine.frame_number, reason });
     try stdout.print("{s} {s}: {d} frames, {d}x{d}, {s}\n", .{
-        info.name, info.version, opts.frames, f.width, f.height, host.pixelFormat().name(),
+        info.name, info.version, r.engine.frame_number, f.width, f.height, host.pixelFormat().name(),
     });
 }
 
-/// `--state`: loads the state file `p` (absolute) before frame 1. Nothing
-/// is written, the state included.
+/// A warning for the user, best effort: each is in the log too.
+fn warn(stderr: *std.Io.Writer, comptime fmt: []const u8, args: anytype) void {
+    stderr.print("temui: warning: " ++ fmt ++ "\n", args) catch {};
+}
+
+/// The loaded game and its loop.
+const Run = struct {
+    clock: time.Clock,
+    events: *Events,
+    engine: Engine,
+    saves: *GameSaves,
+    /// Null: it has no control socket.
+    instance: ?*Instance = null,
+    dump: ?Dump = null,
+    killed: bool = false,
+    diag: *host.Diagnostic,
+
+    fn loop(r: *Run) Error!proto.ExitReason {
+        const e = &r.engine;
+        while (true) {
+            const wake = r.wait() catch |err| {
+                r.diag.set("waiting for events failed: {t}", .{err});
+                return error.WaitFailed;
+            };
+            if (wake.terminate) return .signal;
+            const now = r.clock.now();
+            if (r.instance) |i| if (wake.control) i.service(now);
+            r.saves.tick(now);
+            // One frame a turn to dump: each may be one to write.
+            const ran = try e.tick(now, if (r.dump == null) turn_budget_ns else 0);
+            if (r.instance) |i| i.tick(r.clock.now());
+            if (ran > 0) if (r.dump) |*d| try d.ran(e, r.diag);
+            if (r.killed) return .kill;
+            if (e.limitReached()) return .frame_limit;
+        }
+    }
+
+    /// Waits until there is something to do. Unthrottled there always is:
+    /// then it only looks at the sockets, and not more than once per ms.
+    fn wait(r: *Run) !Events.Wake {
+        const e = &r.engine;
+        const now = r.clock.now();
+        if (e.speed() == .max and !e.paused()) {
+            if (r.instance) |i| if (i.server.dueForPoll(now)) return r.events.wait(now);
+            return .{ .terminate = session.terminationRequested() };
+        }
+        var d = time.earliest(e.nextDeadline(now), r.saves.nextCheck());
+        // A client may be waiting for its state to be written.
+        if (r.saves.writerPending()) d = time.earliest(d, now + writer_poll_ns);
+        return r.events.wait(d);
+    }
+
+    /// Writes what is left to save, and ends the instance.
+    fn finish(r: *Run, why: proto.ExitReason) void {
+        r.saves.writeSram();
+        r.saves.settle();
+        r.events.opts.control = null;
+        if (r.instance) |i| i.stop(why);
+        r.instance = null;
+    }
+
+    fn statusChanged(_: *anyopaque, _: Instance.Change) void {}
+
+    fn kill(ctx: *anyopaque) void {
+        const r: *Run = @ptrCast(@alignCast(ctx));
+        r.killed = true;
+    }
+};
+
+/// `--dump-ppm`.
+const Dump = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    every: u64,
+    /// The last frame written.
+    written: u64 = 0,
+
+    /// A frame has run: writes it if it is a K-th.
+    fn ran(d: *Dump, e: *const Engine, diag: *host.Diagnostic) error{DumpFailed}!void {
+        if (e.frame_number % d.every == 0) try d.write(e, diag);
+    }
+
+    /// The run has ended: writes its last frame, unless that is done.
+    fn last(d: *Dump, e: *const Engine, diag: *host.Diagnostic) error{DumpFailed}!void {
+        if (e.frame_number != d.written) try d.write(e, diag);
+    }
+
+    fn write(d: *Dump, e: *const Engine, diag: *host.Diagnostic) error{DumpFailed}!void {
+        d.written = e.frame_number;
+        try dumpFrame(d.io, d.dir, d.path, e.frame_number, diag);
+    }
+};
+
+/// `--state`: loads the state file `p` (absolute) before frame 1.
 fn loadState(gpa: std.mem.Allocator, io: std.Io, p: []const u8, stderr: *std.Io.Writer, diag: *host.Diagnostic) error{StateLoadFailed}!void {
     const hash = States.romHash(io) catch |err| {
         diag.set("cannot load the state {s}: the ROM couldn't be read ({t})", .{ p, err });
@@ -110,8 +285,11 @@ fn writePpm(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
 const testing = std.testing;
 const logs = @import("testing/logs.zig");
 const testcore = @import("testcore_spec");
-const tmpPath = @import("testing/tmp.zig").tmpPath;
-const PathBuf = @import("testing/tmp.zig").PathBuf;
+const tmp_mod = @import("testing/tmp.zig");
+const tmpPath = tmp_mod.tmpPath;
+const PathBuf = tmp_mod.PathBuf;
+const Instances = @import("testing/Instances.zig");
+const Client = @import("testing/ControlClient.zig");
 
 fn testRun(frames: u64) cli.Run {
     const o = @import("test_options");
@@ -129,8 +307,15 @@ const Captured = struct {
     err: []const u8 = "",
     diag: host.Diagnostic = .{},
 
-    /// Runs `opts`, keeping what this run printed.
-    fn run(c: *Captured, opts: *const cli.Run) Error!void {
+    /// Runs `opts` with a runtime directory of its own, keeping what this
+    /// run printed.
+    fn run(c: *Captured, opts: *const cli.Run) !void {
+        var in: Instances = try .init();
+        defer in.deinit();
+        return c.runIn(&in, opts);
+    }
+
+    fn runIn(c: *Captured, in: *const Instances, opts: *const cli.Run) Error!void {
         var out: std.Io.Writer = .fixed(&c.out_buf);
         var err: std.Io.Writer = .fixed(&c.err_buf);
         defer {
@@ -138,7 +323,7 @@ const Captured = struct {
             c.err = err.buffered();
         }
         c.diag = .{};
-        return run_fn(testing.allocator, testing.io, opts, &out, &err, &c.diag);
+        return run_fn(testing.allocator, testing.io, opts, in.env(), &out, &err, &c.diag);
     }
 };
 
@@ -249,11 +434,11 @@ fn writeTestState(dir: std.Io.Dir, sub: []const u8, frames: u64, hash_delta: u64
 fn lastFrame(tmp: *const testing.TmpDir, opts: *cli.Run, sub: []const u8) ![]u8 {
     var dump: PathBuf = undefined;
     opts.dump_ppm = tmpPath(&dump, tmp, sub);
-    opts.dump_every = opts.frames;
+    opts.dump_every = opts.frames.?;
     var cap: Captured = .{};
     try cap.run(opts);
     var pb: [64]u8 = undefined;
-    const name = try std.mem.print(&pb, "{s}/frame-{d:0>6}.ppm", .{ sub, opts.frames });
+    const name = try std.mem.print(&pb, "{s}/frame-{d:0>6}.ppm", .{ sub, opts.frames.? });
     return tmp.dir.readFileAlloc(testing.io, name, testing.allocator, .limited(1 << 20));
 }
 
@@ -309,5 +494,193 @@ test "run --state: a missing or refused state fails with the reason" {
         try testing.expectStringStartsWith(cap.diag.message(), "cannot load the state ");
         try testing.expectStringEndsWith(cap.diag.message(), c[1]);
         try testing.expect(!host.isLoaded());
+    }
+}
+
+/// A directory holding a copy of the test core's ROM, for runs whose files
+/// are looked at.
+const RomDir = struct {
+    tmp: testing.TmpDir,
+    root: []u8,
+    rom: []u8,
+
+    fn init() !RomDir {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        const o = @import("test_options");
+        try std.Io.Dir.cwd().copyFile(o.testcore_rom, tmp.dir, "game.rom", testing.io, .{});
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        const own = try testing.allocator.dupe(u8, root);
+        errdefer testing.allocator.free(own);
+        return .{ .tmp = tmp, .root = own, .rom = try std.Io.Dir.path.join(testing.allocator, &.{ own, "game.rom" }) };
+    }
+
+    fn deinit(d: *RomDir) void {
+        testing.allocator.free(d.rom);
+        testing.allocator.free(d.root);
+        d.tmp.cleanup();
+    }
+
+    fn sram(d: *const RomDir) ![]u8 {
+        return d.tmp.dir.readFileAlloc(testing.io, "p/saves/other/game.srm", testing.allocator, .limited(1 << 20));
+    }
+};
+
+test "run saves only with a persist directory: SRAM and the resume state, which it doesn't load by itself" {
+    var d: RomDir = try .init();
+    defer d.deinit();
+    var cap: Captured = .{};
+    var opts = testRun(5);
+    opts.rom = d.rom;
+    // The user's directory is only read, and needn't exist.
+    const user = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "user" });
+    defer testing.allocator.free(user);
+    opts.saves_dir = user;
+    try cap.run(&opts);
+    try testing.expectEqual(1, try tmp_mod.countEntries(d.tmp.dir)); // the ROM
+
+    const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(persist);
+    opts.persist_dir = persist;
+    try cap.run(&opts);
+    const first = try d.sram();
+    defer testing.allocator.free(first);
+    try testing.expectEqual(5, testcore.sramFrames(first));
+    try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
+
+    // The test core counts on from its SRAM, or from a state's.
+    var again = opts;
+    again.frames = 3;
+    try cap.run(&again);
+    const second = try d.sram();
+    defer testing.allocator.free(second);
+    try testing.expectEqual(8, testcore.sramFrames(second));
+    try testing.expectEqual(2, try tmp_mod.countEntries(d.tmp.dir)); // and `p`
+}
+
+test "run --persist fails when it can't save there" {
+    const lv = logs.quiet(); // the reason is logged
+    defer logs.restore(lv);
+    var d: RomDir = try .init();
+    defer d.deinit();
+    var cap: Captured = .{};
+    var opts = testRun(1);
+    opts.persist_dir = d.rom; // a file
+    try testing.expectError(error.CantPersist, cap.run(&opts));
+    try testing.expectStringStartsWith(cap.diag.message(), "cannot save to ");
+    try testing.expect(!host.isLoaded());
+}
+
+/// What a client on another thread does to a run in this one.
+const Remote = struct {
+    in: *const Instances,
+    script: *const fn (c: *Client) anyerror!void,
+    err: ?anyerror = null,
+
+    fn main(r: *Remote) void {
+        r.talk() catch |err| {
+            r.err = err;
+        };
+    }
+
+    fn talk(r: *Remote) !void {
+        const path = try r.in.waitForOne();
+        defer testing.allocator.free(path);
+        var c: Client = try .remote(path);
+        defer c.close();
+        // Whatever happens, the run must end.
+        errdefer c.send("{\"id\":99,\"cmd\":\"kill\",\"force\":true}\n") catch {};
+        try r.script(&c);
+    }
+};
+
+/// Runs `opts` until `script`, on a client's connection, has ended it.
+fn runWith(cap: *Captured, opts: *const cli.Run, script: *const fn (c: *Client) anyerror!void) !void {
+    var in: Instances = try .init();
+    defer in.deinit();
+    var remote: Remote = .{ .in = &in, .script = script };
+    const t = try std.Thread.spawn(.{}, Remote.main, .{&remote});
+    const res = cap.runIn(&in, opts);
+    t.join();
+    if (remote.err) |err| return err;
+    try res;
+    try in.expectNone();
+}
+
+test "run without --frames goes on until it is killed" {
+    var opts = testRun(1);
+    opts.frames = null;
+    var cap: Captured = .{};
+    try runWith(&cap, &opts, struct {
+        fn script(c: *Client) !void {
+            try c.waitForFrame(100);
+            try c.ask("{\"id\":1,\"cmd\":\"attach\",\"fps\":1}", "{\"id\":1,\"ok\":true,\"result\":{\"fps\":1,\"viewers\":1}}");
+            try c.send("{\"id\":2,\"cmd\":\"kill\"}\n");
+            try c.expectLast("\"event\":\"exit\",\"reason\":\"kill\"");
+        }
+    }.script);
+    try testing.expectStringStartsWith(cap.out, "temui test core 1: ");
+    try testing.expectEqualStrings("", cap.err);
+}
+
+test "run --paused --frames: steps end at the limit, and so does the run" {
+    var opts = testRun(10);
+    opts.paused = true;
+    opts.speed = .{ .x = 1 };
+    var cap: Captured = .{};
+    try runWith(&cap, &opts, struct {
+        fn script(c: *Client) !void {
+            try c.ask("{\"id\":1,\"cmd\":\"step\",\"n\":4}", "{\"id\":1,\"ok\":true,\"result\":{\"frame\":4}}");
+            try c.send("{\"id\":2,\"cmd\":\"attach\",\"fps\":240}\n{\"id\":3,\"cmd\":\"step\",\"n\":100}\n");
+            try c.expectLast("\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":10");
+        }
+    }.script);
+    try testing.expectEqualStrings("temui test core 1: 10 frames, 256x224, XRGB8888\n", cap.out);
+}
+
+test "run without a usable runtime directory warns and runs; --no-server doesn't look for one" {
+    const lv = logs.quiet(); // the warning is expected
+    defer logs.restore(lv);
+    var in: Instances = try .init();
+    defer in.deinit();
+    // A file in its place.
+    try in.tmp.dir.writeFile(testing.io, .{ .sub_path = "r", .data = "" });
+    var cap: Captured = .{};
+    var opts = testRun(2);
+    try cap.runIn(&in, &opts);
+    try testing.expectStringStartsWith(cap.err, "temui: warning: no control socket: ");
+    try testing.expectEqualStrings("temui test core 1: 2 frames, 256x224, XRGB8888\n", cap.out);
+    opts.server = false;
+    try cap.runIn(&in, &opts);
+    try testing.expectEqualStrings("", cap.err);
+}
+
+test "SIGINT and SIGTERM end a run gracefully: saved, unregistered, and the status names the signal" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for ([_]std.posix.SIG{ .INT, .TERM }) |sig| {
+        var d: RomDir = try .init();
+        defer d.deinit();
+        var in: Instances = try .init();
+        defer in.deinit();
+        const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+        defer testing.allocator.free(persist);
+        var child = try in.spawn(&.{ "run", "--headless", "--rom", d.rom, "--persist", persist });
+        defer child.kill(testing.io);
+        const path = try in.waitForOne();
+        defer testing.allocator.free(path);
+        {
+            var c: Client = try .remote(path);
+            defer c.close();
+            try c.waitForFrame(1);
+        }
+        try testing.expectEqual(0, std.c.kill(child.id.?, sig));
+        try testing.expectEqual(std.process.Child.Term{ .signal = sig }, try child.wait(testing.io));
+        const sram = try d.sram();
+        defer testing.allocator.free(sram);
+        try testing.expect(testcore.sramFrames(sram) >= 1);
+        try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
+        // Gone by its own hand, not by a sweep.
+        try in.expectNoFiles();
     }
 }
