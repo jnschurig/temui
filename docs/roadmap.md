@@ -43,6 +43,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 26 | [Status line truncation](roadmap/26-status-line-truncation.md) | next | 06 | ☐ |
 | 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12 | ☐ |
 | 28 | [First-run config offer](roadmap/28-first-run-config-offer.md) | next | 10, 11 | ☐ |
+| 29 | [Memory by bus address](roadmap/29-memory-bus-addressing.md) | next | 12 | ☐ |
 
 ---
 
@@ -213,3 +214,6 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Decisions:** D11, D15.
 - **Acceptance sketch:** shown once on a first start; declining sticks across restarts; accepting writes what `config init` writes; never in `play` or `run`.
 - **Seed:** [roadmap/28-first-run-config-offer.md](roadmap/28-first-run-config-offer.md)
+
+### 29 · Memory by bus address
+- **Goal:** read and write memory by the console's CPU bus addresses, through the core's memory maps or a per-system fallback layout (split from 12). **Decisions:** D6. **Acceptance sketch:** snes9x, fceumm and gambatte read the same bytes by `bus` as by `system_ram`. **Seed:** [roadmap/29-memory-bus-addressing.md](roadmap/29-memory-bus-addressing.md)
