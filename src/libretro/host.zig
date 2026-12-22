@@ -788,12 +788,35 @@ test "held button lights its box and appears in SRAM" {
     try testing.expectEqual(testcore.sram_size, sram.len);
     try testing.expectEqual(1, testcore.sramFrames(sram));
     try testing.expectEqual(@as(u16, 1) << @intCast(a), testcore.sramButtons(sram, 0));
-    try testing.expectEqual(null, memory(c.RETRO_MEMORY_SYSTEM_RAM));
+    try testing.expectEqual(null, memory(c.RETRO_MEMORY_VIDEO_RAM));
 
     setInput(0, @splat(false));
     try runFrame();
     try testing.expectEqual([3]u8{ 48, 48, 48 }, pixel(frame(), a * 16 + 5, box_y));
     try testing.expectEqual(0, testcore.sramButtons(sram, 0));
+}
+
+test "system RAM: a write shows in the next frame, and a state holds it" {
+    try loadTestCore(&.{});
+    defer unload();
+    const ram = memory(c.RETRO_MEMORY_SYSTEM_RAM).?;
+    try testing.expectEqual(testcore.ram_size, ram.len);
+    try testing.expect(std.mem.allEqual(u8, ram, 0));
+    try runFrame();
+    try testing.expectEqual([3]u8{ 0, 0, 0 }, pixel(frame(), 100, testcore.ram_row));
+
+    ram[0] = 0xA5;
+    ram[testcore.ram_size - 1] = 7;
+    const buf = try testing.allocator.alloc(u8, serializeSize());
+    defer testing.allocator.free(buf);
+    try serialize(buf);
+    try runFrame();
+    try testing.expectEqual([3]u8{ 0xA5, 0xA5, 0xA5 }, pixel(frame(), 100, testcore.ram_row));
+
+    @memset(ram, 0);
+    try unserialize(buf);
+    try testing.expectEqual(0xA5, ram[0]);
+    try testing.expectEqual(7, ram[testcore.ram_size - 1]);
 }
 
 test "input: each port answers from its own state; past max_ports, nothing" {

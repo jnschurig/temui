@@ -18,8 +18,11 @@
 //!   counter carries on from SRAM's (as a game reads its save), so a test can
 //!   see SRAM persist; with zeroed SRAM nothing changes. With the core option
 //!   `temui_test_sram=off` (default on) the core has no SRAM (size 0).
-//! - Save states: `retro_serialize` holds the frame counter, seed, tone phase
-//!   and SRAM. With the core option `temui_test_serialize=off` (default on)
+//! - System RAM: 2 KiB, zero at load, which only the frontend writes. Byte 0
+//!   is XORed into one otherwise black pixel row (`spec.ram_row`), so a write
+//!   shows in the next frame.
+//! - Save states: `retro_serialize` holds the frame counter, seed, tone phase,
+//!   SRAM and system RAM. With the core option `temui_test_serialize=off` (default on)
 //!   `retro_serialize_size` is 0 and serializing and unserializing fail, as
 //!   in a core without save states.
 //! - Stdout: with the core option `temui_test_stdout_marker=on` (default off),
@@ -45,6 +48,7 @@ const height = spec.height;
 const sample_rate = spec.sample_rate;
 const audio_frames = spec.audio_frames;
 const sram_size = spec.sram_size;
+const ram_size = spec.ram_size;
 const pixel_format_key = spec.pixel_format_key;
 const marker_key = spec.marker_key;
 const hang_key = spec.hang_key;
@@ -112,14 +116,15 @@ const Game = struct {
     /// Each port's buttons on the last frame, to log changes.
     ports: [2]u16 = @splat(0),
     sram: [sram_size]u8 = @splat(0),
+    ram: [ram_size]u8 = @splat(0),
 };
 
 var game: Game = undefined;
 var video_buf: [width * height * 4]u8 = undefined;
 var audio_buf: [audio_frames * 2]i16 = undefined;
 
-const save_version: u8 = 1;
-const save_size = 1 + 4 + 4 + 4 + sram_size;
+const save_version: u8 = 2;
+const save_size = 1 + 4 + 4 + 4 + sram_size + ram_size;
 
 fn env(cmd: c_int, data: ?*anyopaque) bool {
     const f = cb.env orelse return false;
@@ -343,7 +348,8 @@ export fn retro_serialize(data: ?*anyopaque, size: usize) bool {
     std.mem.writeInt(u32, out[1..5], game.frame, .little);
     std.mem.writeInt(u32, out[5..9], game.seed, .little);
     std.mem.writeInt(u32, out[9..13], game.phase, .little);
-    @memcpy(out[13..], &game.sram);
+    @memcpy(out[13..][0..sram_size], &game.sram);
+    @memcpy(out[13 + sram_size ..], &game.ram);
     return true;
 }
 
@@ -355,7 +361,8 @@ export fn retro_unserialize(data: ?*const anyopaque, size: usize) bool {
     game.frame = std.mem.readInt(u32, in[1..5], .little);
     game.seed = std.mem.readInt(u32, in[5..9], .little);
     game.phase = std.mem.readInt(u32, in[9..13], .little);
-    @memcpy(&game.sram, in[13..]);
+    @memcpy(&game.sram, in[13..][0..sram_size]);
+    @memcpy(&game.ram, in[13 + sram_size ..]);
     game.fresh = false;
     return true;
 }
@@ -369,11 +376,19 @@ export fn retro_cheat_set(index: c_uint, enabled: bool, code: [*c]const u8) void
 }
 
 export fn retro_get_memory_data(id: c_uint) ?*anyopaque {
-    return if (id == c.RETRO_MEMORY_SAVE_RAM and !game.no_sram) &game.sram else null;
+    return switch (id) {
+        c.RETRO_MEMORY_SAVE_RAM => if (game.no_sram) null else &game.sram,
+        c.RETRO_MEMORY_SYSTEM_RAM => &game.ram,
+        else => null,
+    };
 }
 
 export fn retro_get_memory_size(id: c_uint) usize {
-    return if (id == c.RETRO_MEMORY_SAVE_RAM and !game.no_sram) sram_size else 0;
+    return switch (id) {
+        c.RETRO_MEMORY_SAVE_RAM => if (game.no_sram) 0 else sram_size,
+        c.RETRO_MEMORY_SYSTEM_RAM => ram_size,
+        else => 0,
+    };
 }
 
 // ---- drawing ----------------------------------------------------------------
@@ -410,6 +425,7 @@ fn pixelAt(x: u32, y: u32, buttons: u16) Rgb {
         const held = (buttons >> @intCast(x / 16)) & 1 == 1;
         return if (held) .{ .r = 255, .g = 255, .b = 255 } else .{ .r = 48, .g = 48, .b = 48 };
     }
+    if (y == spec.ram_row) return .{ .r = game.ram[0], .g = game.ram[0], .b = game.ram[0] };
     return .{ .r = 0, .g = 0, .b = 0 };
 }
 
