@@ -158,10 +158,10 @@ Frame pixels travel over shared memory when the client is local. Inputs sent ove
 - *TCP:* network exposure and auth to design. Control is local-only.
 - *gRPC / protobuf:* code generation and a large dependency.
 - *MessagePack:* not readable for debugging. Bulk data (frames) already bypasses JSON via shared memory.
-- *Windows named pipes:* a second code path; kept only as a fallback.
+- *Windows named pipes:* a second code path, and not needed: AF_UNIX works on Windows (12).
 
 **Risks / open questions.**
-- AF_UNIX on Windows at runtime. Zig std supports it (verified in source), but it hasn't been exercised yet. Fallback: named pipes. → 12.
+- AF_UNIX on Windows at runtime: **retired in 12**. `src/control/sock.zig` passes its tests on the windows-x86_64 and windows-aarch64 CI runners ([run](https://github.com/jnschurig/temui/actions/runs/50953331847)), so named pipes aren't needed. It uses Winsock directly, not Zig std's AFD sockets: the play loop has one wait, and `WSAEventSelect` gives it a single event for the listener and every client, which std's handles don't offer.
 - Cross-platform shared-memory API (`shm_open` / `CreateFileMapping`) and its lifetime. → 12.
 - Protocol versioning and compatibility policy. → 12.
 
@@ -471,7 +471,7 @@ tmux is best-effort: kitty graphics needs `allow-passthrough`, and half-block wo
 | Terminal capability detection is reliable | **implemented in 04**: DA1 sentinel plus a 500 ms hard timeout, kitty transports probed at startup; verified live in Ghostty 1.4.0 and Rex (`temui detect`); kitty, WezTerm, tmux and a dumb terminal covered by recorded-reply unit tests; not measured over SSH | [02](roadmap/02-spike-terminal-graphics.md), [04](roadmap/04-renderers.md) |
 | Zig std TLS loads system certificates on Linux and Windows | **retired in 07**: `temui core install snes` succeeded against the real buildbot on linux and macOS (x86_64, aarch64) and windows-x86_64 ([run](https://github.com/jnschurig/temui/actions/runs/46346380204)); rechecked weekly by `network.yml` | [07](roadmap/07-core-acquisition.md) |
 | `.sig` (`RACSIG01`) core signatures can be verified | **retired in 07**: verified against libretro key 1 (key 2 is built in as a standby) on linux-x86_64, linux-aarch64 and windows-x86_64; macOS publishes no `.sig` (trust on first download, D4) | [07](roadmap/07-core-acquisition.md) |
-| Windows AF_UNIX works at runtime from Zig std | supported in source; untested | [12](roadmap/12-control-protocol-and-registry.md) (fallback: named pipes) |
+| Windows AF_UNIX works at runtime | **retired in 12**: listen, connect, data each way, close and event wakes pass on windows-x86_64 and windows-aarch64 through Winsock ([run](https://github.com/jnschurig/temui/actions/runs/50953331847)); the named-pipe fallback isn't needed | [12](roadmap/12-control-protocol-and-registry.md) |
 | Cross-platform shared memory for frames | open | [12](roadmap/12-control-protocol-and-registry.md) |
 | SDL3 gamepad-only static build on all six targets | open | [15](roadmap/15-gamepad.md) |
 | Cores writing to stdout corrupt the display (snes9x does; D13) | **retired on POSIX in 05**: fds 1 and 2 go to a pipe drained into the log; verified with snes9x in Ghostty and Rex ([results](bench/05-play-loop.md)); **open on Windows** (containment is a no-op there) | [05](roadmap/05-play-loop.md) |
