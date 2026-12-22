@@ -37,6 +37,10 @@ pub const Step = struct {
     /// kernel sends the child (its session leader) SIGHUP. Nothing more is
     /// read from it.
     close_pty: bool = false,
+    /// With `close_pty`: that SIGHUP never comes, as the pty isn't the
+    /// child's controlling terminal. Reads and writes failing are then all
+    /// that tells it, as they do for a moment before a SIGHUP.
+    no_hup: bool = false,
 };
 
 pub const Run = struct {
@@ -106,6 +110,10 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     for (spawn.env, 1..) |e, i| envp[i] = e.ptr;
     envp[spawn.env.len + 1] = null;
 
+    const ctty = for (script) |st| {
+        if (st.no_hup) break false;
+    } else true;
+
     var master = posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
     if (master < 0) return error.OpenPtFailed;
     defer if (master >= 0) {
@@ -121,7 +129,7 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     if (pid == 0) {
         _ = c.close(master);
         _ = c.setsid();
-        const fd = c.open(slave, .{ .ACCMODE = .RDWR });
+        const fd = c.open(slave, .{ .ACCMODE = .RDWR, .NOCTTY = !ctty });
         if (fd < 0) c._exit(120);
         _ = c.ioctl(fd, tiocswinsz, @intFromPtr(&ws));
         if (c.dup2(fd, 0) < 0 or c.dup2(fd, 1) < 0 or c.dup2(fd, 2) < 0) c._exit(121);

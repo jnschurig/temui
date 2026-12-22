@@ -383,6 +383,16 @@ const SavesDir = struct {
         _ = s.tmp.dir.statFile(testing.io, sub, .{}) catch return false;
         return true;
     }
+
+    /// Fails, dumping `r`, unless it wrote SRAM and the resume state.
+    fn expectSaved(s: *SavesDir, r: *const Run) !void {
+        for ([_][]const u8{ sram_file, resume_file }) |f| {
+            if (s.exists(f)) continue;
+            std.debug.print("{s} is missing\n", .{f});
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+    }
 };
 
 const sram_file = "saves/other/testcore.srm";
@@ -408,8 +418,7 @@ test "play: SIGTERM writes the resume state and SRAM, prints the summary, then e
     defer r.deinit(gpa);
     try expectKilledBy(&r, .TERM);
     try expectContains(r.log_text, "termination signal; quitting");
-    try testing.expect(sd.exists(sram_file));
-    try testing.expect(sd.exists(resume_file));
+    try sd.expectSaved(&r);
     // The terminal restored, then the summary.
     const out = r.out.items;
     const leave = try r.leaveAt();
@@ -426,8 +435,21 @@ test "play: the terminal going away (SIGHUP) still writes the resume state and S
     });
     defer r.deinit(gpa);
     try expectKilledBy(&r, .HUP);
-    try testing.expect(sd.exists(sram_file));
-    try testing.expect(sd.exists(resume_file));
+    try sd.expectSaved(&r);
+}
+
+test "play: a draw that fails because the terminal is gone, before any SIGHUP, still writes both" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // Closed inside a long frame, so what follows is a draw, not a wait
+    // (which would report the terminal's input closed).
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", testcore.stall_key ++ "=30" }, &.{
+        .{ .bytes = "", .log = "temui test core: stalling after 30 frames", .close_pty = true, .no_hup = true },
+    });
+    defer r.deinit(gpa);
+    try sd.expectSaved(&r);
 }
 
 test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" {

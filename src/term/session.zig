@@ -558,6 +558,23 @@ pub fn terminationRequested() bool {
     return termination.load(.acquire) != 0;
 }
 
+/// Whether the run has to end because of something outside it: a
+/// termination signal, or the terminal having hung up. A read or a write can
+/// fail on a terminal that is gone just before its SIGHUP arrives, so the
+/// loop's owner asks this about an error, to end gracefully all the same.
+/// Call with a session active.
+pub fn endRequested() bool {
+    return terminationRequested() or hungUp(in_fd);
+}
+
+/// Windows: false (a console close is a termination).
+fn hungUp(fd: Fd) bool {
+    if (is_windows) return false;
+    // macOS reports a hang-up only to those who ask for input.
+    var fds = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    return c.poll(&fds, 1, 0) > 0 and fds[0].revents & (c.POLL.HUP | c.POLL.ERR) != 0;
+}
+
 /// Takes `code` as the termination to handle gracefully, if graceful
 /// termination is on and none was taken yet. Async-signal-safe.
 fn claimTermination(code: u32) bool {
@@ -925,6 +942,18 @@ test "claimTermination: only while enabled, and only the first" {
     // Disabled: a recorded termination stays recorded.
     disableGracefulTermination();
     try testing.expect(terminationRequested());
+}
+
+test "hungUp: only once the other end is closed, unread input or not" {
+    if (is_windows) return error.SkipZigTest;
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer _ = c.close(fds[0]);
+    try testing.expect(!hungUp(fds[0]));
+    try testing.expectEqual(@as(isize, 1), c.write(fds[1], "x", 1));
+    try testing.expect(!hungUp(fds[0]));
+    _ = c.close(fds[1]);
+    try testing.expect(hungUp(fds[0]));
 }
 
 test "ctrlTerminates: close, logoff and shutdown, not Ctrl-C or Ctrl-Break" {

@@ -32,6 +32,10 @@
 //!   off), `retro_run` sleeps forever once that many frames have run, so the
 //!   watchdog can be tested against a stuck core. It logs "temui test core:
 //!   hanging after N frames" first.
+//! - Stall: with the core option `temui_test_stall_after=<frames>` (default 0,
+//!   off), the `retro_run` after that many frames takes half a second, once,
+//!   so a test can act while the frontend is inside a frame. It logs "temui
+//!   test core: stalling after N frames" first.
 //! - Content: required; its CRC32 selects the colour-bar rotation and is shown
 //!   as a 32-bit strip.
 //!
@@ -52,6 +56,7 @@ const ram_size = spec.ram_size;
 const pixel_format_key = spec.pixel_format_key;
 const marker_key = spec.marker_key;
 const hang_key = spec.hang_key;
+const stall_key = spec.stall_key;
 const tone_key = spec.tone_key;
 const sram_key = spec.sram_key;
 const serialize_key = spec.serialize_key;
@@ -60,10 +65,12 @@ extern "c" fn puts(s: [*:0]const u8) c_int;
 extern "c" fn usleep(us: c_uint) c_int;
 extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
 
+fn sleepMs(ms: u32) void {
+    if (@import("builtin").os.tag == .windows) Sleep(ms) else _ = usleep(ms * 1000);
+}
+
 fn sleepForever() noreturn {
-    while (true) {
-        if (@import("builtin").os.tag == .windows) Sleep(100) else _ = usleep(100_000);
-    }
+    while (true) sleepMs(100);
 }
 
 /// Phase step per sample in 2^32 units per cycle.
@@ -104,6 +111,8 @@ const Game = struct {
     frame: u32 = 0,
     /// 0: never hang.
     hang_after: u32 = 0,
+    /// 0: never stall.
+    stall_after: u32 = 0,
     /// `temui_test_tone=off`: zero samples.
     silent: bool = false,
     /// `temui_test_sram=off`: no SRAM.
@@ -149,6 +158,7 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
         .{ .key = pixel_format_key, .value = "Pixel format; xrgb8888|rgb565|0rgb1555" },
         .{ .key = marker_key, .value = "Print a marker on stdout at load; off|on" },
         .{ .key = hang_key, .value = "Hang forever after N frames (0 = never); 0|1|30|60|300" },
+        .{ .key = stall_key, .value = "Take half a second over the frame after N frames (0 = never); 0|1|30|60|300" },
         .{ .key = tone_key, .value = "Play the 440 Hz tone (off: silent samples); on|off" },
         .{ .key = sram_key, .value = "Have SRAM (off: none); on|off" },
         .{ .key = serialize_key, .value = "Support save states (off: none); on|off" },
@@ -252,6 +262,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     }
     if (optionIs(marker_key, "on")) _ = puts(spec.stdout_marker);
     if (optionValue(hang_key)) |v| game.hang_after = std.fmt.parseInt(u32, v, 10) catch 0;
+    if (optionValue(stall_key)) |v| game.stall_after = std.fmt.parseInt(u32, v, 10) catch 0;
     game.silent = optionIs(tone_key, "off");
     game.no_sram = optionIs(sram_key, "off");
     game.no_serialize = optionIs(serialize_key, "off");
@@ -298,6 +309,11 @@ export fn retro_run() void {
         // Tests wait for this line before acting on the hang.
         log(c.RETRO_LOG_INFO, "temui test core: hanging after %u frames\n", .{game.frame});
         sleepForever();
+    }
+    if (game.stall_after != 0 and game.frame == game.stall_after) {
+        // As above. Under the second after which the watchdog steps in.
+        log(c.RETRO_LOG_INFO, "temui test core: stalling after %u frames\n", .{game.frame});
+        sleepMs(500);
     }
     if (cb.input_poll) |f| f();
     var ports: [2]u16 = @splat(0);

@@ -116,10 +116,10 @@ pub fn run(
     var l: Loop = .{ .s = &s, .end_ns = end_ns, .over = s.over(name, p.system) };
 
     l.run() catch |err| {
-        // After SIGHUP the terminal is gone and a draw fails: still a
-        // graceful end, so the saves are written.
-        if (!session.terminationRequested()) return err;
-        log.info("{t} after a termination signal; ending gracefully", .{err});
+        // Once the terminal is gone a draw fails, maybe before its SIGHUP
+        // comes: still a graceful end, so the saves are written.
+        if (!session.endRequested()) return err;
+        log.info("{t}: the terminal is gone, or a termination signal came; ending gracefully", .{err});
     };
 
     // A graceful end (quit, `--duration`, input closed, a termination

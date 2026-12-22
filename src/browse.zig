@@ -171,10 +171,11 @@ pub fn run(
     };
 
     if (a.loop()) |_| {} else |e| {
-        if (session.terminationRequested()) {
-            // After SIGHUP the terminal is gone and a draw fails: still a
-            // graceful end, so the saves are written below.
-            log.info("{t} after a termination signal; ending gracefully", .{e});
+        if (session.endRequested()) {
+            // Once the terminal is gone a draw fails, maybe before its
+            // SIGHUP comes: still a graceful end, so the saves are written
+            // below.
+            log.info("{t}: the terminal is gone, or a termination signal came; ending gracefully", .{e});
         } else {
             // An error: no resume state (`shutdown` still writes SRAM).
             if (!a.reader.pending()) return e;

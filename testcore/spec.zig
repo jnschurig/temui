@@ -21,6 +21,7 @@ pub const ram_row = 220;
 pub const pixel_format_key = "temui_test_pixel_format";
 pub const marker_key = "temui_test_stdout_marker";
 pub const hang_key = "temui_test_hang_after";
+pub const stall_key = "temui_test_stall_after";
 pub const tone_key = "temui_test_tone";
 pub const sram_key = "temui_test_sram";
 pub const serialize_key = "temui_test_serialize";
