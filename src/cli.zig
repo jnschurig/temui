@@ -224,6 +224,9 @@ pub const Run = struct {
     server: bool = true,
     /// `--detach`.
     detach: bool = false,
+    /// `--detached-child`: this is the run that `--detach` started
+    /// (`control/detach.zig`). Not in the help.
+    detached_child: bool = false,
     /// `--persist` as given.
     persist: ?[]const u8 = null,
     /// The directory it saves to (absolute), set by `main` from `--persist`
@@ -403,7 +406,7 @@ pub const Result = union(enum) {
 /// with short forms). Its name is `--` and the tag with `_` as `-`
 /// (`opt_names`); `opt_table` says whether it takes a value and where it is
 /// valid, and `parse` has one arm per option.
-const Opt = enum { headless, json, overlay, paused, no_audio, allow_unsigned, allow_downgrade, check, force, no_config, log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state, name, persist, detach, no_server };
+const Opt = enum { headless, json, overlay, paused, no_audio, allow_unsigned, allow_downgrade, check, force, no_config, log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state, name, persist, detach, detached_child, no_server };
 
 const OptInfo = struct {
     /// Takes a value, as `--name value` or `--name=value`.
@@ -443,6 +446,7 @@ const opt_table: std.EnumArray(Opt, OptInfo) = .init(.{
     .name = .{ .valued = true, .where = .run },
     .persist = .{ .valued = true, .where = .run },
     .detach = .{ .where = .run },
+    .detached_child = .{ .where = .run },
     .no_server = .{ .where = .run },
 });
 
@@ -584,6 +588,7 @@ pub fn parse(args: []const [:0]const u8) Result {
                 .check => opts.core.check = true,
                 .force => force = true,
                 .detach => opts.run.detach = true,
+                .detached_child => opts.run.detached_child = true,
                 .no_server => opts.run.server = false,
                 .persist => opts.run.persist = value,
                 .name => {
@@ -963,6 +968,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\                          there: a directory, or a name for runs/<name> under the
         \\                          save directory. Default: $TEMUI_PERSIST, else nothing is
         \\                          saved. It resumes only with --state resume
+        \\      --detach            Run in the background: print the instance's id once it is
+        \\                          listening, and exit. Ends by --frames or a kill
         \\      --no-server         Don't register the run or open its control socket
         \\      --dump-ppm <dir>    Write frames to <dir>/frame-NNNNNN.ppm
         \\      --dump-every <K>    Dump every K-th frame (default 1); the last is always dumped
@@ -1166,7 +1173,8 @@ test "run: required options and defaults" {
 test "run: the instance's options" {
     const o = try expectCommand(&.{ "run", "--headless", "--rom", "g", "--name", "bot-1", "--paused", "--speed=1", "--persist", "t", "--detach" }, .run);
     try testing.expectEqualStrings("bot-1", o.run.name.?);
-    try testing.expect(o.run.paused and o.run.detach and o.run.server);
+    try testing.expect(o.run.paused and o.run.detach and o.run.server and !o.run.detached_child);
+    try testing.expect((try expectCommand(&.{ "run", "--headless", "--rom", "g", "--detach", @import("control/detach.zig").child_flag }, .run)).run.detached_child);
     try testing.expectEqual(Speed{ .x = 1 }, o.run.speed);
     try testing.expectEqualStrings("t", o.run.persist.?);
     try testing.expect(!(try expectCommand(&.{ "run", "--headless", "--rom", "g", "--no-server" }, .run)).run.server);
@@ -1191,7 +1199,7 @@ test "run: the instance's options" {
         .{ .{ .kind = .invalid_name, .arg = "--name", .value = "Bot 1" }, "temui: option '--name' needs at most 32 of a-z, 0-9, _ and -; got 'Bot 1'\n" },
         .{ .{ .kind = .conflict, .arg = "--detach", .value = "--no-server" }, "temui: option '--detach' can't be used with '--no-server'\n" },
     });
-    try expectUsageHas(&.{ "--rom <path> [--frames <N>]", "try --speed 1", "--persist <name|dir>", "--no-server" });
+    try expectUsageHas(&.{ "--rom <path> [--frames <N>]", "try --speed 1", "--persist <name|dir>", "--detach ", "--no-server" });
 }
 
 test "--state: run and play take a slot, quick, a name or an absolute path" {

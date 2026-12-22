@@ -19,10 +19,11 @@ const Engine = @import("play/Engine.zig");
 const Events = @import("play/events.zig");
 const GameSaves = @import("play/GameSaves.zig");
 const Instance = @import("control/Instance.zig");
+const detach = @import("control/detach.zig");
 
 const log = std.log.scoped(.run);
 
-pub const Error = host.LoadError || std.Io.Writer.Error || error{ DumpFailed, StateLoadFailed, CantPersist, NameTaken, WaitFailed, OutOfMemory };
+pub const Error = host.LoadError || std.Io.Writer.Error || error{ DumpFailed, StateLoadFailed, CantPersist, NameTaken, CantServe, CantDetach, WaitFailed, OutOfMemory };
 
 /// How long one turn of the loop runs frames for: what a client waits for
 /// an answer, at most, besides the frame under way.
@@ -31,7 +32,8 @@ const turn_budget_ns = std.time.ns_per_ms;
 const writer_poll_ns = 5 * std.time.ns_per_ms;
 
 /// Runs `opts`. On error, `diag` holds a one-line reason for the user.
-/// `env` says where the runtime directory is. stdout gets only the summary
+/// `env` says where the runtime directory is. `detached`: this is the run
+/// that `--detach` started, which is told once it listens. stdout gets only the summary
 /// line (`WriteFailed` if it can't be written); warnings go to `stderr`,
 /// best effort, and the log.
 ///
@@ -42,6 +44,7 @@ pub fn run(
     io: std.Io,
     opts: *const cli.Run,
     env: dirs.Env,
+    detached: ?*detach.Child,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     diag: *host.Diagnostic,
@@ -115,6 +118,7 @@ pub fn run(
         if (instance.start(gpa, io, &r.engine, &saves, .{
             .kind = .run,
             .name = opts.name,
+            .detached = detached != null,
             .system = opts.save_system,
             .env = env,
             .hooks = .{ .ctx = &r, .statusChangedFn = Run.statusChanged, .killFn = Run.kill },
@@ -128,12 +132,22 @@ pub fn run(
                 return error.NameTaken;
             },
             error.CantServe => {
+                // Nothing could ever reach it.
+                if (detached != null) {
+                    diag.set("no control socket: {s}", .{why.message()});
+                    return error.CantServe;
+                }
                 log.warn("no control socket: {s}", .{why.message()});
                 warn(stderr, "no control socket: {s}", .{why.message()});
             },
         }
     }
     stderr.flush() catch {};
+    if (detached) |d| d.announce(instance.meta.id) catch |err| {
+        diag.set("cannot detach: {t}", .{err});
+        r.finish(.@"error");
+        return error.CantDetach;
+    };
 
     const reason = r.loop() catch |err| {
         r.finish(.@"error");
@@ -327,7 +341,7 @@ const Captured = struct {
             c.err = err.buffered();
         }
         c.diag = .{};
-        return run_fn(testing.allocator, testing.io, opts, in.env(), &out, &err, &c.diag);
+        return run_fn(testing.allocator, testing.io, opts, in.env(), null, &out, &err, &c.diag);
     }
 };
 

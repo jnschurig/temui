@@ -8,6 +8,7 @@ const dirs = @import("../fs/dirs.zig");
 const rundir = @import("../control/rundir.zig");
 const registry = @import("../control/registry.zig");
 const wait = @import("wait.zig");
+const Client = @import("ControlClient.zig");
 
 const Instances = @This();
 
@@ -53,7 +54,33 @@ pub fn waitForOne(in: *const Instances) ![]u8 {
         var l = try in.list();
         defer l.deinit();
         if (l.entries.len > 0) return testing.allocator.dupe(u8, l.entries[0].meta.socket);
-        try d.tick();
+        d.tick() catch |err| {
+            in.printLog();
+            return err;
+        };
+    }
+}
+
+/// What the temui processes logged, for a test that failed.
+fn printLog(in: *const Instances) void {
+    const text = in.tmp.dir.readFileAlloc(testing.io, log_name, testing.allocator, .limited(1 << 20)) catch |err| {
+        std.debug.print("no {s}: {t}\n", .{ log_name, err });
+        return;
+    };
+    defer testing.allocator.free(text);
+    std.debug.print("{s}:\n{s}\n", .{ log_name, text });
+}
+
+/// Ends every instance that is still listed, best effort: detached ones
+/// outlive a test that fails.
+pub fn killAll(in: *const Instances) void {
+    var l = in.list() catch return;
+    defer l.deinit();
+    for (l.entries) |e| {
+        var c: Client = Client.remote(e.meta.socket) catch continue;
+        defer c.close();
+        c.send("{\"id\":99,\"cmd\":\"kill\",\"force\":true}\n") catch continue;
+        while (c.line() catch null) |_| {}
     }
 }
 
@@ -76,31 +103,84 @@ pub fn expectNoFiles(in: *const Instances) !void {
     }
 }
 
-/// Starts the built temui with `args` and the test core, without the user's
-/// environment or config. Its output is dropped.
+const log_name = "temui.log";
+
+/// The built temui with some arguments and the test core, without the
+/// user's environment or config.
+const Command = struct {
+    argv: std.ArrayList([]const u8) = .empty,
+    environ: std.process.Environ.Map,
+    log_path: []u8,
+
+    fn init(in: *const Instances, args: []const []const u8) !Command {
+        const o = @import("test_options");
+        const gpa = testing.allocator;
+        var c: Command = .{
+            .environ = .init(gpa),
+            .log_path = try Io.Dir.path.join(gpa, &.{ Io.Dir.path.dirname(in.path).?, log_name }),
+        };
+        errdefer c.deinit();
+        try c.argv.append(gpa, o.temui_exe);
+        try c.argv.appendSlice(gpa, args);
+        try c.argv.appendSlice(gpa, &.{ "--core", o.test_core_path, "--no-config", "--log-file", c.log_path });
+        try c.environ.put("TEMUI_RUNTIME_DIR", in.path);
+        if (is_windows) {
+            // Winsock finds its providers through it.
+            const root = try testing.environ.getAlloc(gpa, "SystemRoot");
+            defer gpa.free(root);
+            try c.environ.put("SystemRoot", root);
+        }
+        return c;
+    }
+
+    fn deinit(c: *Command) void {
+        c.argv.deinit(testing.allocator);
+        c.environ.deinit();
+        testing.allocator.free(c.log_path);
+    }
+};
+
+/// Starts temui with `args`. Its output is dropped.
 pub fn spawn(in: *const Instances, args: []const []const u8) !std.process.Child {
-    const o = @import("test_options");
-    const gpa = testing.allocator;
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    const log_path = try Io.Dir.path.join(gpa, &.{ std.Io.Dir.path.dirname(in.path).?, "temui.log" });
-    defer gpa.free(log_path);
-    try argv.append(gpa, o.temui_exe);
-    try argv.appendSlice(gpa, args);
-    try argv.appendSlice(gpa, &.{ "--core", o.test_core_path, "--no-config", "--log-file", log_path });
-    var environ: std.process.Environ.Map = .init(gpa);
-    defer environ.deinit();
-    try environ.put("TEMUI_RUNTIME_DIR", in.path);
+    var c: Command = try .init(in, args);
+    defer c.deinit();
     // A test run in a background job ignores SIGINT, and so would the child.
     const restore = defaultInterrupt();
     defer restore.undo();
     return std.process.spawn(testing.io, .{
-        .argv = argv.items,
-        .environ_map = &environ,
+        .argv = c.argv.items,
+        .environ_map = &c.environ,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
     });
+}
+
+pub const Output = struct {
+    term: std.process.Child.Term,
+    stdout: []u8,
+    stderr: []u8,
+
+    pub fn deinit(r: *const Output) void {
+        testing.allocator.free(r.stdout);
+        testing.allocator.free(r.stderr);
+    }
+};
+
+/// Runs temui with `args` until it has ended and nothing holds its output
+/// open.
+pub fn run(in: *const Instances, args: []const []const u8) !Output {
+    var c: Command = try .init(in, args);
+    defer c.deinit();
+    const r = std.process.run(testing.allocator, testing.io, .{
+        .argv = c.argv.items,
+        .environ_map = &c.environ,
+        .timeout = .{ .duration = .{ .raw = wait.default_timeout, .clock = .awake } },
+    }) catch |err| {
+        in.printLog();
+        return err;
+    };
+    return .{ .term = r.term, .stdout = r.stdout, .stderr = r.stderr };
 }
 
 const is_windows = @import("builtin").os.tag == .windows;

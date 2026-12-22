@@ -10,6 +10,7 @@ const cli = @import("cli.zig");
 const dirs = @import("fs/dirs.zig");
 const log = @import("log.zig");
 const run = @import("run.zig");
+const detach = @import("control/detach.zig");
 const host = @import("libretro/host.zig");
 const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
@@ -73,6 +74,10 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         },
     };
+
+    // The run that this starts reads the config and keeps the log.
+    if (opts.command == .run and opts.run.detach and !opts.run.detached_child)
+        return detach.launch(init.gpa, io, args[1..], stdout, stderr);
 
     // Before logging and the terminal: a config error lands on a normal
     // screen and stops the run.
@@ -207,7 +212,8 @@ pub fn main(init: std.process.Init) !u8 {
             };
             opts.run.core = try resolveCore(init, cores_dir, opts.run.core, opts.run.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
-            run.run(init.gpa, io, &opts.run, env, stdout, stderr, &diag) catch |err| {
+            var child: detach.Child = .{ .stdout = &stdout_fw, .stderr = &stderr_fw };
+            run.run(init.gpa, io, &opts.run, env, if (opts.run.detached_child) &child else null, stdout, stderr, &diag) catch |err| {
                 // What the run printed first, then why it stopped.
                 try stdout.flush();
                 return commandFailed(stderr, "run", &diag, err);
@@ -491,6 +497,7 @@ test {
     _ = @import("control/FrameShm.zig");
     _ = @import("control/Server.zig");
     _ = @import("control/Instance.zig");
+    _ = detach;
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
