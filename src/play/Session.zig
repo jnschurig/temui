@@ -89,7 +89,8 @@ pub fn gameConfig(l: Launch, t: *const cli.Tuning, term: *Terminal, level: state
             .dir = l.save_dir,
             .system = l.save_system,
             .autosave_interval = t.saves.autosave_interval,
-            .@"resume" = t.saves.@"resume",
+            .load_resume = t.saves.@"resume",
+            .write_resume = t.saves.@"resume",
         },
     };
 }

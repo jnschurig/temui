@@ -190,7 +190,7 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
         .core_path = cfg.core_path,
         .rom_path = cfg.rom_path,
         .system_dir = cfg.system_dir orelse rom_dir,
-        .save_dir = cfg.save_dir orelse core_save_dir orelse rom_dir,
+        .save_dir = GameSaves.coreSaveDir(cfg.save_dir, core_save_dir, cfg.rom_path),
         .options = cfg.options,
     }, diag);
     errdefer host.unload();
@@ -821,7 +821,7 @@ const SaveHarness = struct {
             .audio = false,
             .choice = .{ .backend = .ascii, .ascii_color = .none, .cell_px = .{ .w = 10, .h = 20 } },
             .window = .{ .cols = 40, .rows = 12, .px_w = 0, .px_h = 0 },
-            .saves = .{ .dir = o.dir orelse h.dir, .system = .other, .@"resume" = o.@"resume" },
+            .saves = .{ .dir = o.dir orelse h.dir, .system = .other, .load_resume = o.@"resume", .write_resume = o.@"resume" },
             .output = .{ .writeFn = discard },
             .state = o.state,
         }, diag);

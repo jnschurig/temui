@@ -7,12 +7,16 @@
 //! (`onResult`). A load first waits for every pending write, so it never
 //! reads a file being replaced, then checks the header and unserializes.
 //! A refused load leaves the game untouched.
+//!
+//! A state can also be a file anywhere (`saveFile`, `loadPath`): what a
+//! script names by path, and all a read-only run can save.
 
 const std = @import("std");
 const Io = std.Io;
 const host = @import("../libretro/host.zig");
 const layout = @import("layout.zig");
 const names = @import("names.zig");
+const atomic = @import("../fs/atomic.zig");
 const rom_hash_mod = @import("rom_hash.zig");
 const state_file = @import("state_file.zig");
 const Writer = @import("Writer.zig");
@@ -28,8 +32,10 @@ const max_file = 256 << 20;
 pub const Notice = [names.max_bytes + 96]u8;
 
 gpa: std.mem.Allocator,
-/// All three borrowed: they must outlive this.
-root: *const layout.Root,
+io: Io,
+/// All three borrowed: they must outlive this. No root: a read-only run,
+/// which has states by path only.
+root: ?*const layout.Root,
 rom: *const layout.Rom,
 writer: *Writer,
 rom_hash: u64,
@@ -39,30 +45,55 @@ pending: std.ArrayList(Pending) = .empty,
 
 const Pending = struct {
     seq: u24,
+    /// The caller's (`save`).
+    token: ?u64,
     kind: Kind,
-    /// The named state's name; empty for the others.
-    name_buf: [names.max_bytes]u8 = undefined,
+    /// A named state's name, or a file's (cut if it is too long to be
+    /// written); empty for the others.
+    name_buf: [atomic.max_name]u8 = undefined,
     name_len: u8 = 0,
     slot: u8 = 0,
 
-    fn which(p: *const Pending) layout.Which {
+    fn init(target: layout.StateArg, token: ?u64) Pending {
+        var p: Pending = .{ .seq = 0, .token = token, .kind = .file };
+        const name = switch (target) {
+            .path => |f| Io.Dir.path.basename(f),
+            .which => |w| blk: {
+                p.kind = switch (w) {
+                    inline else => |_, tag| @field(Kind, @tagName(tag)),
+                };
+                if (w == .slot) p.slot = w.slot;
+                break :blk if (w == .named) w.named else "";
+            },
+        };
+        p.name_len = @intCast(@min(name.len, p.name_buf.len));
+        @memcpy(p.name_buf[0..p.name_len], name[0..p.name_len]);
+        return p;
+    }
+
+    /// What was saved; a file by its name alone.
+    fn what(p: *const Pending) layout.StateArg {
+        const name = p.name_buf[0..p.name_len];
         return switch (p.kind) {
-            .slot => .{ .slot = p.slot },
-            .quick => .quick,
-            .@"resume" => .@"resume",
-            .named => .{ .named = p.name_buf[0..p.name_len] },
+            .slot => .{ .which = .{ .slot = p.slot } },
+            .quick => .{ .which = .quick },
+            .@"resume" => .{ .which = .@"resume" },
+            .named => .{ .which = .{ .named = name } },
+            .file => .{ .path = name },
         };
     }
 };
 
-const Kind = std.meta.Tag(layout.Which);
+const Kind = enum { slot, quick, @"resume", named, file };
 
-pub fn init(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout.Rom, writer: *Writer) !States {
+pub fn init(gpa: std.mem.Allocator, io: Io, root: ?*const layout.Root, rom: *const layout.Rom, writer: *Writer) !States {
     // Temporaries a killed run left behind (the writer doesn't sweep).
-    var db: layout.PathBuf = undefined;
-    root.sweepExisting(rom.stateDir(&db, .{ .slot = 1 }));
-    root.sweepExisting(rom.namedDir(&db));
-    return .{ .gpa = gpa, .root = root, .rom = rom, .writer = writer, .rom_hash = try romHash(root.io) };
+    if (root) |r| {
+        var db: layout.PathBuf = undefined;
+        r.sweepExisting(rom.stateDir(&db, .{ .slot = 1 }));
+        r.sweepExisting(rom.namedDir(&db));
+    }
+    return .{ .gpa = gpa, .io = io, .root = root, .rom = rom, .writer = writer, .rom_hash = try romHash(io) };
 }
 
 /// The loaded ROM's hash, as states record it: of its bytes as the host
@@ -87,19 +118,45 @@ fn unixNow(io: Io) i64 {
 
 // ---- Saving ------------------------------------------------------------
 
-pub const SaveError = error{ Unsupported, SerializeFailed, OutOfMemory };
+pub const SaveError = error{
+    Unsupported,
+    SerializeFailed,
+    /// There is no directory to put the file in (`saveFile`).
+    NoDirectory,
+    OutOfMemory,
+};
 
 /// Serializes the core and queues the state's write, keeping the file it
-/// replaces as `.bak`.
-pub fn save(s: *States, which: layout.Which) SaveError!void {
+/// replaces as `.bak`. `onResult` hands `token` back with the result.
+pub fn save(s: *States, which: layout.Which, token: ?u64) SaveError!void {
+    std.debug.assert(s.root != null);
+    var db: layout.PathBuf = undefined;
+    var nb: layout.PathBuf = undefined;
+    return s.queue(.{ .which = which }, s.rom.stateDir(&db, which), layout.stateName(&nb, which), true, token);
+}
+
+/// `save` to the file `p` (absolute), and to nothing else: a file it
+/// replaces isn't kept, and its directory must exist.
+pub fn saveFile(s: *States, p: []const u8, token: ?u64) SaveError!void {
+    const dir = Io.Dir.path.dirname(p) orelse return error.NoDirectory;
+    // The writer would create it.
+    var d = Io.Dir.cwd().openDir(s.io, dir, .{}) catch |err| {
+        log.warn("save {s}: could not open its directory: {t}", .{ p, err });
+        return error.NoDirectory;
+    };
+    d.close(s.io);
+    return s.queue(.{ .path = p }, dir, Io.Dir.path.basename(p), false, token);
+}
+
+fn queue(s: *States, target: layout.StateArg, dir: []const u8, name: []const u8, keep_bak: bool, token: ?u64) SaveError!void {
     const size = host.serializeSize();
     if (size == 0) {
-        log.info("save {f}: the core doesn't support save states", .{which});
+        log.info("save {f}: the core doesn't support save states", .{target});
         return error.Unsupported;
     }
     const si = host.systemInfo();
     const h: state_file.Header = .{
-        .time = unixNow(s.root.io),
+        .time = unixNow(s.io),
         .rom_hash = s.rom_hash,
         .payload_len = size,
         .core_name = si.name,
@@ -110,63 +167,59 @@ pub fn save(s: *States, which: layout.Which) SaveError!void {
     var owned = true;
     defer if (owned) s.gpa.free(bytes);
     host.serialize(bytes[hlen..]) catch {
-        log.warn("save {f}: retro_serialize failed", .{which});
+        log.warn("save {f}: retro_serialize failed", .{target});
         return error.SerializeFailed;
     };
     var hw: Io.Writer = .fixed(bytes[0..hlen]);
     state_file.encodeHeader(&hw, h) catch unreachable;
 
     try s.pending.ensureUnusedCapacity(s.gpa, 1);
-    var p: Pending = .{ .seq = s.seq +% 1, .kind = which };
-    switch (which) {
-        .slot => |n| p.slot = n,
-        .named => |n| {
-            @memcpy(p.name_buf[0..n.len], n);
-            p.name_len = @intCast(n.len);
-        },
-        else => {},
-    }
-    var db: layout.PathBuf = undefined;
-    var nb: layout.PathBuf = undefined;
-    const dir = s.rom.stateDir(&db, which);
-    const name = layout.stateName(&nb, which);
+    var p: Pending = .init(target, token);
+    p.seq = s.seq +% 1;
     owned = false;
-    try s.writer.submit(.{ .kind = .state, .seq = p.seq }, dir, name, bytes, true);
+    try s.writer.submit(.{ .kind = .state, .seq = p.seq }, dir, name, bytes, keep_bak);
     s.seq = p.seq;
     s.pending.appendAssumeCapacity(p);
-    log.info("save {f}: queued {s}/{s} ({d} bytes)", .{ which, dir, name, bytes.len });
+    log.info("save {f}: queued {s}/{s} ({d} bytes)", .{ target, dir, name, bytes.len });
 }
 
-/// Takes in a writer result. When it is a state's, returns its notice in
-/// `out` (null for the resume state's success, which says nothing).
-pub fn onResult(s: *States, r: *const Writer.Result, out: *Notice) ?[]const u8 {
+/// A finished save.
+pub const Saved = struct {
+    /// `save`'s.
+    token: ?u64,
+    /// Null for the resume state's success, which says nothing.
+    notice: ?[]const u8,
+};
+
+/// Takes in a writer result, if it is a state's. The notice is in `out`.
+pub fn onResult(s: *States, r: *const Writer.Result, out: *Notice) ?Saved {
     if (r.tag.kind != .state) return null;
     const i = for (s.pending.items, 0..) |p, i| {
         if (p.seq == r.tag.seq) break i;
     } else return null;
     const p = s.pending.orderedRemove(i);
-    const which = p.which();
+    const l: Label = .{ .t = p.what() };
     var w: Io.Writer = .fixed(out);
     if (r.err) |err| {
-        w.print("Couldn't save {f} ({t})", .{ Label{ .w = which }, err }) catch {};
-        return w.buffered();
-    }
-    switch (which) {
-        .@"resume" => return null,
+        w.print("Couldn't save {f} ({t})", .{ l, err }) catch {};
+    } else switch (p.kind) {
+        .@"resume" => return .{ .token = p.token, .notice = null },
         .quick => w.writeAll("Quick saved") catch {},
-        else => w.print("Saved {f}", .{Label{ .w = which }}) catch {},
+        else => w.print("Saved {f}", .{l}) catch {},
     }
-    return w.buffered();
+    return .{ .token = p.token, .notice = w.buffered() };
 }
 
 /// The notice for a failed `save`.
-pub fn saveFailedText(out: *Notice, which: layout.Which, err: SaveError) []const u8 {
+pub fn saveFailedText(out: *Notice, target: layout.StateArg, err: SaveError) []const u8 {
     var w: Io.Writer = .fixed(out);
-    switch (err) {
-        error.Unsupported => w.writeAll("Can't save: this core doesn't support save states") catch {},
-        error.SerializeFailed => w.print("Can't save {f}: the core couldn't save its state", .{Label{ .w = which }}) catch {},
-        error.OutOfMemory => w.print("Can't save {f}: out of memory", .{Label{ .w = which }}) catch {},
-    }
+    const why = switch (err) {
+        error.Unsupported => return "Can't save: this core doesn't support save states",
+        error.SerializeFailed => "the core couldn't save its state",
+        error.NoDirectory => "its directory can't be opened",
+        error.OutOfMemory => "out of memory",
+    };
+    w.print("Can't save {f}: {s}", .{ Label{ .t = target }, why }) catch {};
     return w.buffered();
 }
 
@@ -218,7 +271,13 @@ pub fn load(s: *States, which: layout.Which) LoadError!Loaded {
     var nb: layout.PathBuf = undefined;
     var pb: layout.PathBuf = undefined;
     const p = layout.join(&pb, s.rom.stateDir(&db, which), layout.stateName(&nb, which));
-    return loadFile(s.gpa, s.root.io, s.root.dir, p, s.rom_hash, label);
+    return loadFile(s.gpa, s.io, s.root.?.dir, p, s.rom_hash, label);
+}
+
+/// `load` for the state file `p` (absolute).
+pub fn loadPath(s: *States, p: []const u8) LoadError!Loaded {
+    s.writer.drain();
+    return loadFile(s.gpa, s.io, .cwd(), p, s.rom_hash, "file");
 }
 
 /// Reads the state file `p` (relative to `dir`, or absolute), checks it
@@ -277,24 +336,28 @@ fn refuse(label: []const u8, p: []const u8, err: LoadError) LoadError {
 }
 
 /// The notice for a loaded state.
-pub fn loadedText(out: *Notice, which: layout.Which, l: *const Loaded) []const u8 {
+pub fn loadedText(out: *Notice, target: layout.StateArg, l: *const Loaded) []const u8 {
     var w: Io.Writer = .fixed(out);
-    switch (which) {
-        .quick => w.writeAll("Quick loaded") catch {},
-        .@"resume" => w.writeAll("Resumed") catch {},
-        else => w.print("Loaded {f}", .{Label{ .w = which }}) catch {},
+    const label: Label = .{ .t = target };
+    switch (target) {
+        .which => |which| switch (which) {
+            .quick => w.writeAll("Quick loaded") catch {},
+            .@"resume" => w.writeAll("Resumed") catch {},
+            else => w.print("Loaded {f}", .{label}) catch {},
+        },
+        .path => w.print("Loaded {f}", .{label}) catch {},
     }
     if (l.version_differs) w.writeAll(" (saved by another version of the core)") catch {};
     return w.buffered();
 }
 
 /// The notice for a failed `load`.
-pub fn loadFailedText(out: *Notice, which: layout.Which, err: LoadError) []const u8 {
+pub fn loadFailedText(out: *Notice, target: layout.StateArg, err: LoadError) []const u8 {
     var w: Io.Writer = .fixed(out);
-    const l: Label = .{ .w = which };
+    const l: Label = .{ .t = target };
     switch (err) {
-        error.Empty => {
-            switch (which) {
+        error.Empty => if (target == .which) {
+            switch (target.which) {
                 .slot => w.print("{f} is empty", .{l}) catch {},
                 .quick => w.writeAll("no quick save") catch {},
                 .@"resume" => w.writeAll("no resume state") catch {},
@@ -325,15 +388,18 @@ pub fn loadFailedReason(err: LoadError) []const u8 {
 }
 
 /// A state as notices name it: `slot 3`, `the quick save`, `the resume
-/// state`, `'boss'`.
+/// state`, `'boss'`, and a file by its name.
 const Label = struct {
-    w: layout.Which,
+    t: layout.StateArg,
 
     pub fn format(l: Label, out: *Io.Writer) Io.Writer.Error!void {
-        switch (l.w) {
-            .quick => try out.writeAll("the quick save"),
-            .@"resume" => try out.writeAll("the resume state"),
-            else => try l.w.format(out),
+        switch (l.t) {
+            .path => |p| try out.writeAll(Io.Dir.path.basename(p)),
+            .which => |w| switch (w) {
+                .quick => try out.writeAll("the quick save"),
+                .@"resume" => try out.writeAll("the resume state"),
+                else => try w.format(out),
+            },
         }
     }
 };
@@ -354,14 +420,14 @@ pub fn slotTimes(s: *States) [9]Slot {
     s.writer.drain();
     var out: [9]Slot = @splat(.empty);
     var db: layout.PathBuf = undefined;
-    var dir = (s.root.openExisting(s.rom.stateDir(&db, .{ .slot = 1 })) catch |err| {
+    var dir = (s.root.?.openExisting(s.rom.stateDir(&db, .{ .slot = 1 })) catch |err| {
         log.warn("could not open {s}: {t}", .{ s.rom.stateDir(&db, .{ .slot = 1 }), err });
         return out;
     }) orelse return out;
-    defer dir.close(s.root.io);
+    defer dir.close(s.io);
     for (&out, 1..) |*o, n| {
         var nb: layout.PathBuf = undefined;
-        o.* = readTime(s.root.io, dir, layout.stateName(&nb, .{ .slot = @intCast(n) }));
+        o.* = readTime(s.io, dir, layout.stateName(&nb, .{ .slot = @intCast(n) }));
     }
     return out;
 }
@@ -398,14 +464,14 @@ pub fn listNamed(s: *States, gpa: std.mem.Allocator) error{OutOfMemory}![]Named 
     }
     var db: layout.PathBuf = undefined;
     const sub = s.rom.namedDir(&db);
-    var dir = (s.root.openExisting(sub) catch |err| {
+    var dir = (s.root.?.openExisting(sub) catch |err| {
         log.warn("could not open {s}: {t}", .{ sub, err });
         return list.toOwnedSlice(gpa);
     }) orelse return list.toOwnedSlice(gpa);
-    defer dir.close(s.root.io);
+    defer dir.close(s.io);
     var it = dir.iterate();
     while (true) {
-        const e = (it.next(s.root.io) catch |err| {
+        const e = (it.next(s.io) catch |err| {
             log.warn("could not list {s}: {t}", .{ sub, err });
             break;
         }) orelse break;
@@ -413,7 +479,7 @@ pub fn listNamed(s: *States, gpa: std.mem.Allocator) error{OutOfMemory}![]Named 
         if (!std.mem.endsWith(u8, e.name, layout.state_ext)) continue;
         const name = e.name[0 .. e.name.len - layout.state_ext.len];
         if (names.validate(name) != null) continue;
-        const t: ?i64 = switch (readTime(s.root.io, dir, e.name)) {
+        const t: ?i64 = switch (readTime(s.io, dir, e.name)) {
             .saved => |x| x,
             else => null,
         };
@@ -446,12 +512,12 @@ pub fn namedExists(s: *States, name: []const u8) bool {
     const sub = s.rom.namedDir(&db);
     var nb: layout.PathBuf = undefined;
     const file = layout.stateName(&nb, .{ .named = name });
-    var dir = (s.root.openExisting(sub) catch |err| {
+    var dir = (s.root.?.openExisting(sub) catch |err| {
         log.warn("could not open {s}: {t}", .{ sub, err });
         return true;
     }) orelse return false;
-    defer dir.close(s.root.io);
-    _ = dir.statFile(s.root.io, file, .{}) catch |err| switch (err) {
+    defer dir.close(s.io);
+    _ = dir.statFile(s.io, file, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => {
             log.warn("could not check {s}/{s}: {t}", .{ sub, file, err });
@@ -468,13 +534,13 @@ pub fn deleteNamed(s: *States, name: []const u8) !void {
     s.writer.drain();
     var db: layout.PathBuf = undefined;
     const sub = s.rom.namedDir(&db);
-    var dir = (try s.root.openExisting(sub)) orelse return error.Empty;
-    defer dir.close(s.root.io);
+    var dir = (try s.root.?.openExisting(sub)) orelse return error.Empty;
+    defer dir.close(s.io);
     var nb: layout.PathBuf = undefined;
     const file = layout.stateName(&nb, .{ .named = name });
     var bb: [layout.max_path + 4]u8 = undefined;
     const bak = std.mem.print(&bb, "{s}.bak", .{file}) catch unreachable;
-    dir.rename(file, dir, bak, s.root.io) catch |err| switch (err) {
+    dir.rename(file, dir, bak, s.io) catch |err| switch (err) {
         error.FileNotFound => return error.Empty,
         else => {
             log.warn("delete '{s}': could not rename {s}/{s}: {t}", .{ name, sub, file, err });
@@ -525,7 +591,7 @@ const Fixture = struct {
         f.rom = try .init("/r/Game.sfc", .other);
         f.w = .init(testing.allocator, testing.io, f.tmp.dir);
         try f.w.start();
-        f.s = try .init(testing.allocator, &f.root, &f.rom, &f.w);
+        f.s = try .init(testing.allocator, testing.io, &f.root, &f.rom, &f.w);
     }
 
     fn deinit(f: *Fixture) void {
@@ -540,7 +606,7 @@ const Fixture = struct {
         f.w.drain();
         var last: ?[]const u8 = null;
         while (f.w.poll()) |r| {
-            if (f.s.onResult(&r, &f.notice)) |n| last = n;
+            if (f.s.onResult(&r, &f.notice)) |done| last = done.notice orelse last;
         }
         return last;
     }
@@ -582,7 +648,7 @@ test "save and load in every slot, quick, resume and named" {
     for (all, &at) |which, *a| {
         try f.run(3);
         a.* = counter();
-        try f.s.save(which);
+        try f.s.save(which, null);
     }
     _ = f.settle();
     try f.run(5);
@@ -599,29 +665,29 @@ test "the notices for saves and loads" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    try f.s.save(.{ .slot = 3 });
+    try f.s.save(.{ .slot = 3 }, null);
     try testing.expectEqualStrings("Saved slot 3", f.settle().?);
-    try f.s.save(.quick);
+    try f.s.save(.quick, null);
     try testing.expectEqualStrings("Quick saved", f.settle().?);
-    try f.s.save(.{ .named = "boss" });
+    try f.s.save(.{ .named = "boss" }, null);
     try testing.expectEqualStrings("Saved 'boss'", f.settle().?);
-    try f.s.save(.@"resume");
+    try f.s.save(.@"resume", null);
     try testing.expectEqual(@as(?[]const u8, null), f.settle());
 
     var buf: Notice = undefined;
     var l = try f.s.load(.quick);
-    try testing.expectEqualStrings("Quick loaded", loadedText(&buf, .quick, &l));
-    try testing.expectEqualStrings("Resumed", loadedText(&buf, .@"resume", &l));
-    try testing.expectEqualStrings("Loaded slot 3", loadedText(&buf, .{ .slot = 3 }, &l));
+    try testing.expectEqualStrings("Quick loaded", loadedText(&buf, .{ .which = .quick }, &l));
+    try testing.expectEqualStrings("Resumed", loadedText(&buf, .{ .which = .@"resume" }, &l));
+    try testing.expectEqualStrings("Loaded slot 3", loadedText(&buf, .{ .which = .{ .slot = 3 } }, &l));
     l.version_differs = true;
-    try testing.expectEqualStrings("Loaded 'boss' (saved by another version of the core)", loadedText(&buf, .{ .named = "boss" }, &l));
+    try testing.expectEqualStrings("Loaded 'boss' (saved by another version of the core)", loadedText(&buf, .{ .which = .{ .named = "boss" } }, &l));
     l.deinit();
 
-    try testing.expectEqualStrings("slot 4 is empty", loadFailedText(&buf, .{ .slot = 4 }, error.Empty));
-    try testing.expectEqualStrings("no quick save", loadFailedText(&buf, .quick, error.Empty));
-    try testing.expectEqualStrings("Can't load the quick save: from a different ROM", loadFailedText(&buf, .quick, error.OtherRom));
-    try testing.expectEqualStrings("Can't load slot 2: not a temui save state", loadFailedText(&buf, .{ .slot = 2 }, error.BadHeader));
-    try testing.expectEqualStrings("Can't save: this core doesn't support save states", saveFailedText(&buf, .quick, error.Unsupported));
+    try testing.expectEqualStrings("slot 4 is empty", loadFailedText(&buf, .{ .which = .{ .slot = 4 } }, error.Empty));
+    try testing.expectEqualStrings("no quick save", loadFailedText(&buf, .{ .which = .quick }, error.Empty));
+    try testing.expectEqualStrings("Can't load the quick save: from a different ROM", loadFailedText(&buf, .{ .which = .quick }, error.OtherRom));
+    try testing.expectEqualStrings("Can't load slot 2: not a temui save state", loadFailedText(&buf, .{ .which = .{ .slot = 2 } }, error.BadHeader));
+    try testing.expectEqualStrings("Can't save: this core doesn't support save states", saveFailedText(&buf, .{ .which = .quick }, error.Unsupported));
 }
 
 test "a failed write's notice names the state" {
@@ -633,7 +699,7 @@ test "a failed write's notice names the state" {
     // A file where the states directory goes.
     try f.tmp.dir.createDirPath(testing.io, "states/other");
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "states/other/Game", .data = "" });
-    try f.s.save(.{ .slot = 1 });
+    try f.s.save(.{ .slot = 1 }, null);
     try testing.expectStringStartsWith(f.settle().?, "Couldn't save slot 1 (");
 }
 
@@ -642,10 +708,10 @@ test "an overwrite keeps the old state as .bak" {
     try f.init(&.{});
     defer f.deinit();
     try f.run(1);
-    try f.s.save(.{ .slot = 1 });
+    try f.s.save(.{ .slot = 1 }, null);
     const first = counter();
     try f.run(4);
-    try f.s.save(.{ .slot = 1 });
+    try f.s.save(.{ .slot = 1 }, null);
     _ = f.settle();
     try f.tmp.dir.rename("states/other/Game/slot1.state.bak", f.tmp.dir, "states/other/Game/slot2.state", testing.io);
     var l = try f.s.load(.{ .slot = 2 });
@@ -715,7 +781,7 @@ test "a core without save states says so" {
     try f.init(&.{.{ .key = testcore.serialize_key, .value = "off" }});
     defer f.deinit();
     try testing.expect(!supported());
-    try testing.expectError(error.Unsupported, f.s.save(.quick));
+    try testing.expectError(error.Unsupported, f.s.save(.quick, null));
     try testing.expectError(error.Unsupported, f.s.load(.quick));
     try testing.expectEqual(@as(?[]const u8, null), f.settle());
 }
@@ -730,7 +796,7 @@ test "slot times come from the headers" {
     defer testing.allocator.free(bytes);
     try f.writeState(.{ .slot = 2 }, bytes);
     try f.writeState(.{ .slot = 9 }, "garbage");
-    try f.s.save(.{ .slot = 4 });
+    try f.s.save(.{ .slot = 4 }, null);
     // No settle: slotTimes waits for the write itself.
     times = f.s.slotTimes();
     try testing.expectEqual(Slot{ .saved = 1_765_375_320 }, times[1]);

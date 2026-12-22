@@ -317,7 +317,7 @@ fn resolveState(init: std.process.Init, env: dirs.Env, arg: layout.StateArg, rom
             error.FileNotFound => switch (arg) {
                 .which => |w| {
                     var nb: States.Notice = undefined;
-                    try stderr.print("temui: {s} (no {s})\n", .{ States.loadFailedText(&nb, w, error.Empty), file });
+                    try stderr.print("temui: {s} (no {s})\n", .{ States.loadFailedText(&nb, .{ .which = w }, error.Empty), file });
                 },
                 .path => try stderr.print("temui: cannot load the state {s}: there is no such file\n", .{file}),
             },
@@ -482,6 +482,7 @@ test {
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
+    _ = @import("play/GameSaves.zig");
     _ = @import("play/Viewer.zig");
     _ = @import("play/Game.zig");
     _ = @import("play/Terminal.zig");

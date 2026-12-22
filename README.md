@@ -139,7 +139,7 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--no-audio` | Don't open an audio device: play silently, paced by the wall clock |
 | `--paused` | Start paused, showing the first frame |
 | `--duration <s>` | Quit after `<s>` seconds |
-| `--state <state>` | Start in this save state instead of the resume state: `1`–`9` (a slot), `quick`, a named state, or an absolute path to a state file (see [Saves and states](#saves-and-states)) |
+| `--state <state>` | Start in this save state instead of the resume state: `1`–`9` (a slot), `quick`, `resume`, a named state, or an absolute path to a state file (see [Saves and states](#saves-and-states)) |
 | `--renderer <name>` | `kitty`, `halfblock`, `ascii` or `auto` (default) |
 | `--keyboard <mode>` | `auto` (default: the kitty keyboard protocol if the terminal reports it, else game input is disabled), `kitty` (push the protocol even if detection didn't see it) or `legacy` (game input without releases, for automation: see below). Ignored on Windows, which always uses console input |
 | `--mode-key <chord>` | The Ctrl chord that switches between game mode and TUI mode (default `ctrl-]`): `ctrl-a`…`ctrl-z` (not `ctrl-c`), `ctrl-[`, `ctrl-]`, `ctrl-\`, `ctrl-^`, `ctrl-tab`, `ctrl-enter`, `ctrl-backspace` or `ctrl-esc` (`ctrl+` works too) |

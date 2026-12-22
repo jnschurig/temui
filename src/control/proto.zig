@@ -343,9 +343,7 @@ fn StateRef(comptime verb: enum { save, load }) type {
 
         const Ref = @This();
 
-        pub const Target = union(enum) { which: layout.Which, path: []const u8 };
-
-        pub fn target(a: Ref) Target {
+        pub fn target(a: Ref) layout.StateArg {
             if (a.path) |p| return .{ .path = p };
             if (a.name) |n| return .{ .which = .{ .named = n } };
             return .{ .which = switch (a.slot.?) {

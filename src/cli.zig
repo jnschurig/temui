@@ -908,8 +908,9 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --system-dir <dir>  The core's system (BIOS) directory (default: the ROM's)
         \\      --save-dir <dir>    The core's save directory (default: the ROM's)
         \\      --state <state>     Load a save state before the first frame: 1-9 (a slot),
-        \\                          quick, a named state (under saves.dir for this ROM), or an
-        \\                          absolute path to a state file. Nothing is written
+        \\                          quick, resume, a named state (under saves.dir for this
+        \\                          ROM), or an absolute path to a state file. Nothing is
+        \\                          written
         \\
         \\Core commands (libretro cores from the nightly buildbot, pinned by SHA-256):
         \\  install <name>...       Download, verify and pin. <name> is a system (snes, nes,
