@@ -422,6 +422,12 @@ pub fn statePath(gs: *const GameSaves, gpa: std.mem.Allocator, target: layout.St
     }
 }
 
+/// The directory it saves to; null when saving is off, or read-only.
+pub fn saveDir(gs: *const GameSaves) ?[]const u8 {
+    const s = if (gs.saving) |*x| x else return null;
+    return if (s.root != null) s.dir else null;
+}
+
 /// Reads the slots' times for a state menu (all empty when saving is off).
 pub fn readSlots(gs: *GameSaves) void {
     gs.slot_times = @splat(.empty);

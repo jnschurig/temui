@@ -681,8 +681,11 @@ pub const EventKind = enum { frame, exit };
 /// What subscribed connections are sent unasked.
 pub const Event = union(EventKind) {
     frame: ShmFrame,
-    exit: struct { reason: ExitReason, frame: u64 },
+    exit: Exit,
 };
+
+/// Why the instance ends, and the last frame run.
+pub const Exit = struct { reason: ExitReason, frame: u64 };
 
 pub fn writeReply(w: *Io.Writer, id: Id, result: Result) Io.Writer.Error!void {
     var jw: Stringify = .{ .writer = w };

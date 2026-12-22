@@ -146,6 +146,8 @@ const Client = struct {
 gpa: Allocator,
 ready: sock.Ready,
 listener: sock.Handle,
+/// Until `farewell`.
+listening: bool = true,
 clients: [max_clients]?Client = @splat(null),
 /// Connections so far, refused ones included.
 connections: u32 = 0,
@@ -173,7 +175,7 @@ pub fn init(gpa: Allocator, path: []const u8) (sock.Error || error{SystemResourc
 /// Disconnects everyone; what they haven't been sent is lost.
 pub fn deinit(s: *Server) void {
     for (0..max_clients) |i| if (s.clients[i] != null) s.drop(i);
-    sock.close(s.listener);
+    if (s.listening) sock.close(s.listener);
     s.ready.deinit();
     s.arena.deinit();
     s.* = undefined;
@@ -185,7 +187,7 @@ pub fn deinit(s: *Server) void {
 /// out, since a hang-up is always reported.
 pub fn pollFds(s: *const Server, fds: *[max_poll_fds]c.pollfd) usize {
     var n: usize = 0;
-    if (s.accept_after == null) {
+    if (s.listening and s.accept_after == null) {
         fds[n] = .{ .fd = s.listener, .events = c.POLL.IN, .revents = 0 };
         n += 1;
     }
@@ -431,6 +433,32 @@ pub fn sendFrame(s: *Server, now_ns: i96, frame: proto.ShmFrame) void {
     };
 }
 
+/// The game ends: tells attached clients why, gives everyone up to
+/// `patience` to take what they are still owed, and stops listening. Only
+/// `deinit` disconnects them, so the caller can clean up before they notice.
+/// `service` must not be called again.
+pub fn farewell(s: *Server, io: Io, exit: proto.Exit, patience: Io.Duration) void {
+    for (&s.clients) |*slot| if (slot.*) |*cl| {
+        if (cl.view != null and !cl.dead and !cl.closing) s.queueEvent(cl, .{ .exit = exit });
+    };
+    const give_up = Io.Clock.awake.now(io).addDuration(patience).nanoseconds;
+    while (true) {
+        var owed = false;
+        for (&s.clients) |*slot| if (slot.*) |*cl| {
+            cl.flush(s.gpa);
+            if (!cl.dead and cl.unsent().len > 0) owed = true;
+        };
+        if (!owed) break;
+        if (Io.Clock.awake.now(io).nanoseconds >= give_up) {
+            log.info("exiting with a client that isn't reading", .{});
+            break;
+        }
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
+    }
+    sock.close(s.listener);
+    s.listening = false;
+}
+
 fn find(s: *Server, ref: Ref) ?*Client {
     const cl = if (s.clients[ref.slot]) |*cl| cl else return null;
     return if (cl.number == ref.number and !cl.dead) cl else null;
@@ -507,6 +535,7 @@ const Fixture = struct {
     path_buf: tmp_paths.PathBuf = undefined,
     path: []const u8 = undefined,
     server: Server = undefined,
+    loop: TestClient.Loop = undefined,
     now: i96 = 0,
     /// Requests handled.
     handled: usize = 0,
@@ -518,6 +547,7 @@ const Fixture = struct {
         errdefer f.tmp.cleanup();
         f.path = tmp_paths.tmpPath(&f.path_buf, &f.tmp, "s.sock");
         f.server = try .init(testing.allocator, f.path);
+        f.loop = .{ .server = &f.server, .ctx = f, .turnFn = turn };
     }
 
     fn deinit(f: *Fixture) void {
@@ -569,25 +599,17 @@ const Fixture = struct {
         }
     }
 
-    fn connect(f: *Fixture) !TestClient {
-        const before = f.server.connections;
-        const socket = try sock.connect(f.path, wait.default_timeout);
-        errdefer sock.close(socket);
-        const d: wait.Deadline = .start(testing.io, "the connection to be accepted");
-        while (f.server.connections == before) {
-            f.service();
-            if (f.server.connections == before) try d.tick();
-        }
-        return .{ .f = f, .socket = socket, .number = f.server.connections };
+    fn turn(ctx: *anyopaque) anyerror!void {
+        const f: *Fixture = @ptrCast(@alignCast(ctx));
+        f.service();
     }
 
-    /// Connected and past the handshake.
+    fn connect(f: *Fixture) !TestClient {
+        return .connect(&f.loop, f.path);
+    }
+
     fn client(f: *Fixture) !TestClient {
-        var t = try f.connect();
-        errdefer t.close();
-        try t.send(hello);
-        try t.expect("\"ok\":true");
-        return t;
+        return .open(&f.loop, f.path);
     }
 
     fn find(f: *Fixture, number: u32) ?*Client {
@@ -596,71 +618,14 @@ const Fixture = struct {
     }
 };
 
-const hello = "{\"id\":0,\"cmd\":\"hello\",\"protocol\":1,\"client\":\"test\"}\n";
+const TestClient = @import("../testing/ControlClient.zig");
+const hello = TestClient.hello;
 
-const TestClient = struct {
-    f: *Fixture,
-    socket: sock.Handle,
-    number: u32,
-    lines: LineBuf = .init(proto.max_output),
-    /// Bytes read so far.
-    got: u64 = 0,
-
-    fn close(t: *TestClient) void {
-        sock.close(t.socket);
-        t.lines.deinit(testing.allocator);
-    }
-
-    fn send(t: *TestClient, bytes: []const u8) !void {
-        var left = bytes;
-        while (left.len > 0) switch (sock.write(t.socket, left)) {
-            .n => |n| left = left[n..],
-            else => return error.CantSend,
-        };
-    }
-
-    /// The next line, serving until it is here; null once disconnected.
-    fn line(t: *TestClient) !?[]const u8 {
-        const d: wait.Deadline = .start(testing.io, "a line from the server");
-        while (true) {
-            if (try t.lines.next()) |l| return l;
-            t.f.service();
-            if (t.f.find(t.number)) |cl| if (cl.sent <= t.got) {
-                try d.tick();
-                continue;
-            };
-            switch (sock.read(t.socket, try t.lines.space(testing.allocator, read_chunk))) {
-                .n => |n| {
-                    t.lines.filled(n);
-                    t.got += n;
-                },
-                .would_block => return error.TestTimeout,
-                .closed => return null,
-            }
-        }
-    }
-
-    fn expect(t: *TestClient, part: []const u8) !void {
-        const l = try t.line() orelse return error.Disconnected;
-        if (std.mem.find(u8, l, part) == null) {
-            std.debug.print("no {s} in: {s}\n", .{ part, l[0..@min(l.len, 500)] });
-            return error.TestUnexpectedResult;
-        }
-    }
-
-    fn expectClosed(t: *TestClient) !void {
-        if (try t.line()) |l| {
-            std.debug.print("expected the end, got: {s}\n", .{l[0..@min(l.len, 500)]});
-            return error.TestUnexpectedResult;
-        }
-    }
-
-    /// Sends one `attach`, and takes its reply.
-    fn attach(t: *TestClient, comptime fps: []const u8) !void {
-        try t.send("{\"id\":1,\"cmd\":\"attach\",\"fps\":" ++ fps ++ "}\n");
-        try t.expect("\"viewers\"");
-    }
-};
+/// Sends one `attach`, and takes its reply.
+fn sendAttach(t: *TestClient, comptime fps: []const u8) !void {
+    try t.send("{\"id\":1,\"cmd\":\"attach\",\"fps\":" ++ fps ++ "}\n");
+    try t.expect("\"viewers\"");
+}
 
 fn testFrame(n: u64) proto.ShmFrame {
     return .{ .frame = n, .width = 1, .height = 1, .slot = 0, .seq = 2 };
@@ -746,7 +711,7 @@ test "a client that leaves during its request, and one that only stops sending" 
     try f.init();
     defer f.deinit();
     var a = try f.client();
-    try a.attach("60");
+    try sendAttach(&a, "60");
     try testing.expectEqual(1, f.server.viewers());
     f.handled = 0;
     try a.send("{\"id\":1,\"cmd\":\"step\",\"n\":5}\n");
@@ -863,7 +828,7 @@ test "frame events: at most the rate asked for, and one per picture" {
     var a = try f.client();
     defer a.close();
     try testing.expect(!f.server.frameDue(f.now));
-    try a.attach("10");
+    try sendAttach(&a, "10");
     // The current picture at once, and only once while nothing changes.
     try testing.expect(f.server.frameDue(f.now));
     f.server.sendFrame(f.now, testFrame(0));
@@ -916,7 +881,7 @@ test "a client that falls behind gets the newest frame only" {
     defer f.deinit();
     var a = try f.client();
     defer a.close();
-    try a.attach("240");
+    try sendAttach(&a, "240");
     // Fill what the OS buffers, so that an event stays unsent.
     f.handled = 0;
     const cl = f.find(a.number).?;
@@ -944,6 +909,42 @@ test "a client that falls behind gets the newest frame only" {
     try testing.expect(f.server.frameDue(f.now));
     f.server.sendFrame(f.now, testFrame(99));
     try a.expect("\"frame\":99,");
+}
+
+test "farewell: attached clients hear why, all get what they are owed, then the end" {
+    var f: Fixture = undefined;
+    try f.init();
+    var up = true;
+    defer if (up) f.deinit() else f.tmp.cleanup();
+    var a = try f.client();
+    defer a.close();
+    try sendAttach(&a, "60");
+    var b = try f.client();
+    defer b.close();
+    var stuck = try f.client();
+    defer stuck.close();
+    // More than the OS buffers, for one that doesn't read.
+    f.handled = 0;
+    const cl = f.find(stuck.number).?;
+    var asked: usize = 0;
+    while (cl.unsent().len == 0) {
+        asked += 1;
+        try stuck.send("{\"id\":1,\"cmd\":\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048576}\n");
+        try f.serveUntilHandled(asked);
+    }
+    try b.send("{\"id\":1,\"cmd\":\"step\",\"n\":5}\n");
+    try f.serveUntilHandled(asked + 1);
+    f.server.finish(f.stepping.?, .{ .ok = .{ .step = .{ .frame = 5 } } });
+
+    f.server.farewell(testing.io, .{ .reason = .frame_limit, .frame = 5 }, .fromMilliseconds(5));
+    try testing.expectError(error.ConnectionRefused, sock.connect(f.path, wait.default_timeout));
+    f.server.deinit();
+    f.loop.server = null;
+    up = false;
+    try a.expect("{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":5}");
+    try a.expectClosed();
+    try b.expect("{\"id\":1,\"ok\":true,\"result\":{\"frame\":5}}");
+    try b.expectClosed();
 }
 
 test "the loop's wait wakes for the server" {

@@ -75,6 +75,8 @@ frames: u64 = 0,
 rebases: u64 = 0,
 /// Frames granted by `stepN` while paused and not yet run.
 step_credit: u64 = 0,
+/// Times a pause or a resume dropped credit: a step ended early.
+steps_cut: u64 = 0,
 
 pub fn init(fps: f64, speed: Speed, paused: bool, now_ns: i96) Pacer {
     std.debug.assert(fps > 0);
@@ -142,15 +144,20 @@ pub fn nextDeadline(p: *const Pacer) ?i96 {
 
 pub fn pause(p: *Pacer) void {
     p.paused = true;
-    p.step_credit = 0;
+    p.cutStep();
 }
 
 /// Restarts the schedule at `now_ns`, so there is no catch-up burst.
 pub fn resumeAt(p: *Pacer, now_ns: i96) void {
     if (!p.paused) return;
     p.paused = false;
-    p.step_credit = 0;
+    p.cutStep();
     p.rebaseAt(now_ns);
+}
+
+fn cutStep(p: *Pacer) void {
+    if (p.step_credit > 0) p.steps_cut += 1;
+    p.step_credit = 0;
 }
 
 /// While paused, grants exactly `n` more frames; otherwise ignored.
