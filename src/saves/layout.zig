@@ -208,7 +208,10 @@ pub const StateArg = union(enum) {
 pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, which: Which) error{OutOfMemory}![]u8 {
     var db: PathBuf = undefined;
     var nb: PathBuf = undefined;
-    return Io.Dir.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
+    const p = try Io.Dir.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
+    // The layout's names hold `/` everywhere; users and scripts see this one.
+    if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, p, '/', '\\');
+    return p;
 }
 
 /// The save directory: `configured` (`saves.dir`, absolute) if set, else
@@ -408,8 +411,10 @@ test "a state name's file for a ROM" {
     }) |c| {
         const p = try statePath(testing.allocator, "/d", &r, c[0]);
         defer testing.allocator.free(p);
-        if (@import("builtin").os.tag == .windows) continue;
-        try testing.expectEqualStrings(c[1], p);
+        const want = try testing.allocator.dupe(u8, c[1]);
+        defer testing.allocator.free(want);
+        std.mem.replaceScalar(u8, want, '/', Io.Dir.path.sep);
+        try testing.expectEqualStrings(want, p);
     }
 }
 
