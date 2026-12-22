@@ -168,7 +168,8 @@ pub const Output = struct {
 };
 
 /// Runs temui with `args` until it has ended and nothing holds its output
-/// open.
+/// open. (On Windows a run that hangs ends only by the test's own timeout:
+/// Zig 0.17.1 can't cancel the reads of its output.)
 pub fn run(in: *const Instances, args: []const []const u8) !Output {
     var c: Command = try .init(in, args);
     defer c.deinit();

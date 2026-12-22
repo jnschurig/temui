@@ -19,7 +19,7 @@ const is_windows = builtin.os.tag == .windows;
 /// What the child is started with, besides the user's own arguments.
 pub const child_flag = "--detached-child";
 
-const mark = "\x00";
+const mark = 0;
 
 /// Runs temui again with `args` (without the program's name) in the
 /// background. The exit status: 0 once it listens, with its id on `stdout`;
@@ -48,28 +48,31 @@ pub fn launch(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, stdout
         .create_no_window = true,
     }) catch |err| return failed(stderr, "cannot start {s}: {t}", .{ exe, err });
 
-    var buffer: File.MultiReader.Buffer(2) = undefined;
-    var pipes: File.MultiReader = undefined;
-    pipes.init(gpa, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer pipes.deinit();
-    while (true) {
-        if (Ready.find(pipes.reader(0).buffered(), pipes.reader(1).buffered())) |r| {
-            try stderr.writeAll(r.warnings);
-            try stderr.flush();
-            try stdout.print("{s}\n", .{r.id});
-            try stdout.flush();
-            return 0;
-        }
-        pipes.fill(256, .none) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
+    // Each pipe is read to its mark or its end, and no further: Zig 0.17.1's
+    // `MultiReader` would have to cancel a read of a pipe that stays open,
+    // which on Windows waits for that read first.
+    var warnings: Warnings = .{ .io = io, .pipe = child.stderr.?, .text = .init(gpa) };
+    defer warnings.text.deinit();
+    const thread = std.Thread.spawn(.{}, Warnings.read, .{&warnings}) catch |err| {
+        child.kill(io);
+        return err;
+    };
+    var buf: [256]u8 = undefined;
+    var out = child.stdout.?.readerStreaming(io, &buf);
+    const id = readId(&out.interface);
+    thread.join();
+    try stderr.writeAll(warnings.text.written());
+    try stderr.flush();
+    if (id catch {
+        child.kill(io);
+        return failed(stderr, "cannot read from the detached run: {t}", .{out.err.?});
+    }) |i| {
+        try stdout.print("{s}\n", .{i});
+        try stdout.flush();
+        return 0;
     }
-    try pipes.checkAnyError();
-    try stderr.writeAll(pipes.reader(1).buffered());
     switch (try child.wait(io)) {
         .exited => |code| {
-            try stderr.flush();
             if (code != 0) return code;
             return failed(stderr, "the detached run ended without saying that it listens", .{});
         },
@@ -83,19 +86,31 @@ fn failed(stderr: *Io.Writer, comptime fmt: []const u8, args: anytype) Io.Writer
     return 1;
 }
 
-/// What the child has said once it listens.
-const Ready = struct {
-    id: []const u8,
-    /// What it wrote to stderr before.
-    warnings: []const u8,
+/// The id in what the child writes to stdout, in `r`'s buffer; null if it
+/// ends without one.
+fn readId(r: *Io.Reader) error{ReadFailed}!?[]const u8 {
+    _ = r.discardDelimiterInclusive(mark) catch |err| switch (err) {
+        error.EndOfStream => return null,
+        error.ReadFailed => |e| return e,
+    };
+    return r.takeDelimiterExclusive('\n') catch |err| switch (err) {
+        error.EndOfStream, error.StreamTooLong => null,
+        error.ReadFailed => |e| e,
+    };
+}
 
-    /// Null until all of it has arrived.
-    fn find(out: []const u8, err: []const u8) ?Ready {
-        const at = std.mem.find(u8, out, mark) orelse return null;
-        const rest = out[at + mark.len ..];
-        const end = std.mem.findScalar(u8, rest, '\n') orelse return null;
-        const warned = std.mem.find(u8, err, mark) orelse return null;
-        return .{ .id = rest[0..end], .warnings = err[0..warned] };
+/// What the child writes to stderr until it listens or ends, read on a
+/// thread of its own: a full pipe would stop the child.
+const Warnings = struct {
+    io: Io,
+    pipe: File,
+    text: Io.Writer.Allocating,
+
+    fn read(w: *Warnings) void {
+        var buf: [1024]u8 = undefined;
+        var r = w.pipe.readerStreaming(w.io, &buf);
+        // Best effort: the run's log has them too.
+        _ = r.interface.streamDelimiterEnding(&w.text.writer, mark) catch {};
     }
 };
 
@@ -123,10 +138,10 @@ pub const Child = struct {
         // Fails only for a process that leads a group: one started by hand.
         if (!is_windows) _ = std.c.setsid();
         const err = &c.stderr.interface;
-        try err.writeAll(mark);
+        try err.writeByte(mark);
         try err.flush();
         const out = &c.stdout.interface;
-        try out.print(mark ++ "{s}\n", .{id});
+        try out.print("{c}{s}\n", .{ mark, id });
         try out.flush();
         if (is_windows) {
             // The pipes' handles stay open, with nobody at the other end: the
@@ -170,14 +185,16 @@ const Instances = @import("../testing/Instances.zig");
 const Client = @import("../testing/ControlClient.zig");
 const rom = @import("test_options").testcore_rom;
 
-test "Ready: both marks and the whole id, whatever the core printed" {
-    try testing.expectEqual(null, Ready.find("", ""));
-    try testing.expectEqual(null, Ready.find("\x00abc", "\x00"));
-    try testing.expectEqual(null, Ready.find("\x00abcdef\n", "warning"));
-    try testing.expectEqual(null, Ready.find("noise\n", "\x00"));
-    const r = Ready.find("noise\n\x00abcdef\n", "warning\n\x00").?;
-    try testing.expectEqualStrings("abcdef", r.id);
-    try testing.expectEqualStrings("warning\n", r.warnings);
+test "readId: the whole line after the mark, whatever the core printed" {
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "", null },
+        .{ "noise\n", null },
+        .{ "noise\n\x00abcdef\n", "abcdef" },
+        .{ "\x00abcdef\nmore", "abcdef" },
+    }) |c| {
+        var r: Io.Reader = .fixed(c[0]);
+        try testing.expectEqualDeep(c[1], try readId(&r));
+    }
 }
 
 extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
