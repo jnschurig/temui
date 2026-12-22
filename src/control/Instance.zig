@@ -121,8 +121,9 @@ started_ns: i96,
 now: i96,
 
 /// Registers the loaded game and listens, in place. On error.CantServe
-/// `diag` says why; the game can run on without.
-pub fn start(i: *Instance, gpa: Allocator, io: Io, engine: *Engine, saves: *GameSaves, cfg: Config, now: i96, diag: *host.Diagnostic) error{ OutOfMemory, CantServe }!void {
+/// `diag` says why; the game can run on without. On error.NameTaken too, but
+/// whoever chose the name would then reach the other instance by it.
+pub fn start(i: *Instance, gpa: Allocator, io: Io, engine: *Engine, saves: *GameSaves, cfg: Config, now: i96, diag: *host.Diagnostic) error{ OutOfMemory, CantServe, NameTaken }!void {
     i.* = .{
         .gpa = gpa,
         .io = io,
@@ -186,10 +187,13 @@ pub fn start(i: *Instance, gpa: Allocator, io: Io, engine: *Engine, saves: *Game
     log.info("instance {s}: listening on {s}", .{ i.meta.id, socket });
 }
 
-fn cantServe(i: *const Instance, name: ?[]const u8, err: anyerror, diag: *host.Diagnostic) error{ OutOfMemory, CantServe } {
+fn cantServe(i: *const Instance, name: ?[]const u8, err: anyerror, diag: *host.Diagnostic) error{ OutOfMemory, CantServe, NameTaken } {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NameTaken => diag.set("another instance is already named '{s}'", .{name.?}),
+        error.NameTaken => {
+            diag.set("another instance is already named '{s}'", .{name.?});
+            return error.NameTaken;
+        },
         error.InvalidName => diag.set("'{s}' can't be an instance's name: use at most {d} of a-z, 0-9, _ and -", .{ name.?, registry.max_name }),
         error.RegistryBusy => diag.set("the runtime directory {s} stays locked by another temui", .{i.run.path}),
         else => diag.set("cannot register in the runtime directory {s}: {s}", .{ i.run.path, reason.of(err) }),
@@ -1293,13 +1297,13 @@ test "what keeps an instance from starting is said, and leaves nothing behind" {
     try f.init(.{ .name = "bot" });
     defer f.deinit();
     const before = try f.files();
-    for ([_]struct { ?[]const u8, []const u8, []const u8 }{
-        .{ "bot", f.dir, "another instance is already named 'bot'" },
-        .{ "Bot", f.dir, "'Bot' can't be an instance's name: use at most 32 of a-z, 0-9, _ and -" },
-        .{ null, "r", "TEMUI_RUNTIME_DIR must be an absolute path, not r" },
+    for ([_]struct { ?[]const u8, []const u8, []const u8, anyerror }{
+        .{ "bot", f.dir, "another instance is already named 'bot'", error.NameTaken },
+        .{ "Bot", f.dir, "'Bot' can't be an instance's name: use at most 32 of a-z, 0-9, _ and -", error.CantServe },
+        .{ null, "r", "TEMUI_RUNTIME_DIR must be an absolute path, not r", error.CantServe },
     }) |case| {
         var second: Instance = undefined;
-        try testing.expectError(error.CantServe, second.start(testing.allocator, testing.io, &f.engine, &f.saves, .{
+        try testing.expectError(case[3], second.start(testing.allocator, testing.io, &f.engine, &f.saves, .{
             .kind = .run,
             .name = case[0],
             .system = .other,

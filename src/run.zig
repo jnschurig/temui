@@ -22,7 +22,7 @@ const Instance = @import("control/Instance.zig");
 
 const log = std.log.scoped(.run);
 
-pub const Error = host.LoadError || std.Io.Writer.Error || error{ DumpFailed, StateLoadFailed, CantPersist, WaitFailed, OutOfMemory };
+pub const Error = host.LoadError || std.Io.Writer.Error || error{ DumpFailed, StateLoadFailed, CantPersist, NameTaken, WaitFailed, OutOfMemory };
 
 /// How long one turn of the loop runs frames for: what a client waits for
 /// an answer, at most, besides the frame under way.
@@ -123,6 +123,10 @@ pub fn run(
             events.opts.control = &instance.server;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.NameTaken => {
+                diag.set("{s}", .{why.message()});
+                return error.NameTaken;
+            },
             error.CantServe => {
                 log.warn("no control socket: {s}", .{why.message()});
                 warn(stderr, "no control socket: {s}", .{why.message()});
@@ -652,6 +656,26 @@ test "run without a usable runtime directory warns and runs; --no-server doesn't
     try testing.expectStringStartsWith(cap.err, "temui: warning: no control socket: ");
     try testing.expectEqualStrings("temui test core 1: 2 frames, 256x224, XRGB8888\n", cap.out);
     opts.server = false;
+    try cap.runIn(&in, &opts);
+    try testing.expectEqualStrings("", cap.err);
+}
+
+test "run --name fails when a live instance has the name" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    const o = @import("test_options");
+    var child = try in.spawn(&.{ "run", "--headless", "--rom", o.testcore_rom, "--paused", "--name", "bot" });
+    defer child.kill(testing.io);
+    testing.allocator.free(try in.waitForOne());
+    var cap: Captured = .{};
+    var opts = testRun(1);
+    opts.name = "bot";
+    try testing.expectError(error.NameTaken, cap.runIn(&in, &opts));
+    try testing.expectEqualStrings("another instance is already named 'bot'", cap.diag.message());
+    try testing.expectEqualStrings("", cap.out);
+    try testing.expect(!host.isLoaded());
+    // The other one is untouched, and another name is free.
+    opts.name = "bot2";
     try cap.runIn(&in, &opts);
     try testing.expectEqualStrings("", cap.err);
 }
