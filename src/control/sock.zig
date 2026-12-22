@@ -138,36 +138,54 @@ pub fn connect(path: []const u8, timeout: Io.Duration) Error!Handle {
     const addr = try address(path);
     const s = try open();
     errdefer close(s);
-    // Zero would mean "forever".
-    const ms: u31 = @intCast(std.math.clamp(timeout.toMilliseconds(), 1, std.math.maxInt(u31)));
     if (is_windows) {
         try setBlocking(s, false);
         if (ws_connect(s, @ptrCast(&addr), @sizeOf(sockaddr_un)) != 0) switch (WSAGetLastError()) {
-            WSAEWOULDBLOCK => try finishConnect(s, ms),
+            WSAEWOULDBLOCK => try finishConnect(s, timeoutMs(timeout)),
             else => |e| return wsaCode("connect", e),
         };
         try setBlocking(s, true);
-        const t: win.DWORD = ms;
-        for ([_]c_int{ win.ws2_32.SO.RCVTIMEO, win.ws2_32.SO.SNDTIMEO }) |opt| {
-            if (ws_setsockopt(s, win.ws2_32.SOL.SOCKET, opt, @ptrCast(&t), @sizeOf(win.DWORD)) != 0) return wsaError("setsockopt");
-        }
+        try setTimeout(s, timeout);
         return s;
     }
-    const tv: c.timeval = .{
-        .sec = @intCast(ms / std.time.ms_per_s),
-        .usec = @intCast(@as(u32, ms % std.time.ms_per_s) * std.time.us_per_ms),
-    };
-    // Set before connecting: on Linux the send timeout covers `connect`,
-    // which waits while the listener's backlog is full.
-    for ([_]u32{ c.SO.RCVTIMEO, c.SO.SNDTIMEO }) |opt| {
-        if (c.setsockopt(s, c.SOL.SOCKET, opt, &tv, @sizeOf(c.timeval)) != 0) return posixError("setsockopt");
-    }
+    // Before connecting: on Linux the send timeout covers `connect`, which
+    // waits while the listener's backlog is full.
+    try setTimeout(s, timeout);
     while (c.connect(s, @ptrCast(&addr), @sizeOf(sockaddr_un)) != 0) switch (c.errno(-1)) {
         .INTR => continue,
         .AGAIN => return error.Timeout,
         else => |e| return posixCode("connect", e),
     };
     return s;
+}
+
+/// How long a `connect`ed socket's `read` and `write` block from now on;
+/// null: until they can move something.
+pub fn setTimeout(s: Handle, timeout: ?Io.Duration) Error!void {
+    // Zero means "forever" to the system.
+    const ms: u31 = if (timeout) |t| timeoutMs(t) else 0;
+    if (is_windows) {
+        const t: win.DWORD = ms;
+        for ([_]c_int{ win.ws2_32.SO.RCVTIMEO, win.ws2_32.SO.SNDTIMEO }) |opt| {
+            if (ws_setsockopt(s, win.ws2_32.SOL.SOCKET, opt, @ptrCast(&t), @sizeOf(win.DWORD)) != 0) return wsaError("setsockopt");
+        }
+        return;
+    }
+    const tv: c.timeval = .{
+        .sec = @intCast(ms / std.time.ms_per_s),
+        .usec = @intCast(@as(u32, ms % std.time.ms_per_s) * std.time.us_per_ms),
+    };
+    for ([_]u32{ c.SO.RCVTIMEO, c.SO.SNDTIMEO }) |opt| {
+        if (c.setsockopt(s, c.SOL.SOCKET, opt, &tv, @sizeOf(c.timeval)) != 0) switch (c.errno(-1)) {
+            // macOS: the other side is gone, as the next read or write says.
+            .INVAL => return,
+            else => |e| return posixCode("setsockopt", e),
+        };
+    }
+}
+
+fn timeoutMs(t: Io.Duration) u31 {
+    return @intCast(std.math.clamp(t.toMilliseconds(), 1, std.math.maxInt(u31)));
 }
 
 /// Reads what has arrived into `buf` (not empty).
@@ -568,6 +586,33 @@ test "a client's read times out" {
     defer close(client);
     var b: [8]u8 = undefined;
     try testing.expectEqual(Transfer.would_block, read(client, &b));
+}
+
+test "a client's timeout can be lifted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: tmp_paths.PathBuf = undefined;
+    const path = tmp_paths.tmpPath(&buf, &tmp, "s.sock");
+    const ready: Ready = try .init();
+    defer ready.deinit();
+    const listener = try listen(path, ready);
+    defer close(listener);
+    const client = try connect(path, .fromMilliseconds(1));
+    defer close(client);
+    const s = try acceptOne(listener, ready);
+    defer close(s);
+    try setTimeout(client, null);
+    const Late = struct {
+        fn send(to: Handle) void {
+            // Past the timeout it had; if this thread is late, no harm.
+            testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            _ = write(to, "x");
+        }
+    };
+    const t: std.Thread = try .spawn(.{}, Late.send, .{s});
+    defer t.join();
+    var b: [8]u8 = undefined;
+    try testing.expectEqual(Transfer{ .n = 1 }, read(client, &b));
 }
 
 test "paths: too long, taken, missing, abandoned, removed" {

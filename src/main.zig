@@ -497,6 +497,7 @@ test {
     _ = @import("control/FrameShm.zig");
     _ = @import("control/Server.zig");
     _ = @import("control/Instance.zig");
+    _ = @import("control/client.zig");
     _ = detach;
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");

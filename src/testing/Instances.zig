@@ -9,6 +9,8 @@ const rundir = @import("../control/rundir.zig");
 const registry = @import("../control/registry.zig");
 const wait = @import("wait.zig");
 const Client = @import("ControlClient.zig");
+const client = @import("../control/client.zig");
+const detach = @import("../control/detach.zig");
 
 const Instances = @This();
 
@@ -154,6 +156,13 @@ pub fn spawn(in: *const Instances, args: []const []const u8) !std.process.Child 
         .stdout = .ignore,
         .stderr = .ignore,
     });
+}
+
+/// Starts a detached run with `args` through the client library.
+pub fn detached(in: *const Instances, args: []const []const u8, stderr: *Io.Writer) !detach.Started {
+    var c: Command = try .init(in, args);
+    defer c.deinit();
+    return client.spawn(testing.allocator, testing.io, c.argv.items[1..], .{ .exe = c.argv.items[0], .environ = &c.environ }, stderr);
 }
 
 pub const Output = struct {

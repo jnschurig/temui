@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const File = std.Io.File;
+const registry = @import("registry.zig");
 const win = std.os.windows;
 
 const is_windows = builtin.os.tag == .windows;
@@ -21,25 +22,56 @@ pub const child_flag = "--detached-child";
 
 const mark = 0;
 
+pub const Started = union(enum) {
+    /// It listens.
+    id: registry.Id,
+    /// It didn't get there. Its exit status, or 1 if it couldn't be started.
+    failed: u8,
+};
+
+pub const Options = struct {
+    /// Null: this temui's.
+    exe: ?[]const u8 = null,
+    /// Null: this process's.
+    environ: ?*const std.process.Environ.Map = null,
+};
+
 /// Runs temui again with `args` (without the program's name) in the
-/// background. The exit status: 0 once it listens, with its id on `stdout`;
-/// else its own, with its reason on `stderr`. Its warnings go to `stderr`
-/// either way.
+/// background, and prints its id on `stdout` once it listens. The exit
+/// status: 0 then; else its own, with its reason on `stderr`.
 pub fn launch(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
-    const exe = std.process.executablePathAlloc(io, gpa) catch |err| switch (err) {
+    const plain = try gpa.alloc([]const u8, args.len);
+    defer gpa.free(plain);
+    for (plain, args) |*p, a| p.* = a;
+    switch (try start(gpa, io, plain, .{}, stderr)) {
+        .failed => |code| return code,
+        .id => |id| {
+            try stdout.print("{s}\n", .{id});
+            try stdout.flush();
+            return 0;
+        },
+    }
+}
+
+/// Runs temui with `args`, which must ask for `run --detach`, and waits
+/// until it listens. Its warnings, and why it failed, go to `stderr`.
+pub fn start(gpa: std.mem.Allocator, io: Io, args: []const []const u8, o: Options, stderr: *Io.Writer) !Started {
+    const own_exe: ?[:0]u8 = if (o.exe != null) null else std.process.executablePathAlloc(io, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return failed(stderr, "cannot find temui's own executable: {t}", .{err}),
     };
-    defer gpa.free(exe);
+    defer if (own_exe) |e| gpa.free(e);
+    const exe = o.exe orelse own_exe.?;
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.append(gpa, exe);
-    for (args) |a| try argv.append(gpa, a);
+    try argv.appendSlice(gpa, args);
     try argv.append(gpa, child_flag);
 
     keepStdio();
     var child = std.process.spawn(io, .{
         .argv = argv.items,
+        .environ_map = o.environ,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -67,36 +99,37 @@ pub fn launch(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, stdout
         child.kill(io);
         return failed(stderr, "cannot read from the detached run: {t}", .{out.err.?});
     }) |i| {
-        try stdout.print("{s}\n", .{i});
-        try stdout.flush();
-        return 0;
+        // The run goes on without them.
+        child.stdout.?.close(io);
+        child.stderr.?.close(io);
+        return .{ .id = i };
     }
     switch (try child.wait(io)) {
         .exited => |code| {
-            if (code != 0) return code;
+            if (code != 0) return .{ .failed = code };
             return failed(stderr, "the detached run ended without saying that it listens", .{});
         },
         else => |term| return failed(stderr, "the detached run ended before it listened: {any}", .{term}),
     }
 }
 
-fn failed(stderr: *Io.Writer, comptime fmt: []const u8, args: anytype) Io.Writer.Error!u8 {
+fn failed(stderr: *Io.Writer, comptime fmt: []const u8, args: anytype) Io.Writer.Error!Started {
     try stderr.print("temui: " ++ fmt ++ "\n", args);
     try stderr.flush();
-    return 1;
+    return .{ .failed = 1 };
 }
 
-/// The id in what the child writes to stdout, in `r`'s buffer; null if it
-/// ends without one.
-fn readId(r: *Io.Reader) error{ReadFailed}!?[]const u8 {
+/// The id in what the child writes to stdout; null if it ends without one.
+fn readId(r: *Io.Reader) error{ReadFailed}!?registry.Id {
     _ = r.discardDelimiterInclusive(mark) catch |err| switch (err) {
         error.EndOfStream => return null,
         error.ReadFailed => |e| return e,
     };
-    return r.takeDelimiterExclusive('\n') catch |err| switch (err) {
-        error.EndOfStream, error.StreamTooLong => null,
-        error.ReadFailed => |e| e,
+    const line = r.takeDelimiterExclusive('\n') catch |err| switch (err) {
+        error.EndOfStream, error.StreamTooLong => return null,
+        error.ReadFailed => |e| return e,
     };
+    return if (line.len == registry.id_len) line[0..registry.id_len].* else null;
 }
 
 /// What the child writes to stderr until it listens or ends, read on a
@@ -186,14 +219,15 @@ const Client = @import("../testing/ControlClient.zig");
 const rom = @import("test_options").testcore_rom;
 
 test "readId: the whole line after the mark, whatever the core printed" {
-    for ([_]struct { []const u8, ?[]const u8 }{
+    for ([_]struct { []const u8, ?registry.Id }{
         .{ "", null },
         .{ "noise\n", null },
-        .{ "noise\n\x00abcdef\n", "abcdef" },
-        .{ "\x00abcdef\nmore", "abcdef" },
+        .{ "noise\n\x00abcdef\n", "abcdef".* },
+        .{ "\x00abcdef\nmore", "abcdef".* },
+        .{ "\x00abc\n", null },
     }) |c| {
         var r: Io.Reader = .fixed(c[0]);
-        try testing.expectEqualDeep(c[1], try readId(&r));
+        try testing.expectEqual(c[1], try readId(&r));
     }
 }
 
