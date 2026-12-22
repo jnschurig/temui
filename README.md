@@ -37,7 +37,7 @@ The Zig version is pinned in [`mise.toml`](mise.toml); install it with [mise](ht
 ```sh
 mise install                              # install the pinned Zig
 zig build                                 # native binary: zig-out/bin/temui
-zig build test                            # unit tests
+zig build test                            # unit tests, several processes at once (-Dtest-shards=N)
 zig build cross -Doptimize=ReleaseSafe    # all six targets: zig-out/<os>-<arch>/ (macOS host)
 zig build cross-linux cross-windows -Doptimize=ReleaseSafe   # the four that build on any host
 zig build bench                           # renderer benchmarks: zig-out/bin/temui-bench

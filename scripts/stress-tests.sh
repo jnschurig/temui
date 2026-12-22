@@ -5,6 +5,9 @@
 #   scripts/stress-tests.sh [runs] [limit-seconds]    (defaults: 20, 300)
 #   STRESS_BUILD_ARGS=-Dtest-filter=input_test scripts/stress-tests.sh 200 60
 #
+# Each run is several processes at once, one per shard of the tests, as in
+# `zig build test`: STRESS_SHARDS of them (default half the CPUs, at most 8).
+#
 # POSIX only (macOS, Linux). Each run's output is kept under $TMPDIR.
 set -uo pipefail
 
@@ -19,6 +22,10 @@ zig build test-bin ${STRESS_BUILD_ARGS:-} || exit 1
 bin=$root/zig-out/bin/temui-tests
 out=$(mktemp -d "${TMPDIR:-/tmp}/temui-stress.XXXXXX")
 cpus=$(getconf _NPROCESSORS_ONLN)
+shards=$((cpus / 2))
+[ "$shards" -gt 8 ] && shards=8
+[ "$shards" -lt 1 ] && shards=1
+shards=${STRESS_SHARDS:-$shards}
 
 load=()
 cleanup() { [ ${#load[@]} -gt 0 ] && kill "${load[@]}" 2>/dev/null; }
@@ -28,7 +35,7 @@ for _ in $(seq "$cpus"); do
   (while :; do :; done) &
   load+=($!)
 done
-echo "stress: $runs runs, ${limit}s limit each, $cpus busy loops; logs in $out"
+echo "stress: $runs runs of $shards shards, ${limit}s limit each, $cpus busy loops; logs in $out"
 
 # The test runner prints "i/N name..." then OK, SKIP or FAIL (stderr not a
 # tty). The last started test is the one a hang or crash happened in.
@@ -36,13 +43,14 @@ last_started() { grep -E '^[0-9]+/[0-9]+ ' "$1" | tail -1 | sed -E 's/^[0-9]+\/[
 # A crash the runner's handler then hung in shows as a hang; say so.
 crash_note() { grep -qE 'Segmentation fault|panic|Illegal instruction|Bus error' "$1" && echo " after a crash: $(grep -m1 -E 'Segmentation fault|panic|Illegal instruction|Bus error' "$1" | sed -E 's/^.*\.\.\.//')"; }
 
-bad=0
 report=$out/report.txt
 : >"$report"
-for i in $(seq "$runs"); do
-  log=$out/run-$i.log
-  start=$(date +%s)
-  "$bin" >"$log" 2>&1 &
+
+# Runs shard $2 in run $1; reports and returns 1 if it failed.
+run_shard() {
+  local i=$1 shard=$2 log pid killer status fails line
+  log=$out/run-$i-$shard.log
+  "$bin" "--shard=$shard/$shards" >"$log" 2>&1 &
   pid=$!
   (
     sleep "$limit"
@@ -63,7 +71,6 @@ for i in $(seq "$runs"); do
   status=$?
   kill "$killer" 2>/dev/null
   wait "$killer" 2>/dev/null
-  took=$(($(date +%s) - start))
 
   if [ -e "$log.timeout" ]; then
     line="hang: $(last_started "$log") (killed after ${limit}s)$(crash_note "$log")"
@@ -77,14 +84,25 @@ for i in $(seq "$runs"); do
   else
     line=""
   fi
-  if [ -n "$line" ]; then
-    bad=$((bad + 1))
-    printf '%s\n' "$line" >>"$report"
-    printf 'run %d/%d: %ds\n%s\n  log: %s\n' "$i" "$runs" "$took" "$line" "$log"
-    [ -s "$log.threads" ] && printf '  threads: %s\n' "$log.threads"
-  else
-    printf 'run %d/%d: ok (%ds)\n' "$i" "$runs" "$took"
-  fi
+  [ -z "$line" ] && return 0
+  printf '%s\n' "$line" >>"$report"
+  printf '%s\n  log: %s\n' "$line" "$log"
+  [ -s "$log.threads" ] && printf '  threads: %s\n' "$log.threads"
+  return 1
+}
+
+bad=0
+for i in $(seq "$runs"); do
+  start=$(date +%s)
+  pids=()
+  for shard in $(seq "$shards"); do
+    run_shard "$i" "$shard" &
+    pids+=($!)
+  done
+  result=ok
+  for pid in "${pids[@]}"; do wait "$pid" || result=FAILED; done
+  [ "$result" = ok ] || bad=$((bad + 1))
+  printf 'run %d/%d: %s (%ds)\n' "$i" "$runs" "$result" "$(($(date +%s) - start))"
 done
 
 if [ "$bad" -eq 0 ]; then

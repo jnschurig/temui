@@ -386,6 +386,7 @@ states/<system>/<rom>/slot1.state … slot9.state, quick.state, resume.state, na
 - Time-driven logic (the watchdog, holds, pacing) is tested on a fake clock, stepped by the test.
 - Bounds that hold on any machine stay: a wake is never early, a wait doesn't spin (its CPU time is a fraction of the time waited), a run has no more frames than the core's rate allows.
 - Speed is measured, never asserted, by opt-in steps that report numbers and never fail: `zig build bench-wake` (deadline wake accuracy), `temui-bench`. CI runs `zig build test --test-timeout 2m`, so a hang names its test; `scripts/stress-tests.sh` runs the tests repeatedly beside a busy loop per CPU to shake out flakes.
+- `zig build test` runs the unit tests in several processes at once (shards: `scripts/test_runner.zig`, `-Dtest-shards=N`), so a test may not depend on which tests ran before it in its process, nor share a file, port or directory with another.
 
 **Alternatives rejected.**
 - *Downloading real cores in CI:* network-dependent, slow, and the cores change daily.

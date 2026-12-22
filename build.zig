@@ -1,7 +1,7 @@
 //! temui's build. Steps:
 //!
 //!   run                 build and run temui (pass its arguments after --)
-//!   test                the unit tests, after check-tests
+//!   test                the unit tests, in parallel shards, after check-tests
 //!   test-bin            the test binary as zig-out/bin/temui-tests, for
 //!                       scripts/stress-tests.sh
 //!   check-tests         every file with tests is imported by its test root
@@ -15,6 +15,8 @@
 //!
 //!   -Dupdate-goldens    rewrite renderer golden files that differ
 //!   -Dtest-filter=...   run only the tests whose names contain this
+//!   -Dtest-shards=N     processes the unit tests are spread over (default half
+//!                       the CPUs, at most 8; 1: one test at a time)
 //!   -Dbench-optimize=.. temui-bench's optimize mode (default fast)
 
 const std = @import("std");
@@ -74,16 +76,30 @@ pub fn build(b: *std.Build) !void {
     // The test core's sizes, option keys and SRAM layout (testcore/spec.zig).
     test_mod.addImport("testcore_spec", b.createModule(.{ .root_source_file = b.path("testcore/spec.zig") }));
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this (repeatable)") orelse &.{};
-    const tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
-    const run_tests = b.addRunArtifact(tests);
-    try addRenderGoldenInputs(b, run_tests);
-    if (update_goldens) run_tests.has_side_effects = true;
+    // The stock runner, able to run a part of the tests (`--shard`).
+    test_mod.addImport("stock_runner", b.createModule(.{ .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig") }));
+    const tests = b.addTest(.{
+        .root_module = test_mod,
+        .filters = test_filters,
+        .test_runner = .{ .path = b.path("scripts/test_runner.zig"), .mode = .server },
+    });
     // A file with tests that its test root doesn't import would silently
     // never run them: `test` and `bench-test` fail naming it.
     const check_tests = addCheckTests(b);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(check_tests);
-    test_step.dependOn(&run_tests.step);
+    // One binary, run once per shard; `zig build` runs the steps in parallel.
+    const default_shards = @min(8, @max(1, (std.Thread.getCpuCount() catch 2) / 2));
+    const shards = b.option(usize, "test-shards", "Processes the unit tests are spread over (default: half the CPUs, at most 8)") orelse default_shards;
+    if (shards == 0) return error.TestShardsIsZero;
+    for (1..shards + 1) |i| {
+        const run = b.addRunArtifact(tests);
+        run.setName(b.fmt("run test shard {d}/{d}", .{ i, shards }));
+        run.addArg(b.fmt("--shard={d}/{d}", .{ i, shards }));
+        try addRenderGoldenInputs(b, run);
+        if (update_goldens) run.has_side_effects = true;
+        test_step.dependOn(&run.step);
+    }
     // The same binary, installed as zig-out/bin/temui-tests, for
     // scripts/stress-tests.sh (which runs it repeatedly; `test` is cached).
     b.step("test-bin", "Build the unit-test binary (for scripts/stress-tests.sh)").dependOn(

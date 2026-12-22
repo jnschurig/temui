@@ -888,7 +888,7 @@ test "a signal restores, then takes its previous action; crashes are caught" {
         _ = c.close(fds[0]);
         out_fd = fds[1];
         saved = null;
-        cleanup = buildStrings(.{}, &enter_buf, &cleanup_buf).cleanup;
+        _ = setStrings(.{});
         active.store(true, .release);
         handlers_installed = false;
         installHandlers();
@@ -957,8 +957,7 @@ fn runGraceful(body: *const fn (report: c.fd_t) void, term_buf: []u8, wake_buf: 
         _ = c.close(wake[0]);
         out_fd = term[1];
         saved = null;
-        cleanup = buildStrings(.{}, &enter_buf, &cleanup_buf).cleanup;
-        kitty_pushed.store(false, .release);
+        _ = setStrings(.{});
         active.store(true, .release);
         handlers_installed = false;
         graceful_installed = false;
@@ -1113,7 +1112,7 @@ fn runContained(mode: Contain, term_buf: []u8, drained_buf: []u8) !struct { term
         _ = c.close(term[1]);
         saved = null;
         containPosix(mode) catch c._exit(11);
-        cleanup = buildStrings(.{}, &enter_buf, &cleanup_buf).cleanup;
+        _ = setStrings(.{});
         active.store(true, .release);
         if (outFd() == 1) c._exit(12);
         if ((stdioPipe() != null) != (mode == .pipe)) c._exit(13);
