@@ -12,16 +12,16 @@ L=$PWD/.local/play-logs/09
 mkdir -p "$L"
 LOG=$L/$TAG-pace.log
 set -- play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib \
-	--overlay --duration "$SECS" --log-file "$LOG"
+  --overlay --duration "$SECS" --log-file "$LOG"
 [ "${TONE:-on}" = off ] && set -- "$@" --option temui_test_tone=off
 ./zig-out/bin/temui "$@"
 rc=$?
 {
-	echo "== $TAG ($SECS s, tone ${TONE:-on}) rc=$rc"
-	grep -o 'opened .*' "$LOG"
-	grep -o 'summary: .*' "$LOG"
-	# Per-second stats after the first second: emu fps, buffered ms, counters.
-	grep -o 'info(play): stats: .*' "$LOG" | sed 1d | awk '{
+  echo "== $TAG ($SECS s, tone ${TONE:-on}) rc=$rc"
+  grep -o 'opened .*' "$LOG"
+  grep -o 'summary: .*' "$LOG"
+  # Per-second stats after the first second: emu fps, buffered ms, counters.
+  grep -o 'info(play): stats: .*' "$LOG" | sed 1d | awk '{
 		for (i = 1; i <= NF; i++) {
 			if ($i == "emu") e = $(i + 1)
 			if ($i == "audio") a = $(i + 1)
