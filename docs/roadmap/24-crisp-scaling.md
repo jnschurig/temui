@@ -42,5 +42,5 @@ Kitty-graphics frames look pixel-sharp at any window size, including a fullscree
 - Default mode: sharp, or nearest? Should the default differ for local and remote (inline-only) sessions?
 - Non-square pixels: use separate whole-number factors per axis, or one factor with the terminal correcting the aspect?
 - Cap: express it as pixels, bytes, or a measured per-frame time budget? Should it be per terminal (XTVERSION), like the transport order?
-- Should sharp mode upscale when the box is smaller than the native frame (a grid tile in 14), or always leave that case to the terminal?
+- Should sharp mode upscale when the box is smaller than the native frame (a small split pane), or always leave that case to the terminal?
 - Does the scaled buffer live in the renderer, or is it shared with the attach/detach viewer (13)?

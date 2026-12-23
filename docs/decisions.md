@@ -121,7 +121,9 @@ Cores are never bundled with temui.
 **Decision.** The engine is a library inside the binary.
 - `temui play <rom>`: engine and viewer in one process; it still serves a control socket.
 - `temui run --headless`: a headless instance, in the foreground or, with `--detach`, in the background.
-- `temui attach`, `temui grid`, `temui ls`, `temui ctl`: connect as viewers or clients.
+- `temui attach`, `temui ls`, `temui ctl`: connect as viewers or clients.
+
+**Multiplexing belongs to the terminal (2026-12-23).** temui shows one instance per terminal pane and has no splits, grid or layouts of its own. In Rex, a plugin ([30](roadmap/30-rex-plugin.md)) manages sessions in Rex's panes, through the `temui` CLI. Elsewhere, `temui attach` runs in the terminal's own splits, and the session list (14) switches between sessions in one pane.
 
 Every instance is a separate OS process. Instances register themselves in a per-user runtime directory, so there is no central daemon. The directory is created with mode `0700` and sockets with `0600`, so only the owning user can connect.
 
@@ -134,19 +136,21 @@ Every instance is a separate OS process. Instances register themselves in a per-
 - **`--detach` re-launches temui** on every OS, rather than forking a process that has threads. The parent returns once the child listens, printing its id, or with the child's error (exit 1).
 - **A server that can't start** is a warning, and the game runs on without one; only `--detach` fails, since nothing could ever reach that instance.
 
-**Rationale.** Process isolation keeps cores with global state from interfering with each other, and a crashing core doesn't take down the viewer. Self-registration avoids the lifecycle problems of a daemon (who starts it, what happens when it dies). Everyday play stays a single command.
+**Rationale.** Process isolation keeps cores with global state from interfering with each other, and a crashing core doesn't take down the viewer. Self-registration avoids the lifecycle problems of a daemon (who starts it, what happens when it dies). Everyday play stays a single command. Terminals and multiplexers already do splits, focus and layout well, and one instance per pane lets each use the terminal's graphics directly.
 
 **Alternatives rejected.**
 - *Central daemon:* extra lifecycle, and a single point of failure.
 - *Multiple instances in one process:* unsafe because of core globals.
 - *Separate viewer and engine processes even for `play`:* needless IPC in the common case.
+- *A grid and splits inside temui (planned for 14 until 2026-12-23):* a second multiplexer to build and maintain. The cost of leaving it out: no built-in view of many instances in a terminal without splits.
 - *Checking liveness by connecting or by pid (12):* a connection takes a client slot and waits on a busy instance, and pids are reused.
 
 **Risks / open questions.**
 - ~~Runtime directory location per OS, and Unix socket path length limits.~~ **Closed in 12:** see the registry above.
+- Rex's plugin API is new and experimental (2026-12), so 30 rechecks it before starting. Only the plugin depends on it.
 - On Windows the runtime directory's privacy rests on the user profile's ACL; temui doesn't check it.
 
-**Roadmap.** [05-play-loop](roadmap/05-play-loop.md), [12-control-protocol-and-registry](roadmap/12-control-protocol-and-registry.md), [13-attach-detach-viewer](roadmap/13-attach-detach-viewer.md), [14-grid-and-command-palette](roadmap/14-grid-and-command-palette.md).
+**Roadmap.** [05-play-loop](roadmap/05-play-loop.md), [12-control-protocol-and-registry](roadmap/12-control-protocol-and-registry.md), [13-attach-detach-viewer](roadmap/13-attach-detach-viewer.md), [14-sessions-and-command-palette](roadmap/14-sessions-and-command-palette.md), [30-rex-plugin](roadmap/30-rex-plugin.md).
 
 ---
 
@@ -209,7 +213,7 @@ Eight unthrottled instances together ran at 96 % of eight times one alone. An un
 
 Sixel and iTerm2 protocols are deferred, so Windows Terminal gets half-block or ASCII at first.
 
-**Rationale.** Kitty graphics gives full resolution at the lowest CPU cost wherever it's supported. Measured in [spike 02](spikes/02-terminal-graphics.md) on an M2 Max at 256×224 and 60 fps, the total CPU per frame for temui plus the terminal was 3.7 ms for Ghostty with shm and 5.9 ms for Rex with zlib. Half-block works on any truecolor terminal. ASCII keeps a grid of many instances affordable.
+**Rationale.** Kitty graphics gives full resolution at the lowest CPU cost wherever it's supported. Measured in [spike 02](spikes/02-terminal-graphics.md) on an M2 Max at 256×224 and 60 fps, the total CPU per frame for temui plus the terminal was 3.7 ms for Ghostty with shm and 5.9 ms for Rex with zlib. Half-block works on any truecolor terminal. ASCII keeps many instances side by side affordable.
 
 **Alternatives rejected.**
 - *Sixel first:* palette-limited, and encoding is CPU-heavy at 60 fps. Deferred to 17.
@@ -480,7 +484,7 @@ states/<system>/<rom>/slot1.state … slot9.state, quick.state, resume.state, na
 - ~~The default fallback leader key must not clash with common terminal or tmux bindings (Ctrl-B, Ctrl-A).~~ **Closed in 06:** Ctrl-] (telnet's escape, unbound in tmux and common terminals), changeable with `--mode-key`. On some non-US layouts it is awkward to type; the README says so.
 - ~~Quit prompts guard against losing progress. If 25 adds a resume save state on quit, they could be relaxed.~~ **Closed in 25:** Space `q` opens a quit menu (`q` quit, `r` close the ROM) that is itself the confirmation; Ctrl-C still needs a second press within 3 s.
 
-**Roadmap.** [06-keyboard-input-and-modes](roadmap/06-keyboard-input-and-modes.md), [08-tui-shell-and-rom-browser](roadmap/08-tui-shell-and-rom-browser.md), [11-game-control-mapping](roadmap/11-game-control-mapping.md), [14-grid-and-command-palette](roadmap/14-grid-and-command-palette.md), [22-multi-instance-input-broadcast](roadmap/22-multi-instance-input-broadcast.md), [25-persistence](roadmap/25-persistence.md) (save states, pausing TUI mode, the quit menu), [12-control-protocol-and-registry](roadmap/12-control-protocol-and-registry.md) (framerate and sync menus).
+**Roadmap.** [06-keyboard-input-and-modes](roadmap/06-keyboard-input-and-modes.md), [08-tui-shell-and-rom-browser](roadmap/08-tui-shell-and-rom-browser.md), [11-game-control-mapping](roadmap/11-game-control-mapping.md), [14-sessions-and-command-palette](roadmap/14-sessions-and-command-palette.md), [22-multi-instance-input-broadcast](roadmap/22-multi-instance-input-broadcast.md), [25-persistence](roadmap/25-persistence.md) (save states, pausing TUI mode, the quit menu), [12-control-protocol-and-registry](roadmap/12-control-protocol-and-registry.md) (framerate and sync menus).
 
 ---
 

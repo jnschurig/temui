@@ -9,6 +9,8 @@ Work items are listed in dependency order. Each is sized for one `/spec-and-dev`
 3. Run `/spec-and-dev docs/roadmap/NN-slug.md`. The seed becomes the starting prompt for Phase 1, and its open questions drive the requirements interview.
 4. When the cycle finishes, change the item's status here from ☐ to ☑ (and add the date). If the cycle changed a decision, update `decisions.md` in the same commit.
 
+A seed with a "Before anything else" section depends on something outside temui that changes quickly: do that recheck before the interview, even if the seed looks current.
+
 Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks before the work that depends on them. Their output can change a decision; if it does, amend `decisions.md` before starting the dependent item.
 
 ## Overview
@@ -29,7 +31,8 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 25 | [Persistence](roadmap/25-persistence.md) | MVP | 10 | ☑ 2026-12-12 |
 | 12 | [Control protocol and registry](roadmap/12-control-protocol-and-registry.md) | next | 05 | ☑ 2026-12-22 |
 | 13 | [Attach / detach viewer](roadmap/13-attach-detach-viewer.md) | next | 09, 12 | ☐ |
-| 14 | [Grid and command palette](roadmap/14-grid-and-command-palette.md) | next | 08, 12, 13 | ☐ |
+| 14 | [Session list and command palette](roadmap/14-sessions-and-command-palette.md) | next | 08, 12, 13 | ☐ |
+| 30 | [Rex plugin](roadmap/30-rex-plugin.md) | next | 12, 13 | ☐ |
 | 15 | [Gamepad](roadmap/15-gamepad.md) | next | 11 | ☐ |
 | 16 | [Release pipeline](roadmap/16-release-pipeline.md) | next | 01 | ☐ |
 | 17 | [Sixel renderer](roadmap/17-sixel-renderer.md) | later | 04 | ☐ |
@@ -144,17 +147,24 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 13 · Attach / detach viewer
 - **Goal:** watch and control a headless instance, then leave it running.
-- **Scope:** `temui attach`; per-viewer fps; speed control; `--audio` handoff; input forwarding (headless runs are watch-only, unless started from the TUI); auto-attaching to new headless runs; detaching without killing the instance.
+- **Scope:** `temui attach`; per-viewer fps; speed control; `--audio` handoff; input forwarding (headless runs are watch-only, unless started as playable); detaching without killing the instance.
 - **Decisions:** D5, D6, D8, D10.
 - **Acceptance sketch:** attach to a `run --detach` instance, watch, detach, and reattach; the game state persists. Two viewers at different fps rates work at the same time.
 - **Seed:** [roadmap/13-attach-detach-viewer.md](roadmap/13-attach-detach-viewer.md)
 
-### 14 · Grid and command palette
-- **Goal:** see many instances at once, manage sessions from a menu, and do anything `ctl` can from the TUI.
-- **Scope:** tiled multi-instance view; a session manager (Space `k`) that lists, starts, attaches, detaches and kills sessions in split panes; a command palette that sends the same commands as `ctl`; instances spawned from outside appear live.
-- **Decisions:** D5, D6, D7 (ASCII for dense grids), D15.
-- **Acceptance sketch:** a 3×3 grid stays responsive. An instance spawned by `ctl` appears without a refresh. Every palette command has a `ctl` equivalent.
-- **Seed:** [roadmap/14-grid-and-command-palette.md](roadmap/14-grid-and-command-palette.md)
+### 14 · Session list and command palette
+- **Goal:** manage sessions from a menu, switch between them in one pane, and do anything `ctl` can from the TUI, in every terminal.
+- **Scope:** a session list (Space `k`) that lists, starts, attaches, detaches and kills sessions; a command palette that sends the same commands as `ctl`; instances spawned from outside appear live. No splits or grid (D5).
+- **Decisions:** D5, D6, D15.
+- **Acceptance sketch:** two sessions are started, switched between, detached and killed from the list. An instance spawned by `ctl` appears without a refresh. Every palette command has a `ctl` equivalent.
+- **Seed:** [roadmap/14-sessions-and-command-palette.md](roadmap/14-sessions-and-command-palette.md)
+
+### 30 · Rex plugin
+- **Goal:** many sessions side by side in Rex's own panes, and games started from Rex's file browser.
+- **Scope:** **first, recheck Rex's plugin API against the seed's baseline**, since it is new and changing; a Lua plugin in `integrations/rex/` that calls the `temui` CLI; a session manager block that starts, attaches, detaches and kills sessions in splits; opening ROMs from the file browser.
+- **Decisions:** D5, D6, D7.
+- **Acceptance sketch:** the baseline is updated. Two sessions are started in splits, detached, reattached, balanced and killed from the session manager. A ROM selected in the file browser starts in temui.
+- **Seed:** [roadmap/30-rex-plugin.md](roadmap/30-rex-plugin.md)
 
 ### 15 · Gamepad
 - **Goal:** play with a controller.
@@ -201,7 +211,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Goal:** GBA, Genesis, and software-rendered PS1 (handling BIOS files). **Decisions:** D3, D4. **Acceptance sketch:** each system has a mapped core, default controls, and BIOS handling where needed. **Seed:** [roadmap/21-more-systems.md](roadmap/21-more-systems.md)
 
 ### 22 · Multi-instance input broadcast
-- **Goal:** game mode attached to N selected instances, sending each input to all of them at once. **Decisions:** D6, D15. **Acceptance sketch:** one keypress reaches every instance in the group, and the group is visible in the grid. **Seed:** [roadmap/22-multi-instance-input-broadcast.md](roadmap/22-multi-instance-input-broadcast.md)
+- **Goal:** game mode attached to N selected instances, sending each input to all of them at once. **Decisions:** D6, D15. **Acceptance sketch:** one keypress reaches every instance in the group, and the group is visible in the session list. **Seed:** [roadmap/22-multi-instance-input-broadcast.md](roadmap/22-multi-instance-input-broadcast.md)
 
 ### 23 · Zipped ROMs
 - **Goal:** `.zip` ROMs listed in the browser by the system of their single ROM entry, and launchable (optional; deferred from 08). **Decisions:** D4. **Acceptance sketch:** a zip holding one `.sfc` is listed under SNES and plays; other zips are skipped and logged. **Seed:** [roadmap/23-zipped-roms.md](roadmap/23-zipped-roms.md)
