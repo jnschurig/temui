@@ -1,6 +1,3 @@
-//! The working directory as the shell names it (logical: symlinks kept),
-//! for the browser's start and for making a command-line path absolute.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -11,9 +8,6 @@ const log = std.log.scoped(.app);
 const os = builtin.os.tag;
 const is_windows = os == .windows;
 
-/// The working directory, logical where the shell says so: `$PWD` when it
-/// is absolute and names the working directory, else the real path. If
-/// neither works (the directory was deleted), `$PWD` as given, else the root.
 pub fn logicalWorkingDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
     const pwd: ?[]const u8 = if (is_windows) null else if (env.get("PWD")) |p| (if (path.isAbsolute(p, os)) p else null) else null;
     if (pwd) |p| if (sameAsCwd(io, p)) return path.normalize(gpa, p, os);
@@ -26,8 +20,6 @@ pub fn logicalWorkingDir(gpa: Allocator, io: Io, env: *const std.process.Environ
     return path.normalize(gpa, real, os);
 }
 
-/// Whether `p` (absolute) names the working directory. Real paths, not
-/// inode numbers: those repeat across filesystems.
 fn sameAsCwd(io: Io, p: []const u8) bool {
     var p_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -35,8 +27,6 @@ fn sameAsCwd(io: Io, p: []const u8) bool {
     const cwd_len = Io.Dir.cwd().realPath(io, &cwd_buf) catch return false;
     return std.mem.eql(u8, p_buf[0..p_len], cwd_buf[0..cwd_len]);
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");

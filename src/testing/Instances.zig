@@ -1,6 +1,3 @@
-//! A runtime directory of a test's own, so that its instances never meet
-//! another test's or the user's, and temui processes that use it.
-
 const std = @import("std");
 const testing = std.testing;
 const Io = std.Io;
@@ -15,7 +12,6 @@ const detach = @import("../control/detach.zig");
 const Instances = @This();
 
 tmp: testing.TmpDir,
-/// Absolute; made by the first instance.
 path: []u8,
 
 pub fn init() !Instances {
@@ -35,7 +31,6 @@ pub fn env(in: *const Instances) dirs.Env {
     return .{ .temui_runtime_dir = in.path };
 }
 
-/// The live instances.
 pub fn list(in: *const Instances) !registry.List {
     var r = switch (try rundir.open(testing.allocator, testing.io, in.env())) {
         .ok => |r| r,
@@ -49,7 +44,6 @@ pub fn list(in: *const Instances) !registry.List {
     return registry.list(testing.allocator, testing.io, r.dir);
 }
 
-/// Waits for an instance to be listed; its socket's path, to free.
 pub fn waitForOne(in: *const Instances) ![]u8 {
     const d: wait.Deadline = .start(testing.io, "an instance to be listed");
     while (true) {
@@ -63,7 +57,6 @@ pub fn waitForOne(in: *const Instances) ![]u8 {
     }
 }
 
-/// What the temui processes logged, for a test that failed.
 fn printLog(in: *const Instances) void {
     const text = in.tmp.dir.readFileAlloc(testing.io, log_name, testing.allocator, .limited(1 << 20)) catch |err| {
         std.debug.print("no {s}: {t}\n", .{ log_name, err });
@@ -73,8 +66,6 @@ fn printLog(in: *const Instances) void {
     std.debug.print("{s}:\n{s}\n", .{ log_name, text });
 }
 
-/// Ends every instance that is still listed, best effort: detached ones
-/// outlive a test that fails.
 pub fn killAll(in: *const Instances) void {
     var l = in.list() catch return;
     defer l.deinit();
@@ -92,8 +83,6 @@ pub fn expectNone(in: *const Instances) !void {
     try testing.expectEqual(0, l.entries.len);
 }
 
-/// No instance left a file behind (only a sweep removes those of one that
-/// was cut short).
 pub fn expectNoFiles(in: *const Instances) !void {
     var dir = try Io.Dir.cwd().openDir(testing.io, in.path, .{ .iterate = true });
     defer dir.close(testing.io);
@@ -107,8 +96,6 @@ pub fn expectNoFiles(in: *const Instances) !void {
 
 const log_name = "temui.log";
 
-/// The built temui with some arguments, without the user's environment; for
-/// a command that runs a game, with the test core, a log and no config.
 const Command = struct {
     argv: std.ArrayList([]const u8) = .empty,
     environ: std.process.Environ.Map,
@@ -129,7 +116,6 @@ const Command = struct {
         if (!drives) try c.argv.appendSlice(gpa, &.{ "--core", o.test_core_path, "--no-config", "--log-file", c.log_path });
         try c.environ.put("TEMUI_RUNTIME_DIR", in.path);
         if (is_windows) {
-            // Winsock finds its providers through it.
             const root = try testing.environ.getAlloc(gpa, "SystemRoot");
             defer gpa.free(root);
             try c.environ.put("SystemRoot", root);
@@ -144,11 +130,9 @@ const Command = struct {
     }
 };
 
-/// Starts temui with `args`. Its output is dropped.
 pub fn spawn(in: *const Instances, args: []const []const u8) !std.process.Child {
     var c: Command = try .init(in, args);
     defer c.deinit();
-    // A test run in a background job ignores SIGINT, and so would the child.
     const restore = withoutInheritedSigintIgnore();
     defer restore.undo();
     return std.process.spawn(testing.io, .{
@@ -160,14 +144,12 @@ pub fn spawn(in: *const Instances, args: []const []const u8) !std.process.Child 
     });
 }
 
-/// Starts a detached run with `args` through the client library.
 pub fn detached(in: *const Instances, args: []const []const u8, stderr: *Io.Writer) !detach.Started {
     var c: Command = try .init(in, args);
     defer c.deinit();
     return client.spawn(testing.allocator, testing.io, c.argv.items[1..], .{ .exe = c.argv.items[0], .environ = &c.environ }, stderr);
 }
 
-/// `detached`, for a run that must start; its id.
 pub fn start(in: *const Instances, args: []const []const u8) !registry.Id {
     var err: Io.Writer.Allocating = .init(testing.allocator);
     defer err.deinit();
@@ -191,14 +173,10 @@ pub const Output = struct {
     }
 };
 
-/// Runs temui with `args` until it has ended and nothing holds its output
-/// open. (On Windows a run that hangs ends only by the test's own timeout:
-/// Zig 0.17.1 can't cancel the reads of its output.)
 pub fn run(in: *const Instances, args: []const []const u8) !Output {
     return in.runWith(args, null);
 }
 
-/// `run`, with `stdin` as its input.
 pub fn runWith(in: *const Instances, args: []const []const u8, stdin: ?[]const u8) !Output {
     return in.runCommand(args, stdin) catch |err| {
         in.printLog();
@@ -206,7 +184,6 @@ pub fn runWith(in: *const Instances, args: []const []const u8, stdin: ?[]const u
     };
 }
 
-/// `std.process.run`, which has no stdin.
 fn runCommand(in: *const Instances, args: []const []const u8, stdin: ?[]const u8) !Output {
     const io = testing.io;
     const gpa = testing.allocator;
@@ -241,8 +218,6 @@ fn runCommand(in: *const Instances, args: []const []const u8, stdin: ?[]const u8
     return .{ .term = term, .stdout = out, .stderr = try output.toOwnedSlice(1) };
 }
 
-/// Runs temui with `args`, and checks its exit status and its output: all of
-/// stdout, and a part of stderr (empty: nothing there).
 pub fn expectRun(in: *const Instances, args: []const []const u8, code: u8, stdout: []const u8, stderr: []const u8) !void {
     const r = try in.run(args);
     defer r.deinit();
@@ -253,8 +228,6 @@ pub fn expectRun(in: *const Instances, args: []const []const u8, code: u8, stdou
     try testing.expectEqual(std.process.Child.Term{ .exited = code }, r.term);
 }
 
-/// Runs `ctl` with `args` on the one instance there is, and checks its exit
-/// status and for `part` in what it printed.
 pub fn expectCtl(in: *const Instances, args: []const []const u8, code: u8, part: []const u8) !void {
     const id = id: {
         var l = try in.list();

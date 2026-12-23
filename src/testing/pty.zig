@@ -1,8 +1,3 @@
-//! A pty harness for the end-to-end smoke tests (POSIX): runs the built
-//! `temui` as a subprocess on a pseudo-terminal, feeds it a script of steps
-//! and collects its output and log. Used by `play/smoke_test.zig` and
-//! `browse/smoke_test.zig`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
@@ -19,38 +14,23 @@ const glibc_2_28_pty = struct {
     extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 };
 
-/// How long one step may wait, and the exit after the last: a hang guard,
-/// not a speed check (D14).
 const timeout_ns = 30 * std.time.ns_per_s;
-/// `_IOW('t', 103, struct winsize)`; std.c lacks it for Darwin.
 const tiocswinsz = if (builtin.os.tag.isDarwin()) @as(c_int, @bitCast(@as(u32, 0x80087467))) else c.T.IOCSWINSZ;
 
-/// One script step: `bytes` is written to the pty once the alternate screen
-/// is up and what the step waits for has appeared since the previous step
-/// was sent. A step waits for the effect of the one before it, never for a
-/// fixed time (D14).
 pub const Step = struct {
     bytes: []const u8,
-    /// Text the log must gain.
     log: ?[]const u8 = null,
-    /// Bytes the pty output must gain.
     out: ?[]const u8 = null,
-    /// Sent to the child after `bytes`.
     signal: ?posix.SIG = null,
     hangup: enum { none, with_sighup, without_sighup } = .none,
-    /// Run after `bytes`, on a thread of its own, as the child must not
-    /// wait for its output to be read meanwhile. The next step (or the end)
-    /// waits until it is done.
     act: ?Act = null,
 };
 
-/// Something a test does to the child from outside its terminal.
 pub const Act = struct {
     ctx: *const anyopaque,
     func: *const fn (ctx: *const anyopaque) anyerror!void,
 };
 
-/// The step's `Act` under way.
 const Acting = struct {
     act: Act,
     thread: std.Thread = undefined,
@@ -66,9 +46,7 @@ const Acting = struct {
 };
 
 pub const Run = struct {
-    /// The raw `waitpid` status.
     status: u32,
-    /// Everything the child wrote to the terminal.
     out: std.ArrayList(u8),
     log_text: []u8,
 
@@ -85,7 +63,6 @@ pub const Run = struct {
         std.debug.print("status {d}; pty output:\n{f}\nlog:\n{s}\n", .{ r.status, std.ascii.hexEscape(r.out.items, .lower), r.log_text });
     }
 
-    /// Fails, dumping the run, unless the child exited with `code`.
     pub fn expectExit(r: *const Run, code: u8) !void {
         if (r.exitCode() == code) return;
         std.debug.print("expected exit {d}\n", .{code});
@@ -93,21 +70,15 @@ pub const Run = struct {
         return error.TestUnexpectedResult;
     }
 
-    /// Where the child left the alternate screen.
     pub fn leaveAt(r: *const Run) error{NoAltScreenLeave}!usize {
         return std.mem.find(u8, r.out.items, "\x1b[?1049l") orelse error.NoAltScreenLeave;
     }
 };
 
 pub const Spawn = struct {
-    /// The arguments after the program name.
     args: []const [:0]const u8,
-    /// The `--log-file` given in `args` (absolute): read after the run.
     log_path: [:0]const u8,
-    /// `NAME=value` entries besides `TERM`. Without a `TEMUI_RUNTIME_DIR`
-    /// the child gets one of its own, so it never registers in the user's.
     env: []const [:0]const u8 = &.{},
-    /// The child's working directory (absolute), if not this one.
     cwd: ?[:0]const u8 = null,
 };
 
@@ -169,9 +140,6 @@ fn forkChild(child: *const PreparedChild, pty: ChildPty) error{ForkFailed}!c.pid
     c._exit(122);
 }
 
-/// Runs the built binary on a pty, writing `script` once the alternate
-/// screen is entered. Reads the pty until the child has exited and its
-/// output is drained, so it never blocks writing to the terminal.
 pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run {
     var child = try prepareChild(gpa, spawn);
     defer child.deinit(gpa);
@@ -199,15 +167,11 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             return std.Io.Clock.awake.now(testing.io).nanoseconds;
         }
     }.f;
-    // The current wait (a step, or the exit after the last) started here.
     var since = now();
     var next_step: usize = 0;
-    // Where the next step's `out` and `log` are searched from. The output
-    // mark is null until the alternate screen is entered.
     var out_mark: ?usize = null;
     var log_mark: usize = 0;
     var acting: ?Acting = null;
-    // An act that still runs ends by its own deadlines.
     defer if (acting) |*a| a.thread.join();
     while (true) {
         if (acting) |*a| if (a.done.load(.acquire)) {
@@ -250,7 +214,6 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             defer if (log_now) |l| gpa.free(l);
             const log_ok = if (log_now) |l| if (st.log) |want| std.mem.find(u8, l[@min(log_mark, l.len)..], want) != null else true else false;
             if (out_ok and log_ok) {
-                // Marked before writing: the reply may come at once.
                 out_mark = out.items.len;
                 log_mark = log_now.?.len;
                 if (c.write(master, st.bytes.ptr, st.bytes.len) != @as(isize, @intCast(st.bytes.len))) return error.WriteFailed;
@@ -269,7 +232,6 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             }
         };
         if (master < 0) {
-            // The terminal is gone: only the exit is left to wait for.
             if (acting == null and c.waitpid(pid, &status, c.W.NOHANG) == pid) break;
             std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
             continue;
@@ -293,10 +255,8 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
         }
         if (c.waitpid(pid, &status, c.W.NOHANG) == pid) {
             exited = true;
-            continue; // drain what's left
+            continue;
         }
-        // The master reports a hangup (no data) while no slave is open, so
-        // poll returns at once; don't spin.
         if (ready > 0) std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
     }
     if (next_step < script.len) {
@@ -307,8 +267,6 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     return .{ .status = @bitCast(status), .out = out, .log_text = try readLog(gpa, spawn.log_path) };
 }
 
-/// The log so far; empty before it exists (and when temui stops before
-/// logging starts: a config error).
 fn readLog(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(4 << 20)) catch |err| switch (err) {
         error.FileNotFound => try gpa.alloc(u8, 0),
@@ -316,7 +274,6 @@ fn readLog(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     };
 }
 
-/// `needle` occurs in `out[from..to]`.
 pub fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8) !void {
     const end = @min(to, out.len);
     if (std.mem.find(u8, out[from..end], needle) != null) return;
@@ -324,7 +281,6 @@ pub fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8
     return error.TestUnexpectedResult;
 }
 
-/// `needle` occurs exactly `n` times in `log_text`.
 pub fn expectCount(log_text: []const u8, needle: []const u8, n: usize) !void {
     const got = std.mem.count(u8, log_text, needle);
     if (got == n) return;

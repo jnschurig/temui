@@ -1,17 +1,9 @@
-//! Atomic file writes in one directory. Every write goes to a dot-prefixed
-//! temporary file created exclusively next to its final name, and is renamed
-//! into place, so an interrupted write never leaves a partial file under the
-//! final name. Used by the cores directory, `state.json`, `controls.lua`
-//! and every save file (with `keep_bak`).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 
 const log = std.log.scoped(.atomic_file);
 
-/// Temporary files older than this are left by a killed run; younger ones
-/// may belong to a concurrent writer.
 pub const default_temp_max_age: Io.Duration = .fromSeconds(60 * 60);
 
 const max_file_name = 255;
@@ -23,8 +15,6 @@ fn tempNameLen(final_len: usize) usize {
     return ".".len + final_len + ".".len + 2 * token_len + ".tmp".len;
 }
 
-/// A temporary file in `dir`. Write through `file`, `close` it (it is synced
-/// first), then `commit` it into place; `discard` it on any failure.
 pub const Temp = struct {
     io: Io,
     dir: Io.Dir,
@@ -43,8 +33,6 @@ pub const Temp = struct {
         return t.final_name[0..t.final_len];
     }
 
-    /// Syncs and closes the file, so it can be loaded or renamed (Windows
-    /// can't rename an open file).
     pub fn close(t: *Temp) !void {
         if (!t.open) return;
         t.open = false;
@@ -52,14 +40,11 @@ pub const Temp = struct {
         try t.file.sync(t.io);
     }
 
-    /// Renames the temporary file over the final name.
     pub fn commit(t: *Temp) !void {
         try t.close();
         t.dir.rename(t.name(), t.dir, t.finalName(), t.io) catch |err| return inUse(Io.Dir.RenameError, err);
     }
 
-    /// Closes and deletes the temporary file, ignoring failures: it is
-    /// already a failure path, and `sweepTemps` catches what is left.
     pub fn discard(t: *Temp) void {
         if (t.open) {
             t.open = false;
@@ -71,33 +56,26 @@ pub const Temp = struct {
     }
 };
 
-/// Creates a temporary file for `final_name` in `dir`, which `Temp.commit`
-/// renames into place.
 pub fn createTemp(io: Io, dir: Io.Dir, final_name: []const u8) !Temp {
     var token: [token_len]u8 = undefined;
     io.random(&token);
     return createTempWith(io, dir, final_name, token);
 }
 
-/// `createTemp` with a chosen token, so tests can collide on purpose.
 fn createTempWith(io: Io, dir: Io.Dir, final_name: []const u8, token: [token_len]u8) !Temp {
     if (final_name.len > max_name) return error.NameTooLong;
     var t: Temp = .{ .io = io, .dir = dir, .file = undefined, .final_name = undefined, .final_len = final_name.len, .name_len = 0 };
     @memcpy(t.final_name[0..final_name.len], final_name);
     t.name_len = tempName(&t.name_buf, final_name, token).len;
-    // Exclusive: a pre-placed file or symlink can't redirect the write.
     t.file = try dir.createFile(io, t.name(), .{ .exclusive = true });
     t.open = true;
     return t;
 }
 
 pub const WriteOptions = struct {
-    /// Keep the file being replaced as `<name>.bak`.
     keep_bak: bool = false,
 };
 
-/// Writes `bytes` to `name` in `dir` atomically. A failed write returns its
-/// cause (`NoSpaceLeft`, `AccessDenied`, …).
 pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, opts: WriteOptions) !void {
     var t = try createTemp(io, dir, name);
     errdefer t.discard();
@@ -121,18 +99,12 @@ fn replaceKeepingBak(t: *Temp) !void {
     };
 }
 
-/// `writeAtomic` into `dir_path` under `root`, creating the directory first.
 pub fn writeAtomicIn(io: Io, root: Io.Dir, dir_path: []const u8, name: []const u8, bytes: []const u8, opts: WriteOptions) !void {
     var dir = try root.createDirPathOpen(io, dir_path, .{});
     defer dir.close(io);
     return writeAtomic(io, dir, name, bytes, opts);
 }
 
-/// Deletes temporary files (`.{name}.{token}.tmp{ext}`) in `dir` older than
-/// `max_age`, left by a killed run. `dir` must be opened with
-/// `.iterate = true`. The age limit keeps a concurrent writer's files safe.
-/// Best effort: a file that can't be deleted is logged and left. Returns how
-/// many were deleted.
 pub fn sweepTemps(io: Io, dir: Io.Dir, now: Io.Timestamp, max_age: Io.Duration) !u32 {
     var deleted: u32 = 0;
     var it = dir.iterate();
@@ -159,8 +131,6 @@ pub fn sweepTemps(io: Io, dir: Io.Dir, now: Io.Timestamp, max_age: Io.Duration) 
 
 const TempNameBuf = [tempNameLen(max_name)]u8;
 
-/// `.{stem}.{token}.tmp{ext}`: the extension stays last, so Windows
-/// `LoadLibrary` doesn't append `.dll` when the post-install check loads it.
 fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [token_len]u8) []const u8 {
     const dot = std.mem.findScalarLast(u8, final_name, '.') orelse final_name.len;
     const hex = std.fmt.bytesToHex(token, .lower);
@@ -171,8 +141,6 @@ fn isTempName(n: []const u8) bool {
     return n.len > 1 and n[0] == '.' and std.mem.find(u8, n, ".tmp") != null;
 }
 
-/// On Windows an open or loaded file can't be replaced or deleted; say so
-/// plainly.
 pub fn inUse(E: type, err: E) (E || error{InUse}) {
     if (builtin.os.tag == .windows) switch (err) {
         error.AccessDenied, error.FileBusy => return error.InUse,
@@ -180,8 +148,6 @@ pub fn inUse(E: type, err: E) (E || error{InUse}) {
     };
     return err;
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const tmp_mod = @import("../testing/tmp.zig");
