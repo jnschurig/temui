@@ -140,7 +140,7 @@ pub fn run(
 
 /// Remembers `rom` and `core` (made absolute) as the last ROM played.
 fn remember(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, store: *state.Store, rom: []const u8, core: []const u8) !void {
-    const cwd = try working.workingDir(gpa, io, env);
+    const cwd = try working.logicalWorkingDir(gpa, io, env);
     defer gpa.free(cwd);
     const abs_rom = try path.join(gpa, cwd, rom, builtin.os.tag);
     defer gpa.free(abs_rom);

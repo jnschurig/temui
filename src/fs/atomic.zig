@@ -14,10 +14,14 @@ const log = std.log.scoped(.atomic_file);
 /// may belong to a concurrent writer.
 pub const default_temp_max_age: Io.Duration = .fromSeconds(60 * 60);
 
-/// The longest final name `createTemp` takes: a named save state with its
-/// `.bak` suffix (`<160-byte name>.state.bak`, D11) with room to spare. Its
-/// temporary name stays under the usual 255-byte file name limit.
-pub const max_name = 200;
+const max_file_name = 255;
+const token_len = 8;
+
+pub const max_name = max_file_name - tempNameLen(0);
+
+fn tempNameLen(final_len: usize) usize {
+    return ".".len + final_len + ".".len + 2 * token_len + ".tmp".len;
+}
 
 /// A temporary file in `dir`. Write through `file`, `close` it (it is synced
 /// first), then `commit` it into place; `discard` it on any failure.
@@ -70,13 +74,13 @@ pub const Temp = struct {
 /// Creates a temporary file for `final_name` in `dir`, which `Temp.commit`
 /// renames into place.
 pub fn createTemp(io: Io, dir: Io.Dir, final_name: []const u8) !Temp {
-    var token: [8]u8 = undefined;
+    var token: [token_len]u8 = undefined;
     io.random(&token);
     return createTempWith(io, dir, final_name, token);
 }
 
 /// `createTemp` with a chosen token, so tests can collide on purpose.
-fn createTempWith(io: Io, dir: Io.Dir, final_name: []const u8, token: [8]u8) !Temp {
+fn createTempWith(io: Io, dir: Io.Dir, final_name: []const u8, token: [token_len]u8) !Temp {
     if (final_name.len > max_name) return error.NameTooLong;
     var t: Temp = .{ .io = io, .dir = dir, .file = undefined, .final_name = undefined, .final_len = final_name.len, .name_len = 0 };
     @memcpy(t.final_name[0..final_name.len], final_name);
@@ -98,25 +102,20 @@ pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8, opt
     var t = try createTemp(io, dir, name);
     errdefer t.discard();
     try t.file.writeStreamingAll(io, bytes);
-    if (!opts.keep_bak) return t.commit();
+    if (opts.keep_bak) try replaceKeepingBak(&t) else try t.commit();
+}
 
-    // Synced and closed before the old file is touched.
+fn replaceKeepingBak(t: *Temp) !void {
     try t.close();
+    const name = t.finalName();
     var bak_buf: [max_name + ".bak".len]u8 = undefined;
     const bak = std.mem.print(&bak_buf, "{s}.bak", .{name}) catch unreachable;
-    // Old → .bak, then temp → final: a crash in between leaves the old
-    // file under .bak, never nothing.
-    var moved = false;
-    if (dir.rename(name, dir, bak, io)) |_| {
-        moved = true;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
+    const had_old = if (t.dir.rename(name, t.dir, bak, t.io)) |_| true else |err| switch (err) {
+        error.FileNotFound => false,
         else => return inUse(Io.Dir.RenameError, err),
-    }
+    };
     t.commit() catch |err| {
-        // The new bytes are lost (the temp is discarded); put the old file
-        // back under its name rather than leave only the .bak.
-        if (moved) dir.rename(bak, dir, name, io) catch |e|
+        if (had_old) t.dir.rename(bak, t.dir, name, t.io) catch |e|
             log.err("could not restore {s} from {s}: {t}", .{ name, bak, e });
         return err;
     };
@@ -158,11 +157,11 @@ pub fn sweepTemps(io: Io, dir: Io.Dir, now: Io.Timestamp, max_age: Io.Duration) 
     return deleted;
 }
 
-const TempNameBuf = [1 + max_name + 1 + 16 + ".tmp".len]u8;
+const TempNameBuf = [tempNameLen(max_name)]u8;
 
 /// `.{stem}.{token}.tmp{ext}`: the extension stays last, so Windows
 /// `LoadLibrary` doesn't append `.dll` when the post-install check loads it.
-fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [8]u8) []const u8 {
+fn tempName(buf: *TempNameBuf, final_name: []const u8, token: [token_len]u8) []const u8 {
     const dot = std.mem.findScalarLast(u8, final_name, '.') orelse final_name.len;
     const hex = std.fmt.bytesToHex(token, .lower);
     return std.mem.print(buf, ".{s}.{s}.tmp{s}", .{ final_name[0..dot], &hex, final_name[dot..] }) catch unreachable;
@@ -221,6 +220,30 @@ test "keep_bak keeps the replaced file, and only when there is one" {
         defer gpa.free(got);
         try testing.expectEqualStrings(f[1], got);
     }
+}
+
+test "a failed commit puts the old file back" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeAtomic(testing.io, tmp.dir, "a.srm", "old", .{});
+    var t = try createTemp(testing.io, tmp.dir, "a.srm");
+    try t.close();
+    try tmp.dir.deleteFile(testing.io, t.name());
+    try testing.expectError(error.FileNotFound, replaceKeepingBak(&t));
+    const got = try tmp.dir.readFileAlloc(testing.io, "a.srm", gpa, .limited(16));
+    defer gpa.free(got);
+    try testing.expectEqualStrings("old", got);
+    try testing.expectEqual(@as(usize, 1), try tmp_mod.countEntries(tmp.dir));
+}
+
+test "the longest name's temporary name fits the file name limit" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const longest: [max_name]u8 = @splat('a');
+    var t = try createTemp(testing.io, tmp.dir, &longest);
+    defer t.discard();
+    try testing.expectEqual(@as(usize, max_file_name), t.name().len);
 }
 
 test "temp files are created exclusively" {

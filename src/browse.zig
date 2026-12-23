@@ -98,7 +98,7 @@ pub fn run(
 
     var store: state.Store = .open(gpa, io, env);
     defer store.deinit();
-    const cwd = try working.workingDir(gpa, io, env);
+    const cwd = try working.logicalWorkingDir(gpa, io, env);
     defer gpa.free(cwd);
     const roms_dir: ?[]u8 = if (b.roms_dir) |d| try path.join(gpa, cwd, d, os) else null;
     defer if (roms_dir) |d| gpa.free(d);

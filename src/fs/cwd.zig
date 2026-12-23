@@ -14,7 +14,7 @@ const is_windows = os == .windows;
 /// The working directory, logical where the shell says so: `$PWD` when it
 /// is absolute and names the working directory, else the real path. If
 /// neither works (the directory was deleted), `$PWD` as given, else the root.
-pub fn workingDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
+pub fn logicalWorkingDir(gpa: Allocator, io: Io, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
     const pwd: ?[]const u8 = if (is_windows) null else if (env.get("PWD")) |p| (if (path.isAbsolute(p, os)) p else null) else null;
     if (pwd) |p| if (sameAsCwd(io, p)) return path.normalize(gpa, p, os);
     const real = std.process.currentPathAlloc(io, gpa) catch |err| {
@@ -39,6 +39,7 @@ fn sameAsCwd(io: Io, p: []const u8) bool {
 // ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
+const logs = @import("../testing/logs.zig");
 
 test "sameAsCwd compares real paths" {
     if (is_windows) return error.SkipZigTest;
@@ -48,4 +49,49 @@ test "sameAsCwd compares real paths" {
     const parent = Io.Dir.path.dirname(cwd) orelse return error.SkipZigTest;
     try testing.expect(!sameAsCwd(testing.io, parent));
     try testing.expect(!sameAsCwd(testing.io, "/no/such/dir/for/temui"));
+}
+
+test "logicalWorkingDir keeps a symlink that PWD names, and ignores a wrong PWD" {
+    if (is_windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const real = try std.process.currentPathAlloc(testing.io, gpa);
+    defer gpa.free(real);
+    try tmp.dir.symLink(testing.io, real, "link", .{ .is_directory = true });
+    const tmp_path = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(tmp_path);
+    const link = try Io.Dir.path.join(gpa, &.{ tmp_path, "link" });
+    defer gpa.free(link);
+    try expectWorkingDir(link, link);
+    try expectWorkingDir(real, tmp_path);
+    try expectWorkingDir(real, "link");
+    try expectWorkingDir(real, null);
+}
+
+test "logicalWorkingDir falls back to PWD, then the root, when the directory was deleted" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var before = try Io.Dir.cwd().openDir(testing.io, ".", .{});
+    defer before.close(testing.io);
+    var gone = try tmp.dir.createDirPathOpen(testing.io, "gone", .{});
+    defer gone.close(testing.io);
+    try std.process.setCurrentDir(testing.io, gone);
+    defer std.process.setCurrentDir(testing.io, before) catch |err| std.debug.panic("cannot return to the working directory: {t}", .{err});
+    try tmp.dir.deleteDir(testing.io, "gone");
+    const level = logs.quiet();
+    defer logs.restore(level);
+    try expectWorkingDir("/was/here", "/was/here");
+    try expectWorkingDir("/", null);
+}
+
+fn expectWorkingDir(want: []const u8, pwd: ?[]const u8) !void {
+    const gpa = testing.allocator;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    if (pwd) |p| try env.put("PWD", p);
+    const got = try logicalWorkingDir(gpa, testing.io, &env);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(want, got);
 }

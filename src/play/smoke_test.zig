@@ -449,7 +449,7 @@ test "play: the terminal going away (SIGHUP) still writes the resume state and S
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
     var r = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
-        .{ .bytes = "", .log = "info(play): stats: ", .close_pty = true },
+        .{ .bytes = "", .log = "info(play): stats: ", .hangup = .with_sighup },
     });
     defer r.deinit(gpa);
     try expectKilledBy(&r, .HUP);
@@ -464,7 +464,7 @@ test "play: a draw that fails because the terminal is gone, before any SIGHUP, s
     // Closed inside a long frame, so what follows is a draw, not a wait
     // (which would report the terminal's input closed).
     var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", testcore.stall_key ++ "=30" }, &.{
-        .{ .bytes = "", .log = "temui test core: stalling after 30 frames", .close_pty = true, .no_hup = true },
+        .{ .bytes = "", .log = "temui test core: stalling after 30 frames", .hangup = .without_sighup },
     });
     defer r.deinit(gpa);
     try sd.expectSaved(&r);

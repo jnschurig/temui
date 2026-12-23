@@ -149,7 +149,7 @@ pub fn spawn(in: *const Instances, args: []const []const u8) !std.process.Child 
     var c: Command = try .init(in, args);
     defer c.deinit();
     // A test run in a background job ignores SIGINT, and so would the child.
-    const restore = defaultInterrupt();
+    const restore = withoutInheritedSigintIgnore();
     defer restore.undo();
     return std.process.spawn(testing.io, .{
         .argv = c.argv.items,
@@ -284,7 +284,7 @@ const Interrupt = struct {
     }
 };
 
-fn defaultInterrupt() Interrupt {
+fn withoutInheritedSigintIgnore() Interrupt {
     if (is_windows) return .{ .before = {} };
     const posix = std.posix;
     var i: Interrupt = undefined;
