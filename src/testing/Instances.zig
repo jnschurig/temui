@@ -167,6 +167,19 @@ pub fn detached(in: *const Instances, args: []const []const u8, stderr: *Io.Writ
     return client.spawn(testing.allocator, testing.io, c.argv.items[1..], .{ .exe = c.argv.items[0], .environ = &c.environ }, stderr);
 }
 
+/// `detached`, for a run that must start; its id.
+pub fn start(in: *const Instances, args: []const []const u8) !registry.Id {
+    var err: Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    switch (try in.detached(args, &err.writer)) {
+        .id => |id| return id,
+        .failed => |code| {
+            std.debug.print("exit {d}: {s}\n", .{ code, err.written() });
+            return error.RunFailed;
+        },
+    }
+}
+
 pub const Output = struct {
     term: std.process.Child.Term,
     stdout: []u8,

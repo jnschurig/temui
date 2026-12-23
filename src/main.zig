@@ -510,6 +510,7 @@ test {
     _ = @import("control/Instance.zig");
     _ = @import("control/client.zig");
     _ = @import("control/Sync.zig");
+    _ = @import("control/e2e_test.zig");
     _ = ls;
     _ = ctl;
     _ = detach;

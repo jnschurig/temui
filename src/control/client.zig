@@ -299,15 +299,6 @@ const wait = @import("../testing/wait.zig");
 const rom = @import("test_options").testcore_rom;
 const temui_log = @import("../log.zig");
 
-/// A detached run of the test core, by `spawn`.
-fn start(in: *const Instances, args: []const []const u8) !registry.Id {
-    var err: Io.Writer.Allocating = .init(testing.allocator);
-    defer err.deinit();
-    const r = try in.detached(args, &err.writer);
-    if (r == .failed) std.debug.print("{s}\n", .{err.written()});
-    return r.id;
-}
-
 fn listAll(in: *const Instances, timeout: Io.Duration) !Listing {
     var dir = try Io.Dir.cwd().openDir(testing.io, in.path, .{ .iterate = true });
     defer dir.close(testing.io);
@@ -364,7 +355,7 @@ test "spawn, then drive the run over a connection" {
     var in: Instances = try .init();
     defer in.deinit();
     defer in.killAll();
-    const id = try start(&in, &.{ "--rom", rom, "--paused", "--name", "bot" });
+    const id = try in.start(&.{ "--rom", rom, "--paused", "--name", "bot" });
     var entries = try in.list();
     defer entries.deinit();
     try testing.expectEqual(1, entries.entries.len);
@@ -432,9 +423,9 @@ test "list: running, paused, busy and foreign instances" {
     var in: Instances = try .init();
     defer in.deinit();
     defer in.killAll();
-    const running = try start(&in, &.{ "--rom", rom, "--speed", "1" });
-    const paused = try start(&in, &.{ "--rom", rom, "--paused", "--frames", "600" });
-    const busy = try start(&in, &.{ "--rom", rom, "--paused" });
+    const running = try in.start(&.{ "--rom", rom, "--speed", "1" });
+    const paused = try in.start(&.{ "--rom", rom, "--paused", "--frames", "600" });
+    const busy = try in.start(&.{ "--rom", rom, "--paused" });
     var foreign: Fake = undefined;
     try foreign.init(&in, .{ .protocol = proto.version + 1 });
     defer foreign.deinit();
@@ -493,7 +484,7 @@ test "list: more instances than threads, and none" {
     var in: Instances = try .init();
     defer in.deinit();
     defer in.killAll();
-    const id = try start(&in, &.{ "--rom", rom, "--paused" });
+    const id = try in.start(&.{ "--rom", rom, "--paused" });
     var fakes: [max_threads + 4]Fake = undefined;
     var n: usize = 0;
     defer for (fakes[0..n]) |*f| f.deinit();
