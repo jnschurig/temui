@@ -1,6 +1,3 @@
-//! The shm objects and temp files that kitty graphics' `shm` and `file`
-//! transports (`caps.Transport`) name. POSIX-only.
-
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -20,7 +17,6 @@ pub fn defaultTmpDir() []const u8 {
 }
 
 pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
-    // EXCL: never follow or reuse something already at this name.
     const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c.mode_t, 0o600));
     if (fd < 0) return error.TempFileOpen;
     defer _ = c.close(fd);

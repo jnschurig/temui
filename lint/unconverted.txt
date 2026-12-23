@@ -117,16 +117,6 @@ src/saves/state_file.zig
 src/saves/States.zig
 src/saves/Writer.zig
 src/state.zig
-src/term/caps.zig
-src/term/console_keys.zig
-src/term/detect.zig
-src/term/key_decoder.zig
-src/term/keys.zig
-src/term/kitty_objects.zig
-src/term/replies.zig
-src/term/session.zig
-src/term/table.zig
-src/term/text.zig
 src/time.zig
 testcore/main.zig
 testcore/spec.zig

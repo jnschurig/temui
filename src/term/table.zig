@@ -1,21 +1,15 @@
-//! A table as plain text, for `core list` and `ls`: columns as wide as their
-//! widest cell, two spaces apart.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const text = @import("text.zig");
 
 pub const Cell = struct {
     s: []const u8,
-    /// How wide `s` shows.
     cells: usize,
 
     pub fn ascii(s: []const u8) Cell {
         return .{ .s = s, .cells = s.len };
     }
 
-    /// `s`, which may hold anything, made fit to print and cut to
-    /// `max_cells`. Null when nothing is left.
     pub fn clean(arena: std.mem.Allocator, s: []const u8, max_cells: usize) error{OutOfMemory}!?Cell {
         var w: Writer.Allocating = .init(arena);
         const cells = text.writeClean(&w.writer, s, max_cells) catch return error.OutOfMemory;
