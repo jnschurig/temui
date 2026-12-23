@@ -1,32 +1,14 @@
-//! A lock-free single-producer/single-consumer ring of interleaved stereo
-//! `f32` frames, between the play loop (producer) and the device callback
-//! (consumer).
-//!
-//! Indices are free-running 64-bit frame counters (they never wrap in
-//! practice); a slot is `index & mask`. The producer publishes frames by
-//! storing `write` (release) after copying them, the consumer frees slots by
-//! storing `read` (release) after copying them out.
-//!
-//! Flushing is the producer's to ask for: `cut` marks the current write index
-//! as `cut_at` and bumps `cut_gen`. While a cut is pending the consumer reads
-//! no further than `cut_at` (it may still play the stale frames' fade-out
-//! tail); when it's done fading it calls `applyCut`, which skips its read
-//! index to `cut_at` (never past it: frames written after the cut are kept)
-//! and acknowledges the generation. The consumer never flushes on its own.
-
 const std = @import("std");
 const Value = std.atomic.Value;
 
 const Ring = @This();
 
-/// `capacity` frames, interleaved: `2 · capacity` samples.
 buf: []f32,
 mask: u64,
 
 producer: Producer align(std.atomic.cache_line) = .{},
 consumer: Consumer align(std.atomic.cache_line) = .{},
 
-/// A ring of at least `min_frames` frames (rounded up to a power of two).
 pub fn init(gpa: std.mem.Allocator, min_frames: usize) error{OutOfMemory}!Ring {
     const cap = std.math.ceilPowerOfTwo(usize, @max(min_frames, 2)) catch return error.OutOfMemory;
     const buf = try gpa.alloc(f32, cap * 2);
@@ -39,12 +21,10 @@ pub fn deinit(r: *Ring, gpa: std.mem.Allocator) void {
     r.* = undefined;
 }
 
-/// In frames.
 pub fn capacity(r: *const Ring) usize {
     return @intCast(r.mask + 1);
 }
 
-/// Frames written and not yet read, stale ones included. Either side.
 pub fn fill(r: *const Ring) usize {
     const w = r.producer.write_idx.load(.acquire);
     const rd = r.consumer.read_idx.load(.acquire);
@@ -60,8 +40,6 @@ pub const Producer = struct {
     cut_at: Value(u64) = .init(0),
     cut_gen: Value(u32) = .init(0),
 
-    /// Copies as many of `frames` (interleaved stereo) as fit. Returns the
-    /// frames written; fewer than `frames.len / 2` is an overrun.
     pub fn write(p: *Producer, frames: []const f32) usize {
         std.debug.assert(frames.len % 2 == 0);
         const r: *Ring = @alignCast(@fieldParentPtr("producer", p));
@@ -74,19 +52,14 @@ pub const Producer = struct {
         return n;
     }
 
-    /// Asks the consumer to drop everything written so far, once it has faded
-    /// out. Frames written after this call are kept.
     pub fn cut(p: *Producer) void {
         p.cut_at.store(p.write_idx.load(.monotonic), .monotonic);
         _ = p.cut_gen.fetchAdd(1, .release);
     }
 
-    /// Frames written since the last cut and not yet read: what will actually
-    /// play. Stale frames waiting to be skipped don't count.
     pub fn fillSinceCut(p: *const Producer) usize {
         const r: *const Ring = @alignCast(@fieldParentPtr("producer", p));
         const w = p.write_idx.load(.monotonic);
-        // `read` only passes `cut_at` once the cut is applied.
         const from = @max(r.consumer.read_idx.load(.acquire), p.cut_at.load(.monotonic));
         return @intCast(w - from);
     }
@@ -96,14 +69,10 @@ pub const Consumer = struct {
     read_idx: Value(u64) = .init(0),
     cut_ack: Value(u32) = .init(0),
 
-    /// Copies up to `out.len / 2` frames into `out`, never past a pending cut.
-    /// Returns the frames read.
     pub fn read(c: *Consumer, out: []f32) usize {
         std.debug.assert(out.len % 2 == 0);
         const r: *const Ring = @alignCast(@fieldParentPtr("consumer", c));
         const rd = c.read_idx.load(.monotonic);
-        // The generation's acquire makes `cut_at` (and the write index it was
-        // taken from) visible.
         const pending = r.cutPending();
         var end = r.producer.write_idx.load(.acquire);
         if (pending) end = @min(end, r.producer.cut_at.load(.monotonic));
@@ -113,7 +82,6 @@ pub const Consumer = struct {
         return n;
     }
 
-    /// Skips the stale frames up to the latest cut and acknowledges it.
     pub fn applyCut(c: *Consumer) void {
         const r: *const Ring = @alignCast(@fieldParentPtr("consumer", c));
         const gen = r.producer.cut_gen.load(.acquire);
@@ -138,11 +106,8 @@ fn copyOut(r: *const Ring, at: u64, out: []f32) void {
     @memcpy(out[2 * first ..], r.buf[0 .. out.len - 2 * first]);
 }
 
-// ---- Tests -----------------------------------------------------------------
-
 const testing = std.testing;
 
-/// `n` frames numbered from `first`: (k, -k).
 fn numbered(buf: []f32, first: usize) []f32 {
     for (0..buf.len / 2) |i| {
         const k: f32 = @floatFromInt(first + i);
@@ -173,13 +138,12 @@ test "full, empty and wrap-around" {
     var out: [2 * 12]f32 = undefined;
 
     try testing.expectEqual(0, r.consumer.read(&out));
-    try testing.expectEqual(8, r.producer.write(numbered(&in, 0))); // 12 offered: overrun
+    try testing.expectEqual(8, r.producer.write(numbered(&in, 0)));
     try testing.expectEqual(8, r.fill());
     try testing.expectEqual(0, r.producer.write(numbered(in[0..2], 8)));
 
     try testing.expectEqual(5, r.consumer.read(out[0 .. 2 * 5]));
     try expectFrames(out[0 .. 2 * 5], 0);
-    // Writes 5 frames across the end of the buffer.
     try testing.expectEqual(5, r.producer.write(numbered(in[0 .. 2 * 5], 8)));
     try testing.expectEqual(8, r.consumer.read(&out));
     try expectFrames(out[0 .. 2 * 8], 5);
@@ -193,15 +157,14 @@ test "a cut skips the stale frames and keeps the ones written after it" {
     var in: [2 * 6]f32 = undefined;
     var out: [2 * 16]f32 = undefined;
 
-    _ = r.producer.write(numbered(&in, 0)); // 0..5 stale
+    _ = r.producer.write(numbered(&in, 0));
     try testing.expectEqual(2, r.consumer.read(out[0..4]));
     r.producer.cut();
-    _ = r.producer.write(numbered(in[0..8], 100)); // 100..103 fresh
+    _ = r.producer.write(numbered(in[0..8], 100));
     try testing.expect(r.cutPending());
     try testing.expectEqual(4, r.producer.fillSinceCut());
     try testing.expectEqual(8, r.fill());
 
-    // The fade-out tail reads stale frames only, up to the cut.
     try testing.expectEqual(1, r.consumer.read(out[0..2]));
     try expectFrames(out[0..2], 2);
     try testing.expectEqual(3, r.consumer.read(&out));
@@ -225,7 +188,7 @@ test "applying a cut before the stale frames are read skips them" {
     r.producer.cut();
     try testing.expectEqual(0, r.producer.fillSinceCut());
     _ = r.producer.write(numbered(in[0..4], 50));
-    r.producer.cut(); // a second cut before the first is applied
+    r.producer.cut();
     _ = r.producer.write(numbered(in[0..6], 60));
     try testing.expectEqual(3, r.producer.fillSinceCut());
     r.consumer.applyCut();
@@ -264,7 +227,7 @@ test "concurrent producer and consumer move 10 M frames in order" {
                     done += w;
                 }
                 next += n;
-                chunk = chunk * 7 % 691 + 1; // varied sizes, 1..691
+                chunk = chunk * 7 % 691 + 1;
             }
         }
     };

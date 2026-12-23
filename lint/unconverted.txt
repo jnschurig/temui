@@ -16,13 +16,7 @@ docs/bench/09-data/verify.sh
 scripts/check_tests.zig
 scripts/stress-tests.sh
 scripts/test_runner.zig
-src/audio/Gain.zig
 src/audio/ma_shim.c
-src/audio/ma.zig
-src/audio/Output.zig
-src/audio/pace.zig
-src/audio/Ring.zig
-src/audio/test_tone.zig
 src/browse.zig
 src/browse/Browser.zig
 src/browse/Installer.zig

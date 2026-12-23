@@ -1,7 +1,3 @@
-//! Bindings to `ma_shim.c`, the narrow C ABI over miniaudio (vendor/miniaudio).
-//! The shim is declared here with `extern fn` rather than translating the
-//! ~97k-line header.
-
 const std = @import("std");
 
 const log = std.log.scoped(.audio);
@@ -9,12 +5,10 @@ const log = std.log.scoped(.audio);
 extern fn temui_ma_version() callconv(.c) [*:0]const u8;
 extern fn temui_ma_result_description(result: c_int) callconv(.c) [*:0]const u8;
 
-/// miniaudio's version, e.g. "0.11.26".
 pub fn version() []const u8 {
     return std.mem.span(temui_ma_version());
 }
 
-/// A miniaudio result code other than success.
 pub const Failure = struct {
     code: c_int,
 
@@ -27,19 +21,11 @@ pub const Failure = struct {
     }
 };
 
-// ---- Playback device -------------------------------------------------------
-
-/// Fills all `frames` interleaved stereo frames of `out`. Runs on the device's
-/// real-time thread: it must not allocate, lock or log.
 pub const RealtimeDataFn = *const fn (user: ?*anyopaque, out: [*]f32, frames: u32) callconv(.c) void;
-/// Runs on a miniaudio or backend thread.
 pub const EventFn = *const fn (user: ?*anyopaque, event: Event) callconv(.c) void;
 
 pub const Event = enum(c_int) {
-    /// The device stopped: asked for (`stop`, `close`) or not (unplugged,
-    /// backend error). Not sent when the device is rerouted.
     stopped = 0,
-    /// The backend moved the stream to another device (e.g. a new default).
     rerouted = 1,
     interruption_began = 2,
     interruption_ended = 3,
@@ -56,12 +42,10 @@ const CConfig = extern struct {
     period_ms: u32,
 };
 
-/// What the backend granted.
 pub const Info = extern struct {
     backend_z: [32]u8,
     device_z: [256]u8,
     sample_rate: u32,
-    /// Frames per period at `sample_rate`; may exceed the period asked for.
     period_frames: u32,
     periods: u32,
 
@@ -80,8 +64,6 @@ extern fn temui_audio_open(config: *const CConfig, info: *Info, out: *?*Handle) 
 extern fn temui_audio_start(h: *Handle) callconv(.c) c_int;
 extern fn temui_audio_close(h: *Handle) callconv(.c) void;
 
-/// The system's default playback device: interleaved stereo `f32` at its
-/// native rate. miniaudio's warnings and errors go to the `audio` log scope.
 pub const Device = struct {
     handle: *Handle,
     info: Info,
@@ -90,11 +72,9 @@ pub const Device = struct {
         on_data: RealtimeDataFn,
         on_event: EventFn,
         user: ?*anyopaque,
-        /// A hint; backends may grant more (see `Info.period_frames`).
         period_ms: u32 = 10,
     };
 
-    /// Opens the device, stopped. On failure `failure` holds the reason.
     pub fn open(config: Config, failure: *Failure) error{AudioDevice}!Device {
         const c: CConfig = .{
             .on_data = config.on_data,
@@ -113,7 +93,6 @@ pub const Device = struct {
         return .{ .handle = handle.?, .info = info };
     }
 
-    /// Starts the callbacks. On failure `failure` holds the reason.
     pub fn start(d: *Device, failure: *Failure) error{AudioDevice}!void {
         const r = temui_audio_start(d.handle);
         if (r != 0) {
@@ -122,7 +101,6 @@ pub const Device = struct {
         }
     }
 
-    /// Stops the device if it's running and frees it.
     pub fn close(d: *Device) void {
         temui_audio_close(d.handle);
         d.* = undefined;
@@ -137,28 +115,21 @@ fn onLog(_: ?*anyopaque, level: c_int, msg: [*:0]const u8) callconv(.c) void {
     }
 }
 
-// ---- Resampler -------------------------------------------------------------
-
 const CResampler = opaque {};
 
 extern fn temui_resampler_init(rate_in: u32, rate_out: u32, result: *c_int) callconv(.c) ?*CResampler;
 extern fn temui_resampler_process(r: *CResampler, in: [*]const f32, in_frames: *u64, out: [*]f32, out_frames: *u64) callconv(.c) c_int;
 extern fn temui_resampler_uninit(r: *CResampler) callconv(.c) void;
 
-/// miniaudio's linear resampler with its low-pass filter, interleaved stereo
-/// `f32`.
 pub const Resampler = struct {
     r: *CResampler,
 
-    /// Fractional input rates (SNES: 32040.5 Hz) are kept to 1/1000 Hz.
     const scale = 1000;
 
-    /// `rate_in` is the core's rate (finite, > 0), `rate_out` the device's.
     pub fn init(rate_in: f64, rate_out: u32, failure: *Failure) error{Resampler}!Resampler {
         std.debug.assert(std.math.isFinite(rate_in) and rate_in > 0 and rate_out > 0);
         const in_scaled = @round(rate_in * scale);
         const max: f64 = std.math.maxInt(u32);
-        // Too fast to scale (MHz rates no core uses): drop the fraction.
         const in: u32, const out: u32 = if (in_scaled <= max and @as(u64, rate_out) * scale <= max)
             .{ @intFromFloat(in_scaled), rate_out * scale }
         else
@@ -178,19 +149,14 @@ pub const Resampler = struct {
 
     pub const Processed = struct { in: usize, out: usize };
 
-    /// Resamples interleaved stereo frames from `in` into `out` until either
-    /// runs out. Returns the frames consumed and written.
     pub fn process(rs: *Resampler, in: []const f32, out: []f32) Processed {
         var in_frames: u64 = in.len / 2;
         var out_frames: u64 = out.len / 2;
-        // Only fails on invalid arguments, which the slices rule out.
         const r = temui_resampler_process(rs.r, in.ptr, &in_frames, out.ptr, &out_frames);
         std.debug.assert(r == 0);
         return .{ .in = @intCast(in_frames), .out = @intCast(out_frames) };
     }
 };
-
-// ---- Tests -----------------------------------------------------------------
 
 test version {
     try std.testing.expectEqualStrings("0.11.26", version());
@@ -211,7 +177,7 @@ const test_tone = @import("test_tone.zig");
 
 fn expectResampled(rate_in: f64, rate_out: u32) !void {
     const gpa = std.testing.allocator;
-    const in_frames: usize = @intFromFloat(@floor(rate_in)); // 1 s
+    const in_frames: usize = @intFromFloat(@floor(rate_in));
     const in = try gpa.alloc(f32, in_frames * 2);
     defer gpa.free(in);
     var phase: u32 = 0;
@@ -222,7 +188,6 @@ fn expectResampled(rate_in: f64, rate_out: u32) !void {
     var failure: Failure = undefined;
     var rs = try Resampler.init(rate_in, rate_out, &failure);
     defer rs.deinit();
-    // In 10 ms pieces, as the play loop pushes a frame's worth at a time.
     var in_pos: usize = 0;
     var out_pos: usize = 0;
     const piece: usize = @intFromFloat(rate_in / 100.0);
@@ -239,7 +204,6 @@ fn expectResampled(rate_in: f64, rate_out: u32) !void {
         std.debug.print("{d} → {d}: {d} frames out, want {d:.2}\n", .{ rate_in, rate_out, out_pos, want });
         return error.TestUnexpectedResult;
     }
-    // Skipping the first 10 ms: the filter's warm-up.
     const hz = test_tone.measureHz(out[0 .. 2 * out_pos], 2, @floatFromInt(rate_out), rate_out / 100);
     if (@abs(hz - 440.0) > 0.5) {
         std.debug.print("{d} → {d}: {d:.3} Hz\n", .{ rate_in, rate_out, hz });
@@ -248,7 +212,6 @@ fn expectResampled(rate_in: f64, rate_out: u32) !void {
 }
 
 test "Resampler: the test core's tone keeps its length and pitch" {
-    // The test core on a 44.1 kHz device, and a SNES core on a 48 kHz one.
     try expectResampled(48000, 44100);
     try expectResampled(32040.5, 48000);
 }
