@@ -1,8 +1,3 @@
-//! The leader key (`input.leader`, D15): which events it is and how the UI
-//! names it. It is checked before every other binding in game mode, TUI
-//! mode and the browser, so a key it shares with another binding reaches
-//! only the menu; `config/conflicts.zig` finds those.
-
 const std = @import("std");
 const keys = @import("../term/keys.zig");
 const keyname = @import("../config/keyname.zig");
@@ -10,10 +5,6 @@ const keytable = @import("keytable.zig");
 
 pub const Key = keyname.Key;
 
-/// Whether `e` is the leader `k`. A printable leader is the character typed
-/// with no Ctrl, Alt or Super (so Shift-, isn't `,`); a function key is that
-/// key with no chord modifier; a Ctrl leader is that chord. Also matches
-/// the mode key (`input.mode_key`), a `.ctrl` or `.ctrl_named` key.
 pub fn matches(k: Key, e: keys.Event) bool {
     return switch (k) {
         .char => |c| !e.mods.chord() and e.produced() == c,
@@ -23,12 +14,10 @@ pub fn matches(k: Key, e: keys.Event) bool {
     };
 }
 
-/// A printable leader types itself in the browser's text prompts.
 pub fn printable(k: Key) bool {
     return k == .char;
 }
 
-/// How the UI names it: `Space`, `,`, `F1`, `Ctrl-G`, `Ctrl-Tab`.
 pub fn format(k: Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (k) {
         .char => |c| if (c == ' ') try w.writeAll("Space") else try w.writeByte(c),
@@ -42,7 +31,6 @@ pub fn fmt(k: Key) std.fmt.Alt(Key, format) {
     return .{ .data = k };
 }
 
-/// A press of `k`, as an input path would deliver it.
 pub fn event(k: Key) keys.Event {
     return switch (k) {
         .char => |c| keys.Event.typed(c),
@@ -51,8 +39,6 @@ pub fn event(k: Key) keys.Event {
         .ctrl_named => |n| .{ .key = .{ .named = n.key() }, .mods = .{ .ctrl = true } },
     };
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -69,7 +55,6 @@ test "matches: each kind of leader, and not its chords" {
     const comma = parse(",");
     try testing.expect(matches(comma, keys.Event.char(',')));
     try testing.expect(!matches(comma, keys.Event.char(' ')));
-    // Shift-, types `<`.
     try testing.expect(!matches(comma, .{ .key = .{ .char = ',' }, .shifted = '<', .mods = .{ .shift = true } }));
 
     const upper = parse("Q");
@@ -90,7 +75,6 @@ test "matches: each kind of leader, and not its chords" {
     try testing.expect(matches(ctab, .{ .key = .{ .named = .tab }, .mods = .{ .ctrl = true, .shift = true } }));
     try testing.expect(!matches(ctab, keys.Event.named(.tab)));
     try testing.expect(!matches(ctab, .{ .key = .{ .named = .tab }, .mods = .{ .ctrl = true, .super = true } }));
-    // Kitty's Ctrl-I is `i` with Ctrl, not Ctrl-Tab.
     try testing.expect(!matches(ctab, .{ .key = .{ .char = 'i' }, .mods = .{ .ctrl = true } }));
     try testing.expect(matches(parse("ctrl-i"), .{ .key = .{ .char = 'i' }, .mods = .{ .ctrl = true } }));
     try testing.expect(!matches(parse("ctrl-i"), keys.Event.named(.tab)));
@@ -98,7 +82,6 @@ test "matches: each kind of leader, and not its chords" {
     try testing.expect(matches(cesc, .{ .key = .{ .named = .escape }, .mods = .{ .ctrl = true } }));
     try testing.expect(!matches(cesc, keys.Event.named(.escape)));
 
-    // `event` round-trips through `matches`.
     for ([_]Key{
         space, comma,               upper,                   f1,   cg, parse("f12"), parse("ctrl-]"),
         ctab,  parse("ctrl-enter"), parse("ctrl-backspace"), cesc,

@@ -1,20 +1,3 @@
-//! Kitty graphics backend (D7). Frames go to the terminal at native
-//! resolution and the terminal scales them to the fitted cell box (`c=`,
-//! `r=`). Each instance owns two image ids and alternates them: frame N is
-//! transmitted and placed on one id, then the other id's placement is
-//! deleted, so there is never a moment with no image (a single id flickers
-//! in Ghostty).
-//!
-//! Transports, tried in the order detection chose: shared memory (`t=s`,
-//! RGBA), temp file (`t=t`, RGBA), inline zlib (`o=z`, RGB, base64 in
-//! ≤ 4096-byte chunks). shm and file are POSIX-only. Frames use `q=2`, so the
-//! terminal never answers; if temui fails to create a shm object or file,
-//! the backend logs a warning and moves to the next transport for good.
-//!
-//! The terminal unlinks shm objects and temp files once it has read them.
-//! Ones it never read are unlinked by temui 5 s after creation (checked on
-//! each `present`) and on `deinit`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const layout = @import("layout.zig");
@@ -32,30 +15,20 @@ const Frame = layout.Frame;
 const CellPx = caps.CellPx;
 const Transport = caps.Transport;
 
-/// shm and file transports exist only here.
 pub const posix = builtin.os.tag != .windows;
 
-/// Max base64 bytes per escape sequence (protocol limit).
 const chunk_len = 4096;
 const raw_chunk_len = chunk_len / 4 * 3;
 const b64 = std.base64.standard.Encoder;
 
-/// Objects the terminal hasn't consumed after this long are unlinked.
 const object_ttl_ns: i96 = 5 * std.time.ns_per_s;
 
-/// Hands out id pairs (`2k+1`, `2k+2`) so instances never share ids.
 var next_pair: std.atomic.Value(u32) = .init(0);
 
 pub const Options = struct {
-    /// Directory for temp-file frames; default `$TMPDIR`, else `/tmp`.
     tmp_dir: ?[]const u8 = null,
-    /// Names are `<tmp_dir>/tty-graphics-protocol-<prefix>-<pid>-<pair>-<n>.rgba`
-    /// and shm `/<prefix>-<pid>-<pair>-<n>` (at most 31 bytes, macOS's limit).
     prefix: []const u8 = "temui",
-    /// Tests only: fixes the instance number instead of taking the next one.
     pair: ?u32 = null,
-    /// Placement z-index (`z=`); 0 sends none. `Renderer.init` sets it from
-    /// `Choice.kitty_z`, so an overlay's background cells cover the image.
     z: i32 = 0,
 };
 
@@ -68,33 +41,22 @@ pub const Kitty = struct {
     z: i32,
     pair: u32,
     ids: [2]u32,
-    /// Index into `ids` for the next frame.
     next: u1 = 0,
-    /// `ids[i]` has a placement on screen.
     placed: [2]bool = .{ false, false },
-    /// `ids[i]` has image data in the terminal.
     used: [2]bool = .{ false, false },
     transports: caps.Order,
-    /// Index into `transports` of the one in use; earlier ones failed.
     current: u8 = 0,
     tmp_dir: []u8,
     prefix: []u8,
     pid: i32,
-    /// Name counter for shm/file objects.
     serial: u64 = 0,
-    /// Created shm/file objects, oldest first from `obj_head`.
     objects: std.ArrayList(Object) = .empty,
     obj_head: usize = 0,
-    /// RGBA frame for shm/file.
     rgba: []u8 = &.{},
-    /// Compressed frame and the compressor's window, for zlib.
     zbuf: []u8 = &.{},
     window: []u8 = &.{},
-    /// The rect and fitted box of the previous `present`; null forces a
-    /// full redraw (margin clear).
     last: ?struct { rect: Rect, box: Rect } = null,
 
-    /// `transports` must contain `.zlib`; shm and file are dropped off POSIX.
     pub fn init(gpa: std.mem.Allocator, io: Io, cell_px: CellPx, transports: caps.Order, opts: Options) !Kitty {
         var order: caps.Order = .{};
         for (transports.slice()) |t| {
@@ -122,8 +84,6 @@ pub const Kitty = struct {
         };
     }
 
-    /// Unlinks every shm/file object still outstanding and frees memory.
-    /// Call `clear` first to remove the images from the terminal.
     pub fn deinit(k: *Kitty) void {
         k.reap(std.math.maxInt(i96));
         k.objects.deinit(k.gpa);
@@ -135,8 +95,6 @@ pub const Kitty = struct {
         k.* = undefined;
     }
 
-    /// Deletes both images and their data from the terminal (`d=I`) and
-    /// erases the last rect. Only this instance's ids are touched.
     pub fn clear(k: *Kitty, w: *Io.Writer) !void {
         for (k.ids, k.used) |id, used| {
             if (used) try w.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{id});
@@ -147,7 +105,6 @@ pub const Kitty = struct {
         k.last = null;
     }
 
-    /// The next `present` clears the margin again.
     pub fn invalidate(k: *Kitty) void {
         k.last = null;
     }
@@ -157,25 +114,19 @@ pub const Kitty = struct {
         k.invalidate();
     }
 
-    /// The transport the next frame will use.
     pub fn transport(k: *const Kitty) Transport {
         return k.transports.slice()[k.current];
     }
 
-    /// Draws `frame` into `rect`, letterboxed to `aspect` (default: the
-    /// frame's own width / height). An empty frame or rect draws nothing.
     pub fn present(k: *Kitty, w: *Io.Writer, frame: Frame, rect: Rect, aspect: ?f32) !void {
         if (frame.isEmpty() or rect.isEmpty()) return;
         const box = layout.fit(rect, k.cell_px, aspect orelse frame.aspect());
         if (box.isEmpty()) return;
         if (posix) k.reap(Io.Clock.awake.now(k.io).nanoseconds);
 
-        // Create the shm/file object before writing anything, so a failure
-        // can fall back without leaving half a command in `w`.
         var name_buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const payload: Payload = while (true) {
             if (k.prepare(&name_buf, frame)) |p| break p else |err| {
-                // zlib is last and fails only for temui-side resource errors.
                 if (k.transport() == .zlib) return err;
                 const failed = k.transport();
                 k.current += 1;
@@ -205,7 +156,6 @@ pub const Kitty = struct {
                 try writeChunked(w, name);
             },
         }
-        // The new frame is up; now drop the other id's placement (D7).
         const o = i +% 1;
         if (k.placed[o]) try w.print("\x1b_Ga=d,d=i,i={d},q=2\x1b\\", .{k.ids[o]});
         k.placed = .{ false, false };
@@ -248,15 +198,13 @@ pub const Kitty = struct {
         };
     }
 
-    /// Unlinks objects created at or before `now_ns - object_ttl_ns`.
-    /// ENOENT (the terminal already did) is the normal case.
     pub fn reap(k: *Kitty, now_ns: i96) void {
         if (comptime !posix) return;
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const items = k.objects.items;
         while (k.obj_head < items.len and now_ns -| items[k.obj_head].created_ns >= object_ttl_ns) : (k.obj_head += 1) {
             const obj = items[k.obj_head];
-            const name = k.objectName(&buf, obj) catch unreachable; // it was created
+            const name = k.objectName(&buf, obj) catch unreachable;
             _ = if (obj.transport == .file) c.unlink(name) else c.shm_unlink(name);
         }
         if (k.obj_head == items.len) {
@@ -269,7 +217,6 @@ pub const Kitty = struct {
         }
     }
 
-    /// Objects created and not yet unlinked by `reap`.
     pub fn outstanding(k: *const Kitty) usize {
         return k.objects.items.len - k.obj_head;
     }
@@ -283,8 +230,6 @@ pub const Kitty = struct {
     }
 
     fn compress(k: *Kitty, raw: []const u8) ![]const u8 {
-        // Deflate's worst case is stored blocks: 5 bytes per 64 KiB, plus
-        // the zlib header and checksum.
         const cap = raw.len + raw.len / 1024 + 64;
         if (k.zbuf.len < cap) {
             k.gpa.free(k.zbuf);
@@ -300,8 +245,6 @@ pub const Kitty = struct {
     }
 };
 
-/// Writes `,m=1` (if more chunks follow) then `;payload` in base64, split
-/// into chunks of at most `chunk_len` bytes; later chunks carry only `m`.
 fn writeChunked(w: *Io.Writer, raw: []const u8) !void {
     var rest = raw;
     var first = true;
@@ -320,8 +263,6 @@ fn writeChunked(w: *Io.Writer, raw: []const u8) !void {
     }
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 const golden = @import("golden.zig");
@@ -338,7 +279,6 @@ fn render(k: *Kitty, frame: Frame, rect: Rect) ![]u8 {
 
 const Command = struct { keys: []const u8, payload: []const u8 };
 
-/// The APC G commands in `out`, in order.
 fn commands(out: []const u8, buf: []Command) ![]Command {
     var n: usize = 0;
     var rest = out;
@@ -354,7 +294,6 @@ fn commands(out: []const u8, buf: []Command) ![]Command {
     return buf[0..n];
 }
 
-/// The decoded payload of the transmission starting at `cs[0]`.
 fn payloadOf(gpa: std.mem.Allocator, cs: []const Command) ![]u8 {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
@@ -378,8 +317,6 @@ fn inflate(gpa: std.mem.Allocator, z: []const u8) ![]u8 {
     return d.reader.allocRemaining(gpa, .unlimited);
 }
 
-/// Control bytes, one escape per line, with base64 payloads elided and
-/// continuation chunks dropped (their count depends on the compressor).
 fn describe(gpa: std.mem.Allocator, out: []const u8) ![]u8 {
     var aw: Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
@@ -435,10 +372,8 @@ test "double buffering: ids alternate and the other placement is deleted" {
     defer k.deinit();
     const px = [_]u8{ 1, 2, 3 };
     const frame: Frame = .{ .width = 1, .height = 1, .rgb = &px };
-    // 3×1 cells of 10×20 px; a square image fits 2×1 at col 4, margin col 6.
     const rect: Rect = .{ .col = 4, .row = 2, .cols = 3, .rows = 1 };
     const want = [_][]const u8{
-        // First frame: margin clear, place on id 15, nothing to delete.
         "CSI 0m\nCSI 2;6H\nCSI 1X\nCSI 2;4H\nAPC G a=T,i=15,p=1,q=2,C=1,c=2,r=1,f=24,s=1,v=1,o=z;…\n",
         "CSI 2;4H\nAPC G a=T,i=16,p=1,q=2,C=1,c=2,r=1,f=24,s=1,v=1,o=z;…\nAPC G a=d,d=i,i=15,q=2\n",
         "CSI 2;4H\nAPC G a=T,i=15,p=1,q=2,C=1,c=2,r=1,f=24,s=1,v=1,o=z;…\nAPC G a=d,d=i,i=16,q=2\n",
@@ -498,8 +433,6 @@ test "file transport: escape, file contents, reap and deinit unlink" {
     defer gpa.free(got);
     try testing.expectEqualSlices(u8, &two_px_rgba, got);
 
-    // A second frame; reaping at "creation + ttl" removes both, and only
-    // objects that old.
     gpa.free(try render(&k, frame, .{ .cols = 2, .rows = 1 }));
     try testing.expectEqual(@as(usize, 2), k.outstanding());
     k.reap(k.objects.items[0].created_ns + object_ttl_ns - 1);
@@ -508,7 +441,6 @@ test "file transport: escape, file contents, reap and deinit unlink" {
     try testing.expect(k.outstanding() < 2);
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, path, .{}));
 
-    // deinit unlinks whatever is left.
     gpa.free(try render(&k, frame, .{ .cols = 2, .rows = 1 }));
     const last_path = try gpa.print("{s}/tty-graphics-protocol-t-{d}-3-2.rgba", .{ dir, k.pid });
     defer gpa.free(last_path);
@@ -553,9 +485,8 @@ test "shm transport: escape, object contents, deinit unlinks" {
 test "runtime fallback: failed shm and file move on to zlib for good" {
     if (comptime !posix) return error.SkipZigTest;
     const gpa = testing.allocator;
-    const lv = logs.quiet(); // the fallback warnings are expected
+    const lv = logs.quiet();
     defer logs.restore(lv);
-    // shm name over 31 bytes, temp dir that doesn't exist.
     var k: Kitty = try .init(gpa, testing.io, golden.cell_px, .init(&.{ .shm, .file, .zlib }), .{
         .tmp_dir = "/nonexistent-temui-test-dir",
         .prefix = "a-prefix-far-too-long-for-shm-names",

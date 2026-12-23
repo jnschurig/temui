@@ -1,11 +1,5 @@
-//! A screen's effects: what one call into its state machine asks the
-//! caller to do, in order. The game's modes, the controls screen, the
-//! browser and the state explorer each push into one of these.
-
 const std = @import("std");
 
-/// Room for `n` effects of type `T`. Pushing past `n` is a bug (asserted):
-/// size it for the most one call can push.
 pub fn Effects(T: type, comptime n: usize) type {
     return struct {
         const Self = @This();
@@ -27,15 +21,11 @@ pub fn Effects(T: type, comptime n: usize) type {
             e.len = 0;
         }
 
-        /// For tests: whether `effects` holds `want`, payload included.
-        /// Slices compare by pointer and length (`std.meta.eql`).
         pub fn has(effects: []const T, want: T) bool {
             for (effects) |x| if (std.meta.eql(x, want)) return true;
             return false;
         }
 
-        /// For tests: whether `effects` holds an effect tagged `tag`,
-        /// whatever its payload.
         pub fn hasTag(effects: []const T, tag: std.meta.Tag(T)) bool {
             for (effects) |x| if (x == tag) return true;
             return false;

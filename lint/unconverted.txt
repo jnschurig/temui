@@ -104,13 +104,6 @@ src/play/Terminal.zig
 src/play/Viewer.zig
 src/play/Watchdog.zig
 src/ppm.zig
-src/render/ascii.zig
-src/render/golden.zig
-src/render/halfblock.zig
-src/render/kitty.zig
-src/render/layout.zig
-src/render/Renderer.zig
-src/render/sgr.zig
 src/run.zig
 src/saves/Explorer.zig
 src/saves/ExplorerView.zig
@@ -135,13 +128,5 @@ src/term/session.zig
 src/term/table.zig
 src/term/text.zig
 src/time.zig
-src/ui/boxes.zig
-src/ui/common.zig
-src/ui/effects.zig
-src/ui/keytable.zig
-src/ui/leader.zig
-src/ui/ListCursor.zig
-src/ui/panel.zig
-src/ui/statusline.zig
 testcore/main.zig
 testcore/spec.zig
