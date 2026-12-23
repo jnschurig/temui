@@ -133,11 +133,11 @@ const Saved = if (is_windows) struct {
 /// `cc[VTIME]`) are at the same offsets in both layouts; pass `&x.t`.
 const Termios = extern struct {
     t: c.termios,
-    libc_tail: [if (builtin.os.tag == .linux) 64 else 0]u8 = undefined,
+    glibc_tail_beyond_kernel_termios: [if (builtin.os.tag == .linux) 64 else 0]u8 = undefined,
 
     comptime {
         // glibc and musl's struct termios on the arches temui targets.
-        if (builtin.os.tag == .linux) std.debug.assert(@sizeOf(Termios) >= 60);
+        if (builtin.os.tag == .linux and @sizeOf(Termios) < 60) @compileError("glibc and musl write a 60-byte struct termios");
     }
 };
 
@@ -166,7 +166,8 @@ fn setStrings(opts: Options) []const u8 {
     const strings = buildStrings(opts, &enter_buf, &cleanup_buf);
     cleanup = strings.cleanup;
     var with_pop = opts;
-    if (with_pop.kitty_keyboard_flags == null) with_pop.kitty_keyboard_flags = 1; // any: only the cleanup is kept
+    const any_flags = 1;
+    if (with_pop.kitty_keyboard_flags == null) with_pop.kitty_keyboard_flags = any_flags;
     var scratch: [max_string_len]u8 = undefined;
     cleanup_pop = buildStrings(with_pop, &scratch, &cleanup_pop_buf).cleanup;
     kitty_pushed.store(opts.kitty_keyboard_flags != null, .release);
@@ -204,7 +205,7 @@ pub fn enter(opts: Options) EnterError!void {
     const enter_str = setStrings(opts);
     active.store(true, .release);
     installHandlers();
-    if (enter_str.len > 0 and !writeAll(out_fd, enter_str)) {
+    if (enter_str.len > 0 and !signal_safe.writeAll(out_fd, enter_str)) {
         restore();
         return error.WriteFailed;
     }
@@ -234,7 +235,7 @@ pub fn writeOut(bytes: []const u8) error{WriteFailed}!void {
 
 /// Writes all of `bytes` to `fd`, retrying short writes and EINTR.
 pub fn writeFd(fd: Fd, bytes: []const u8) error{WriteFailed}!void {
-    if (!writeAll(fd, bytes)) return error.WriteFailed;
+    if (!signal_safe.writeAll(fd, bytes)) return error.WriteFailed;
 }
 
 /// Asks the terminal for the kitty keyboard protocol again (a recheck
@@ -273,86 +274,108 @@ pub fn flushContained() void {
 
 extern "c" fn fflush(stream: ?*anyopaque) c_int;
 
-/// Undoes `enter`: writes the cleanup bytes, puts fds 1 and 2 back on the
-/// terminal (under containment) and restores the saved terminal modes.
-/// Idempotent; safe to call from a signal handler, the panic handler, or
-/// with no session (does nothing).
-pub fn restore() void {
-    if (!active.swap(false, .acq_rel)) return;
-    _ = writeAll(out_fd, cleanupNow());
-    if (!is_windows) uncontain();
-    if (saved) |*s| {
-        if (is_windows) {
-            _ = SetConsoleMode(in_fd, s.in_mode);
-            _ = SetConsoleMode(out_fd, s.out_mode);
-            _ = SetConsoleOutputCP(s.out_cp);
-        } else {
-            // FLUSH: unread replies and keys don't spill into the shell.
-            _ = c.tcsetattr(in_fd, .FLUSH, &s.t);
+const signal_safe = struct {
+    /// Undoes `enter`: writes the cleanup bytes, puts fds 1 and 2 back on the
+    /// terminal (under containment) and restores the saved terminal modes.
+    /// Idempotent; safe to call from a signal handler, the panic handler, or
+    /// with no session (does nothing).
+    fn restore() void {
+        if (!active.swap(false, .acq_rel)) return;
+        _ = writeAll(out_fd, cleanupNow());
+        if (!is_windows) uncontain();
+        if (saved) |*s| {
+            if (is_windows) {
+                _ = SetConsoleMode(in_fd, s.in_mode);
+                _ = SetConsoleMode(out_fd, s.out_mode);
+                _ = SetConsoleOutputCP(s.out_cp);
+            } else {
+                // FLUSH: unread replies and keys don't spill into the shell.
+                _ = c.tcsetattr(in_fd, .FLUSH, &s.t);
+            }
         }
     }
-}
 
-/// `restore` for a watchdog that gave up on a stuck loop (item 06), which
-/// must not hang too. POSIX: writes the cleanup only if the terminal takes
-/// output within 200 ms (a terminal that stopped reading would block the
-/// write forever), restores the terminal modes at once (`TCSANOW`; the
-/// `FLUSH` in `restore` waits for output to drain) and then discards unread
-/// input. Never sets `O_NONBLOCK`, which is shared with the shell's tty
-/// description. Async-signal-safe. Windows: `restore`.
-pub fn restoreBestEffort() void {
-    if (is_windows) return restore();
-    if (!active.swap(false, .acq_rel)) return;
-    var fds = [_]c.pollfd{.{ .fd = out_fd, .events = c.POLL.OUT, .revents = 0 }};
-    // The cleanup is shorter than PIPE_BUF, so a writable fd takes it whole.
-    if (c.poll(&fds, 1, 200) == 1 and fds[0].revents & c.POLL.OUT != 0) _ = writeAll(out_fd, cleanupNow());
-    uncontain();
-    if (saved) |*s| {
-        _ = c.tcsetattr(in_fd, .NOW, &s.t);
-        _ = tcflush(in_fd, TCIFLUSH);
+    /// `restore` for a watchdog that gave up on a stuck loop (item 06), which
+    /// must not hang too. POSIX: writes the cleanup only if the terminal takes
+    /// output within 200 ms (a terminal that stopped reading would block the
+    /// write forever), restores the terminal modes at once (`TCSANOW`; the
+    /// `FLUSH` in `restore` waits for output to drain) and then discards unread
+    /// input. Never sets `O_NONBLOCK`, which is shared with the shell's tty
+    /// description. Async-signal-safe. Windows: `restore`.
+    fn restoreBestEffort() void {
+        comptime if (max_string_len > posix_pipe_buf_min) @compileError("a writable terminal might not take the whole cleanup at once");
+        if (is_windows) return signal_safe.restore();
+        if (!active.swap(false, .acq_rel)) return;
+        var fds = [_]c.pollfd{.{ .fd = out_fd, .events = c.POLL.OUT, .revents = 0 }};
+        if (c.poll(&fds, 1, 200) == 1 and fds[0].revents & c.POLL.OUT != 0) _ = writeAll(out_fd, cleanupNow());
+        uncontain();
+        if (saved) |*s| {
+            _ = c.tcsetattr(in_fd, .NOW, &s.t);
+            _ = tcflush(in_fd, TCIFLUSH);
+        }
     }
-}
 
-/// Puts fds 1 and 2 back on the terminal if `enter` contained them. POSIX;
-/// async-signal-safe (only `dup2`), for `restore` and `restoreBestEffort`.
-fn uncontain() void {
-    if (!contained) return;
-    contained = false;
-    _ = c.dup2(out_fd, 1);
-    _ = c.dup2(saved_err, 2);
-    // Known gap: the private `out_fd` and `saved_err` duplicates stay open,
-    // and `stdio_read` still names the pipe (which `play` closes), so
-    // `stdioPipe()` goes stale. Harmless while a process enters one
-    // contained session (`play`). Before a second one (the attach/detach
-    // viewer, item 13), close them and reset the fds in a teardown outside
-    // this signal path.
-}
+    /// Puts fds 1 and 2 back on the terminal if `enter` contained them. POSIX;
+    /// async-signal-safe (only `dup2`), for `restore` and `restoreBestEffort`.
+    fn uncontain() void {
+        if (!contained) return;
+        contained = false;
+        _ = c.dup2(out_fd, 1);
+        _ = c.dup2(saved_err, 2);
+    }
 
+    /// Writes all of `bytes`, retrying on EINTR and short writes. Returns false
+    /// if the descriptor failed. Async-signal-safe.
+    fn writeAll(fd: Fd, bytes: []const u8) bool {
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (is_windows) {
+                var n: win.DWORD = undefined;
+                const len: win.DWORD = @intCast(@min(rest.len, std.math.maxInt(win.DWORD)));
+                if (WriteFile(fd, rest.ptr, len, &n, null) == .FALSE) return false;
+                rest = rest[n..];
+            } else {
+                const n = c.write(fd, rest.ptr, rest.len);
+                if (n < 0) {
+                    if (c._errno().* == @backingInt(c.E.INTR)) continue;
+                    return false;
+                }
+                rest = rest[@intCast(n)..];
+            }
+        }
+        return true;
+    }
+
+    /// Takes `code` as the termination to handle gracefully, if graceful
+    /// termination is on and none was taken yet. Async-signal-safe.
+    fn claimTermination(code: u32) bool {
+        if (!graceful.load(.acquire)) return false;
+        return termination.cmpxchgStrong(0, code, .acq_rel, .acquire) == null;
+    }
+
+    /// Raises `sig` with its default action. Async-signal-safe.
+    fn dieBy(sig: posix.SIG) noreturn {
+        const dfl: posix.Sigaction = .{
+            .handler = .{ .handler = posix.SIG.DFL },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(sig, &dfl, null);
+        var set = posix.sigemptyset();
+        posix.sigaddset(&set, sig);
+        posix.sigprocmask(posix.SIG.UNBLOCK, &set, null);
+        _ = c.raise(sig);
+        c._exit(128 + @as(u8, @intCast(@backingInt(sig))));
+    }
+};
+
+pub const restore = signal_safe.restore;
+pub const restoreBestEffort = signal_safe.restoreBestEffort;
+
+const posix_pipe_buf_min = 512;
 extern "c" fn tcflush(fd: c.fd_t, queue: c_int) c_int;
 /// 0 on Linux, 1 on macOS and the BSDs.
 const TCIFLUSH: c_int = if (builtin.os.tag == .linux) 0 else 1;
-
-/// Writes all of `bytes`, retrying on EINTR and short writes. Returns false
-/// if the descriptor failed. Async-signal-safe.
-fn writeAll(fd: Fd, bytes: []const u8) bool {
-    var rest = bytes;
-    while (rest.len > 0) {
-        if (is_windows) {
-            var n: win.DWORD = undefined;
-            const len: win.DWORD = @intCast(@min(rest.len, std.math.maxInt(win.DWORD)));
-            if (WriteFile(fd, rest.ptr, len, &n, null) == .FALSE) return false;
-            rest = rest[n..];
-        } else {
-            const n = c.write(fd, rest.ptr, rest.len);
-            if (n < 0) {
-                if (c._errno().* == @backingInt(c.E.INTR)) continue;
-                return false;
-            }
-            rest = rest[@intCast(n)..];
-        }
-    }
-    return true;
-}
 
 // ---------------------------------------------------------------- POSIX
 
@@ -474,7 +497,7 @@ fn installHandlers() void {
 }
 
 fn onSignal(sig: posix.SIG) callconv(.c) void {
-    restore();
+    signal_safe.restore();
     // Hand the signal on to the previous action: blocked until this handler
     // returns, then delivered, so a crash still prints its trace (on the
     // restored screen) and the exit status says which signal it was.
@@ -602,7 +625,7 @@ pub fn disableHeadlessTermination() void {
 fn onHeadlessTerminate(sig: posix.SIG) callconv(.c) void {
     const saved_errno = c._errno().*;
     defer c._errno().* = saved_errno;
-    if (!claimTermination(@intCast(@backingInt(sig)))) dieBy(sig);
+    if (!signal_safe.claimTermination(@intCast(@backingInt(sig)))) signal_safe.dieBy(sig);
     // A full pipe: a wake is pending already.
     _ = c.write(wake_fd, "t", 1);
     _ = alarm(1);
@@ -627,16 +650,9 @@ pub fn endRequested() bool {
 /// Windows: false (a console close is a termination).
 fn hungUp(fd: Fd) bool {
     if (is_windows) return false;
-    // macOS reports a hang-up only to those who ask for input.
-    var fds = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    const hangup_needs_pollin = c.POLL.IN;
+    var fds = [1]c.pollfd{.{ .fd = fd, .events = hangup_needs_pollin, .revents = 0 }};
     return c.poll(&fds, 1, 0) > 0 and fds[0].revents & (c.POLL.HUP | c.POLL.ERR) != 0;
-}
-
-/// Takes `code` as the termination to handle gracefully, if graceful
-/// termination is on and none was taken yet. Async-signal-safe.
-fn claimTermination(code: u32) bool {
-    if (!graceful.load(.acquire)) return false;
-    return termination.cmpxchgStrong(0, code, .acq_rel, .acquire) == null;
 }
 
 /// Ends the process by the termination it took, after the teardown: the
@@ -656,28 +672,13 @@ pub fn reraiseTermination() void {
     }
     _ = alarm(0);
     restore();
-    dieBy(@fromBackingInt(@intCast(n)));
-}
-
-/// Raises `sig` with its default action. Async-signal-safe.
-fn dieBy(sig: posix.SIG) noreturn {
-    const dfl: posix.Sigaction = .{
-        .handler = .{ .handler = posix.SIG.DFL },
-        .mask = posix.sigemptyset(),
-        .flags = 0,
-    };
-    posix.sigaction(sig, &dfl, null);
-    var set = posix.sigemptyset();
-    posix.sigaddset(&set, sig);
-    posix.sigprocmask(posix.SIG.UNBLOCK, &set, null);
-    _ = c.raise(sig);
-    c._exit(128 + @as(u8, @intCast(@backingInt(sig))));
+    signal_safe.dieBy(@fromBackingInt(@intCast(n)));
 }
 
 fn onTerminate(sig: posix.SIG) callconv(.c) void {
     const saved_errno = c._errno().*;
     defer c._errno().* = saved_errno;
-    if (!claimTermination(@intCast(@backingInt(sig)))) return onSignal(sig);
+    if (!signal_safe.claimTermination(@intCast(@backingInt(sig)))) return onSignal(sig);
     // A full pipe: a wake is pending already.
     _ = c.write(wake_fd, "t", 1);
     _ = alarm(1);
@@ -688,8 +689,8 @@ fn onTerminate(sig: posix.SIG) callconv(.c) void {
 fn onAlarm(_: posix.SIG) callconv(.c) void {
     const n = termination.load(.acquire);
     if (n == 0) return;
-    restoreBestEffort();
-    dieBy(@fromBackingInt(@intCast(n)));
+    signal_safe.restoreBestEffort();
+    signal_safe.dieBy(@fromBackingInt(@intCast(n)));
 }
 
 extern "c" fn alarm(seconds: c_uint) c_uint;
@@ -776,11 +777,11 @@ fn ctrlTerminates(ctrl: win.DWORD) bool {
 /// loop and waits up to 1 s for its teardown (`reraiseTermination`). The
 /// handler runs on its own thread.
 fn onCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
-    if (ctrlTerminates(ctrl) and claimTermination(ctrl + 1)) {
+    if (ctrlTerminates(ctrl) and signal_safe.claimTermination(ctrl + 1)) {
         _ = SetEvent(wake_fd);
         if (done_event) |e| _ = WaitForSingleObject(e, 1000);
     }
-    restore();
+    signal_safe.restore();
     return .FALSE;
 }
 
@@ -788,7 +789,7 @@ fn onCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
 /// close, logoff or shutdown the process ends when this returns, so it
 /// waits for the teardown, up to 1 s.
 fn onHeadlessCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
-    if (!claimTermination(ctrl + 1)) return .FALSE; // the default: end now
+    if (!signal_safe.claimTermination(ctrl + 1)) return .FALSE; // the default: end now
     _ = SetEvent(wake_fd);
     if (!ctrlTerminates(ctrl)) return .TRUE;
     if (done_event) |e| _ = WaitForSingleObject(e, 1000);
@@ -1007,13 +1008,13 @@ test "claimTermination: only while enabled, and only the first" {
         graceful.store(false, .release);
         termination.store(0, .release);
     }
-    try testing.expect(!claimTermination(15));
+    try testing.expect(!signal_safe.claimTermination(15));
     try testing.expect(!terminationRequested());
     graceful.store(true, .release);
-    try testing.expect(claimTermination(15));
+    try testing.expect(signal_safe.claimTermination(15));
     try testing.expect(terminationRequested());
     // A second one falls through to the immediate exit.
-    try testing.expect(!claimTermination(1));
+    try testing.expect(!signal_safe.claimTermination(1));
     try testing.expectEqual(@as(u32, 15), termination.load(.acquire));
     // Disabled: a recorded termination stays recorded.
     disableGracefulTermination();
@@ -1103,6 +1104,23 @@ test "graceful SIGTERM: recorded, wakes the loop, then the re-raise ends by it" 
     try testing.expectEqualStrings("t|ok", r.wake);
     // The re-raise restored the terminal.
     try testing.expectEqualStrings(string_terminator ++ leave_alt, r.term);
+}
+
+test "graceful termination: a core's interrupted syscalls restart" {
+    if (is_windows) return error.SkipZigTest;
+    var tb: [256]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    const r = try runGraceful(struct {
+        fn body(report: c.fd_t) void {
+            for ([_]posix.SIG{ .TERM, .HUP }) |sig| {
+                var act: posix.Sigaction = undefined;
+                posix.sigaction(sig, null, &act);
+                const restarts = act.handler.handler == onTerminate and act.flags & posix.SA.RESTART != 0;
+                _ = c.write(report, if (restarts) "|restart" else "|eintr", if (restarts) 8 else 6);
+            }
+        }
+    }.body, &tb, &wb);
+    try testing.expectEqualStrings("|restart|restart", r.wake);
 }
 
 test "graceful SIGHUP: a second termination signal ends at once" {
@@ -1339,6 +1357,26 @@ test "contain_stdio pipe: stdio goes to the pipe, never the terminal; restore pu
     try testing.expectEqualStrings(string_terminator ++ leave_alt ++ "after1\nafter2\nafter3\n", r.term);
     // Unbuffered fd 2 arrives first; C stdio's buffer only on fflush.
     try testing.expectEqualStrings("err-text\nprintf-text\n", r.drained);
+}
+
+test "contain_stdio pipe: a flood nobody drains is dropped, not waited on" {
+    if (is_windows) return error.SkipZigTest;
+    const pid = c.fork();
+    try testing.expect(pid >= 0);
+    if (pid == 0) {
+        containPosix(.pipe) catch c._exit(11);
+        const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+        posix.sigaction(.ALRM, &dfl, null);
+        _ = alarm(30);
+        const chunk: [4096]u8 = @splat('x');
+        for (0..1024) |_| _ = c.write(1, &chunk, chunk.len);
+        c._exit(0);
+    }
+    var status: c_int = 0;
+    try testing.expectEqual(pid, c.waitpid(pid, &status, 0));
+    const st: u32 = @bitCast(status);
+    try testing.expect(posix.W.IFEXITED(st));
+    try testing.expectEqual(@as(u32, 0), posix.W.EXITSTATUS(st));
 }
 
 test "contain_stdio discard: stdio is dropped; restore puts it back" {

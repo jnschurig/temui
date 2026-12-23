@@ -461,6 +461,7 @@ test {
     _ = run;
     _ = @import("term/replies.zig");
     _ = @import("term/keys.zig");
+    _ = @import("term/kitty_objects.zig");
     _ = @import("term/key_decoder.zig");
     _ = @import("term/console_keys.zig");
     _ = @import("term/caps.zig");

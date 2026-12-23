@@ -42,3 +42,21 @@ pub fn writeShm(name: [:0]const u8, bytes: []const u8) !void {
     @memcpy(mem[0..bytes.len], bytes);
     _ = c.munmap(mem, bytes.len);
 }
+
+test "writeFile: a file or link already at the name is refused, not written through" {
+    if (!posix) return error.SkipZigTest;
+    const testing = std.testing;
+    const tmp_path = @import("../testing/tmp.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "victim", .data = "save" });
+    try tmp.dir.symLink(testing.io, "victim", "link", .{});
+    var buf: tmp_path.PathBuf = undefined;
+    for ([_][]const u8{ "victim", "link" }) |name| {
+        const path = try testing.allocator.dupeSentinel(u8, tmp_path.tmpPath(&buf, &tmp, name), 0);
+        defer testing.allocator.free(path);
+        try testing.expectError(error.TempFileOpen, writeFile(path, "frame"));
+    }
+    var got: [16]u8 = undefined;
+    try testing.expectEqualStrings("save", try tmp.dir.readFile(testing.io, "victim", &got));
+}

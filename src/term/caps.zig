@@ -136,17 +136,6 @@ fn preferenceOrder(name: ?[]const u8) [3]Transport {
 /// the image while the default-background cells around it don't.
 pub const default_overlay_z: i32 = -1_073_741_825;
 
-/// Terminals known not to honour `default_overlay_z` (XTVERSION's first
-/// word); they get z = -1, glyphs over the image with no background box.
-/// Empty until one is found (roadmap 05, step 10).
-const no_overlay_z = [_][]const u8{};
-
-/// The z-index for kitty images when temui draws an overlay over them.
-fn overlayZ(name: ?[]const u8) i32 {
-    if (name) |n| for (no_overlay_z) |t| if (std.ascii.eqlIgnoreCase(n, t)) return -1;
-    return default_overlay_z;
-}
-
 pub const Choice = struct {
     backend: Backend,
     /// Kitty only: transports to try in order; inline zlib is always present.
@@ -194,7 +183,7 @@ pub fn select(c: Capabilities, override: ?Backend, os: Os) Choice {
             }
         }
         if (!choice.transports.contains(.zlib)) choice.transports.append(.zlib);
-        choice.kitty_z = overlayZ(c.terminalName());
+        choice.kitty_z = default_overlay_z;
     }
     return choice;
 }
@@ -373,8 +362,6 @@ test "cell size fallbacks" {
 }
 
 test "overlay z-index" {
-    try testing.expectEqual(default_overlay_z, overlayZ("ghostty"));
-    try testing.expectEqual(default_overlay_z, overlayZ(null));
     try testing.expect(default_overlay_z < -1_073_741_824);
     try testing.expectEqual(default_overlay_z, select(.{ .is_tty = true }, .kitty, .posix).kitty_z);
 }
