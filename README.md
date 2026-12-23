@@ -177,7 +177,9 @@ TUI mode:
 | `o` | Show / hide the detailed stats |
 | `i`, Enter, the mode key | Back to the game |
 | `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
-| Space | The leader menu: lists these keys, `a` audio, `c` [controls](#controls), `s` save state, `l` load state, `r` reset and `q` quit / close; Space or Esc closes it |
+| Space | The leader menu: `p`, `.`, `o`, `i` and `e` as here, `f` framerate, `a` audio, `c` [controls](#controls), `s` save state, `l` load state, `r` reset and `q` quit / close; Space or Esc closes it |
+
+**Framerate.** Space `f` opens the framerate menu, for this game: `+` or `=`, `-` and `0` change its speed, `p` pauses or resumes, and `.` steps one frame while paused. Its `s` opens the sync menu, whose same keys act on **every running temui**, headless runs included: `+` and `-` move each one step from its own speed, `0` sets them all to 1×, `p` pauses them all if any is running and otherwise resumes them all, and `.` steps those that are paused. Both menus stay open after each key, so `p` then `.` `.` `.` walks through frames; Esc or Space goes back one menu. A notice says how many instances changed, were skipped (running, for `.`; covered by another screen, for `.` and resuming) or failed.
 
 **Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 points (`audio.step`), `j` (or ↓) lowers it (either one also unmutes, stepping from the volume kept while muted), and Esc or Space closes it. The volume and mute are remembered between runs (100 %, unmuted, the first time); `audio.volume = 60` starts at 60 % instead. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
 

@@ -31,7 +31,7 @@ pub fn run(gpa: Allocator, io: Io, env: dirs.Env, json: bool, stdout: *Io.Writer
         },
     };
     defer dir.deinit(gpa, io);
-    var l = try client.list(gpa, io, dir.dir, timeout);
+    var l = try client.list(gpa, io, dir.dir, timeout, null);
     defer l.deinit();
     if (json) {
         try writeJson(stdout, l.items);

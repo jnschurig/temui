@@ -10,6 +10,7 @@ const testing = std.testing;
 const pty = @import("../testing/pty.zig");
 
 const Instances = @import("../testing/Instances.zig");
+const wait = @import("../testing/wait.zig");
 
 const Step = pty.Step;
 const Run = pty.Run;
@@ -655,6 +656,105 @@ test "play: an instance that ls lists and ctl drives, also behind the controls s
     try in.expectNoFiles();
     try sd.expectSaved(&r);
     _ = try summaryFrames(r.out.items, try r.leaveAt());
+}
+
+/// `play` and two detached runs, as `ls` sees them.
+const Trio = struct {
+    in: *const Instances,
+    ids: [2][]const u8,
+    /// Each one's frame when it was paused.
+    frames: [3]i64 = undefined,
+
+    const Want = struct {
+        /// As `ls --json` has them, `play` first.
+        speeds: [3][]const u8 = .{ "1", "1", "1" },
+        paused: bool,
+        /// Frames since `frames` was taken.
+        stepped: ?i64 = null,
+    };
+
+    fn act(t: *Trio, comptime want: Want) pty.Act {
+        return .{ .ctx = t, .func = struct {
+            fn call(ctx: *const anyopaque) anyerror!void {
+                const trio: *Trio = @ptrCast(@alignCast(@constCast(ctx)));
+                const d: wait.Deadline = .start(testing.io, "the three to be as wanted");
+                while (!try trio.is(want)) try d.tick();
+            }
+        }.call };
+    }
+
+    fn is(t: *Trio, want: Want) !bool {
+        const listed = try t.in.run(&.{ "ls", "--json" });
+        defer listed.deinit();
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, listed.stdout, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(3, parsed.value.array.items.len);
+        var frames: [3]i64 = undefined;
+        for (parsed.value.array.items) |item| {
+            const o = item.object;
+            // Too busy to answer: asked again.
+            if (!std.mem.eql(u8, o.get("status").?.string, "ok")) return false;
+            const id = o.get("id").?.string;
+            const i: usize = for (t.ids, 1..) |known, n| {
+                if (std.mem.eql(u8, known, id)) break n;
+            } else 0;
+            frames[i] = o.get("frame").?.integer;
+            if (o.get("paused").?.bool != want.paused) return false;
+            var buf: [32]u8 = undefined;
+            const speed = switch (o.get("speed").?) {
+                .string => |text| text,
+                .integer => |n| try std.mem.print(&buf, "{d}", .{n}),
+                .float => |x| try std.mem.print(&buf, "{d}", .{x}),
+                else => return error.TestUnexpectedResult,
+            };
+            if (!std.mem.eql(u8, speed, want.speeds[i])) return false;
+        }
+        const n = want.stepped orelse {
+            t.frames = frames;
+            return true;
+        };
+        for (t.frames, frames) |before, now| if (now != before + n) return false;
+        return true;
+    }
+};
+
+test "play: the sync menu drives play and two detached runs, each from its own speed, and stays open" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const env = try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0);
+    defer gpa.free(env);
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const rom = @import("test_options").testcore_rom;
+    const unthrottled = (try in.detached(&.{ "--rom", rom, "--speed", "max" }, &err.writer)).id;
+    const slow = (try in.detached(&.{ "--rom", rom, "--speed", "0.5" }, &err.writer)).id;
+    var trio: Trio = .{ .in = &in, .ids = .{ &unthrottled, &slow } };
+
+    var r = try runPlayEnv(gpa, &.{env}, false, &.{ "--keyboard", "legacy" }, &.{
+        .{ .bytes = " ", .log = "info(play): stats: " },
+        .{ .bytes = "f", .log = "info(input): menu opened" },
+        .{ .bytes = "s", .log = "info(input): framerate_menu opened" },
+        // Opened once; every key below finds it still open.
+        .{ .bytes = "-", .log = "info(input): sync_menu opened", .act = trio.act(.{ .paused = false, .speeds = .{ "0.5", "8", "0.25" } }) },
+        .{ .bytes = "=", .act = trio.act(.{ .paused = false, .speeds = .{ "1", "max", "0.5" } }) },
+        .{ .bytes = "0", .act = trio.act(.{ .paused = false }) },
+        .{ .bytes = "p", .act = trio.act(.{ .paused = true }) },
+        .{ .bytes = "...", .act = trio.act(.{ .paused = true, .stepped = 3 }) },
+        .{ .bytes = "p", .act = trio.act(.{ .paused = false }) },
+        // Back through the framerate menu, whose keys are for `play` alone.
+        .{ .bytes = " -", .act = trio.act(.{ .paused = false, .speeds = .{ "0.5", "1", "1" } }) },
+        .{ .bytes = " " },
+        .{ .bytes = " " },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
+    });
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, "info(play): Sync: paused 3 instances\n");
+    try expectContains(r.out.items, "sync every instance");
 }
 
 test "play: kill quits as the player would" {

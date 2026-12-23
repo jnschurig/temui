@@ -146,10 +146,10 @@ pub fn wait(s: *Session, deadline: ?i96, game: ?*Game, game_shown: bool, comptim
 }
 
 /// Runs what the control socket's clients of `game` asked for, if `wake`
-/// says they did.
+/// says they did, and the game's part of a finished sync.
 pub fn serve(s: *Session, game: ?*Game, wake: Events.Wake, t: i96) Game.Outcome {
     const g = game orelse return .{};
-    return if (wake.control) g.serve(&s.modes, t, &s.mfx) else .{};
+    return g.serve(&s.modes, wake.control, t, &s.mfx);
 }
 
 /// The window changed to `ws`: the controls screen lays out again, and is

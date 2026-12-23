@@ -183,10 +183,16 @@ const max_threads = 16;
 /// Sweeps dead entries from the runtime directory `dir`, then asks every
 /// live instance how it is, all at once, so a slow one doesn't hold up the
 /// rest. `timeout` is for each step of asking one: connecting, the
-/// handshake, the answer. `gpa` must be thread-safe.
-pub fn list(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration) !Listing {
+/// handshake, the answer. `except` is left out: the caller's own instance,
+/// which can't answer while the caller waits. `gpa` must be thread-safe.
+pub fn list(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration, except: ?registry.Id) !Listing {
     var entries = try registry.list(gpa, io, dir);
     errdefer entries.deinit();
+    if (except) |own| {
+        var others: std.ArrayList(registry.Entry) = .empty;
+        for (entries.entries) |e| if (!std.mem.eql(u8, &e.id, &own)) try others.append(entries.arena.allocator(), e);
+        entries.entries = others.items;
+    }
     const n = entries.entries.len;
     const arenas = try entries.arena.allocator().alloc(std.heap.ArenaAllocator, n);
     const answers = try entries.arena.allocator().alloc(Answer, n);
@@ -305,7 +311,7 @@ fn start(in: *const Instances, args: []const []const u8) !registry.Id {
 fn listAll(in: *const Instances, timeout: Io.Duration) !Listing {
     var dir = try Io.Dir.cwd().openDir(testing.io, in.path, .{ .iterate = true });
     defer dir.close(testing.io);
-    return list(testing.allocator, testing.io, dir, timeout);
+    return list(testing.allocator, testing.io, dir, timeout, null);
 }
 
 fn find(l: *const Listing, id: registry.Id) !*const Listed {

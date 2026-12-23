@@ -46,6 +46,7 @@ const registry = @import("../control/registry.zig");
 const proto = @import("../control/proto.zig");
 const dirs = @import("../fs/dirs.zig");
 const panel = @import("../ui/panel.zig");
+const Sync = @import("../control/Sync.zig");
 
 const Game = @This();
 
@@ -161,6 +162,12 @@ instance: Instance,
 serving: bool,
 /// What clients did in the current `serve`.
 remote: Remote,
+/// The sync menu's operations on every running temui.
+sync: Sync,
+/// The frame the last sync's steps end with.
+synced_to: u64,
+/// Something is over the game, as of the last `beforeWait`.
+covered: bool,
 /// `writeResume` was called: the game ends on purpose, not on an error.
 ending: bool,
 
@@ -289,6 +296,9 @@ pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *h
     g.remote = .{};
     g.ending = false;
     g.serving = false;
+    g.covered = false;
+    g.synced_to = 0;
+    g.sync = .init(gpa, io, if (cfg.serve) |sv| sv.env else null);
     // Last: whoever finds it finds a game that is ready.
     if (cfg.serve) |sv| try g.startServing(sv, clk.now());
 }
@@ -313,6 +323,7 @@ fn startServing(g: *Game, sv: Serve, now: i96) error{OutOfMemory}!void {
         },
     };
     g.serving = true;
+    g.sync.own = g.instance.claim.id;
 }
 
 /// Queues SRAM's last write, removes the image, fades the audio out and
@@ -322,6 +333,7 @@ fn startServing(g: *Game, sv: Serve, now: i96) error{OutOfMemory}!void {
 /// writes still pending. The caller stops the watchdog first, and stops
 /// waiting on `controlServer`.
 pub fn stop(g: *Game) void {
+    g.sync.deinit();
     g.ex.x.deinit();
     g.ex.out.deinit();
     g.saves.writeSram();
@@ -350,16 +362,24 @@ pub fn controlServer(g: *const Game) ?*const Server {
     return if (g.serving) &g.instance.server else null;
 }
 
-/// The last thing before the loop waits: answers clients whose steps and
-/// saves are done, and sends them the frames due. `covered`: a screen of
-/// the caller's is over the game, which isn't ticked. Returns when to come
-/// back at the latest.
+/// The last thing before the loop waits: starts the next sync, answers
+/// clients whose steps and saves are done, and sends them the frames due.
+/// `covered`: a screen of the caller's is over the game, which isn't ticked.
+/// Returns when to come back at the latest.
 pub fn beforeWait(g: *Game, covered: bool) ?i96 {
+    const now = g.clock().now();
+    g.covered = covered or g.explorerOpen();
+    // Not before the last one's steps have run: a pause would cut them.
+    const stepping = g.engine.pacer.step_credit > 0 and g.engine.frame_number < g.synced_to;
+    if (g.covered or !stepping) g.sync.start(!g.engine.paused());
+    const synced = if (g.sync.working()) now + Sync.poll_ns else null;
+    return time.earliest(synced, g.tickInstance(covered, now));
+}
+
+fn tickInstance(g: *Game, covered: bool, now: i96) ?i96 {
     if (!g.serving) return null;
     const i = &g.instance;
-    const now = g.clock().now();
-    const over = covered or g.explorerOpen();
-    if (i.covered != over) i.setCovered(over, now);
+    if (i.covered != g.covered) i.setCovered(g.covered, now);
     // Nothing else takes a client's save in then.
     if (covered and g.saves.writerPending()) g.saves.tick(now);
     i.tick(now);
@@ -367,11 +387,12 @@ pub fn beforeWait(g: *Game, covered: bool) ?i96 {
     return if (g.saves.writerPending()) now + writer_poll_ns else null;
 }
 
-/// Runs the commands clients have sent (`Wake.control`).
-pub fn serve(g: *Game, modes: *Modes, t: i96, fx: *Modes.Effects) Outcome {
-    if (!g.serving) return .{};
+/// Runs the commands clients have sent, if they have (`control`:
+/// `Wake.control`), and this game's part of a sync that has finished.
+pub fn serve(g: *Game, modes: *Modes, control: bool, t: i96, fx: *Modes.Effects) Outcome {
     g.remote.paused = null;
-    g.instance.service(t);
+    if (control and g.serving) g.instance.service(t);
+    if (g.sync.take()) |r| g.finishSync(r, t);
     var out: Outcome = .{};
     if (g.remote.paused) |paused| {
         modes.pausedOutside(paused, fx);
@@ -386,6 +407,38 @@ pub fn serve(g: *Game, modes: *Modes, t: i96, fx: *Modes.Effects) Outcome {
         .play, .run => out.quit = true,
     };
     return out;
+}
+
+/// Does a sync's operation on this game, as a client's command would, and
+/// says what came of it.
+fn finishSync(g: *Game, others: Sync.Result, t: i96) void {
+    var r = others;
+    const cmd: ?Engine.Command = switch (r.act) {
+        .normal_speed => .reset_speed,
+        .faster => .faster,
+        .slower => .slower,
+        .pause => .pause,
+        .@"resume" => if (g.covered) null else .@"resume",
+        .step => |n| if (g.covered or !g.engine.paused()) null else .{ .step_n = n },
+    };
+    if (cmd) |c| {
+        g.engine.apply(c, t);
+        r.changed += 1;
+    } else r.skipped += 1;
+    switch (r.act) {
+        .pause => g.remote.paused = true,
+        .@"resume" => if (cmd != null) {
+            g.remote.paused = false;
+        },
+        .step => {
+            g.synced_to = g.engine.frame_number + g.engine.pacer.step_credit;
+            g.viewer.forcePresent();
+        },
+        else => {},
+    }
+    log.info("{f}", .{r});
+    g.notice.set("{f}", .{r});
+    g.viewer.statusChanged();
 }
 
 /// `Instance.Hooks`: the engine has done it already.
@@ -638,6 +691,7 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
             out.recheck_keyboard = true;
         },
         .state => |cmd| g.applyState(cmd),
+        .sync => |op| g.sync.push(op),
         .quit => out.quit = true,
         .open_browser => out.open_browser = true,
         .close_game => out.close_game = true,
@@ -1316,7 +1370,7 @@ const Served = struct {
         if (!s.covered) try s.h.tick();
         _ = g.beforeWait(s.covered);
         var fx: Modes.Effects = .{};
-        s.out.merge(g.serve(&s.h.modes, g.clock().now(), &fx));
+        s.out.merge(g.serve(&s.h.modes, true, g.clock().now(), &fx));
     }
 };
 
@@ -1383,6 +1437,56 @@ test "a served game: pause and resume reach the modes, a covered one still answe
     h.stop();
     try c.expectLast("\"reason\":\"kill\"");
     try in.expectNoFiles();
+}
+
+test "the sync menu on this game: speed, pause and step in order; covered, it neither steps nor resumes" {
+    const wait = @import("../testing/wait.zig");
+    const Instances = @import("../testing/Instances.zig");
+    var in: Instances = try .init();
+    defer in.deinit();
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .paused = false, .serve = .{ .kind = .play, .system = .other, .env = in.env() } });
+    h.g.sync.timeout = wait.default_timeout;
+    var s: Served = .{ .h = &h };
+    const settle = struct {
+        fn settle(sv: *Served) !void {
+            const d: wait.Deadline = .start(testing.io, "the sync to finish");
+            while (sv.h.g.sync.working() or sv.h.g.engine.pacer.step_credit > 0) {
+                try Served.turn(sv);
+                try d.tick();
+            }
+            try sv.h.tick();
+        }
+    }.settle;
+
+    typeKeys(&h, " fs=p");
+    try settle(&s);
+    try testing.expect(h.g.engine.speed().eql(.{ .x = 2 }));
+    try testing.expect(h.g.engine.paused() and h.modes.view().held_pause and s.out.stay_paused);
+    try testing.expectEqualStrings("Sync: paused 1 instance", h.modes.view().notice.?);
+    const at = h.g.engine.frame_number;
+    typeKeys(&h, "...");
+    try settle(&s);
+    try testing.expectEqual(at + 3, h.g.engine.frame_number);
+    try testing.expect(h.modes.view().menu != null);
+
+    s.covered = true;
+    typeKeys(&h, ".p");
+    const d: wait.Deadline = .start(testing.io, "the covered sync to finish");
+    while (h.g.sync.working()) {
+        try Served.turn(&s);
+        try d.tick();
+    }
+    try testing.expect(h.g.engine.paused());
+    try testing.expectEqual(at + 3, h.g.engine.frame_number);
+    s.covered = false;
+    try h.tick();
+    try testing.expectEqualStrings("Sync: resumed 0 instances, 1 skipped", h.modes.view().notice.?);
+    typeKeys(&h, "p");
+    try settle(&s);
+    try testing.expect(!h.g.engine.paused() and !h.modes.view().held_pause);
 }
 
 test "a game that can't be served is played with a notice, after another one" {

@@ -509,6 +509,7 @@ test {
     _ = @import("control/Server.zig");
     _ = @import("control/Instance.zig");
     _ = @import("control/client.zig");
+    _ = @import("control/Sync.zig");
     _ = ls;
     _ = ctl;
     _ = detach;

@@ -13,8 +13,8 @@
 //! Esc only ever backs out one layer. A status-line notice (`showNotice`)
 //! shows for a while and lets every key through.
 //!
-//! Layers, bottom to top: the mode, the menu (the leader menu, or the audio
-//! or a state menu it opens, which replaces it), then at most one
+//! Layers, bottom to top: the mode, the menu (the leader menu, or the audio,
+//! framerate or a state menu it opens, which replaces it), then at most one
 //! centered box: a modal one (the quit or reset prompt, or the input-lost
 //! box), which
 //! consumes every key, or a transient one (the Ctrl-C prompt or the
@@ -45,6 +45,10 @@
 //! (slots 1–9, and `e` for the named-state explorer); the quick keys
 //! (`input.quick_save`, `input.quick_load`) act at once in either mode,
 //! right after the leader and the mode key, and never reach the game.
+//!
+//! The framerate menu (item 12): leader `f` changes this game's speed, pauses
+//! and steps it, and its `s` opens the sync menu, whose same keys act on
+//! every running temui (`Effect.sync`). Both stay open after each key.
 
 const std = @import("std");
 const term_text = @import("../term/text.zig");
@@ -58,6 +62,7 @@ const leader = @import("../ui/leader.zig");
 const keyname = @import("../config/keyname.zig");
 const common = @import("../ui/common.zig");
 const effects = @import("../ui/effects.zig");
+const Sync = @import("../control/Sync.zig");
 
 const log = std.log.scoped(.input);
 
@@ -136,6 +141,8 @@ pub const Effect = union(enum) {
     audio: AudioCmd,
     /// Save states: the slot menus, the quick keys, the explorer.
     state: StateCmd,
+    /// The sync menu's keys: for every running temui, this one included.
+    sync: Sync.Op,
 };
 
 pub const AudioCmd = enum { toggle_mute, volume_up, volume_down };
@@ -156,17 +163,17 @@ pub const StateCmd = union(enum) {
 /// Room for a `set_input` per port and the rest.
 pub const Effects = effects.Effects(Effect, map.max_controllers + 16);
 
-pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit_menu, quit, close_game, mute, volume_up, volume_down, slot, named_states };
+pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, framerate_menu, sync_menu, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit_menu, quit, close_game, mute, volume_up, volume_down, slot, named_states };
 
 /// Which menu is open: the leader menu, or one it opens in its place.
-const Menu = enum { leader, audio, save, load, quit };
+const Menu = enum { leader, framerate, sync, audio, save, load, quit };
 
 pub const MenuItem = struct {
     key: u8,
     label: []const u8,
     action: Action,
-    /// Also a direct key in TUI mode. The quit, audio, controls and state
-    /// menus and reset are in the menu only.
+    /// Also a direct key in TUI mode. The framerate, quit, audio, controls
+    /// and state menus and reset are in the menu only.
     direct: bool = true,
 };
 
@@ -174,9 +181,7 @@ pub const MenuItem = struct {
 pub const all_items = [_]MenuItem{
     .{ .key = 'p', .label = "pause / resume", .action = .toggle_pause },
     .{ .key = '.', .label = "step one frame", .action = .step },
-    .{ .key = '+', .label = "faster", .action = .faster },
-    .{ .key = '-', .label = "slower", .action = .slower },
-    .{ .key = '0', .label = "normal speed", .action = .reset_speed },
+    .{ .key = 'f', .label = "framerate", .action = .framerate_menu, .direct = false },
     .{ .key = 'o', .label = "detailed stats", .action = .toggle_stats },
     .{ .key = 'a', .label = "audio", .action = .audio_menu, .direct = false },
     .{ .key = 'c', .label = "controls", .action = .controls, .direct = false },
@@ -214,6 +219,20 @@ pub const menu_items_disabled = menuFor(false, true)[0..].*;
 /// The menu over a game launched from the ROM browser.
 const menu_items_browser = menuFor(true, false)[0..].*;
 const menu_items_browser_disabled = menuFor(true, true)[0..].*;
+/// The sync menu (framerate menu, `s`): the framerate menu's keys, for every
+/// running temui.
+pub const sync_items = [_]MenuItem{
+    .{ .key = '+', .label = "faster", .action = .faster, .direct = false },
+    .{ .key = '-', .label = "slower", .action = .slower, .direct = false },
+    .{ .key = '0', .label = "normal speed", .action = .reset_speed, .direct = false },
+    .{ .key = 'p', .label = "pause / resume", .action = .toggle_pause, .direct = false },
+    .{ .key = '.', .label = "step one frame", .action = .step, .direct = false },
+};
+/// The framerate menu (leader `f`), for this game. Like the sync menu it
+/// stays open after each key, until Esc or the leader.
+pub const framerate_items = sync_items ++ [_]MenuItem{
+    .{ .key = 's', .label = "sync all", .action = .sync_menu, .direct = false },
+};
 /// The audio menu (leader `a`): it stays open after each key, until Esc or
 /// the leader. ↑ and ↓ work as `k` and `j`.
 pub const audio_items = [_]MenuItem{
@@ -245,7 +264,7 @@ pub const quit_items_browser = quit_items ++ [_]MenuItem{
     .{ .key = 'r', .label = "close ROM", .action = .close_game, .direct = false },
 };
 /// The longest menu, for the viewer's line buffers.
-pub const max_menu_items = @max(all_items.len, audio_items.len, state_items.len, quit_items_browser.len);
+pub const max_menu_items = @max(all_items.len, framerate_items.len, audio_items.len, state_items.len, quit_items_browser.len);
 
 const game_disabled_text = [_][]const u8{
     "Game input needs the kitty keyboard protocol",
@@ -271,6 +290,8 @@ pub const View = struct {
     flag: Flag = .none,
     /// The menu's entries while it is open.
     menu: ?[]const MenuItem,
+    /// The open menu's header, unless the viewer makes it (below).
+    menu_title: ?[]const u8 = null,
     /// The open menu is the audio menu: the viewer adds its header.
     audio_menu: bool = false,
     /// The open menu is a state menu: the viewer adds its header and the
@@ -453,9 +474,16 @@ pub fn view(m: *const Modes) View {
         },
         .menu = if (m.menu_open) |k| switch (k) {
             .leader => m.menu(),
+            .framerate => &framerate_items,
+            .sync => &sync_items,
             .audio => &audio_items,
             .save, .load => &state_items,
             .quit => m.quitItems(),
+        } else null,
+        .menu_title = if (m.menu_open) |k| switch (k) {
+            .framerate => "framerate",
+            .sync => "sync every instance",
+            else => null,
         } else null,
         .audio_menu = m.menu_open == .audio,
         .state_menu = if (m.menu_open) |k| switch (k) {
@@ -510,12 +538,16 @@ fn handleKey(m: *Modes, e: keys.Event, now: i96, paused: bool, out: *Effects) vo
     }
 
     // A menu takes every press, in either mode; repeats and releases (of
-    // the leader that opened it, or of keys held through it) do nothing.
+    // the leader that opened it, or of keys held through it) do nothing,
+    // but holding `.` steps where the menu stays open.
     // The leader closes it, ahead of the menu's own keys.
     if (m.menu_open) |k| {
-        if (e.kind == .press and m.isLeader(e)) return m.closeMenu(out);
-        if (e.kind == .press) switch (k) {
+        if (e.kind == .press and m.isLeader(e)) return m.backOut(out);
+        const steps = e.kind == .repeat and isStepKey(e) and (k == .framerate or k == .sync);
+        if (e.kind == .press or steps) switch (k) {
             .leader => m.listKey(m.menu(), e, paused, out),
+            .framerate => m.framerateKey(e, paused, out),
+            .sync => m.syncKey(e, out),
             .audio => m.audioKey(e, paused, out),
             .save => m.stateKey(.save, e, out),
             .load => m.stateKey(.load, e, out),
@@ -639,7 +671,7 @@ fn isStepKey(e: keys.Event) bool {
 }
 
 /// `+` (or `=`, the same key unshifted), `-` and `0` with no Ctrl, Alt or
-/// Super: the speed keys, which work in game mode too.
+/// Super: the speed keys, which work directly in both modes.
 pub fn speedKey(e: keys.Event) ?Action {
     if (e.mods.chord()) return null;
     const c = e.produced() orelse return null;
@@ -658,6 +690,7 @@ fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
     if (m.isLeader(e)) return m.openMenu(out);
     if (m.isModeKey(e)) return m.enterGame(paused, out);
     if (m.quickKey(e)) |cmd| return quick(cmd, out);
+    if (speedKey(e)) |a| return m.run(a, paused, out);
     if (e.mods.chord()) return;
     switch (e.key) {
         .named => |n| switch (n) {
@@ -673,12 +706,12 @@ fn tuiKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
 }
 
 /// The key typed in an open menu, lowercased: null for a chord or a named
-/// key. Esc closes the menu.
+/// key. Esc backs out of the menu.
 fn menuChar(m: *Modes, e: keys.Event, out: *Effects) ?u21 {
     if (e.mods.chord()) return null;
     switch (e.key) {
         .named => |n| {
-            if (n == .escape) m.closeMenu(out);
+            if (n == .escape) m.backOut(out);
             return null;
         },
         .char => return keys.lower(e.produced().?),
@@ -692,6 +725,30 @@ fn listKey(m: *Modes, items: []const MenuItem, e: keys.Event, paused: bool, out:
     const item = itemFor(items, c) orelse return;
     m.closeMenu(out);
     m.run(item.action, paused, out);
+}
+
+/// The framerate menu: its keys act and leave it open, but for `s`, which
+/// opens the sync menu in its place.
+fn framerateKey(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
+    const c = m.menuChar(e, out) orelse return;
+    const item = itemFor(&framerate_items, c) orelse return;
+    m.run(item.action, paused, out);
+}
+
+/// The sync menu: its keys act on every instance and leave it open.
+fn syncKey(m: *Modes, e: keys.Event, out: *Effects) void {
+    const c = m.menuChar(e, out) orelse return;
+    const item = itemFor(&sync_items, c) orelse return;
+    const op: Sync.Op = switch (item.action) {
+        .faster => .faster,
+        .slower => .slower,
+        .reset_speed => .normal_speed,
+        .toggle_pause => .toggle_pause,
+        .step => .step,
+        else => unreachable,
+    };
+    log.info("sync: {t}", .{op});
+    out.push(.{ .sync = op });
 }
 
 /// The audio menu: its keys act and leave it open; Esc (or the leader,
@@ -758,6 +815,10 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
         .slower => out.push(.{ .engine = .slower }),
         .reset_speed => out.push(.{ .engine = .reset_speed }),
         .toggle_stats => out.push(.toggle_stats),
+        .framerate_menu, .sync_menu => {
+            m.menu_open = if (a == .sync_menu) .sync else .framerate;
+            log.info("{t} opened", .{a});
+        },
         .audio_menu => {
             m.menu_open = .audio;
             log.info("audio menu opened", .{});
@@ -810,7 +871,7 @@ pub fn itemMatches(item: MenuItem, c: u21) bool {
 
 /// The menu label of action `a`.
 pub fn labelOf(a: Action) []const u8 {
-    for (all_items) |item| if (item.action == a) return item.label;
+    for (all_items ++ framerate_items) |item| if (item.action == a) return item.label;
     unreachable;
 }
 
@@ -894,6 +955,14 @@ fn openMenu(m: *Modes, out: *Effects) void {
 
 fn closeMenu(m: *Modes, out: *Effects) void {
     m.menu_open = null;
+    out.push(.layers_changed);
+}
+
+/// Esc or the leader in a menu: one layer back, from the sync menu to the
+/// framerate menu, and from any other to none.
+fn backOut(m: *Modes, out: *Effects) void {
+    if (m.menu_open != .sync) return m.closeMenu(out);
+    m.menu_open = .framerate;
     out.push(.layers_changed);
 }
 
@@ -1757,14 +1826,18 @@ test "switchToDisabled set off by Ctrl-C: the prompt stays, and the next Ctrl-C 
     try testing.expect(hasQuit(h.key(ctrl('c'), 10)));
 }
 
-test "every menu item has a distinct key; only the quit, audio, controls and state menus and reset are menu-only" {
+test "every menu item has a distinct key; only the menus other than the leader's and reset are menu-only" {
     for (all_items, 0..) |a, i| {
         for (all_items[0..i]) |b| try testing.expect(a.key != b.key);
         const menu_only = switch (a.action) {
-            .quit_menu, .reset, .audio_menu, .controls, .save_menu, .load_menu => true,
+            .quit_menu, .reset, .framerate_menu, .audio_menu, .controls, .save_menu, .load_menu => true,
             else => false,
         };
         try testing.expectEqual(!menu_only, a.direct);
+    }
+    for (framerate_items, 0..) |a, i| {
+        for (framerate_items[0..i]) |b| try testing.expect(a.key != b.key);
+        try testing.expect(!a.direct);
     }
     for (audio_items, 0..) |a, i| {
         for (audio_items[0..i]) |b| try testing.expect(a.key != b.key);
@@ -1777,6 +1850,75 @@ test "every menu item has a distinct key; only the quit, audio, controls and sta
     for (quit_items_browser, 0..) |a, i| {
         for (quit_items_browser[0..i]) |b| try testing.expect(a.key != b.key);
         try testing.expect(!a.direct);
+    }
+}
+
+test "framerate menu: its keys act on this game and leave it open; the leader menu has no speed keys" {
+    for ([_]Path{ .kitty, .legacy }) |path| {
+        var h = openInGame(path, false);
+        for ("+=-0") |c| try testing.expectEqual(0, h.key(press(c), 10).len);
+        for (h.m.view().menu.?) |item| switch (item.action) {
+            .faster, .slower, .reset_speed => return error.TestUnexpectedResult,
+            else => {},
+        };
+        _ = h.key(press('f'), 20);
+        try testing.expectEqualSlices(MenuItem, &framerate_items, h.m.view().menu.?);
+        try testing.expectEqualStrings("framerate", h.m.view().menu_title.?);
+        for ([_]struct { u21, Effect }{
+            .{ '+', .{ .engine = .faster } },
+            .{ '=', .{ .engine = .faster } },
+            .{ '-', .{ .engine = .slower } },
+            .{ '0', .{ .engine = .reset_speed } },
+            .{ 'p', .{ .engine = .pause } },
+            .{ '.', .{ .engine = .step } },
+            .{ '.', .{ .engine = .step } },
+            .{ 'p', .{ .engine = .@"resume" } },
+        }) |c| {
+            try testing.expect(has(h.key(press(c[0]), 30), c[1]));
+            try testing.expectEqualSlices(MenuItem, &framerate_items, h.m.view().menu.?);
+        }
+        // `.` only steps a paused game, and holding it goes on.
+        try testing.expect(!has(h.key(press('.'), 40), .{ .engine = .step }));
+        _ = h.key(press('p'), 50);
+        try testing.expect(has(h.key(kind('.', .repeat), 60), .{ .engine = .step }));
+        try testing.expectEqual(0, h.key(kind('+', .repeat), 60).len);
+        try testing.expectEqual(0, h.key(kind('.', .release), 60).len);
+        // A key it doesn't have does nothing.
+        try testing.expectEqual(0, h.key(press('m'), 70).len);
+        _ = h.key(press(' '), 80);
+        try testing.expect(h.m.view().menu == null);
+        try testing.expectEqual(Mode.game, h.m.view().mode);
+    }
+}
+
+test "sync menu: the same keys for every instance; Esc and the leader back out one layer" {
+    const backs = [_]keys.Event{ named(.escape), press(' ') };
+    for (backs) |back| {
+        var h = openInGame(.kitty, true);
+        _ = h.key(press('f'), 10);
+        _ = h.key(press('s'), 20);
+        try testing.expectEqualSlices(MenuItem, &sync_items, h.m.view().menu.?);
+        for ([_]struct { u21, Sync.Op }{
+            .{ '0', .normal_speed },
+            .{ '=', .faster },
+            .{ '+', .faster },
+            .{ '-', .slower },
+            .{ 'p', .toggle_pause },
+            // Whether anything is paused, the others included, is seen later.
+            .{ '.', .step },
+        }) |c| {
+            try testing.expectEqualSlices(Effect, &.{.{ .sync = c[1] }}, h.key(press(c[0]), 30));
+            try testing.expectEqualSlices(MenuItem, &sync_items, h.m.view().menu.?);
+        }
+        try testing.expectEqualSlices(Effect, &.{.{ .sync = .step }}, h.key(kind('.', .repeat), 40));
+        try testing.expectEqual(0, h.key(kind('p', .repeat), 40).len);
+        try testing.expectEqual(0, h.key(press('s'), 40).len);
+
+        _ = h.key(back, 50);
+        try testing.expectEqualSlices(MenuItem, &framerate_items, h.m.view().menu.?);
+        _ = h.key(back, 60);
+        try testing.expect(h.m.view().menu == null);
+        try testing.expectEqual(Mode.game, h.m.view().mode);
     }
 }
 
@@ -2066,7 +2208,7 @@ test "game mode menu: game keys press nothing; the Space release and repeats are
     try testing.expectEqual(0, h.key(kind(' ', .release), 30).len);
     try testing.expect(h.m.view().menu != null);
     // Unlisted game keys do nothing, and press nothing.
-    for ("dfjkh;g") |c| try testing.expectEqual(0, h.key(press(c), 40).len);
+    for ("djkh;g") |c| try testing.expectEqual(0, h.key(press(c), 40).len);
     try testing.expectEqual(0, h.key(kind('e', .repeat), 50).len);
     try testing.expect(!h.anyDown());
     try testing.expect(h.m.view().menu != null);
@@ -2134,12 +2276,9 @@ test "game mode menu: the mode key chord does nothing; Ctrl-C closes it for the 
     try testing.expect(hasQuit(h.key(ctrl('c'), 40)));
 }
 
-test "game mode menu: p, +, . and o act, close the menu and stay in game mode" {
+test "game mode menu: p, . and o act, close the menu and stay in game mode" {
     const cases = [_]struct { u21, Effect }{
         .{ 'p', .{ .engine = .pause } },
-        .{ '+', .{ .engine = .faster } },
-        .{ '-', .{ .engine = .slower } },
-        .{ '0', .{ .engine = .reset_speed } },
         .{ 'o', .toggle_stats },
     };
     for ([_]Path{ .kitty, .legacy }) |path| {
