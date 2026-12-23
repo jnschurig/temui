@@ -1,0 +1,570 @@
+//! `temui-bench control`: what the control server costs (roadmap 12, D6).
+//! It runs the real `temui run --headless` with the test core, in a runtime
+//! directory of its own, and reports:
+//!
+//!   - frames/s of a `--frames N` run without a server, with one nobody
+//!     uses, and with one viewer at 60 and at 240 fps;
+//!   - frames/s of 1, 2, 4 and 8 unthrottled instances side by side;
+//!   - the CPU a paused instance uses, alone and with a viewer (macOS).
+//!
+//! Time varies by a few percent between equal runs, with the clock speed and
+//! whatever else the machine does. On macOS each run's CPU cycles and
+//! instructions are compared too, which vary far less. A cost in time that
+//! the cycles don't show is time spent off the CPU, which an unthrottled run
+//! should never be.
+//!
+//! It reports and never fails on a number (D14). The test core's frames are
+//! far cheaper than a real core's, so the server's share is at its largest.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const temui = @import("temui");
+const bench_options = @import("bench_options");
+const procstat = @import("procstat.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Child = std.process.Child;
+const client = temui.control.client;
+const registry = temui.control.registry;
+const rundir = temui.control.rundir;
+const proto = temui.control.proto;
+
+const ns_per_s = std.time.ns_per_s;
+/// How long anything here may take to answer or appear.
+const timeout: Io.Duration = .fromSeconds(30);
+
+pub const Options = struct {
+    /// Per throughput run.
+    frames: u64 = 20_000,
+    /// Each compares every case once.
+    rounds: u32 = 5,
+    /// Per side-by-side and idle measurement.
+    duration_s: f64 = 3,
+};
+
+const Case = enum {
+    no_server,
+    /// The same again: how far apart two equal runs are.
+    no_server_again,
+    server,
+    viewer_60,
+    viewer_240,
+
+    fn fps(c: Case) ?f64 {
+        return switch (c) {
+            .viewer_60 => 60,
+            .viewer_240 => 240,
+            else => null,
+        };
+    }
+
+    fn served(c: Case) bool {
+        return c != .no_server and c != .no_server_again;
+    }
+
+    fn label(c: Case) []const u8 {
+        return switch (c) {
+            .no_server => "no server",
+            .no_server_again => "no server, again",
+            .server => "server, no clients",
+            .viewer_60 => "one viewer, 60 fps",
+            .viewer_240 => "one viewer, 240 fps",
+        };
+    }
+
+    /// The most it may cost, in % (D6).
+    fn target(c: Case) ?f64 {
+        return switch (c) {
+            .server => 1,
+            .viewer_60 => 5,
+            else => null,
+        };
+    }
+};
+const case_count = std.enums.values(Case).len;
+
+pub const Throughput = struct {
+    type: []const u8 = "control-throughput",
+    optimize: []const u8 = bench_options.optimize,
+    case: Case,
+    frames: u64,
+    rounds: u32,
+    /// Median over the rounds.
+    fps: f64,
+    /// Time per frame.
+    time: Cost,
+    /// CPU per frame; null where it isn't measured.
+    cycles: ?Cost,
+    instructions: ?Cost,
+    /// Frame events the viewer got per second (median).
+    events_per_s: ?f64,
+};
+
+/// How much more a frame takes than in the same round's `no_server` run, in
+/// %: the median over the rounds, and the extremes. Negative: less.
+pub const Cost = struct { median: f64, min: f64, max: f64 };
+
+pub const SideBySide = struct {
+    type: []const u8 = "control-side-by-side",
+    optimize: []const u8 = bench_options.optimize,
+    instances: usize,
+    cpus: usize,
+    total_fps: f64,
+    slowest_fps: f64,
+    fastest_fps: f64,
+    /// `total_fps` against as many times the single instance's.
+    scaling: f64,
+};
+
+pub const Idle = struct {
+    type: []const u8 = "control-idle",
+    optimize: []const u8 = bench_options.optimize,
+    viewer: bool,
+    seconds: f64,
+    /// Null where another process's CPU time isn't measured.
+    cpu_pct: ?f64,
+};
+
+const counts = [_]usize{ 1, 2, 4, 8 };
+
+/// Runs everything, printing to `out` as it goes, and as JSON lines to `jw`.
+pub fn run(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
+    var b: Bench = try .init(gpa, io, environ);
+    defer b.deinit();
+    try throughput(&b, o, out, jw);
+    try sideBySide(&b, o, out, jw);
+    try idle(&b, o, out, jw);
+}
+
+fn report(out: *Io.Writer, jw: ?*Io.Writer, res: anytype) !void {
+    std.log.info("control: {f}", .{std.json.fmt(res, .{})});
+    try out.flush();
+    const w = jw orelse return;
+    try std.json.Stringify.value(res, .{}, w);
+    try w.writeByte('\n');
+    try w.flush();
+}
+
+// ---- Throughput --------------------------------------------------------------
+
+fn throughput(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
+    const gpa = b.gpa;
+    const samples = try gpa.alloc([case_count]Sample, o.rounds);
+    defer gpa.free(samples);
+    try out.print("temui-bench control ({s}): test core, {d} frames per run, {d} rounds\n\n", .{ bench_options.optimize, o.frames, o.rounds });
+    try out.flush();
+
+    for (samples, 0..) |*round, i| {
+        // What a run takes besides its frames, taken off below.
+        const start_plain = try b.timed(.no_server, 1);
+        const start_served = try b.timed(.server, 1);
+        // Each round starts with another case, so that no case always runs
+        // on the coolest machine.
+        for (0..case_count) |k| {
+            const c: Case = @fromBackingInt(@intCast((i + k) % case_count));
+            const t = try b.timed(c, o.frames);
+            const start = if (c.served()) start_served else start_plain;
+            const s = seconds(@max(t.wall_ns - start.wall_ns, 1));
+            round[@backingInt(c)] = .{
+                .s = s,
+                .events_per_s = toF(t.events) / s,
+                .cycles = toF(t.usage.cycles -| start.usage.cycles),
+                .instructions = toF(t.usage.instructions -| start.usage.instructions),
+            };
+        }
+    }
+
+    try out.writeAll("Cost per frame against no server: median (min to max) of the rounds, in %\n");
+    try out.print("{s:<20} {s:>9} {s:>9}  {s:<23}{s:<23}{s:<23}{s}\n", .{ "one instance", "frames/s", "events/s", "time", "cycles", "instructions", "target" });
+    const scratch = try gpa.alloc(f64, o.rounds);
+    defer gpa.free(scratch);
+    for (std.enums.values(Case)) |c| {
+        const k = @backingInt(c);
+        for (scratch, samples) |*x, round| x.* = toF(o.frames) / round[k].s;
+        const fps = median(scratch);
+        for (scratch, samples) |*x, round| x.* = round[k].events_per_s;
+        const events = median(scratch);
+        const res: Throughput = .{
+            .case = c,
+            .frames = o.frames,
+            .rounds = o.rounds,
+            .fps = fps,
+            .time = costOf("s", c, samples, scratch).?,
+            .cycles = costOf("cycles", c, samples, scratch),
+            .instructions = costOf("instructions", c, samples, scratch),
+            .events_per_s = if (c.fps() != null) events else null,
+        };
+        try out.print("{s:<20} {d:>9.0} ", .{ c.label(), res.fps });
+        if (res.events_per_s) |e| try out.print("{d:>9.1}  ", .{e}) else try out.print("{s:>9}  ", .{"-"});
+        for ([_]?Cost{ res.time, res.cycles, res.instructions }) |cost| {
+            var buf: [48]u8 = undefined;
+            try out.print("{s:<23}", .{if (cost) |x|
+                std.mem.print(&buf, "{d:.2} ({d:.2} to {d:.2})", .{ x.median, x.min, x.max }) catch "?"
+            else
+                "-"});
+        }
+        if (c.target()) |t| try out.print("time <= {d}: {s}", .{ t, verdict(res.time.median <= t) });
+        try out.writeByte('\n');
+        try report(out, jw, res);
+    }
+}
+
+/// One run, without its start.
+const Sample = struct { s: f64, events_per_s: f64, cycles: f64, instructions: f64 };
+
+/// Null where a round's `no_server` run measured nothing.
+fn costOf(comptime what: []const u8, c: Case, samples: []const [case_count]Sample, scratch: []f64) ?Cost {
+    for (scratch, samples) |*x, round| {
+        const base = @field(round[@backingInt(Case.no_server)], what);
+        if (base == 0) return null;
+        x.* = 100 * (@field(round[@backingInt(c)], what) / base - 1);
+    }
+    const m = median(scratch); // sorts them
+    return .{ .median = m, .min = scratch[0], .max = scratch[scratch.len - 1] };
+}
+
+// ---- Side by side ------------------------------------------------------------
+
+fn sideBySide(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
+    const cpus = std.Thread.getCpuCount() catch 0;
+    try out.print("\n{s:<20} {s:>10} {s:>10} {s:>10} {s:>8}   ({d} CPUs)\n", .{ "side by side", "total", "slowest", "fastest", "scaling", cpus });
+    var single: f64 = 0;
+    for (counts) |n| {
+        var total: f64 = 0;
+        var slowest: f64 = std.math.inf(f64);
+        var fastest: f64 = 0;
+        {
+            var instances: [counts[counts.len - 1]]Instance = undefined;
+            var started: usize = 0;
+            defer for (instances[0..started]) |*i| i.end(b);
+            while (started < n) : (started += 1) instances[started] = try b.start(&.{});
+            // Past everyone's start.
+            try b.sleep(0.5);
+            var from: [instances.len]Reading = undefined;
+            for (instances[0..n], from[0..n]) |*i, *f| f.* = try i.read(b);
+            try b.sleep(o.duration_s);
+            for (instances[0..n], from[0..n]) |*i, f| {
+                const to = try i.read(b);
+                const fps = toF(to.frame - f.frame) / seconds(to.at_ns - f.at_ns);
+                total += fps;
+                slowest = @min(slowest, fps);
+                fastest = @max(fastest, fps);
+            }
+        }
+        if (n == 1) single = total;
+        const res: SideBySide = .{
+            .instances = n,
+            .cpus = cpus,
+            .total_fps = total,
+            .slowest_fps = slowest,
+            .fastest_fps = fastest,
+            .scaling = total / (single * toF(n)),
+        };
+        try out.print("{d:<20} {d:>10.0} {d:>10.0} {d:>10.0} {d:>7.0}%\n", .{ n, total, slowest, fastest, 100 * res.scaling });
+        try report(out, jw, res);
+    }
+}
+
+// ---- Idle --------------------------------------------------------------------
+
+/// The most CPU a paused instance may use, in % of one (D6).
+const idle_target_pct = 0.1;
+
+fn idle(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
+    try out.print("\n{s:<20} {s:>10}\n", .{ "paused", "CPU" });
+    for ([_]bool{ false, true }) |viewer| {
+        var i = try b.start(&.{"--paused"});
+        defer i.end(b);
+        if (viewer) try i.attach(b, 60) else i.disconnect();
+        try b.sleep(0.5);
+        const before = try cpuOf(i.pid);
+        const t0 = b.now();
+        try b.sleep(o.duration_s);
+        const after = try cpuOf(i.pid);
+        const wall = b.now() - t0;
+        const res: Idle = .{
+            .viewer = viewer,
+            .seconds = seconds(wall),
+            .cpu_pct = if (before) |cpu0| 100 * toF(after.? - cpu0) / toF(wall) else null,
+        };
+        try out.print("{s:<20} ", .{if (viewer) "one viewer, 60 fps" else "no clients"});
+        if (res.cpu_pct) |p|
+            try out.print("{d:>9.4}%  < {d}%: {s}\n", .{ p, idle_target_pct, verdict(p < idle_target_pct) })
+        else
+            try out.writeAll("not measured on this OS\n");
+        try report(out, jw, res);
+    }
+}
+
+/// CPU time in ns; null where it isn't measured.
+fn cpuOf(pid: u32) !?u64 {
+    if (!procstat.has_usage) return null;
+    return (procstat.usage(@intCast(pid)) orelse return error.NoSuchProcess).cpu_ns;
+}
+
+// ---- Running temui -----------------------------------------------------------
+
+const Bench = struct {
+    gpa: Allocator,
+    io: Io,
+    environ: std.process.Environ.Map,
+    /// Everything the runs write: the runtime directory and their log.
+    root: []u8,
+    log_path: []u8,
+    runtime: rundir.RunDir,
+
+    fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) !Bench {
+        const tmp = if (builtin.os.tag == .windows)
+            environ.get("TEMP") orelse return error.NoTempDirectory
+        else
+            temui.term.kitty_objects.defaultTmpDir();
+        const name = try gpa.print("temui-bench-{d}", .{temui.log.pid()});
+        defer gpa.free(name);
+        const root = try Io.Dir.path.join(gpa, &.{ tmp, name });
+        errdefer gpa.free(root);
+        try Io.Dir.cwd().createDirPath(io, root);
+        errdefer Io.Dir.cwd().deleteTree(io, root) catch {};
+        const log_path = try Io.Dir.path.join(gpa, &.{ root, "temui.log" });
+        errdefer gpa.free(log_path);
+
+        const runtime_path = try Io.Dir.path.join(gpa, &.{ root, "r" });
+        defer gpa.free(runtime_path);
+        // Not the user's environment: their settings would be measured too.
+        var env: std.process.Environ.Map = .init(gpa);
+        errdefer env.deinit();
+        try env.put("TEMUI_RUNTIME_DIR", runtime_path);
+        // Winsock finds its providers through it.
+        if (environ.get("SystemRoot")) |r| try env.put("SystemRoot", r);
+
+        const runtime = switch (try rundir.open(gpa, io, .{ .temui_runtime_dir = runtime_path })) {
+            .ok => |r| r,
+            .err => |f| {
+                defer f.deinit(gpa);
+                std.log.err("{f}", .{f});
+                return error.NoRuntimeDirectory;
+            },
+        };
+        return .{ .gpa = gpa, .io = io, .environ = env, .root = root, .log_path = log_path, .runtime = runtime };
+    }
+
+    fn deinit(b: *Bench) void {
+        b.runtime.deinit(b.gpa, b.io);
+        Io.Dir.cwd().deleteTree(b.io, b.root) catch |err| std.log.warn("cannot remove {s}: {t}", .{ b.root, err });
+        b.environ.deinit();
+        b.gpa.free(b.log_path);
+        b.gpa.free(b.root);
+    }
+
+    fn now(b: *const Bench) i96 {
+        return Io.Clock.awake.now(b.io).nanoseconds;
+    }
+
+    fn sleep(b: *const Bench, s: f64) !void {
+        try b.io.sleep(.fromNanoseconds(@intFromFloat(s * ns_per_s)), .awake);
+    }
+
+    fn spawn(b: *Bench, args: []const []const u8) !Child {
+        const argv = try std.mem.concat(b.gpa, []const u8, &.{
+            &.{
+                bench_options.temui_exe,      "run",      "--headless",               "--core",
+                bench_options.test_core_path, "--rom",    bench_options.testcore_rom, "--no-config",
+                "--log-file",                 b.log_path,
+            },
+            args,
+        });
+        defer b.gpa.free(argv);
+        return std.process.spawn(b.io, .{
+            .argv = argv,
+            .environ_map = &b.environ,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+    }
+
+    const Timed = struct { wall_ns: i96, events: u64, usage: procstat.Usage };
+
+    /// One `--frames` run, from its start to its exit.
+    fn timed(b: *Bench, c: Case, frames: u64) !Timed {
+        var buf: [32]u8 = undefined;
+        const n = std.mem.print(&buf, "{d}", .{frames}) catch unreachable;
+        const t0 = b.now();
+        var child = try b.spawn(if (c.served()) &.{ "--frames", n } else &.{ "--frames", n, "--no-server" });
+        errdefer child.kill(b.io);
+        var events: u64 = 0;
+        if (c.fps()) |fps| {
+            var conn = try b.connect();
+            defer conn.close();
+            try attachTo(b, &conn, fps);
+            events = try drain(b, &conn);
+        }
+        const none: procstat.Usage = .{ .cpu_ns = 0, .instructions = 0, .cycles = 0 };
+        const usage = if (procstat.has_usage) procstat.usageAtExit(child.id.?) orelse return error.NoSuchProcess else none;
+        const term = try child.wait(b.io);
+        const wall = b.now() - t0;
+        if (term != .exited or term.exited != 0) return b.failed();
+        return .{ .wall_ns = wall, .events = events, .usage = usage };
+    }
+
+    /// An instance without a frame limit, connected to.
+    fn start(b: *Bench, args: []const []const u8) !Instance {
+        var known = try b.list();
+        defer known.deinit();
+        var child = try b.spawn(args);
+        errdefer child.kill(b.io);
+        const until = b.now() + timeout.nanoseconds;
+        while (true) {
+            var l = try b.list();
+            defer l.deinit();
+            for (l.entries) |*e| {
+                for (known.entries) |k| {
+                    if (std.mem.eql(u8, &k.id, &e.id)) break;
+                } else return .{ .child = child, .pid = e.meta.pid, .conn = try .open(b.gpa, &e.meta, timeout) };
+            }
+            if (b.now() > until) return b.failed();
+            try b.sleep(0.001);
+        }
+    }
+
+    /// To the only instance there is, once it is there.
+    fn connect(b: *Bench) !client.Conn {
+        const until = b.now() + timeout.nanoseconds;
+        while (true) {
+            var l = try b.list();
+            defer l.deinit();
+            if (l.entries.len > 0) return .open(b.gpa, &l.entries[0].meta, timeout);
+            if (b.now() > until) return b.failed();
+            try b.sleep(0.001);
+        }
+    }
+
+    fn list(b: *Bench) !registry.List {
+        return registry.list(b.gpa, b.io, b.runtime.dir);
+    }
+
+    /// Logs what the runs logged, which goes with the directory.
+    fn failed(b: *Bench) error{RunFailed} {
+        if (Io.Dir.cwd().readFileAlloc(b.io, b.log_path, b.gpa, .limited(1 << 20))) |text| {
+            defer b.gpa.free(text);
+            std.log.err("a run failed; the runs' log:\n{s}", .{text});
+        } else |err| std.log.err("a run failed, and its log can't be read: {t}", .{err});
+        return error.RunFailed;
+    }
+};
+
+const Reading = struct { frame: u64, at_ns: i96 };
+
+const Instance = struct {
+    child: Child,
+    pid: u32,
+    conn: ?client.Conn,
+
+    fn read(i: *Instance, b: *Bench) !Reading {
+        var arena: std.heap.ArenaAllocator = .init(b.gpa);
+        defer arena.deinit();
+        return switch (try i.conn.?.call(.info, arena.allocator(), .{})) {
+            .ok => |info| .{ .frame = info.frame, .at_ns = b.now() },
+            .failed => error.Refused,
+        };
+    }
+
+    fn attach(i: *Instance, b: *Bench, fps: f64) !void {
+        return attachTo(b, &i.conn.?, fps);
+    }
+
+    fn disconnect(i: *Instance) void {
+        if (i.conn) |*c| c.close();
+        i.conn = null;
+    }
+
+    fn end(i: *Instance, b: *Bench) void {
+        i.disconnect();
+        i.child.kill(b.io);
+    }
+};
+
+fn attachTo(b: *Bench, conn: *client.Conn, fps: f64) !void {
+    var arena: std.heap.ArenaAllocator = .init(b.gpa);
+    defer arena.deinit();
+    switch (try conn.call(.attach, arena.allocator(), .{ .fps = fps })) {
+        .ok => {},
+        .failed => return error.Refused,
+    }
+}
+
+/// Reads events until the instance ends; how many were frames.
+fn drain(b: *Bench, conn: *client.Conn) !u64 {
+    var arena: std.heap.ArenaAllocator = .init(b.gpa);
+    defer arena.deinit();
+    var frames: u64 = 0;
+    while (try conn.line()) |line| {
+        _ = arena.reset(.retain_capacity);
+        switch (try proto.parseMessage(arena.allocator(), line)) {
+            .event => |e| if (e == .frame) {
+                frames += 1;
+            },
+            else => {},
+        }
+    }
+    return frames;
+}
+
+// ---- Numbers -----------------------------------------------------------------
+
+/// Sorts `v`.
+fn median(v: []f64) f64 {
+    std.mem.sortUnstable(f64, v, {}, std.sort.asc(f64));
+    const mid = v.len / 2;
+    return if (v.len % 2 == 1) v[mid] else (v[mid - 1] + v[mid]) / 2;
+}
+
+fn verdict(ok: bool) []const u8 {
+    return if (ok) "ok" else "MISS";
+}
+
+fn seconds(ns: i96) f64 {
+    return toF(ns) / ns_per_s;
+}
+
+fn toF(v: anytype) f64 {
+    return @floatFromInt(v);
+}
+
+// ---- Tests -------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "median of odd and even counts" {
+    var odd = [_]f64{ 3, 1, 2 };
+    try testing.expectEqual(2, median(&odd));
+    var even = [_]f64{ 4, 1, 3, 2 };
+    try testing.expectEqual(2.5, median(&even));
+}
+
+test "a cost needs something to compare with" {
+    var round: [case_count]Sample = @splat(.{ .s = 2, .events_per_s = 0, .cycles = 0, .instructions = 0 });
+    round[@backingInt(Case.server)].s = 3;
+    var scratch: [1]f64 = undefined;
+    try testing.expectEqual(Cost{ .median = 50, .min = 50, .max = 50 }, costOf("s", .server, &.{round}, &scratch).?);
+    try testing.expectEqual(null, costOf("cycles", .server, &.{round}, &scratch));
+}
+
+test "a short run reports every case, count and idle state" {
+    const gpa = testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var lines: Io.Writer.Allocating = .init(gpa);
+    defer lines.deinit();
+    var environ = try testing.environ.createMap(gpa);
+    defer environ.deinit();
+    try run(gpa, testing.io, &environ, .{ .frames = 20, .rounds = 2, .duration_s = 0.02 }, &out.writer, &lines.writer);
+    var it = std.mem.tokenizeScalar(u8, lines.written(), '\n');
+    var n: usize = 0;
+    while (it.next()) |line| : (n += 1) {
+        const v = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer v.deinit();
+        try testing.expectStringStartsWith(v.value.object.get("type").?.string, "control-");
+    }
+    try testing.expectEqual(case_count + counts.len + 2, n);
+}

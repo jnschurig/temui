@@ -15,6 +15,8 @@ const Io = std.Io;
 const catalog = @import("../cores/catalog.zig");
 const atomic = @import("../fs/atomic.zig");
 const dirs = @import("../fs/dirs.zig");
+const fs_path = @import("../fs/path.zig");
+const registry = @import("../control/registry.zig");
 const names = @import("names.zig");
 
 const log = std.log.scoped(.saves);
@@ -155,13 +157,22 @@ pub fn join(buf: *PathBuf, dir: []const u8, name: []const u8) []const u8 {
     return std.mem.print(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
 }
 
-/// `--state`'s value: a state file, or one of the ROM's states.
+/// Which state to save or load (`--state`'s value, and the control
+/// protocol's): a state file, or one of the ROM's states.
 pub const StateArg = union(enum) {
     /// Absolute, or `~` followed by a separator (or alone): expanded and
     /// checked again by the caller, which knows the home directory.
     path: []const u8,
-    /// `1`–`9`, `quick`, or a named state.
+    /// `1`–`9`, `quick`, `resume`, or a named state.
     which: Which,
+
+    /// For logs: as `Which`, or the path.
+    pub fn format(a: StateArg, out: *Io.Writer) Io.Writer.Error!void {
+        switch (a) {
+            .path => |p| try out.writeAll(p),
+            .which => |w| try w.format(out),
+        }
+    }
 
     pub const Error = error{
         /// Neither absolute nor a name: holds a separator, or ends in
@@ -186,6 +197,7 @@ pub const StateArg = union(enum) {
         if (std.mem.findAny(u8, text, seps) != null or std.mem.endsWith(u8, text, state_ext)) return error.RelativePath;
         if (text.len == 1 and text[0] >= '1' and text[0] <= '9') return .{ .which = .{ .slot = text[0] - '0' } };
         if (std.mem.eql(u8, text, "quick")) return .{ .which = .quick };
+        if (std.mem.eql(u8, text, "resume")) return .{ .which = .@"resume" };
         if (names.validate(text) != null) return error.BadName;
         return .{ .which = .{ .named = text } };
     }
@@ -196,7 +208,10 @@ pub const StateArg = union(enum) {
 pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, which: Which) error{OutOfMemory}![]u8 {
     var db: PathBuf = undefined;
     var nb: PathBuf = undefined;
-    return Io.Dir.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
+    const p = try Io.Dir.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
+    // The layout's names hold `/` everywhere; users and scripts see this one.
+    if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, p, '/', '\\');
+    return p;
 }
 
 /// The save directory: `configured` (`saves.dir`, absolute) if set, else
@@ -211,6 +226,59 @@ pub fn saveDir(gpa: std.mem.Allocator, configured: ?[]const u8, env: *const std.
             return null;
         },
     };
+}
+
+pub const PersistError = error{
+    /// Neither a directory (no separator in it) nor a usable name.
+    BadPersistName,
+    /// A directory that isn't absolute once `~` expands.
+    RelativePersistDir,
+    /// A name, and no save directory to put it under.
+    NoSaveDir,
+    OutOfMemory,
+};
+
+/// The environment variable that stands in for `--persist`.
+pub const persist_env = "TEMUI_PERSIST";
+
+/// What is wrong with the value, for the user; null for OutOfMemory.
+pub fn persistFailedText(err: PersistError) ?[]const u8 {
+    return switch (err) {
+        error.BadPersistName => std.fmt.comptimePrint("a name is at most {d} of a-z, 0-9, _ and -; a directory needs a separator in it", .{registry.max_name}),
+        error.RelativePersistDir => "a relative directory (or no home directory for ~); use an absolute path or a name",
+        error.NoSaveDir => "a name needs a save directory, but saves.dir isn't set and there is no home directory",
+        error.OutOfMemory => null,
+    };
+}
+
+/// The directory a headless run saves to, allocated with `gpa`: `--persist`
+/// (`flag`), else `TEMUI_PERSIST` (`env_value`; empty counts as unset), or
+/// null when neither is given and the run saves nothing. A value with a
+/// separator is a directory; else it is a name (`registry.validName`),
+/// which means `runs/<name>` under `save_dir` (`saveDir`).
+pub fn persistDir(
+    gpa: std.mem.Allocator,
+    flag: ?[]const u8,
+    env_value: ?[]const u8,
+    save_dir: ?[]const u8,
+    home: ?[]const u8,
+    os: std.Target.Os.Tag,
+) PersistError!?[]u8 {
+    const v = flag orelse env_value orelse return null;
+    if (v.len == 0 and flag == null) return null;
+    const is_dir = for (v) |ch| {
+        if (fs_path.isSeparator(ch, os)) break true;
+    } else false;
+    if (is_dir) {
+        const x = try fs_path.expandHome(gpa, v, home, os);
+        defer gpa.free(x);
+        if (!fs_path.isAbsolute(x, os)) return error.RelativePersistDir;
+        return try fs_path.normalize(gpa, x, os);
+    }
+    if (!registry.validName(v)) return error.BadPersistName;
+    var nb: [registry.max_name + 5]u8 = undefined;
+    const sub = std.mem.print(&nb, "runs/{s}", .{v}) catch unreachable;
+    return try fs_path.join(gpa, save_dir orelse return error.NoSaveDir, sub, os);
 }
 
 /// The save directory, open. Directories under it are created on demand,
@@ -337,7 +405,7 @@ test "--state's value: a path, a slot, quick, or a name; a relative path is refu
     // Not a slot: a name.
     try testing.expect((try ok("10", .linux)).which.eql(.{ .named = "10" }));
     try testing.expect((try ok("0", .linux)).which.eql(.{ .named = "0" }));
-    try testing.expect((try ok("resume", .linux)).which.eql(.{ .named = "resume" }));
+    try testing.expect((try ok("resume", .linux)).which.eql(.@"resume"));
     for ([_][]const u8{ "a/b.state", "./a", "a.state", "~user/a", "a\\b" }) |t| {
         try testing.expectError(error.RelativePath, P.parse(t, .linux));
     }
@@ -356,8 +424,55 @@ test "a state name's file for a ROM" {
     }) |c| {
         const p = try statePath(testing.allocator, "/d", &r, c[0]);
         defer testing.allocator.free(p);
-        if (@import("builtin").os.tag == .windows) continue;
-        try testing.expectEqualStrings(c[1], p);
+        const want = try testing.allocator.dupe(u8, c[1]);
+        defer testing.allocator.free(want);
+        std.mem.replaceScalar(u8, want, '/', Io.Dir.path.sep);
+        try testing.expectEqualStrings(want, p);
+    }
+}
+
+test "a headless run's save directory: a name, a directory, the flag over the environment" {
+    const Case = struct {
+        flag: ?[]const u8 = null,
+        env: ?[]const u8 = null,
+        save_dir: ?[]const u8 = "/data/temui",
+        home: ?[]const u8 = "/home/u",
+        os: std.Target.Os.Tag = .linux,
+        want: PersistError!?[]const u8,
+    };
+    const long = comptime rep("x", registry.max_name);
+    for ([_]Case{
+        .{ .want = null },
+        .{ .env = "", .want = null },
+        .{ .flag = "bot-1", .want = "/data/temui/runs/bot-1" },
+        .{ .env = "bot_2", .want = "/data/temui/runs/bot_2" },
+        .{ .flag = "a", .env = "b", .want = "/data/temui/runs/a" },
+        .{ .flag = "/x/y/", .env = "b", .want = "/x/y" },
+        .{ .flag = "~/runs/t", .want = "/home/u/runs/t" },
+        .{ .flag = "/x", .save_dir = null, .want = "/x" },
+        .{ .flag = long, .want = "/data/temui/runs/" ++ long },
+        .{ .flag = "C:\\runs\\t", .os = .windows, .want = "C:\\runs\\t" },
+        .{ .flag = "~/t", .home = "C:\\u", .os = .windows, .want = "C:\\u\\t" },
+        .{ .flag = "t", .save_dir = "C:\\d\\temui", .os = .windows, .want = "C:\\d\\temui\\runs\\t" },
+        .{ .flag = "", .env = "b", .want = error.BadPersistName },
+        .{ .flag = "Bot", .want = error.BadPersistName },
+        .{ .flag = "..", .want = error.BadPersistName },
+        .{ .flag = "~", .want = error.BadPersistName },
+        .{ .flag = "a\\b", .want = error.BadPersistName },
+        .{ .flag = long ++ "x", .want = error.BadPersistName },
+        .{ .flag = "./t", .want = error.RelativePersistDir },
+        .{ .flag = "~/t", .home = null, .want = error.RelativePersistDir },
+        .{ .env = "a/b", .want = error.RelativePersistDir },
+        .{ .flag = "t", .save_dir = null, .want = error.NoSaveDir },
+    }) |c| {
+        const got = persistDir(testing.allocator, c.flag, c.env, c.save_dir, c.home, c.os);
+        defer if (got) |g| {
+            if (g) |p| testing.allocator.free(p);
+        } else |_| {};
+        errdefer std.debug.print("flag {?s}, env {?s}\n", .{ c.flag, c.env });
+        if (c.want) |want| {
+            if (want) |w| try testing.expectEqualStrings(w, (try got).?) else try testing.expect(try got == null);
+        } else |err| try testing.expectError(err, got);
     }
 }
 

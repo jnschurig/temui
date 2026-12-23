@@ -6,12 +6,13 @@
 Python programs, especially RL agents, can drive temui instances, with an optional Gym-style environment.
 
 ## Context
-- D6 — the client speaks the NDJSON control protocol, including frame-numbered inputs and shared-memory frame grabs.
+- D6 — the client speaks the NDJSON control protocol ([protocol.md](../protocol.md)), including frame-numbered inputs and shared-memory frame grabs.
 - Project-wide: Python wrappers are backlog items built on the control protocol, not linked into temui.
 
 ## In scope
 - A pure-Python package (no compiled extension) wrapping spawn, step, input, frame grab, RAM read/write, and save/load state.
 - Frames as NumPy arrays via shared memory.
+- Instances the client spawned are killed with `force`, so a person watching one can't block the script.
 - An optional Gymnasium environment wrapper.
 - Examples and tests against the test core.
 

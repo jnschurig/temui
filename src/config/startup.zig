@@ -208,6 +208,7 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
     b.open_last = cfg.roms.open_last;
+    // `main` puts the data directory in when it is null.
     opts.run.saves_dir = cfg.saves.dir;
     opts.saves.dir = cfg.saves.dir;
 }

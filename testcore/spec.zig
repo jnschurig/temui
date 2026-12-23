@@ -12,11 +12,16 @@ pub const sample_rate = 48000;
 /// Stereo frames per video frame.
 pub const audio_frames = sample_rate / fps; // 800
 pub const sram_size = 8192;
+/// System RAM. Zero at load; the core only ever reads byte 0, which it XORs
+/// into every colour channel of row `ram_row` (black while it is zero).
+pub const ram_size = 2048;
+pub const ram_row = 220;
 
 /// Option keys (each declared by the core; see `main.zig`'s doc comment).
 pub const pixel_format_key = "temui_test_pixel_format";
 pub const marker_key = "temui_test_stdout_marker";
 pub const hang_key = "temui_test_hang_after";
+pub const stall_key = "temui_test_stall_after";
 pub const tone_key = "temui_test_tone";
 pub const sram_key = "temui_test_sram";
 pub const serialize_key = "temui_test_serialize";

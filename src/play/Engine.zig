@@ -23,6 +23,7 @@ const Output = @import("../audio/Output.zig");
 const pace = @import("../audio/pace.zig");
 const Pacer = @import("Pacer.zig");
 const Stats = @import("Stats.zig");
+const InputQueue = @import("../control/InputQueue.zig");
 
 const log = std.log.scoped(.play);
 
@@ -40,6 +41,9 @@ pub const Command = union(enum) {
     @"resume",
     /// One frame; only while paused.
     step,
+    /// That many frames; only while paused. More than a tick's budget
+    /// allows carries on in the next tick; a pause or resume drops the rest.
+    step_n: u64,
     set_speed: Speed,
     faster,
     slower,
@@ -70,11 +74,21 @@ stats_: Stats,
 /// Incremented for every frame run; the viewer compares it to what it
 /// last presented.
 frame_seq: u64 = 0,
+/// The last frame run since the game loaded: the first is 1. A `preview`
+/// doesn't count, and neither a reset nor loading a state changes it.
+frame_number: u64 = 0,
+/// No frame past this one runs (`--frames`).
+frame_limit: ?u64 = null,
 /// The last tick ran every frame that was due (it was not cut short by
 /// its time budget). Always true unthrottled or paused.
 on_schedule: bool = true,
-/// Set by `set_input`, per port; handed to the core right before every frame.
-input: [host.max_ports]host.Buttons = @splat(@splat(false)),
+/// The player's buttons (`set_input`), per port. The core sees them and
+/// `socket_input` together: a button is down if it is in either.
+input: InputQueue.Ports = @splat(@splat(false)),
+/// The control socket's buttons, per port: what `queue` put into effect.
+socket_input: InputQueue.Ports = @splat(@splat(false)),
+/// The control socket's input for later frames, if there is a socket.
+queue: ?*InputQueue = null,
 /// The game's audio output, if it has one (`setAudio`).
 audio: ?*Output = null,
 /// The audio buffer paces emulation (see `audioPaced`), as of the last sync.
@@ -105,7 +119,8 @@ pub fn apply(e: *Engine, cmd: Command, now: i96) void {
     switch (cmd) {
         .pause => p.pause(),
         .@"resume" => p.resumeAt(now),
-        .step => p.step(),
+        .step => p.stepN(1),
+        .step_n => |n| p.stepN(n),
         .set_speed => |s| p.setSpeed(s, now),
         .faster => p.setSpeed(p.speed.faster(), now),
         .slower => p.setSpeed(p.speed.slower(), now),
@@ -169,12 +184,13 @@ fn heard(e: *Engine, n: usize) void {
 
 /// Runs the frames due at `now`, back to back, and returns how many ran.
 /// Stops early once `budget_ns` has passed (always the case unthrottled),
-/// leaving the rest for the next tick.
+/// leaving the rest for the next tick. Never runs past `frame_limit`
+/// (`limitReached`).
 pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     e.syncAudio(now);
     if (e.audio_paced) return e.tickAudio(now, budget_ns);
     const rebases = e.pacer.rebases;
-    const due = e.pacer.due(now);
+    const due = @min(e.pacer.due(now), e.framesLeft());
     if (e.pacer.rebases != rebases) {
         e.stats_.rebased();
         log.info("fell more than {d} ms behind; schedule re-based ({d} so far)", .{
@@ -194,10 +210,33 @@ pub fn tick(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     return ran;
 }
 
-/// Runs one frame on the current input and returns its samples, which the
-/// caller plays, counts (`heard`) or drops.
+/// Frames until `frame_limit`.
+fn framesLeft(e: *const Engine) u64 {
+    const limit = e.frame_limit orelse return std.math.maxInt(u64);
+    return limit -| e.frame_number;
+}
+
+/// `frame_limit` frames have run; no more will.
+pub fn limitReached(e: *const Engine) bool {
+    return e.framesLeft() == 0;
+}
+
+/// Runs the next frame, on the input queued for it, and returns its
+/// samples, which the caller plays, counts (`heard`) or drops.
 fn runOne(e: *Engine) error{OutOfMemory}![]const i16 {
-    for (e.input, 0..) |b, port| host.setInput(@intCast(port), b);
+    if (e.queue) |q| q.take(e.frame_number + 1, &e.socket_input);
+    const samples = try e.runCore();
+    e.frame_number += 1;
+    return samples;
+}
+
+/// One `retro_run` on the input in effect.
+fn runCore(e: *Engine) error{OutOfMemory}![]const i16 {
+    for (e.input, e.socket_input, 0..) |player, socket, port| {
+        var b = player;
+        for (&b, socket) |*down, s| down.* = down.* or s;
+        host.setInput(@intCast(port), b);
+    }
     try host.runFrame();
     e.frame_seq += 1;
     return host.drainAudio();
@@ -217,7 +256,7 @@ fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     var ran: u64 = 0;
     var end = now;
     var cut_short = false;
-    while (pace.due(o.fillFrames(), tgt) and e.silent_frames < max_silent_frames) {
+    while (pace.due(o.fillFrames(), tgt) and e.silent_frames < max_silent_frames and !e.limitReached()) {
         if (end - now >= @as(i96, budget_ns)) {
             cut_short = true;
             break;
@@ -239,13 +278,17 @@ fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
 
 /// Runs one frame only to show the core's current state (after a load
 /// while paused): its audio is dropped, and the schedule and stats don't
-/// count it. The caller loads the state again afterwards.
+/// count it, nor does `frame_number`: queued input stays queued. The caller
+/// loads the state again afterwards.
 pub fn preview(e: *Engine) error{OutOfMemory}!void {
-    _ = try e.runOne();
+    _ = try e.runCore();
 }
 
-/// When the next frame is due; null when paused or unthrottled.
+/// When the next frame is due: now while a step isn't finished. Null when
+/// otherwise paused, unthrottled or at the frame limit.
 pub fn nextDeadline(e: *const Engine, now: i96) ?i96 {
+    if (e.limitReached()) return null;
+    if (e.pacer.step_credit > 0) return now;
     if (e.audio_paced) {
         const o = e.audio.?;
         return pace.deadline(now, o.fillFrames(), pace.target(o.rate), o.rate);
@@ -467,6 +510,163 @@ test "set_input on port 1 reaches the core's port 1, and zeroing it reads 0" {
     e.apply(.step, fc.t);
     _ = try e.tick(fc.t, no_budget);
     try testing.expectEqual(0, coreButtons(1));
+}
+
+/// The bitmask `coreButtons` returns with only `id` down.
+fn bit(id: u4) u16 {
+    return @as(u16, 1) << id;
+}
+
+fn pressed(id: u4) host.Buttons {
+    var b: host.Buttons = @splat(false);
+    b[id] = true;
+    return b;
+}
+
+/// Runs one frame of a paused engine; the buttons the core saw on port 0.
+fn stepOnce(e: *Engine) !u16 {
+    e.apply(.step, 0);
+    try testing.expectEqual(1, try e.tick(0, no_budget));
+    return coreButtons(0);
+}
+
+test "queued input reaches the core on its frame, not before, whatever the order it came in" {
+    const gpa = testing.allocator;
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    var q: InputQueue = .{};
+    defer q.deinit(gpa);
+    e.queue = &q;
+    const a = lr.RETRO_DEVICE_ID_JOYPAD_A;
+    const b = lr.RETRO_DEVICE_ID_JOYPAD_B;
+    try q.put(gpa, e.frame_number, 0, @splat(false), 6);
+    try q.put(gpa, e.frame_number, 0, pressed(a), 3);
+    try q.put(gpa, e.frame_number, 0, pressed(b), 5);
+    for ([_]u16{ 0, 0, bit(a), bit(a), bit(b), 0, 0 }, 1..) |want, n| {
+        try testing.expectEqual(want, try stepOnce(&e));
+        try testing.expectEqual(n, e.frame_number);
+    }
+    try testing.expectError(error.FrameInPast, q.put(gpa, e.frame_number, 0, pressed(a), 7));
+}
+
+test "the player's and the socket's buttons add up; neither clears the other" {
+    const gpa = testing.allocator;
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    var q: InputQueue = .{};
+    defer q.deinit(gpa);
+    e.queue = &q;
+    const a = lr.RETRO_DEVICE_ID_JOYPAD_A;
+    const up = lr.RETRO_DEVICE_ID_JOYPAD_UP;
+    e.apply(.{ .set_input = .{ .port = 0, .buttons = pressed(up) } }, 0);
+    try q.put(gpa, 0, 0, pressed(a), null);
+    try testing.expectEqual(bit(a) | bit(up), try stepOnce(&e));
+    e.apply(.{ .set_input = .{ .port = 0, .buttons = @splat(false) } }, 0);
+    try testing.expectEqual(bit(a), try stepOnce(&e));
+    e.apply(.{ .set_input = .{ .port = 0, .buttons = pressed(up) } }, 0);
+    try q.put(gpa, e.frame_number, 0, @splat(false), null);
+    try testing.expectEqual(bit(up), try stepOnce(&e));
+}
+
+test "preview counts no frame and leaves queued input for the next one" {
+    const gpa = testing.allocator;
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    var q: InputQueue = .{};
+    defer q.deinit(gpa);
+    e.queue = &q;
+    const a = lr.RETRO_DEVICE_ID_JOYPAD_A;
+    _ = try stepOnce(&e);
+    try q.put(gpa, e.frame_number, 0, pressed(a), null);
+    const seq = e.frameSeq();
+    try e.preview();
+    try testing.expectEqual(0, coreButtons(0));
+    try testing.expectEqual(seq + 1, e.frameSeq()); // there is a frame to show
+    try testing.expectEqual(1, e.frame_number);
+    try testing.expectEqual(1, q.len());
+    try testing.expectEqual(bit(a), try stepOnce(&e));
+}
+
+test "a reset and loading a state leave the frame number" {
+    const gpa = testing.allocator;
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    _ = try stepOnce(&e);
+    const state = try gpa.alloc(u8, host.serializeSize());
+    defer gpa.free(state);
+    try host.serialize(state);
+    for (0..3) |_| _ = try stepOnce(&e);
+    try host.unserialize(state);
+    try testing.expectEqual(4, e.frame_number);
+    e.apply(.reset, 0);
+    try testing.expectEqual(4, e.frame_number);
+}
+
+test "a step cut by the budget is due now until its credit is used" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    // Each frame costs 1 ms.
+    var fc: FakeClock = .{ .per_read = ms };
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    try testing.expectEqual(null, e.nextDeadline(fc.t));
+    e.apply(.{ .step_n = 10 }, fc.t);
+    var ticks: usize = 0;
+    while (e.nextDeadline(fc.t)) |at| : (ticks += 1) {
+        try testing.expectEqual(fc.t, at);
+        try testing.expect(try e.tick(fc.t, 4 * ms) > 0);
+    }
+    try testing.expectEqual(3, ticks); // 4, 4, 2
+    try testing.expectEqual(10, e.frame_number);
+    try testing.expect(e.paused());
+
+    // A pause drops what is left.
+    e.apply(.{ .step_n = 10 }, fc.t);
+    _ = try e.tick(fc.t, 4 * ms);
+    e.apply(.pause, fc.t);
+    try testing.expectEqual(null, e.nextDeadline(fc.t));
+    try testing.expectEqual(14, e.frame_number);
+}
+
+test "nothing runs past the frame limit: unthrottled, at 1x, or stepping" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    const configs = [_]Config{ .{ .speed = .max }, .{}, .{ .paused = true } };
+    for (configs) |cfg| {
+        var fc: FakeClock = .{};
+        var e: Engine = .init(fc.clock(), cfg);
+        e.frame_limit = 5;
+        if (cfg.paused) e.apply(.{ .step_n = 100 }, 0);
+        var ran: u64 = 0;
+        for (0..20) |_| {
+            try testing.expectEqual(ran == 5, e.limitReached());
+            ran += try e.tick(fc.t, no_budget);
+            fc.t += 16_666_667;
+        }
+        try testing.expectEqual(5, ran);
+        try testing.expectEqual(5, e.frame_number);
+        try testing.expect(e.limitReached());
+        try testing.expectEqual(null, e.nextDeadline(fc.t));
+    }
+}
+
+test "audio-paced, the frame limit holds too" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var s: Sim = .{};
+    try s.init(.{});
+    defer s.deinit();
+    s.e.frame_limit = 30;
+    try s.run(s.fc.t + 2 * ns_per_s);
+    try testing.expectEqual(30, s.e.frame_number);
+    try testing.expect(s.e.limitReached());
 }
 
 // ---- Audio pacing ----------------------------------------------------------

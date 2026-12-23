@@ -16,6 +16,10 @@ pub const Env = struct {
     app_data: ?[]const u8 = null,
     /// `USERPROFILE`, the home directory on Windows (the path prompt's `~`).
     user_profile: ?[]const u8 = null,
+    // The runtime directory's (`control/rundir.zig`).
+    xdg_runtime_dir: ?[]const u8 = null,
+    tmpdir: ?[]const u8 = null,
+    temui_runtime_dir: ?[]const u8 = null,
 };
 
 pub const Error = error{NoHomeDirectory} || std.mem.Allocator.Error;
@@ -145,10 +149,13 @@ pub fn envFromProcess(map: *const std.process.Environ.Map) Env {
         .local_app_data = map.get("LOCALAPPDATA"),
         .app_data = map.get("APPDATA"),
         .user_profile = map.get("USERPROFILE"),
+        .xdg_runtime_dir = map.get("XDG_RUNTIME_DIR"),
+        .tmpdir = map.get("TMPDIR"),
+        .temui_runtime_dir = map.get("TEMUI_RUNTIME_DIR"),
     };
 }
 
-fn nonEmpty(s: ?[]const u8) ?[]const u8 {
+pub fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     const v = s orelse return null;
     return if (v.len == 0) null else v;
 }
@@ -346,6 +353,9 @@ test "envFromProcess" {
     try map.put("USERPROFILE", "C:\\Users\\a");
     try map.put("XDG_CONFIG_HOME", "/c");
     try map.put("APPDATA", "C:\\R");
+    try map.put("XDG_RUNTIME_DIR", "/run/user/1");
+    try map.put("TMPDIR", "/t");
+    try map.put("TEMUI_RUNTIME_DIR", "/r");
     const env = envFromProcess(&map);
     try testing.expectEqualStrings("C:\\Users\\a", env.user_profile.?);
     try testing.expectEqualStrings("/d", env.xdg_data_home.?);
@@ -353,5 +363,8 @@ test "envFromProcess" {
     try testing.expectEqualStrings("C:\\L", env.local_app_data.?);
     try testing.expectEqualStrings("/c", env.xdg_config_home.?);
     try testing.expectEqualStrings("C:\\R", env.app_data.?);
+    try testing.expectEqualStrings("/run/user/1", env.xdg_runtime_dir.?);
+    try testing.expectEqualStrings("/t", env.tmpdir.?);
+    try testing.expectEqualStrings("/r", env.temui_runtime_dir.?);
     try testing.expectEqual(null, env.xdg_state_home);
 }

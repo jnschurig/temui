@@ -25,7 +25,7 @@ It ships as one binary for Linux, macOS and Windows on x86_64 and aarch64, with 
 
 ## Status
 
-Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard and sound (see [Playing a game](#playing-a-game)). There is no game saving yet; temui remembers only the audio level, the last ROM, the last launch directory and the controls you remap (see [Controls](#controls)). Settings live in a Lua config file (see [Configuration](#configuration)). The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
+Pre-alpha: temui can download and pin a core (see [Cores](#cores)), browse your ROMs and launch them (see [Browsing ROMs](#browsing-roms)), and play a game in the terminal with the keyboard and sound (see [Playing a game](#playing-a-game)). It keeps game saves and save states, and resumes a game where you quit it (see [Saves and states](#saves-and-states)). It also remembers the audio level, the last ROM, the last launch directory and the controls you remap (see [Controls](#controls)). Settings live in a Lua config file (see [Configuration](#configuration)). The browser offers to install a missing core; `play` doesn't. It can also run a core headless and dump frames to image files (see [Running a core headless](#running-a-core-headless)).
 
 - [Architecture decisions](docs/decisions.md): what was chosen and why (D1–D15).
 - [Roadmap](docs/roadmap.md): ordered work items, each with a seed prompt in [`docs/roadmap/`](docs/roadmap/).
@@ -37,15 +37,16 @@ The Zig version is pinned in [`mise.toml`](mise.toml); install it with [mise](ht
 ```sh
 mise install                              # install the pinned Zig
 zig build                                 # native binary: zig-out/bin/temui
-zig build test                            # unit tests
+zig build test                            # unit tests, several processes at once (-Dtest-shards=N)
 zig build cross -Doptimize=ReleaseSafe    # all six targets: zig-out/<os>-<arch>/ (macOS host)
 zig build cross-linux cross-windows -Doptimize=ReleaseSafe   # the four that build on any host
-zig build bench                           # renderer benchmarks: zig-out/bin/temui-bench
+zig build bench                           # benchmarks: zig-out/bin/temui-bench
+zig build bench-control                   # what the control server costs (about a minute)
 ```
 
 The two macOS targets need the macOS SDK (for Core Audio's headers, used by miniaudio), so they build only on a Mac; `cross-macos` builds just those. Linux and Windows build from any host.
 
-`temui-bench encode` times each renderer backend without a terminal; `temui-bench live` draws in the current terminal at a paced 60 fps and reports frame rate, frame-interval p99 and CPU (`temui-bench --help`).
+`temui-bench encode` times each renderer backend without a terminal; `temui-bench live` draws in the current terminal at a paced 60 fps and reports frame rate, frame-interval p99 and CPU; `temui-bench control` measures what the control server costs a headless run ([results](docs/bench/12-control.md)). `temui-bench --help` lists the options.
 
 ## Cores
 
@@ -139,7 +140,7 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--no-audio` | Don't open an audio device: play silently, paced by the wall clock |
 | `--paused` | Start paused, showing the first frame |
 | `--duration <s>` | Quit after `<s>` seconds |
-| `--state <state>` | Start in this save state instead of the resume state: `1`–`9` (a slot), `quick`, a named state, or an absolute path to a state file (see [Saves and states](#saves-and-states)) |
+| `--state <state>` | Start in this save state instead of the resume state: `1`–`9` (a slot), `quick`, `resume`, a named state, or an absolute path to a state file (see [Saves and states](#saves-and-states)) |
 | `--renderer <name>` | `kitty`, `halfblock`, `ascii` or `auto` (default) |
 | `--keyboard <mode>` | `auto` (default: the kitty keyboard protocol if the terminal reports it, else game input is disabled), `kitty` (push the protocol even if detection didn't see it) or `legacy` (game input without releases, for automation: see below). Ignored on Windows, which always uses console input |
 | `--mode-key <chord>` | The Ctrl chord that switches between game mode and TUI mode (default `ctrl-]`): `ctrl-a`…`ctrl-z` (not `ctrl-c`), `ctrl-[`, `ctrl-]`, `ctrl-\`, `ctrl-^`, `ctrl-tab`, `ctrl-enter`, `ctrl-backspace` or `ctrl-esc` (`ctrl+` works too) |
@@ -177,7 +178,9 @@ TUI mode:
 | `o` | Show / hide the detailed stats |
 | `i`, Enter, the mode key | Back to the game |
 | `e` | Back to the ROM browser, pausing the game (only when started from the browser) |
-| Space | The leader menu: lists these keys, `a` audio, `c` [controls](#controls), `s` save state, `l` load state, `r` reset and `q` quit / close; Space or Esc closes it |
+| Space | The leader menu: `p`, `.`, `o`, `i` and `e` as here, `f` framerate, `a` audio, `c` [controls](#controls), `s` save state, `l` load state, `r` reset and `q` quit / close; Space or Esc closes it |
+
+**Framerate.** Space `f` opens the framerate menu, for this game: `+` or `=`, `-` and `0` change its speed, `p` pauses or resumes, and `.` steps one frame while paused. Its `s` opens the sync menu, whose same keys act on **every running temui**, headless runs included: `+` and `-` move each one step from its own speed, `0` sets them all to 1×, `p` pauses them all if any is running and otherwise resumes them all, and `.` steps those that are paused. Both menus stay open after each key, so `p` then `.` `.` `.` walks through frames; Esc or Space goes back one menu. A notice says how many instances changed, were skipped (running, for `.`; covered by another screen, for `.` and resuming) or failed.
 
 **Audio.** Sound plays at 1× only: pausing, stepping, other speeds and the ROM browser are silent, and every change fades in or out over a few milliseconds, so there are no pops. Space `a` opens the audio menu, which shows the volume: `m` mutes or unmutes, `k` (or ↑) raises the volume by 20 points (`audio.step`), `j` (or ↓) lowers it (either one also unmutes, stepping from the volume kept while muted), and Esc or Space closes it. The volume and mute are remembered between runs (100 %, unmuted, the first time); `audio.volume = 60` starts at 60 % instead. With no device, or one that stops, the game goes on silently and the menu and the log say why. Audio plays on the machine temui runs on, so over SSH it plays on the remote host. Pacing and sound were verified in Ghostty and Rex ([results](docs/bench/09-audio.md)).
 
@@ -227,7 +230,7 @@ From the save menu it opens with a name prompt: type a name and press Enter (it 
 temui play game.sfc --state 3             # slot 3
 temui play game.sfc --state boss          # the named state "boss"
 temui play game.sfc --state ~/states/x.state
-temui run --headless --rom game.sfc --frames 60 --state quick   # run reads states, never writes them
+temui run --headless --rom game.sfc --frames 60 --state quick
 ```
 
 A missing or refused state is an error (exit 1), never a silent fresh start.
@@ -363,14 +366,18 @@ return { controls = controls }
 
 ## Running a core headless
 
-`temui run --headless` loads a core and a ROM, runs a fixed number of frames as fast as possible, and can write frames out as PPM images. It is a test harness for the libretro host. `--core` works as for `play`.
+`temui run --headless` runs a game without a display, sound or keyboard, as fast as possible unless `--speed` says otherwise (unthrottled, it keeps one CPU core busy; try `--speed 1`). With `--frames N` it ends after N frames, else it runs until it is killed or interrupted (Ctrl-C). It can write frames out as PPM images. `--core` works as for `play`.
 
 ```sh
 temui run --headless --core snes9x --rom game.sfc --frames 600 \
     --dump-ppm frames/ --dump-every 60 --option snes9x_region=ntsc
 ```
 
-`--state <state>` starts it in a save state, as for `play`; `run` never reads or writes game saves or the resume state. It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
+While it runs it listens on a control socket in a per-user runtime directory (`--name` gives it a name there, `--paused` starts it before the first frame, `--no-server` turns this off). Without a usable runtime directory it warns and runs on; a name that another live instance has is an error.
+
+By default it saves nothing. `--persist <name|dir>` (or `TEMUI_PERSIST`) gives it saves of its own, in a directory or in `runs/<name>` under the save directory: it loads and saves SRAM there, and writes a resume state when it ends. It resumes only with `--state resume`, so that runs start alike. `--state <state>` starts it in a save state, as for `play`; without `--persist` it finds yours by name, and never writes them.
+
+It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
 
 ## Detecting the terminal
 

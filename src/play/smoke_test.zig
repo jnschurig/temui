@@ -9,6 +9,9 @@ const posix = std.posix;
 const testing = std.testing;
 const pty = @import("../testing/pty.zig");
 
+const Instances = @import("../testing/Instances.zig");
+const wait = @import("../testing/wait.zig");
+
 const Step = pty.Step;
 const Run = pty.Run;
 const runTemui = pty.runTemui;
@@ -30,6 +33,10 @@ fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const 
 }
 
 fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8, script: []const Step) !Run {
+    return runPlayEnv(gpa, &.{}, audio, extra, script);
+}
+
+fn runPlayEnv(gpa: std.mem.Allocator, env: []const [:0]const u8, audio: bool, extra: []const [:0]const u8, script: []const Step) !Run {
     const o = @import("test_options");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -52,7 +59,7 @@ fn runPlayWith(gpa: std.mem.Allocator, audio: bool, extra: []const [:0]const u8,
     } else false;
     if (!names_config) try args.append(gpa, "--no-config");
     try args.appendSlice(gpa, extra);
-    return runTemui(gpa, .{ .args = args.items, .log_path = log_path }, script);
+    return runTemui(gpa, .{ .args = args.items, .log_path = log_path, .env = env }, script);
 }
 
 test "play runs the test core on a pty for --duration and exits cleanly; core stdout goes to the log" {
@@ -77,11 +84,14 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     try testing.expect(std.mem.find(u8, out, marker) == null);
 
     // The summary, after the terminal is restored. A loaded machine runs
-    // fewer frames, never more than 60 fps allows (D14). (1.5 s, so the
-    // one-second stats line is logged before the duration ends.)
+    // fewer frames, never more than 60 fps allows (D14): one at once, then
+    // 60 a second, over the summary's own time, which starts before
+    // `--duration` does. (1.5 s, so the one-second stats line is logged
+    // before the duration ends.)
     const frames = try summaryFrames(out, leave);
-    if (frames < 1 or frames > 92) {
-        std.debug.print("summary reports {d} frames\n", .{frames});
+    const fps = try summaryFps(out, leave);
+    if (frames < 1 or fps > 60.0 + 1.0 / 1.5 + 0.01) {
+        std.debug.print("summary reports {d} frames, {d} fps\n", .{ frames, fps });
         return error.TestUnexpectedResult;
     }
     try expectContains(r.log_text, "info(play): --duration reached");
@@ -231,6 +241,14 @@ fn summaryFrames(out: []const u8, from: usize) !u64 {
     var i = at;
     while (i > 0 and std.ascii.isDigit(out[i - 1])) i -= 1;
     return std.fmt.parseInt(u64, out[i..at], 10);
+}
+
+fn summaryFps(out: []const u8, from: usize) !f64 {
+    const frames_at = std.mem.findPos(u8, out, from, " frames in ") orelse return error.NoSummary;
+    const label = "emu ";
+    const at = (std.mem.findPos(u8, out, frames_at, label) orelse return error.NoSummary) + label.len;
+    const end = std.mem.findPos(u8, out, at, " fps") orelse return error.NoSummary;
+    return std.fmt.parseFloat(f64, out[at..end]);
 }
 
 test "play reads a config file, a dotted flag beats it, and a broken one stops before the terminal" {
@@ -383,6 +401,16 @@ const SavesDir = struct {
         _ = s.tmp.dir.statFile(testing.io, sub, .{}) catch return false;
         return true;
     }
+
+    /// Fails, dumping `r`, unless it wrote SRAM and the resume state.
+    fn expectSaved(s: *SavesDir, r: *const Run) !void {
+        for ([_][]const u8{ sram_file, resume_file }) |f| {
+            if (s.exists(f)) continue;
+            std.debug.print("{s} is missing\n", .{f});
+            r.dump();
+            return error.TestUnexpectedResult;
+        }
+    }
 };
 
 const sram_file = "saves/other/testcore.srm";
@@ -408,8 +436,7 @@ test "play: SIGTERM writes the resume state and SRAM, prints the summary, then e
     defer r.deinit(gpa);
     try expectKilledBy(&r, .TERM);
     try expectContains(r.log_text, "termination signal; quitting");
-    try testing.expect(sd.exists(sram_file));
-    try testing.expect(sd.exists(resume_file));
+    try sd.expectSaved(&r);
     // The terminal restored, then the summary.
     const out = r.out.items;
     const leave = try r.leaveAt();
@@ -426,8 +453,21 @@ test "play: the terminal going away (SIGHUP) still writes the resume state and S
     });
     defer r.deinit(gpa);
     try expectKilledBy(&r, .HUP);
-    try testing.expect(sd.exists(sram_file));
-    try testing.expect(sd.exists(resume_file));
+    try sd.expectSaved(&r);
+}
+
+test "play: a draw that fails because the terminal is gone, before any SIGHUP, still writes both" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    // Closed inside a long frame, so what follows is a draw, not a wait
+    // (which would report the terminal's input closed).
+    var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", testcore.stall_key ++ "=30" }, &.{
+        .{ .bytes = "", .log = "temui test core: stalling after 30 frames", .close_pty = true, .no_hup = true },
+    });
+    defer r.deinit(gpa);
+    try sd.expectSaved(&r);
 }
 
 test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" {
@@ -543,6 +583,220 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
     // The game's menu offers the state items.
     try expectContains(second.out.items, "save state");
     try expectContains(second.out.items, "load state");
+}
+
+/// A step's act: `f` on the test's runtime directory.
+fn act(in: *const Instances, comptime f: fn (in: *const Instances) anyerror!void) pty.Act {
+    return .{ .ctx = in, .func = struct {
+        fn call(ctx: *const anyopaque) anyerror!void {
+            return f(@ptrCast(@alignCast(ctx)));
+        }
+    }.call };
+}
+
+fn listedAndPaused(in: *const Instances) !void {
+    const listed = try in.run(&.{ "ls", "--json" });
+    defer listed.deinit();
+    try expectContains(listed.stdout, "\"kind\": \"play\"");
+    try expectContains(listed.stdout, "\"paused\": false");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":false");
+    try in.expectCtl(&.{"pause"}, 0, "");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"paused\":true");
+    try in.expectCtl(&.{ "step", "3" }, 0, "");
+}
+
+fn coveredAnswers(in: *const Instances) !void {
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":true");
+    try in.expectCtl(&.{ "step", "1" }, 1, "covered");
+    try in.expectCtl(&.{"resume"}, 1, "covered");
+    // Answered once written, though the game isn't ticked.
+    try in.expectCtl(&.{ "save-state", "4" }, 0, "slot4.state");
+}
+
+fn coveredPause(in: *const Instances) !void {
+    try coveredAnswers(in);
+    try in.expectCtl(&.{"pause"}, 0, "");
+}
+
+fn resumed(in: *const Instances) !void {
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":false");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"paused\":true");
+    try in.expectCtl(&.{"resume"}, 0, "");
+    try in.expectCtl(&.{ "info", "--json" }, 0, "\"paused\":false");
+}
+
+fn killed(in: *const Instances) !void {
+    try in.expectCtl(&.{"kill"}, 0, "");
+}
+
+test "play: an instance that ls lists and ctl drives, also behind the controls screen and the explorer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var in: Instances = try .init();
+    defer in.deinit();
+    const env = try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0);
+    defer gpa.free(env);
+    // `legacy`: game mode without detection. The one-second stats come
+    // once it runs.
+    var r = try runPlayEnv(gpa, &.{env}, false, &.{ "--saves.dir", sd.path, "--keyboard", "legacy" }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .act = act(&in, listedAndPaused) },
+        // The status line says so. Then the controls screen, whose close
+        // leaves the game paused.
+        .{ .bytes = " ", .out = "(p)" },
+        .{ .bytes = "c", .log = "info(input): menu opened" },
+        .{ .bytes = "", .log = "info(controls): controls opened from game_mode", .act = act(&in, coveredAnswers) },
+        .{ .bytes = "h\x1b" },
+        .{ .bytes = "", .log = "info(controls): controls closed: back to game_mode\n", .act = act(&in, resumed) },
+        // Paused while the explorer is over the running game: it stays so.
+        .{ .bytes = " " },
+        .{ .bytes = "l", .log = "info(input): menu opened" },
+        .{ .bytes = "e", .log = "info(input): load_menu opened" },
+        .{ .bytes = "", .log = "info(play): saves: load explorer opened: game paused", .act = act(&in, coveredPause) },
+        .{ .bytes = "\x1b" },
+        .{ .bytes = "", .log = "info(play): saves: explorer closed\n", .act = act(&in, resumed) },
+        // A graceful quit.
+        .{ .bytes = " " },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
+    });
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, ": gone (quit, frame ");
+    try in.expectNoFiles();
+    try sd.expectSaved(&r);
+    _ = try summaryFrames(r.out.items, try r.leaveAt());
+}
+
+/// `play` and two detached runs, as `ls` sees them.
+const Trio = struct {
+    in: *const Instances,
+    ids: [2][]const u8,
+    /// Each one's frame when it was paused.
+    frames: [3]i64 = undefined,
+
+    const Want = struct {
+        /// As `ls --json` has them, `play` first.
+        speeds: [3][]const u8 = .{ "1", "1", "1" },
+        paused: bool,
+        /// Frames since `frames` was taken.
+        stepped: ?i64 = null,
+    };
+
+    fn act(t: *Trio, comptime want: Want) pty.Act {
+        return .{ .ctx = t, .func = struct {
+            fn call(ctx: *const anyopaque) anyerror!void {
+                const trio: *Trio = @ptrCast(@alignCast(@constCast(ctx)));
+                const d: wait.Deadline = .start(testing.io, "the three to be as wanted");
+                while (!try trio.is(want)) try d.tick();
+            }
+        }.call };
+    }
+
+    fn is(t: *Trio, want: Want) !bool {
+        const listed = try t.in.run(&.{ "ls", "--json" });
+        defer listed.deinit();
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, listed.stdout, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(3, parsed.value.array.items.len);
+        var frames: [3]i64 = undefined;
+        for (parsed.value.array.items) |item| {
+            const o = item.object;
+            // Too busy to answer: asked again.
+            if (!std.mem.eql(u8, o.get("status").?.string, "ok")) return false;
+            const id = o.get("id").?.string;
+            const i: usize = for (t.ids, 1..) |known, n| {
+                if (std.mem.eql(u8, known, id)) break n;
+            } else 0;
+            frames[i] = o.get("frame").?.integer;
+            if (o.get("paused").?.bool != want.paused) return false;
+            var buf: [32]u8 = undefined;
+            const speed = switch (o.get("speed").?) {
+                .string => |text| text,
+                .integer => |n| try std.mem.print(&buf, "{d}", .{n}),
+                .float => |x| try std.mem.print(&buf, "{d}", .{x}),
+                else => return error.TestUnexpectedResult,
+            };
+            if (!std.mem.eql(u8, speed, want.speeds[i])) return false;
+        }
+        const n = want.stepped orelse {
+            t.frames = frames;
+            return true;
+        };
+        for (t.frames, frames) |before, now| if (now != before + n) return false;
+        return true;
+    }
+};
+
+test "play: the sync menu drives play and two detached runs, each from its own speed, and stays open" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const env = try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0);
+    defer gpa.free(env);
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    const rom = @import("test_options").testcore_rom;
+    const unthrottled = (try in.detached(&.{ "--rom", rom, "--speed", "max" }, &err.writer)).id;
+    const slow = (try in.detached(&.{ "--rom", rom, "--speed", "0.5" }, &err.writer)).id;
+    var trio: Trio = .{ .in = &in, .ids = .{ &unthrottled, &slow } };
+
+    var r = try runPlayEnv(gpa, &.{env}, false, &.{ "--keyboard", "legacy" }, &.{
+        .{ .bytes = " ", .log = "info(play): stats: " },
+        .{ .bytes = "f", .log = "info(input): menu opened" },
+        .{ .bytes = "s", .log = "info(input): framerate_menu opened" },
+        // Opened once; every key below finds it still open.
+        .{ .bytes = "-", .log = "info(input): sync_menu opened", .act = trio.act(.{ .paused = false, .speeds = .{ "0.5", "8", "0.25" } }) },
+        .{ .bytes = "=", .act = trio.act(.{ .paused = false, .speeds = .{ "1", "max", "0.5" } }) },
+        .{ .bytes = "0", .act = trio.act(.{ .paused = false }) },
+        .{ .bytes = "p", .act = trio.act(.{ .paused = true }) },
+        .{ .bytes = "...", .act = trio.act(.{ .paused = true, .stepped = 3 }) },
+        .{ .bytes = "p", .act = trio.act(.{ .paused = false }) },
+        // Back through the framerate menu, whose keys are for `play` alone.
+        .{ .bytes = " -", .act = trio.act(.{ .paused = false, .speeds = .{ "0.5", "1", "1" } }) },
+        .{ .bytes = " " },
+        .{ .bytes = " " },
+        .{ .bytes = "q", .log = "info(input): menu opened" },
+        .{ .bytes = "q", .log = "info(input): quit menu opened" },
+    });
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, "info(play): Sync: paused 3 instances\n");
+    try expectContains(r.out.items, "sync every instance");
+}
+
+test "play: kill quits as the player would" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var sd: SavesDir = try .init(gpa);
+    defer sd.deinit(gpa);
+    var in: Instances = try .init();
+    defer in.deinit();
+    const env = try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0);
+    defer gpa.free(env);
+    var r = try runPlayEnv(gpa, &.{env}, false, &.{ "--saves.dir", sd.path }, &.{
+        .{ .bytes = "", .log = "info(play): stats: ", .act = act(&in, killed) },
+    });
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, ": gone (kill, frame ");
+    try in.expectNoFiles();
+    try sd.expectSaved(&r);
+    _ = try summaryFrames(r.out.items, try r.leaveAt());
+}
+
+test "play: without a usable runtime directory it says so and plays on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var r = try runPlayEnv(gpa, &.{"TEMUI_RUNTIME_DIR=not/absolute"}, false, &.{ "--duration", "1.5" }, &.{});
+    defer r.deinit(gpa);
+    try r.expectExit(0);
+    try expectContains(r.log_text, "warning(play): no control socket: TEMUI_RUNTIME_DIR must be an absolute path");
+    try expectContains(r.out.items, "No control socket");
+    try expectContains(r.log_text, "info(play): stats: emu ");
 }
 
 /// Runs `temui run --headless` on the test core for one frame on a pty,

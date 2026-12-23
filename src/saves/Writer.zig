@@ -30,7 +30,7 @@ pub const Tag = packed struct(u32) {
 const Job = struct {
     /// The caller's, handed back in the result.
     tag: Tag,
-    /// Relative to the root, created if missing. Owned.
+    /// Relative to the root, or absolute; created if missing. Owned.
     dir: []u8,
     /// The final file name. Owned.
     name: []u8,
@@ -55,7 +55,7 @@ pub const Result = struct {
     /// Null on success.
     err: ?anyerror,
 
-    /// `dir/name`, relative to the root.
+    /// `dir/name`, for logs: cut if it is very long.
     pub fn path(r: *const Result) []const u8 {
         return r.path_buf[0..r.path_len];
     }
@@ -181,7 +181,9 @@ fn run(w: *Writer) void {
 fn perform(w: *Writer, job: Job) Result {
     const t0 = Io.Clock.awake.now(w.io);
     var r: Result = .{ .tag = job.tag, .size = job.bytes.len, .duration_ns = 0, .err = null };
-    r.path_len = layout.join(&r.path_buf, job.dir, job.name).len;
+    var pw: Io.Writer = .fixed(&r.path_buf);
+    pw.print("{s}/{s}", .{ job.dir, job.name }) catch {};
+    r.path_len = pw.end;
     if (atomic.writeAtomicIn(w.io, w.root, job.dir, job.name, job.bytes, .{ .keep_bak = job.keep_bak })) {
         r.duration_ns = elapsed(w.io, t0);
         log.info("wrote {s} ({d} bytes) in {d:.1} ms", .{ r.path(), r.size, @as(f64, @floatFromInt(r.duration_ns)) / std.time.ns_per_ms });

@@ -9,7 +9,9 @@ const Context = @import("Context.zig");
 const catalog = @import("catalog.zig");
 const text = @import("text.zig");
 const store_mod = @import("store.zig");
-const clean = @import("../term/text.zig");
+const table = @import("../term/table.zig");
+const Cell = table.Cell;
+const ascii = Cell.ascii;
 const Store = store_mod.Store;
 const Fetcher = @import("Fetcher.zig");
 const extract = @import("extract.zig");
@@ -42,14 +44,8 @@ fn resolveName(ctx: *const Context, name: []const u8) !?catalog.Resolved {
 /// The longest library version `list` prints, in cells.
 const max_version_cells = 32;
 
-const Cell = struct { s: []const u8, cells: usize };
-
 const columns = [_][]const u8{ "core", "systems", "version", "built", "verified", "sha256", "status" };
 const Row = [columns.len]Cell;
-
-fn ascii(s: []const u8) Cell {
-    return .{ .s = s, .cells = s.len };
-}
 
 /// Every installed core with its status, hashing each library. No network.
 pub fn list(ctx: *const Context) !u8 {
@@ -87,17 +83,7 @@ pub fn list(ctx: *const Context) !u8 {
         try rows.append(arena, row);
     }
 
-    var widths: [columns.len]usize = @splat(0);
-    for (rows.items) |r| for (r, &widths) |c, *w| {
-        w.* = @max(w.*, c.cells);
-    };
-    for (rows.items) |r| {
-        for (r, 0..) |c, i| {
-            try ctx.out.writeAll(c.s);
-            if (i + 1 < r.len) try ctx.out.splatByteAll(' ', widths[i] - c.cells + 2);
-        }
-        try ctx.out.writeByte('\n');
-    }
+    try table.write(ctx.out, columns.len, rows.items);
     return if (failed) 1 else 0;
 }
 
@@ -116,9 +102,7 @@ fn rowFor(arena: std.mem.Allocator, s: store_mod.Store, core: []const u8) !Row {
 
     if (c.pin) |parsed| {
         const p = parsed.value;
-        var version: Writer.Allocating = .init(arena);
-        const cells = try clean.writeClean(&version.writer, p.library_version, max_version_cells);
-        if (cells > 0) r[2] = .{ .s = version.written(), .cells = cells };
+        if (try Cell.clean(arena, p.library_version, max_version_cells)) |version| r[2] = version;
         if (p.build_time) |t| r[3] = ascii(try arena.dupe(u8, &text.dateOf(t)));
         r[4] = ascii(switch (p.verification) {
             .signed => "signed",

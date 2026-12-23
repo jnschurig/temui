@@ -27,7 +27,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 10 | [Config (Lua)](roadmap/10-config.md) | MVP | 05, 06, 08 | ☑ 2026-12-08 |
 | 11 | [Game control mapping](roadmap/11-game-control-mapping.md) | MVP | 06, 10 | ☑ 2026-12-09 |
 | 25 | [Persistence](roadmap/25-persistence.md) | MVP | 10 | ☑ 2026-12-12 |
-| 12 | [Control protocol and registry](roadmap/12-control-protocol-and-registry.md) | next | 05 | ☐ |
+| 12 | [Control protocol and registry](roadmap/12-control-protocol-and-registry.md) | next | 05 | ☑ 2026-12-22 |
 | 13 | [Attach / detach viewer](roadmap/13-attach-detach-viewer.md) | next | 09, 12 | ☐ |
 | 14 | [Grid and command palette](roadmap/14-grid-and-command-palette.md) | next | 08, 12, 13 | ☐ |
 | 15 | [Gamepad](roadmap/15-gamepad.md) | next | 11 | ☐ |
@@ -43,6 +43,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 26 | [Status line truncation](roadmap/26-status-line-truncation.md) | next | 06 | ☐ |
 | 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12 | ☐ |
 | 28 | [First-run config offer](roadmap/28-first-run-config-offer.md) | next | 10, 11 | ☐ |
+| 29 | [Memory by bus address](roadmap/29-memory-bus-addressing.md) | next | 12 | ☐ |
 
 ---
 
@@ -143,14 +144,14 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 13 · Attach / detach viewer
 - **Goal:** watch and control a headless instance, then leave it running.
-- **Scope:** `temui attach`; per-viewer fps; speed control; `--audio` handoff; input forwarding; detaching without killing the instance.
+- **Scope:** `temui attach`; per-viewer fps; speed control; `--audio` handoff; input forwarding (headless runs are watch-only); auto-attaching to new headless runs; detaching without killing the instance.
 - **Decisions:** D5, D6, D8, D10.
-- **Acceptance sketch:** attach to a `run --detach` instance, play, detach, and reattach; the game state persists. Two viewers at different fps rates work at the same time.
+- **Acceptance sketch:** attach to a `run --detach` instance, watch, detach, and reattach; the game state persists. Two viewers at different fps rates work at the same time.
 - **Seed:** [roadmap/13-attach-detach-viewer.md](roadmap/13-attach-detach-viewer.md)
 
 ### 14 · Grid and command palette
 - **Goal:** see many instances at once, and do anything `ctl` can from the TUI.
-- **Scope:** tiled multi-instance view; a command palette that sends the same commands as `ctl`; instances spawned from outside appear live.
+- **Scope:** tiled multi-instance view; a session side pane; a command palette that sends the same commands as `ctl`; instances spawned from outside appear live.
 - **Decisions:** D5, D6, D7 (ASCII for dense grids), D15.
 - **Acceptance sketch:** a 3×3 grid stays responsive. An instance spawned by `ctl` appears without a refresh. Every palette command has a `ctl` equivalent.
 - **Seed:** [roadmap/14-grid-and-command-palette.md](roadmap/14-grid-and-command-palette.md)
@@ -213,3 +214,6 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Decisions:** D11, D15.
 - **Acceptance sketch:** shown once on a first start; declining sticks across restarts; accepting writes what `config init` writes; never in `play` or `run`.
 - **Seed:** [roadmap/28-first-run-config-offer.md](roadmap/28-first-run-config-offer.md)
+
+### 29 · Memory by bus address
+- **Goal:** read and write memory by the console's CPU bus addresses, through the core's memory maps or a per-system fallback layout (split from 12). **Decisions:** D6. **Acceptance sketch:** snes9x, fceumm and gambatte read the same bytes by `bus` as by `system_ram`. **Seed:** [roadmap/29-memory-bus-addressing.md](roadmap/29-memory-bus-addressing.md)

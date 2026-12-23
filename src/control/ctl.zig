@@ -1,0 +1,917 @@
+//! `temui ctl <instance> <command>`: one protocol command to one instance.
+//! `parse` is pure; `run` finds the instance, asks it and prints the answer,
+//! in words or (`--json`) as the instance sent it. `raw` passes lines through
+//! instead, for scripts that send many commands over one connection.
+//!
+//! `ctl spawn` is `run --headless --detach` and `ctl list` is `ls`: `cli.zig`
+//! reads them as those.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const cli = @import("../cli.zig");
+const dirs = @import("../fs/dirs.zig");
+const reason = @import("../fs/reason.zig");
+const ppm = @import("../ppm.zig");
+const schema = @import("../config/schema.zig");
+const map = @import("../controls/map.zig");
+const host = @import("../libretro/host.zig");
+const layout = @import("../saves/layout.zig");
+const text = @import("../term/text.zig");
+const client = @import("client.zig");
+const ls = @import("ls.zig");
+const proto = @import("proto.zig");
+const registry = @import("registry.zig");
+const rundir = @import("rundir.zig");
+const sock = @import("sock.zig");
+const FrameShm = @import("FrameShm.zig");
+
+/// How long an instance may take to answer, unless the command itself takes
+/// time (`waits`).
+const timeout_s = 5;
+const timeout: Io.Duration = .fromSeconds(timeout_s);
+
+/// The commands, as typed.
+pub const Sub = enum {
+    info,
+    pause,
+    @"resume",
+    step,
+    speed,
+    input,
+    @"save-state",
+    @"load-state",
+    memory,
+    @"read-ram",
+    @"write-ram",
+    @"grab-frame",
+    kill,
+    raw,
+};
+
+pub const Ctl = struct {
+    /// Its id, the start of it, its name or its pid.
+    instance: []const u8 = "",
+    action: Action = .raw,
+    json: bool = false,
+};
+
+pub const Action = union(enum) {
+    ask: proto.Args,
+    /// `data` as hex digits, an even number of them.
+    write_ram: struct { space: []const u8, addr: u64, hex: []const u8 },
+    grab_frame: struct { out: []const u8, transport: proto.Transport },
+    raw,
+};
+
+pub const Parsed = struct {
+    ctl: Ctl = .{},
+    help: bool = false,
+    verbose: bool = false,
+    log_file: ?[]const u8 = null,
+};
+
+pub const Result = union(enum) { ok: Parsed, err: cli.Error };
+
+const states = "1-9, quick, a state name or an absolute path";
+const button_names = text.joinList(std.meta.fieldNames(map.Button), " or ");
+
+const Fail = error{Usage};
+
+/// Parses what follows `ctl`.
+pub fn parse(args: []const [:0]const u8) Result {
+    var p: Parser = .{ .args = args };
+    p.parse() catch return .{ .err = p.err };
+    return .{ .ok = p.out };
+}
+
+const Parser = struct {
+    args: []const [:0]const u8,
+    i: usize = 0,
+    out: Parsed = .{},
+    /// Set with error.Usage.
+    err: cli.Error = undefined,
+    buttons: proto.Buttons = .{},
+    released: bool = false,
+    given: usize = 0,
+    /// The positional arguments after the command.
+    pos: [3][]const u8 = undefined,
+    force: bool = false,
+    in_reply: bool = false,
+    out_path: ?[]const u8 = null,
+    port: u32 = 0,
+    frame: ?u64 = null,
+
+    fn fail(p: *Parser, e: cli.Error) Fail {
+        p.err = e;
+        return error.Usage;
+    }
+
+    fn parse(p: *Parser) Fail!void {
+        var instance: ?[]const u8 = null;
+        var sub: ?Sub = null;
+        while (p.i < p.args.len) {
+            const arg: []const u8 = p.args[p.i];
+            p.i += 1;
+            if (arg.len > 1 and arg[0] == '-') {
+                try p.option(arg, sub);
+            } else if (instance == null) {
+                instance = arg;
+            } else if (sub == null) {
+                sub = std.meta.stringToEnum(Sub, arg) orelse
+                    return p.fail(.{ .kind = .invalid_subcommand, .arg = "ctl", .value = arg });
+            } else try p.positional(sub.?, arg);
+        }
+        if (p.out.help) return;
+        p.out.ctl.instance = instance orelse return p.missing("<instance>", "ctl");
+        p.out.ctl.action = try p.action(sub orelse return p.fail(.{ .kind = .invalid_subcommand, .arg = "ctl" }));
+    }
+
+    fn option(p: *Parser, arg: []const u8, sub: ?Sub) Fail!void {
+        const eq = std.mem.findScalar(u8, arg, '=');
+        const name = arg[0 .. eq orelse arg.len];
+        // `--name=value` for a flag that takes none is unknown.
+        if (eq == null) {
+            if (eql(name, "-h") or eql(name, "--help")) {
+                p.out.help = true;
+                return;
+            }
+            if (eql(name, "-v") or eql(name, "--verbose")) {
+                p.out.verbose = true;
+                return;
+            }
+            if (eql(name, "--json") and sub != .raw) {
+                p.out.ctl.json = true;
+                return;
+            }
+            if (eql(name, "--force") and sub == .kill) {
+                p.force = true;
+                return;
+            }
+            if (eql(name, "--inline") and sub == .@"grab-frame") {
+                p.in_reply = true;
+                return;
+            }
+        }
+        if (eql(name, "--log-file")) {
+            p.out.log_file = try p.value(arg, eq);
+        } else if (eql(name, "--out") and sub == .@"grab-frame") {
+            p.out_path = try p.value(arg, eq);
+        } else if (eql(name, "--port") and sub == .input) {
+            const v = try p.value(arg, eq);
+            const n = number(v);
+            if (n == null or n.? >= host.max_ports)
+                return p.bad(name, v, std.fmt.comptimePrint("0 to {d}", .{host.max_ports - 1}));
+            p.port = @intCast(n.?);
+        } else if (eql(name, "--frame") and sub == .input) {
+            const v = try p.value(arg, eq);
+            p.frame = number(v) orelse return p.bad(name, v, "a frame number");
+        } else return p.fail(.{ .kind = .unknown_option, .arg = arg });
+    }
+
+    fn value(p: *Parser, arg: []const u8, eq: ?usize) Fail![]const u8 {
+        const v: []const u8 = if (eq) |e| arg[e + 1 ..] else if (p.i < p.args.len) v: {
+            p.i += 1;
+            break :v p.args[p.i - 1];
+        } else "";
+        if (v.len == 0) return p.fail(.{ .kind = .missing_value, .arg = arg[0 .. eq orelse arg.len] });
+        return v;
+    }
+
+    fn positional(p: *Parser, sub: Sub, arg: []const u8) Fail!void {
+        const most: usize = switch (sub) {
+            .info, .pause, .@"resume", .memory, .@"grab-frame", .kill, .raw => 0,
+            .step, .speed, .@"save-state", .@"load-state" => 1,
+            .@"read-ram", .@"write-ram" => 3,
+            .input => {
+                p.given += 1;
+                var it = std.mem.tokenizeScalar(u8, arg, ',');
+                while (it.next()) |b| {
+                    if (eql(b, "none")) {
+                        p.released = true;
+                        continue;
+                    }
+                    const button = std.meta.stringToEnum(map.Button, b) orelse
+                        return p.bad("<button>", b, comptime button_names ++ ", or none alone");
+                    p.buttons.down[@backingInt(button)] = true;
+                }
+                return;
+            },
+        };
+        if (p.given == most) return p.fail(.{ .kind = .unexpected_argument, .arg = arg });
+        p.pos[p.given] = arg;
+        p.given += 1;
+    }
+
+    fn action(p: *Parser, sub: Sub) Fail!Action {
+        switch (sub) {
+            .info => return .{ .ask = .{ .info = .{} } },
+            .pause => return .{ .ask = .{ .pause = .{} } },
+            .@"resume" => return .{ .ask = .{ .@"resume" = .{} } },
+            .memory => return .{ .ask = .{ .memory = .{} } },
+            .kill => return .{ .ask = .{ .kill = .{ .force = p.force } } },
+            .raw => return if (p.out.ctl.json) p.fail(.{ .kind = .unknown_option, .arg = "--json" }) else .raw,
+            .step => {
+                if (p.given == 0) return p.missing("<n>", "ctl step");
+                const n = number(p.pos[0]) orelse 0;
+                if (n < 1 or n > proto.max_step) return p.bad("<n>", p.pos[0], std.fmt.comptimePrint("1 to {d}", .{proto.max_step}));
+                return .{ .ask = .{ .step = .{ .n = @intCast(n) } } };
+            },
+            .speed => {
+                if (p.given == 0) return p.missing("<speed>", "ctl speed");
+                const s = p.pos[0];
+                if (std.meta.stringToEnum(proto.SpeedStep, s)) |step| return .{ .ask = .{ .set_speed = .{ .step = step } } };
+                if (eql(s, "max")) return .{ .ask = .{ .set_speed = .{ .speed = .{ .value = .max } } } };
+                const x = schema.positiveText(s) orelse return p.bad("<speed>", s, std.fmt.comptimePrint(
+                    "a number from {d} to {d}, max, faster or slower",
+                    .{ schema.min_number, schema.max_number },
+                ));
+                return .{ .ask = .{ .set_speed = .{ .speed = .{ .value = .{ .x = x } } } } };
+            },
+            .input => {
+                const any = std.mem.findScalar(bool, &p.buttons.down, true) != null;
+                if (!any and !p.released) return p.missing("<button>", "ctl input");
+                if (any and p.released) return p.bad("<button>", "none", "alone, as it releases every button");
+                return .{ .ask = .{ .set_input = .{ .port = p.port, .buttons = p.buttons, .frame = p.frame } } };
+            },
+            .@"save-state" => {
+                if (p.given == 0) return p.missing("<state>", "ctl save-state");
+                const r = stateRef(@FieldType(proto.Args, "save_state"), p.pos[0]) orelse return p.bad("<state>", p.pos[0], states);
+                return .{ .ask = .{ .save_state = r } };
+            },
+            .@"load-state" => {
+                if (p.given == 0) return p.missing("<state>", "ctl load-state");
+                const r = stateRef(@FieldType(proto.Args, "load_state"), p.pos[0]) orelse return p.bad("<state>", p.pos[0], "resume, " ++ states);
+                return .{ .ask = .{ .load_state = r } };
+            },
+            .@"read-ram" => {
+                const at = try p.place("ctl read-ram", "<length>");
+                const len = number(p.pos[2]) orelse 0;
+                if (len < 1 or len > proto.max_ram) return p.bad("<length>", p.pos[2], std.fmt.comptimePrint("1 to {d}", .{proto.max_ram}));
+                return .{ .ask = .{ .read_ram = .{ .space = at.space, .addr = at.addr, .len = len } } };
+            },
+            .@"write-ram" => {
+                const at = try p.place("ctl write-ram", "<hex>");
+                const hex = p.pos[2];
+                const digits = for (hex) |c| {
+                    if (!std.ascii.isHex(c)) break false;
+                } else true;
+                if (!digits or hex.len == 0 or hex.len % 2 != 0) return p.bad("<hex>", hex, "bytes as pairs of hex digits, such as 00ff");
+                if (hex.len / 2 > proto.max_ram) return p.bad("<hex>", "more", std.fmt.comptimePrint("at most {d} bytes", .{proto.max_ram}));
+                return .{ .write_ram = .{ .space = at.space, .addr = at.addr, .hex = hex } };
+            },
+            .@"grab-frame" => return .{ .grab_frame = .{
+                .out = p.out_path orelse return p.missing("--out", "ctl grab-frame"),
+                .transport = if (p.in_reply) .@"inline" else .shm,
+            } },
+        }
+    }
+
+    const Place = struct { space: []const u8, addr: u64 };
+
+    /// `<space> <address>`, and that `last` is there too.
+    fn place(p: *Parser, comptime command: []const u8, comptime last: []const u8) Fail!Place {
+        const names = [_][]const u8{ "<space>", "<address>", last };
+        if (p.given < names.len) return p.missing(names[p.given], command);
+        const addr = number(p.pos[1]) orelse return p.bad("<address>", p.pos[1], "an offset, such as 16 or 0x10");
+        return .{ .space = p.pos[0], .addr = addr };
+    }
+
+    fn missing(p: *Parser, what: []const u8, command: []const u8) Fail {
+        return p.fail(.{ .kind = .missing_required, .arg = what, .value = command });
+    }
+
+    fn bad(p: *Parser, what: []const u8, v: []const u8, wants: []const u8) Fail {
+        return p.fail(.{ .kind = .invalid_value, .arg = what, .value = v, .wants = wants });
+    }
+};
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// Decimal, or hex with `0x`.
+fn number(s: []const u8) ?u64 {
+    if (s.len == 0 or !std.ascii.isDigit(s[0])) return null;
+    return std.fmt.parseInt(u64, s, 0) catch null;
+}
+
+/// A state as `run --state` names them. Null when it isn't one, or not one
+/// this command takes.
+fn stateRef(comptime T: type, s: []const u8) ?T {
+    const r: T = switch (layout.StateArg.parse(s, builtin.os.tag) catch return null) {
+        .path => |path| .{ .path = path },
+        .which => |w| switch (w) {
+            .slot => |n| .{ .slot = .{ .n = n } },
+            .quick => .{ .slot = .{ .named = .quick } },
+            .@"resume" => .{ .slot = .{ .named = .@"resume" } },
+            .named => |n| .{ .name = n },
+        },
+    };
+    return if (r.check() == null) r else null;
+}
+
+// ---- Running it ------------------------------------------------------------
+
+/// The exit status: 0; or 1 when there is no such instance, it can't be
+/// reached or it refuses.
+pub fn run(arena: Allocator, io: Io, env: dirs.Env, ctl: *const Ctl, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+    var r: Run = .{ .arena = arena, .io = io, .ctl = ctl, .stdout = stdout, .stderr = stderr };
+    r.go(env) catch |err| switch (err) {
+        error.Failed => return 1,
+        else => |e| return e,
+    };
+    return 0;
+}
+
+const Run = struct {
+    /// Everything lives until the process ends.
+    arena: Allocator,
+    io: Io,
+    ctl: *const Ctl,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+    meta: *const registry.Metadata = undefined,
+    dir: Io.Dir = undefined,
+
+    /// Prints why, on stderr. error.Failed is exit status 1.
+    fn fail(r: *Run, comptime fmt: []const u8, args: anytype) (Io.Writer.Error || error{Failed}) {
+        try r.stderr.print("temui: " ++ fmt ++ "\n", args);
+        return error.Failed;
+    }
+
+    fn go(r: *Run, env: dirs.Env) !void {
+        const dir = switch (try rundir.open(r.arena, r.io, env)) {
+            .ok => |d| d,
+            .err => |f| return r.fail("{f}", .{f}),
+        };
+        defer dir.dir.close(r.io);
+        r.dir = dir.dir;
+        const l = try registry.list(r.arena, r.io, dir.dir);
+        r.meta = &(try r.find(l.entries)).meta;
+        const what = Which{ .meta = r.meta };
+
+        var c = client.Conn.open(r.arena, r.meta, timeout) catch |err| return switch (err) {
+            error.WrongProtocol => r.fail("instance {f} (temui {f}) speaks protocol {d}; this temui speaks {d}", .{ what, text.escaped(r.meta.temui), r.meta.protocol, proto.version }),
+            error.Busy => r.fail("instance {f} has as many clients as it takes", .{what}),
+            else => r.lost(err),
+        };
+        if (r.ctl.action == .raw) return r.raw(&c);
+        defer c.close();
+        if (r.ctl.action == .grab_frame) return r.grabFrame(&c);
+        const args: proto.Args = switch (r.ctl.action) {
+            .ask => |a| a,
+            .write_ram => |w| .{
+                .write_ram = .{
+                    .space = w.space,
+                    .addr = w.addr,
+                    .data = .{
+                        .bytes = bytes: {
+                            const buf = try r.arena.alloc(u8, w.hex.len / 2);
+                            break :bytes std.fmt.hexToBytes(buf, w.hex) catch unreachable; // `parse` checked it
+                        },
+                    },
+                },
+            },
+            .grab_frame, .raw => unreachable,
+        };
+        // These answer when they are done, however long that takes.
+        if (args == .step or args == .save_state) c.setTimeout(null) catch |err| return r.lost(err);
+        const v = try r.ask(&c, args) orelse return;
+        switch (args) {
+            inline .info, .pause, .@"resume", .step, .set_speed, .set_input, .save_state, .load_state, .memory, .read_ram, .write_ram, .kill => |a, t| {
+                const result = proto.parseResult(t, r.arena, v) catch |err| return r.lost(err);
+                try print(r.stdout, t, a, result);
+            },
+            .hello, .grab_frame, .attach, .set_viewer_fps, .detach => unreachable,
+        }
+    }
+
+    /// The instance meant, or why there is none, naming the candidates.
+    fn find(r: *Run, entries: []const registry.Entry) !*const registry.Entry {
+        const ref = text.escaped(r.ctl.instance);
+        switch (try registry.resolve(r.arena, entries, r.ctl.instance)) {
+            .one => |e| return e,
+            .many => |many| {
+                try r.stderr.print("temui: '{f}' could be ", .{ref});
+                for (many, 0..) |e, i| try r.stderr.print("{s}{f}", .{ if (i > 0) " or " else "", Which{ .meta = &e.meta } });
+            },
+            .none => {
+                if (entries.len == 0) return r.fail("no instance '{f}': none are running", .{ref});
+                try r.stderr.print("temui: no instance '{f}'; running: ", .{ref});
+                for (entries, 0..) |*e, i| try r.stderr.print("{s}{f}", .{ if (i > 0) ", " else "", Which{ .meta = &e.meta } });
+            },
+        }
+        try r.stderr.writeByte('\n');
+        return error.Failed;
+    }
+
+    /// Asks, and returns the result to print. Null: `--json`, and it is
+    /// printed.
+    fn ask(r: *Run, c: *client.Conn, args: proto.Args) !?std.json.Value {
+        const reply = c.request(r.arena, args) catch |err| return r.lost(err);
+        if (r.ctl.json) {
+            try r.stdout.print("{s}\n", .{reply.line});
+            return if (reply.outcome == .ok) null else error.Failed;
+        }
+        switch (reply.outcome) {
+            .ok => |v| return v,
+            .failed => |f| return r.refused(f),
+        }
+    }
+
+    fn refused(r: *Run, f: proto.Refusal) (Io.Writer.Error || error{Failed}) {
+        const what = Which{ .meta = r.meta };
+        if (f.known() == .in_use) if (f.viewers) |n|
+            return r.fail("{d} other client{s} watching {f}; --force kills it anyway", .{ n, if (n == 1) " is" else "s are", what });
+        return r.fail("{f}: {f}", .{ what, text.escaped(if (f.message.len > 0) f.message else f.code) });
+    }
+
+    fn lost(r: *Run, err: anyerror) (Allocator.Error || Io.Writer.Error || error{Failed}) {
+        const what = Which{ .meta = r.meta };
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Timeout => r.fail("instance {f} didn't answer within {d} s", .{ what, timeout_s }),
+            error.Disconnected, error.ConnectionRefused, error.FileNotFound => r.fail("instance {f} has ended, or closed the connection", .{what}),
+            error.BadMessage => r.fail("instance {f} sent something that isn't the protocol", .{what}),
+            else => r.fail("can't reach instance {f}: {s}", .{ what, reason.of(err) }),
+        };
+    }
+
+    fn grabFrame(r: *Run, c: *client.Conn) !void {
+        const g = &r.ctl.action.grab_frame;
+        var pixels: std.ArrayList(u8) = .empty;
+        // Other clients' frames go to the same two slots, so one may be
+        // overwritten before it is read.
+        for (0..20) |_| {
+            const reply = c.request(r.arena, .{ .grab_frame = .{ .transport = g.transport } }) catch |err| return r.lost(err);
+            const v = switch (reply.outcome) {
+                .ok => |v| v,
+                .failed => |f| {
+                    if (r.ctl.json) {
+                        try r.stdout.print("{s}\n", .{reply.line});
+                        return error.Failed;
+                    }
+                    if (f.known() == .unsupported and g.transport == .shm)
+                        return r.fail("{f} has no shared memory for frames; use --inline", .{Which{ .meta = r.meta }});
+                    return r.refused(f);
+                },
+            };
+            const frame: host.Frame, const number_: u64 = switch (proto.parseResult(.grab_frame, r.arena, v) catch |err| return r.lost(err)) {
+                .@"inline" => |f| .{ .{ .width = f.width, .height = f.height, .rgb = f.data.bytes }, f.frame },
+                .shm => |f| shm: {
+                    const got = r.readShm(&pixels, f) catch |err| switch (err) {
+                        error.Torn => continue,
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return r.fail("can't read the frame of {f} from shared memory: {s}; try --inline", .{ Which{ .meta = r.meta }, reason.of(err) }),
+                    };
+                    break :shm .{ got.image, got.number };
+                },
+            };
+            if (frame.rgb.len != @as(u64, frame.width) * frame.height * 3) return r.lost(error.BadMessage);
+            writePpm(r.io, g.out, frame) catch |err| return r.fail("can't write {f}: {s}", .{ text.escaped(g.out), reason.of(err) });
+            if (r.ctl.json) {
+                try r.stdout.print("{s}\n", .{reply.line});
+            } else try r.stdout.print("frame {d}, {d}x{d}: {f}\n", .{ number_, frame.width, frame.height, text.escaped(g.out) });
+            return;
+        }
+        return r.fail("other clients of {f} keep replacing the frame; try --inline", .{Which{ .meta = r.meta }});
+    }
+
+    fn readShm(r: *Run, pixels: *std.ArrayList(u8), f: proto.ShmFrame) !FrameShm.Reader.Frame {
+        var reader: FrameShm.Reader = try .open(r.io, r.dir, &registry.nameOf(r.meta.id[0..registry.id_len].*, .frame));
+        defer reader.close();
+        return reader.read(r.arena, pixels, f.slot, f.seq);
+    }
+
+    /// Sends stdin's lines and prints what comes back, events included, until
+    /// stdin has ended and every line is answered.
+    fn raw(r: *Run, c: *client.Conn) !void {
+        c.setTimeout(null) catch |err| return r.lost(err);
+        // Neither it nor the socket is closed: when the instance ends first,
+        // the thread still reads stdin until the process exits.
+        const lines = try r.arena.create(Lines);
+        lines.* = .{ .io = r.io, .socket = c.socket };
+        const thread = try std.Thread.spawn(.{}, Lines.send, .{lines});
+        thread.detach();
+
+        var each: std.heap.ArenaAllocator = .init(r.arena);
+        var refusals = false;
+        while (c.line() catch |err| return r.lost(err)) |l| {
+            _ = each.reset(.retain_capacity);
+            var is_reply = false;
+            switch (proto.parseMessage(each.allocator(), l) catch |err| return r.lost(err)) {
+                .event, .unknown_event => {},
+                .reply => |reply| {
+                    is_reply = true;
+                    if (reply.id) |id| if (id.eql(.{ .string = Lines.end_id })) break;
+                    if (reply.outcome == .failed) refusals = true;
+                },
+            }
+            try r.stdout.print("{s}\n", .{l});
+            try r.stdout.flush();
+            if (is_reply and lines.answer()) break;
+        } else {
+            const left = lines.sent.load(.seq_cst) -| lines.answered.load(.seq_cst);
+            if (left > 0) return r.fail("instance {f} closed the connection with {d} line{s} unanswered", .{ Which{ .meta = r.meta }, left, if (left == 1) "" else "s" });
+        }
+        if (lines.failed.load(.acquire)) return r.fail("can't read stdin", .{});
+        if (refusals) return error.Failed;
+    }
+};
+
+/// Stdin to the socket, on a thread of its own.
+const Lines = struct {
+    io: Io,
+    socket: sock.Handle,
+    sent: std.atomic.Value(u64) = .init(0),
+    /// Every line gets one reply.
+    answered: std.atomic.Value(u64) = .init(0),
+    /// Stdin has ended, and `sent` is final.
+    ended: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    /// Sent when stdin ends with every line answered already, as the other
+    /// side then waits for a line that nothing else would bring. Not
+    /// otherwise: behind a `kill` it would arrive at a closed connection,
+    /// and Windows may then throw away the reply to the `kill`.
+    const end_id = "temui ctl: end of input";
+    const end_request = "{\"id\":\"" ++ end_id ++ "\",\"cmd\":\"info\"}\n";
+
+    /// Counts a reply. Whether it was the last.
+    fn answer(l: *Lines) bool {
+        const n = l.answered.fetchAdd(1, .seq_cst) + 1;
+        return l.ended.load(.seq_cst) and n >= l.sent.load(.seq_cst);
+    }
+
+    fn send(l: *Lines) void {
+        var buf: [64 * 1024]u8 = undefined;
+        const stdin: Io.File = .stdin();
+        var last: u8 = '\n';
+        while (true) {
+            const n = stdin.readStreaming(l.io, &.{&buf}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => {
+                    l.failed.store(true, .release);
+                    break;
+                },
+            };
+            if (n == 0) continue;
+            // Before sending: the answers may be there at once.
+            _ = l.sent.fetchAdd(std.mem.countScalar(u8, buf[0..n], '\n'), .seq_cst);
+            last = buf[n - 1];
+            if (!l.write(buf[0..n])) return;
+        }
+        if (last != '\n') {
+            _ = l.sent.fetchAdd(1, .seq_cst);
+            if (!l.write("\n")) return;
+        }
+        // One of the two sees the other's change, so either this wakes the
+        // reading side or it stops by itself.
+        l.ended.store(true, .seq_cst);
+        if (l.answered.load(.seq_cst) >= l.sent.load(.seq_cst)) _ = l.write(end_request);
+    }
+
+    /// False once the instance is gone, which the reading side reports.
+    fn write(l: *Lines, bytes: []const u8) bool {
+        var left = bytes;
+        while (left.len > 0) switch (sock.write(l.socket, left)) {
+            .n => |n| left = left[n..],
+            .would_block => {},
+            .closed => return false,
+        };
+        return true;
+    }
+};
+
+/// An instance in a message: `abcdef`, or `abcdef (bot)`.
+const Which = struct {
+    meta: *const registry.Metadata,
+
+    pub fn format(w: Which, out: *Io.Writer) Io.Writer.Error!void {
+        try out.writeAll(w.meta.id);
+        if (w.meta.name) |n| try out.print(" ({f})", .{text.escaped(n)});
+    }
+};
+
+fn writePpm(io: Io, path: []const u8, frame: host.Frame) !void {
+    const file = try Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var w = file.writer(io, &buf);
+    ppm.write(&w.interface, frame.width, frame.height, frame.rgb) catch return w.err.?;
+    w.interface.flush() catch return w.err.?;
+}
+
+fn print(w: *Io.Writer, comptime cmd: proto.Command, args: @FieldType(proto.Args, @tagName(cmd)), v: @FieldType(proto.Result, @tagName(cmd))) !void {
+    switch (cmd) {
+        .info => try printInfo(w, &v),
+        .pause => try w.print("paused at frame {d}\n", .{v.frame}),
+        .@"resume" => try w.print("running from frame {d}\n", .{v.frame}),
+        .step => try w.print("frame {d}\n", .{v.frame}),
+        .set_speed => try w.print("speed {f}\n", .{ls.SpeedText{ .speed = v.speed.value }}),
+        .set_input => try w.print("in effect from frame {d}\n", .{v.frame}),
+        .save_state => try w.print("saved frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) }),
+        .load_state => try w.print("loaded at frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) }),
+        .memory => {
+            if (v.spaces.len == 0) try w.writeAll("no memory spaces\n");
+            for (v.spaces) |s| try w.print("{f}  {d}\n", .{ text.escaped(s.space), s.size });
+        },
+        .read_ram => try hexDump(w, args.addr, v.data.bytes),
+        .write_ram => try w.print("written after frame {d}\n", .{v.frame}),
+        .kill => try w.print("killed at frame {d}\n", .{v.frame}),
+        else => comptime unreachable,
+    }
+}
+
+fn printInfo(w: *Io.Writer, i: *const proto.Info) Io.Writer.Error!void {
+    try w.print("id       {s}\n", .{i.id});
+    if (i.name) |n| try w.print("name     {f}\n", .{text.escaped(n)});
+    try w.print("pid      {d}\n", .{i.pid});
+    try w.print("kind     {t}{s}\n", .{ i.kind, if (i.detached) " (detached)" else "" });
+    try w.print("rom      {f}\n", .{text.escaped(i.rom)});
+    try w.print("core     {f}\n", .{text.escaped(i.core)});
+    if (i.system) |s| try w.print("system   {f}\n", .{text.escaped(s)});
+    try w.print("state    {s}\n", .{ls.stateText(i)});
+    try w.print("frame    {f}\n", .{ls.Progress{ .info = i }});
+    try w.print("speed    {f}\n", .{ls.SpeedText{ .speed = i.speed.value }});
+    try w.print("fps      {d:.1}\n", .{i.fps});
+    try w.print("uptime   {f}\n", .{ls.Uptime{ .seconds = i.uptime }});
+    try w.print("viewers  {d}\n", .{i.viewers});
+    if (i.persist) |p| {
+        try w.print("saves    {f}\n", .{text.escaped(p)});
+    } else try w.writeAll("saves    nowhere (no --persist)\n");
+    try w.writeAll("memory  ");
+    for (i.spaces) |s| try w.print(" {f}", .{text.escaped(s.space)});
+    try w.writeAll(if (i.spaces.len == 0) " none\n" else "\n");
+    try w.writeAll("frames  ");
+    for (i.transports) |t| try w.print(" {f}", .{text.escaped(t)});
+    try w.writeByte('\n');
+}
+
+/// 16 bytes a line, from address `addr`: `00000010  00 ff ...  |..|`.
+fn hexDump(w: *Io.Writer, addr: u64, bytes: []const u8) Io.Writer.Error!void {
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 16) {
+        const row = bytes[i..@min(i + 16, bytes.len)];
+        try w.print("{x:0>8} ", .{addr + i});
+        for (0..16) |n| {
+            if (n == 8) try w.writeByte(' ');
+            if (n < row.len) try w.print(" {x:0>2}", .{row[n]}) else try w.writeAll("   ");
+        }
+        try w.writeAll("  |");
+        for (row) |b| try w.writeByte(if (std.ascii.isPrint(b)) b else '.');
+        try w.writeAll("|\n");
+    }
+}
+
+// ---- Tests -----------------------------------------------------------------
+
+const testing = std.testing;
+const test_options = @import("test_options");
+const rep = @import("../testing/strings.zig").rep;
+const Instances = @import("../testing/Instances.zig");
+const Remote = @import("../testing/ControlClient.zig");
+
+const abs_state = if (builtin.os.tag == .windows) "C:\\s\\a.state" else "/s/a.state";
+
+fn expectAction(args: []const [:0]const u8, want: Action) !void {
+    const p = switch (parse(args)) {
+        .ok => |p| p,
+        .err => |e| {
+            var buf: [512]u8 = undefined;
+            var w: Io.Writer = .fixed(&buf);
+            e.write(&w) catch {};
+            std.debug.print("{s}\n", .{w.buffered()});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try testing.expectEqualStrings("bot", p.ctl.instance);
+    try testing.expectEqualDeep(want, p.ctl.action);
+}
+
+test "parse: every command" {
+    try expectAction(&.{ "bot", "info" }, .{ .ask = .{ .info = .{} } });
+    try expectAction(&.{ "bot", "pause" }, .{ .ask = .{ .pause = .{} } });
+    try expectAction(&.{ "bot", "resume" }, .{ .ask = .{ .@"resume" = .{} } });
+    try expectAction(&.{ "bot", "memory" }, .{ .ask = .{ .memory = .{} } });
+    try expectAction(&.{ "bot", "step", "60" }, .{ .ask = .{ .step = .{ .n = 60 } } });
+    try expectAction(&.{ "bot", "speed", "0.5" }, .{ .ask = .{ .set_speed = .{ .speed = .{ .value = .{ .x = 0.5 } } } } });
+    try expectAction(&.{ "bot", "speed", "max" }, .{ .ask = .{ .set_speed = .{ .speed = .{ .value = .max } } } });
+    try expectAction(&.{ "bot", "speed", "slower" }, .{ .ask = .{ .set_speed = .{ .step = .slower } } });
+    try expectAction(&.{ "bot", "input", "a,up", "start", "--port", "1", "--frame=70" }, .{ .ask = .{ .set_input = .{ .port = 1, .buttons = .of(&.{ .a, .up, .start }), .frame = 70 } } });
+    try expectAction(&.{ "bot", "input", "none" }, .{ .ask = .{ .set_input = .{ .port = 0, .buttons = .{} } } });
+    try expectAction(&.{ "bot", "save-state", "3" }, .{ .ask = .{ .save_state = .{ .slot = .{ .n = 3 } } } });
+    try expectAction(&.{ "bot", "save-state", "quick" }, .{ .ask = .{ .save_state = .{ .slot = .{ .named = .quick } } } });
+    try expectAction(&.{ "bot", "save-state", "before boss" }, .{ .ask = .{ .save_state = .{ .name = "before boss" } } });
+    try expectAction(&.{ "bot", "load-state", "resume" }, .{ .ask = .{ .load_state = .{ .slot = .{ .named = .@"resume" } } } });
+    try expectAction(&.{ "bot", "load-state", abs_state }, .{ .ask = .{ .load_state = .{ .path = abs_state } } });
+    try expectAction(&.{ "bot", "read-ram", "system_ram", "0x10", "16" }, .{ .ask = .{ .read_ram = .{ .space = "system_ram", .addr = 16, .len = 16 } } });
+    try expectAction(&.{ "bot", "write-ram", "save_ram", "8", "00fF" }, .{ .write_ram = .{ .space = "save_ram", .addr = 8, .hex = "00fF" } });
+    try expectAction(&.{ "bot", "grab-frame", "--out", "f.ppm" }, .{ .grab_frame = .{ .out = "f.ppm", .transport = .shm } });
+    try expectAction(&.{ "bot", "grab-frame", "--inline", "--out=f.ppm" }, .{ .grab_frame = .{ .out = "f.ppm", .transport = .@"inline" } });
+    try expectAction(&.{ "bot", "kill" }, .{ .ask = .{ .kill = .{} } });
+    try expectAction(&.{ "bot", "kill", "--force" }, .{ .ask = .{ .kill = .{ .force = true } } });
+    try expectAction(&.{ "bot", "raw" }, .raw);
+}
+
+test "parse: options of every command" {
+    const p = parse(&.{ "-v", "bot", "--json", "info", "--log-file", "l" }).ok;
+    try testing.expect(p.ctl.json and p.verbose and !p.help);
+    try testing.expectEqualStrings("l", p.log_file.?);
+    // Help needs nothing else to be right.
+    try testing.expect(parse(&.{"--help"}).ok.help);
+    try testing.expect(parse(&.{ "bot", "step", "-h" }).ok.help);
+}
+
+test "parse: usage errors" {
+    const Case = struct { []const [:0]const u8, []const u8 };
+    for ([_]Case{
+        .{ &.{}, "ctl requires '<instance>'" },
+        .{ &.{"bot"}, "ctl needs one of info, pause, " },
+        .{ &.{ "bot", "hop" }, "unknown ctl command 'hop'; expected info, pause, " },
+        .{ &.{ "bot", "info", "x" }, "unexpected argument 'x'" },
+        .{ &.{ "bot", "step", "1", "2" }, "unexpected argument '2'" },
+        .{ &.{ "bot", "pause", "--force" }, "unknown option '--force'" },
+        .{ &.{ "bot", "kill", "--force=1" }, "unknown option '--force=1'" },
+        .{ &.{ "bot", "info", "--inline" }, "unknown option '--inline'" },
+        .{ &.{ "bot", "raw", "--json" }, "unknown option '--json'" },
+        .{ &.{ "bot", "--json", "raw" }, "unknown option '--json'" },
+        .{ &.{ "bot", "step" }, "ctl step requires '<n>'" },
+        .{ &.{ "bot", "step", "0" }, "<n> must be 1 to 1000000; got '0'" },
+        .{ &.{ "bot", "step", "1000001" }, "<n> must be 1 to 1000000; got '1000001'" },
+        .{ &.{ "bot", "speed" }, "ctl speed requires '<speed>'" },
+        .{ &.{ "bot", "speed", "0" }, "<speed> must be a number from " },
+        .{ &.{ "bot", "input" }, "ctl input requires '<button>'" },
+        .{ &.{ "bot", "input", "a", "q" }, "<button> must be b, y, select, " },
+        .{ &.{ "bot", "input", "a", "none" }, "<button> must be alone, as it releases every button; got 'none'" },
+        .{ &.{ "bot", "input", "a", "--port", "99" }, "--port must be 0 to " },
+        .{ &.{ "bot", "input", "a", "--frame", "x" }, "--frame must be a frame number; got 'x'" },
+        .{ &.{ "bot", "input", "a", "--frame" }, "option '--frame' requires a value" },
+        .{ &.{ "bot", "save-state", "a/b" }, "<state> must be 1-9, quick, " },
+        .{ &.{ "bot", "save-state", "resume" }, "<state> must be 1-9, quick, " },
+        .{ &.{ "bot", "load-state" }, "ctl load-state requires '<state>'" },
+        .{ &.{ "bot", "read-ram", "rtc" }, "ctl read-ram requires '<address>'" },
+        .{ &.{ "bot", "read-ram", "rtc", "x", "1" }, "<address> must be an offset, " },
+        .{ &.{ "bot", "read-ram", "rtc", "0", "1048577" }, "<length> must be 1 to 1048576; got '1048577'" },
+        .{ &.{ "bot", "write-ram", "rtc", "0" }, "ctl write-ram requires '<hex>'" },
+        .{ &.{ "bot", "write-ram", "rtc", "0", "abc" }, "<hex> must be bytes as pairs of hex digits, " },
+        .{ &.{ "bot", "write-ram", "rtc", "0", "0x" }, "<hex> must be bytes as pairs of hex digits, " },
+        .{ &.{ "bot", "grab-frame" }, "ctl grab-frame requires '--out'" },
+    }) |c| {
+        var buf: [1024]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        const r = parse(c[0]);
+        if (r == .ok) std.debug.print("parsed, instead of: {s}\n", .{c[1]});
+        try testing.expect(r == .err);
+        try r.err.write(&w);
+        try testing.expectStringStartsWith(w.buffered(), "temui: ");
+        try testing.expectStringStartsWith(w.buffered()["temui: ".len..], c[1]);
+    }
+}
+
+test "hex dump: full and partial lines" {
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try hexDump(&w, 0x10, "0123456789abcdef\x00\xffA");
+    try testing.expectEqualStrings("00000010  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  |0123456789abcdef|\n" ++
+        "00000020  00 ff 41 " ++ comptime rep("   ", 13) ++ "  |..A|\n", w.buffered());
+}
+
+/// A paused run of the test core named `bot`, by `ctl spawn`.
+fn spawnBot(in: *const Instances, extra: []const []const u8) !void {
+    const args = try std.mem.concat(testing.allocator, []const u8, &.{
+        &.{ "ctl", "spawn", "--rom", test_options.testcore_rom, "--paused", "--name", "bot" }, extra,
+    });
+    defer testing.allocator.free(args);
+    const r = try in.run(args);
+    defer r.deinit();
+    try testing.expectEqualStrings("", r.stderr);
+    try testing.expectEqual(registry.id_len + 1, r.stdout.len);
+}
+
+test "ctl and ls: drive a run from the command line" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    try in.expectRun(&.{ "ctl", "bot", "info" }, 1, "", "temui: no instance 'bot': none are running\n");
+    try in.expectRun(&.{ "ls", "--json" }, 0, "[]\n", "");
+    try spawnBot(&in, &.{});
+
+    try in.expectRun(&.{ "ctl", "bot", "step", "5" }, 0, "frame 5\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "speed", "2" }, 0, "speed 2x\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "speed", "slower" }, 0, "speed 1x\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "input", "a", "--frame", "9" }, 0, "in effect from frame 9\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "input", "a", "--frame", "5" }, 1, "", "): frame 5 isn't ahead: the last frame run is 5\n");
+    try in.expectRun(&.{ "ctl", "bot", "memory" }, 0, "save_ram  8192\nsystem_ram  2048\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "write-ram", "system_ram", "0x10", "00ff41" }, 0, "written after frame 5\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "system_ram", "17", "2" }, 0, "00000011  ff 41 " ++ comptime rep("   ", 14) ++ "  |.A|\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "save-state", "1" }, 1, "", "no save directory");
+    try in.expectRun(&.{ "ctl", "bot", "pause", "--json" }, 0, "{\"id\":2,\"ok\":true,\"result\":{\"frame\":5}}\n", "");
+    // A refusal too is printed as it came.
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "bus", "0", "1", "--json" }, 1, "{\"id\":2,\"ok\":false,\"error\":{\"code\":\"unsupported\",\"message\":\"there is no memory space 'bus' here\"}}\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "step" }, 2, "", "temui: ctl step requires '<n>'\n");
+
+    var entries = try in.list();
+    defer entries.deinit();
+    const id = &entries.entries[0].id;
+    {
+        const r = try in.run(&.{ "ctl", id, "info" });
+        defer r.deinit();
+        try testing.expectStringStartsWith(r.stdout, "id       ");
+        for ([_][]const u8{ "\nname     bot\n", "\nkind     run (detached)\n", "\nstate    paused\n", "\nframe    5\n", "\nviewers  0\n", "\nmemory   save_ram system_ram\n", "\nframes   shm inline\n" }) |part|
+            try testing.expect(std.mem.find(u8, r.stdout, part) != null);
+    }
+    const running = try std.fmt.allocPrint(testing.allocator, "temui: no instance 'zz9'; running: {s} (bot)\n", .{id});
+    defer testing.allocator.free(running);
+    try in.expectRun(&.{ "ctl", "zz9", "info" }, 1, "", running);
+    {
+        // It may be too busy to answer in time, but it is listed.
+        const r = try in.run(&.{ "ctl", "list" });
+        defer r.deinit();
+        try testing.expectStringStartsWith(r.stdout, "id      name  pid ");
+        try testing.expect(std.mem.find(u8, r.stdout, id) != null);
+    }
+
+    // Refused while someone watches.
+    var viewer: Remote = try .remote(entries.entries[0].meta.socket);
+    defer viewer.close();
+    try viewer.send("{\"id\":1,\"cmd\":\"attach\",\"fps\":1}\n");
+    try viewer.expect("\"viewers\":1");
+    try in.expectRun(&.{ "ctl", "bot", "kill" }, 1, "", "temui: 1 other client is watching ");
+    try in.expectRun(&.{ "ctl", "bot", "kill", "--force" }, 0, "killed at frame 5\n", "");
+    try viewer.expectLast("\"kill\"");
+    try in.expectNone();
+}
+
+test "ctl grab-frame: the golden, over shared memory and inline" {
+    inline for (.{ "xrgb8888", "rgb565" }) |format| {
+        var in: Instances = try .init();
+        defer in.deinit();
+        defer in.killAll();
+        try spawnBot(&in, &.{ "--option", "temui_test_pixel_format=" ++ format });
+        try in.expectRun(&.{ "ctl", "bot", "step", "60" }, 0, "frame 60\n", "");
+        const want = try Io.Dir.cwd().readFileAlloc(testing.io, @field(test_options, "golden_" ++ format), testing.allocator, .limited(1 << 20));
+        defer testing.allocator.free(want);
+        for ([_][]const []const u8{ &.{}, &.{"--inline"} }) |how| {
+            const out = try Io.Dir.path.join(testing.allocator, &.{ Io.Dir.path.dirname(in.path).?, "f.ppm" });
+            defer testing.allocator.free(out);
+            const args = try std.mem.concat(testing.allocator, []const u8, &.{ &.{ "ctl", "bot", "grab-frame", "--out", out }, how });
+            defer testing.allocator.free(args);
+            const r = try in.run(args);
+            defer r.deinit();
+            try testing.expectEqualStrings("", r.stderr);
+            try testing.expectStringStartsWith(r.stdout, "frame 60, 256x224: ");
+            const got = try in.tmp.dir.readFileAlloc(testing.io, "f.ppm", testing.allocator, .limited(1 << 20));
+            defer testing.allocator.free(got);
+            try testing.expect(std.mem.eql(u8, want, got));
+            try in.tmp.dir.deleteFile(testing.io, "f.ppm");
+        }
+    }
+}
+
+test "ctl raw: one connection for many commands" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    try spawnBot(&in, &.{});
+    {
+        // In order, though the step takes a while; without a last newline.
+        const r = try in.runWith(&.{ "ctl", "bot", "raw" }, "{\"id\":1,\"cmd\":\"step\",\"n\":500}\n{\"id\":\"b\",\"cmd\":\"pause\"}");
+        defer r.deinit();
+        try testing.expectEqualStrings("", r.stderr);
+        try testing.expectEqualStrings("{\"id\":1,\"ok\":true,\"result\":{\"frame\":500}}\n{\"id\":\"b\",\"ok\":true,\"result\":{\"frame\":500}}\n", r.stdout);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    }
+    {
+        const r = try in.runWith(&.{ "ctl", "bot", "raw" }, "nope\n{\"id\":2,\"cmd\":\"pause\"}\n");
+        defer r.deinit();
+        try testing.expectEqualStrings("", r.stderr);
+        try testing.expectStringEndsWith(r.stdout, "\n{\"id\":2,\"ok\":true,\"result\":{\"frame\":500}}\n");
+        try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    }
+    {
+        const r = try in.runWith(&.{ "ctl", "bot", "raw" }, "{\"id\":3,\"cmd\":\"kill\"}\n");
+        defer r.deinit();
+        try testing.expectEqualStrings("", r.stderr);
+        try testing.expectEqualStrings("{\"id\":3,\"ok\":true,\"result\":{\"frame\":500}}\n", r.stdout);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    }
+    try in.expectNone();
+}
+
+test "ctl: an ambiguous instance" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const meta: registry.Metadata = .{ .id = "abcdef", .name = "bot", .pid = 1, .kind = .run, .protocol = 1, .temui = "", .rom = "", .core = "", .started = 0, .socket = "" };
+    var other = meta;
+    other.id = "abcxyz";
+    other.name = null;
+    const entries = [_]registry.Entry{ .{ .id = "abcdef".*, .meta = meta }, .{ .id = "abcxyz".*, .meta = other } };
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var r: Run = .{ .arena = arena.allocator(), .io = testing.io, .ctl = &.{ .instance = "abc" }, .stdout = undefined, .stderr = &w };
+    try testing.expectError(error.Failed, r.find(&entries));
+    try testing.expectEqualStrings("temui: 'abc' could be abcdef (bot) or abcxyz\n", w.buffered());
+}

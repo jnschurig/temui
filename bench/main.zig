@@ -7,6 +7,8 @@
 //!           acknowledges (spike 02's method); POSIX only.
 //!   wake    times the play loop's deadline wakes (`Events.wait`): how
 //!           late they land, and the CPU the waiting uses.
+//!   control runs headless temuis and measures what the control server
+//!           costs them, unused, watched and side by side.
 //!
 //! Built only by `zig build bench` (ReleaseFast unless -Dbench-optimize).
 
@@ -17,6 +19,7 @@ const bench_options = @import("bench_options");
 const scene = @import("scene.zig");
 const live = @import("live.zig");
 const wake = @import("wake.zig");
+const control = @import("control.zig");
 
 const caps = temui.term.caps;
 const Renderer = temui.render.Renderer;
@@ -39,6 +42,7 @@ const usage_text =
     \\usage: temui-bench encode [options]
     \\       temui-bench live [options]
     \\       temui-bench wake [options]
+    \\       temui-bench control [options]
     \\
     \\common:
     \\  --source <s>        scroll (default), sprites or testcore
@@ -63,11 +67,16 @@ const usage_text =
     \\  --waits <n>         deadlines to wait for (default 500)
     \\  --interval-ms <ms>  time to each deadline (default 5)
     \\
+    \\control:
+    \\  --frames <n>        frames per throughput run (default 20000)
+    \\  --rounds <n>        times each case is run (default 5)
+    \\  --duration <s>      seconds per side-by-side and idle measurement (default 3)
+    \\
     \\Ctrl-C or q stops a live run; a second Ctrl-C exits at once.
     \\
 ;
 
-const Mode = enum { encode, live, wake };
+const Mode = enum { encode, live, wake, control };
 
 const Options = struct {
     mode: Mode,
@@ -76,8 +85,11 @@ const Options = struct {
     cells: ?[2]u32 = null,
     out: ?[]const u8 = null,
     log_file: ?[]const u8 = null,
-    frames: u32 = 600,
-    duration_s: f64 = 10,
+    /// Null: the mode's default.
+    frames: ?u32 = null,
+    rounds: u32 = 5,
+    /// Null: the mode's default.
+    duration_s: ?f64 = null,
     fps: f64 = 60,
     renderer: ?caps.Backend = null,
     transport: ?caps.Transport = null,
@@ -98,7 +110,7 @@ fn parseDims(s: []const u8) ?[2]u32 {
 
 /// Returns the options, or a message for the user.
 fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, err: []const u8, help } {
-    if (args.len == 0) return .{ .err = "missing mode (encode, live or wake)" };
+    if (args.len == 0) return .{ .err = "missing mode (encode, live, wake or control)" };
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .help;
     var o: Options = .{ .mode = std.meta.stringToEnum(Mode, args[0]) orelse
         return .{ .err = std.mem.print(err_buf, "unknown mode '{s}'", .{args[0]}) catch "unknown mode" } };
@@ -123,9 +135,13 @@ fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, e
         } else if (std.mem.eql(u8, a, "--frames")) {
             o.frames = std.fmt.parseInt(u32, v, 10) catch return bad;
             if (o.frames == 0) return bad;
+        } else if (std.mem.eql(u8, a, "--rounds")) {
+            o.rounds = std.fmt.parseInt(u32, v, 10) catch return bad;
+            if (o.rounds == 0) return bad;
         } else if (std.mem.eql(u8, a, "--duration")) {
-            o.duration_s = std.fmt.parseFloat(f64, v) catch return bad;
-            if (!(o.duration_s > 0 and o.duration_s <= 3600)) return bad;
+            const s = std.fmt.parseFloat(f64, v) catch return bad;
+            if (!(s > 0 and s <= 3600)) return bad;
+            o.duration_s = s;
         } else if (std.mem.eql(u8, a, "--fps")) {
             o.fps = std.fmt.parseFloat(f64, v) catch return bad;
             if (!(o.fps >= 0 and o.fps <= 10000)) return bad;
@@ -202,6 +218,24 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (opts.mode == .control) {
+        const file: ?Io.File = if (opts.out) |path| try Io.Dir.cwd().createFile(io, path, .{}) else null;
+        defer if (file) |f| f.close(io);
+        var buf: [1024]u8 = undefined;
+        var fw: ?Io.File.Writer = if (file) |f| f.writer(io, &buf) else null;
+        var o: control.Options = .{ .rounds = opts.rounds };
+        if (opts.duration_s) |s| o.duration_s = s;
+        if (opts.frames) |n| o.frames = n;
+        control.run(gpa, io, init.environ_map, o, stdout, if (fw) |*w| &w.interface else null) catch |err| {
+            try stdout.flush();
+            try stderr.print("temui-bench: control: {t} (see the log)\n", .{err});
+            try stderr.flush();
+            return 1;
+        };
+        try stdout.flush();
+        return 0;
+    }
+
     var loop = switch (opts.source) {
         .testcore => scene.Loop.initTestCore(gpa, io, .{
             .core_path = bench_options.test_core_path,
@@ -237,7 +271,7 @@ pub fn main(init: std.process.Init) !u8 {
             const res = live.run(gpa, arena, io, init.environ_map, .{
                 .loop = &loop,
                 .source = opts.source,
-                .duration_s = opts.duration_s,
+                .duration_s = opts.duration_s orelse 10,
                 .fps = opts.fps,
                 .renderer = opts.renderer,
                 .transport = opts.transport,
@@ -263,7 +297,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ok => if (res.pass) 0 else 1,
             };
         },
-        .wake => unreachable, // handled above
+        .wake, .control => unreachable, // handled above
     }
 }
 
@@ -323,10 +357,11 @@ fn nowNs(io: Io) i96 {
 
 fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
     const cells = opts.cells orelse .{ 128, 56 };
+    const frames = opts.frames orelse 600;
     const rect: Renderer.Rect = .{ .col = 1, .row = 1, .cols = cells[0], .rows = cells[1] };
     const cell_px: caps.CellPx = .{ .w = 10, .h = 20 };
     try out.print("temui-bench encode ({s}): {t} {d}x{d}, {d} frames into {d}x{d} cells at {d}x{d} px\n\n", .{
-        bench_options.optimize, opts.source, loop.width, loop.height, opts.frames, rect.cols, rect.rows, cell_px.w, cell_px.h,
+        bench_options.optimize, opts.source, loop.width, loop.height, frames, rect.cols, rect.rows, cell_px.w, cell_px.h,
     });
     try out.print("{s:<10} {s:<10} {s:>9} {s:>9} {s:>12}  {s}\n", .{ "backend", "variant", "ms/frame", "max ms", "bytes/frame", "target" });
 
@@ -351,7 +386,7 @@ fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options
         var total_ns: i96 = 0;
         var max_ns: i96 = 0;
         var bytes: u64 = 0;
-        for (1..opts.frames + 1) |i| {
+        for (1..frames + 1) |i| {
             aw.clearRetainingCapacity();
             const t0 = nowNs(io);
             try r.present(&aw.writer, loop.frame(i), rect, .{});
@@ -365,7 +400,7 @@ fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options
         }
         const fell_back = if (r.impl == .kitty) r.impl.kitty.transport() != c.transport.? else false;
 
-        const n: f64 = @floatFromInt(opts.frames);
+        const n: f64 = @floatFromInt(frames);
         const res: EncodeResult = .{
             .source = opts.source,
             .frame_w = loop.width,
@@ -376,7 +411,7 @@ fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options
             .rect_cols = rect.cols,
             .rect_rows = rect.rows,
             .cell_px = cell_px,
-            .frames = opts.frames,
+            .frames = frames,
             .ms_per_frame = @as(f64, @floatFromInt(total_ns)) / n / std.time.ns_per_ms,
             .max_ms = @as(f64, @floatFromInt(max_ns)) / std.time.ns_per_ms,
             .bytes_per_frame = @as(f64, @floatFromInt(bytes)) / n,
@@ -409,6 +444,7 @@ test {
     _ = @import("procstat.zig");
     _ = live;
     _ = wake;
+    _ = control;
 }
 
 const testing = std.testing;
@@ -417,7 +453,7 @@ test "parse: modes, options and errors" {
     var buf: [256]u8 = undefined;
     const a = parse(&.{ "encode", "--frames", "10", "--source", "testcore", "--cells", "80x24" }, &buf).ok;
     try testing.expectEqual(Mode.encode, a.mode);
-    try testing.expectEqual(@as(u32, 10), a.frames);
+    try testing.expectEqual(10, a.frames.?);
     try testing.expectEqual(scene.Source.testcore, a.source);
     try testing.expectEqual([2]u32{ 80, 24 }, a.cells.?);
 
@@ -428,7 +464,12 @@ test "parse: modes, options and errors" {
     try testing.expectEqualSlices(i32, &.{42}, b.term_pids[0..b.term_pid_count]);
     try testing.expectEqual(@as(?caps.Backend, null), parse(&.{ "live", "--renderer", "auto" }, &buf).ok.renderer);
 
+    const d = parse(&.{ "control", "--rounds", "3", "--duration", "2" }, &buf).ok;
+    try testing.expectEqual(3, d.rounds);
+    try testing.expectEqual(null, d.frames);
+
     try testing.expect(parse(&.{}, &buf) == .err);
+    try testing.expect(parse(&.{ "control", "--rounds", "0" }, &buf) == .err);
     try testing.expect(parse(&.{"draw"}, &buf) == .err);
     try testing.expect(parse(&.{ "encode", "--frames" }, &buf) == .err);
     try testing.expect(parse(&.{ "encode", "--frames", "0" }, &buf) == .err);

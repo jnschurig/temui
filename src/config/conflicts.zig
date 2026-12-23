@@ -18,6 +18,7 @@ pub const Where = enum {
     game,
     tui,
     menu,
+    framerate_menu,
     audio_menu,
     state_menu,
     quit_menu,
@@ -31,6 +32,7 @@ pub const Where = enum {
             .game => "game",
             .tui => "TUI",
             .menu => "menu",
+            .framerate_menu => "framerate menu",
             .audio_menu => "audio menu",
             .state_menu => "state menu",
             .quit_menu => "quit menu",
@@ -84,14 +86,17 @@ pub const Conflicts = struct {
     }
 };
 
-/// The bindings `k` shadows: game mode's speed keys and every system's game
-/// bindings (`mappings`), TUI mode's keys, the leader, audio, state and
+/// The bindings `k` shadows: the speed keys and every system's game bindings
+/// (`mappings`), TUI mode's keys, the leader, framerate, audio, state and
 /// quit menus, the browser's keys and menu, and, for a leader that isn't
 /// printable, the browser's text prompts (a printable one is typed there).
 pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
     var out: Conflicts = .{};
     const e = leader.event(k);
-    if (Modes.speedKey(e)) |a| out.add(Modes.labelOf(a), .game);
+    if (Modes.speedKey(e)) |a| {
+        out.add(Modes.labelOf(a), .game);
+        out.add(Modes.labelOf(a), .tui);
+    }
     for (std.enums.values(map.System)) |s| {
         if (mappings.getPtrConst(s).lookup(e)) |slot| out.addGame(slot, s);
     }
@@ -100,6 +105,8 @@ pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
             if (item.direct) out.add(item.label, .tui);
             out.add(item.label, .menu);
         };
+        // The sync menu's keys are among them.
+        for (Modes.framerate_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .framerate_menu);
         for (Modes.audio_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .audio_menu);
         for (Modes.state_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .state_menu);
         for (Modes.quit_items_browser) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .quit_menu);
@@ -113,7 +120,7 @@ pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
     return out;
 }
 
-/// `Leader , shadows: faster (game, TUI, menu); b (game)`.
+/// `Leader , shadows: faster (game, TUI, framerate menu); b (game)`.
 pub fn formatConflicts(k: Key, list: []const Conflict, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print("Leader {f} shadows: ", .{leader.fmt(k)});
     for (list, 0..) |c, i| {
@@ -122,7 +129,7 @@ pub fn formatConflicts(k: Key, list: []const Conflict, w: *std.Io.Writer) std.Io
     }
 }
 
-/// `faster (game, TUI, menu)`. A game binding names its controller past
+/// `faster (game, TUI, framerate menu)`. A game binding names its controller past
 /// the first, and its systems unless every system has it:
 /// `controller 2 a (game: snes, nes)`.
 pub fn formatConflict(c: Conflict, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -177,12 +184,12 @@ test "conflicts: what each leader shadows" {
     try expectConflicts("k", "Leader k shadows: b (game); volume up (or ↑) (audio menu); up (browser)");
     try expectConflicts("q", "Leader q shadows: quit / close (menu); quit temui (quit menu); quit (browser menu)");
     try expectConflicts("c", "Leader c shadows: controls (menu, browser menu)");
-    try expectConflicts("s", "Leader s shadows: left (game); save state (menu)");
+    try expectConflicts("s", "Leader s shadows: left (game); save state (menu); sync all (framerate menu)");
     try expectConflicts("l", "Leader l shadows: a (game); load state (menu); into directory (browser)");
     try expectConflicts("1", "Leader 1 shadows: slot 1 (state menu)");
     try expectConflicts("e", "Leader e shadows: up (game); ROM browser (TUI, menu); named states… (state menu)");
-    try expectConflicts("+", "Leader + shadows: faster (game, TUI, menu)");
-    try expectConflicts("=", "Leader = shadows: faster (game, TUI, menu)");
+    try expectConflicts("+", "Leader + shadows: faster (game, TUI, framerate menu)");
+    try expectConflicts("=", "Leader = shadows: faster (game, TUI, framerate menu)");
     try expectConflicts("G", "Leader G shadows: select (game); last entry (browser)");
     try expectConflicts("R", "Leader R shadows: re-read directory (browser, browser menu)");
     // A chord shadows prompt keys too, as it opens the menu there.

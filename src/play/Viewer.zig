@@ -181,7 +181,7 @@ next_status_ns: i96 = 0,
 /// The layers on screen; null after a clear, so they're drawn again.
 drawn: ?Layers = null,
 menu_text: [Modes.max_menu_items][menu_line_len]u8 = undefined,
-/// One more than the items: the audio or state menu's header.
+/// One more than the items: a menu's header.
 menu_lines: [Modes.max_menu_items + 1][]const u8,
 menu_header: [menu_header_len]u8 = undefined,
 /// What the last present cost: encoding plus writing (0 before the first).
@@ -225,8 +225,8 @@ const MenuText = struct {
 
 /// The lines for the menu `view` shows: `p  pause / resume`, after the
 /// audio menu's header (`volume 80 %`, `volume 80 % · muted`, `no audio:
-/// <why>`), or the state menu's (`save state`), whose slots show their
-/// times (`3  12-10 14:02`, `3  empty`). Done once `v` is at its final
+/// <why>`), the state menu's (`save state`), whose slots show their times
+/// (`3  12-10 14:02`, `3  empty`), or the view's `menu_title`. Done once `v` is at its final
 /// address, since the slices point into it.
 fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
     const items = view.menu.?;
@@ -241,6 +241,9 @@ fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
             .save => "save state",
             .load => "load state",
         };
+        n = 1;
+    } else if (view.menu_title) |t| {
+        v.menu_lines[0] = t;
         n = 1;
     }
     for (items, 0..) |item, i| {
@@ -905,11 +908,12 @@ test "the menu is drawn, then closed with its cells repainted" {
     try testing.expectEqual('┌', h.screen.at(m.row, m.col).cp);
     var buf: [512]u8 = undefined;
     try testing.expect(contains(h.row(&buf, m.row + 1), "p  pause / resume"));
-    try testing.expect(contains(h.row(&buf, m.row + 8), "c  controls"));
-    try testing.expect(contains(h.row(&buf, m.row + 9), "s  save state"));
-    try testing.expect(contains(h.row(&buf, m.row + 10), "l  load state"));
-    try testing.expect(contains(h.row(&buf, m.row + 12), "r  reset"));
-    try testing.expect(contains(h.row(&buf, m.row + 13), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.row + 3), "f  framerate"));
+    try testing.expect(contains(h.row(&buf, m.row + 6), "c  controls"));
+    try testing.expect(contains(h.row(&buf, m.row + 7), "s  save state"));
+    try testing.expect(contains(h.row(&buf, m.row + 8), "l  load state"));
+    try testing.expect(contains(h.row(&buf, m.row + 10), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.row + 11), "q  quit"));
 
     try v.update(viewSource(1, tui_view), &h.stats, 2);
     try testing.expectEqual(null, v.drawn.?.menu);
@@ -930,8 +934,21 @@ test "the menu draws the items the view gives: no way back to the game when disa
     var r = m.rect.row + 1;
     while (r < m.rect.row + m.rect.rows - 1) : (r += 1)
         try testing.expect(!contains(h.row(&buf, r), "back to game"));
-    try testing.expect(contains(h.row(&buf, m.rect.row + 11), "r  reset"));
-    try testing.expect(contains(h.row(&buf, m.rect.row + 12), "q  quit"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 9), "r  reset"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 10), "q  quit"));
+}
+
+test "the framerate and sync menus have their title as header" {
+    var h: Harness = .{};
+    defer h.deinit();
+    var v = try h.viewer(false);
+    defer v.deinit(&h.stats);
+    try v.update(viewSource(1, .{ .mode = .game, .menu = &Modes.sync_items, .menu_title = "sync every instance", .box = null }), &h.stats, 0);
+    const m = v.drawn.?.menu.?;
+    try testing.expectEqual(Modes.sync_items.len + 1, m.lines.len);
+    var buf: [512]u8 = undefined;
+    try testing.expect(contains(h.row(&buf, m.rect.row + 1), "sync every instance"));
+    try testing.expect(contains(h.row(&buf, m.rect.row + 2), "+  faster"));
 }
 
 test "the audio menu: its header, redrawn when the volume changes; the reason with no audio" {
@@ -1001,7 +1018,7 @@ test "a centered box over the menu; new frames keep clear of both" {
     try v.update(viewSource(2, menu_view), &h.stats, 18 * ms);
     for (m.row..m.row + m.rows) |r| try testing.expect(h.screen.at(@intCast(r), m.col).bg);
     try testing.expect(contains(h.row(&buf, m.row + 1), "p  pause / resume"));
-    try testing.expect(contains(h.row(&buf, m.row + 8), "c  controls"));
+    try testing.expect(contains(h.row(&buf, m.row + 6), "c  controls"));
 
     // Both close: no stale cells.
     try v.update(viewSource(2, tui_view), &h.stats, 19 * ms);

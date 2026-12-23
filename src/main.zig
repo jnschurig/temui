@@ -1,7 +1,7 @@
 //! The `temui` executable: parses the arguments, builds the config
 //! (`config/startup.zig`), starts logging (to a file, D13) and dispatches
-//! to the command: bare `temui` (the browser), `play`, `run`, `detect`,
-//! `core`, `config` or `saves`. Its exit status is the command's.
+//! to the command: bare `temui` (the browser), `play`, `run`, `ls`, `ctl`,
+//! `detect`, `core`, `config` or `saves`. Its exit status is the command's.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,6 +10,9 @@ const cli = @import("cli.zig");
 const dirs = @import("fs/dirs.zig");
 const log = @import("log.zig");
 const run = @import("run.zig");
+const detach = @import("control/detach.zig");
+const ctl = @import("control/ctl.zig");
+const ls = @import("control/ls.zig");
 const host = @import("libretro/host.zig");
 const session = @import("term/session.zig");
 const detect_cmd = @import("detect_cmd.zig");
@@ -74,6 +77,10 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
 
+    // The run that this starts reads the config and keeps the log.
+    if (opts.command == .run and opts.run.detach and !opts.run.detached_child)
+        return detach.launch(init.gpa, io, args[1..], stdout, stderr);
+
     // Before logging and the terminal: a config error lands on a normal
     // screen and stops the run.
     var started = switch (try startup.resolve(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env })) {
@@ -94,7 +101,13 @@ pub fn main(init: std.process.Init) !u8 {
     // summary's write to the gone terminal fails.
     defer session.reraiseTermination();
 
-    log.init(init.gpa, io, .{
+    // Scripts call these by the thousand: a log file each would push the logs
+    // of games out of the directory, so they keep one only when asked.
+    const logs = switch (opts.command) {
+        .ls, .ctl => opts.log_file != null or opts.set_len > 0,
+        else => true,
+    };
+    if (logs) log.init(init.gpa, io, .{
         .level = cfg.log.level,
         .log_file = opts.log_file,
         .log_dir = log_dir,
@@ -189,15 +202,28 @@ pub fn main(init: std.process.Init) !u8 {
             const dir = try layout.saveDir(arena, opts.saves.dir, init.environ_map);
             break :blk try saves_import.run(io, arena, &opts.saves, dir, try confirmer(io), stdout, stderr);
         },
+        .ls => try ls.run(init.gpa, io, env, opts.json, stdout, stderr),
+        .ctl => try ctl.run(init.arena.allocator(), io, env, &opts.ctl, stdout, stderr),
         .core => try coreCommand(init, &opts.core, cores_dir, cfg.cores.buildbot_url, stdout, stderr),
         .run => blk: {
-            if (opts.run.state) |st| switch (try resolveState(init, env, st, opts.run.rom, opts.run.core, opts.run.saves_dir, stderr)) {
-                .file => |f| opts.run.state_file = f,
+            const arena = init.arena.allocator();
+            const r = &opts.run;
+            r.save_system = .forRom(r.rom, r.core);
+            r.saves_dir = try layout.saveDir(arena, r.saves_dir, init.environ_map);
+            r.persist_dir = layout.persistDir(arena, r.persist, init.environ_map.get(layout.persist_env), r.saves_dir, dirs.homeDir(builtin.os.tag, env), builtin.os.tag) catch |err| {
+                const why = layout.persistFailedText(err) orelse return err;
+                try stderr.print("temui: {s}: {s}\n", .{ if (r.persist != null) "option '--persist'" else layout.persist_env, why });
+                try stderr.flush();
+                return 2;
+            };
+            if (r.state) |st| switch (try resolveState(init, env, st, r.rom, r.core, r.persist_dir orelse r.saves_dir, stderr)) {
+                .file => |f| r.state_file = f,
                 .exit => |code| return code,
             };
             opts.run.core = try resolveCore(init, cores_dir, opts.run.core, opts.run.rom, stderr) orelse return 1;
             var diag: host.Diagnostic = .{};
-            run.run(init.gpa, io, &opts.run, stdout, stderr, &diag) catch |err| {
+            var child: detach.Child = .{ .stdout = &stdout_fw, .stderr = &stderr_fw };
+            run.run(init.gpa, io, &opts.run, env, if (opts.run.detached_child) &child else null, stdout, stderr, &diag) catch |err| {
                 // What the run printed first, then why it stopped.
                 try stdout.flush();
                 return commandFailed(stderr, "run", &diag, err);
@@ -317,7 +343,7 @@ fn resolveState(init: std.process.Init, env: dirs.Env, arg: layout.StateArg, rom
             error.FileNotFound => switch (arg) {
                 .which => |w| {
                     var nb: States.Notice = undefined;
-                    try stderr.print("temui: {s} (no {s})\n", .{ States.loadFailedText(&nb, w, error.Empty), file });
+                    try stderr.print("temui: {s} (no {s})\n", .{ States.loadFailedText(&nb, .{ .which = w }, error.Empty), file });
                 },
                 .path => try stderr.print("temui: cannot load the state {s}: there is no such file\n", .{file}),
             },
@@ -378,6 +404,7 @@ test {
     _ = @import("testing/wait.zig");
     _ = @import("testing/tmp.zig");
     _ = @import("testing/strings.zig");
+    _ = @import("testing/Instances.zig");
     _ = @import("testing/logs.zig");
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
@@ -454,6 +481,7 @@ test {
     _ = @import("ui/leader.zig");
     _ = @import("config/conflicts.zig");
     _ = @import("term/text.zig");
+    _ = @import("term/table.zig");
     _ = @import("ui/statusline.zig");
     _ = @import("ui/boxes.zig");
     _ = @import("ui/panel.zig");
@@ -471,9 +499,25 @@ test {
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");
     _ = @import("play/events.zig");
+    _ = @import("control/sock.zig");
+    _ = @import("control/rundir.zig");
+    _ = @import("control/registry.zig");
+    _ = @import("control/LineBuf.zig");
+    _ = @import("control/proto.zig");
+    _ = @import("control/InputQueue.zig");
+    _ = @import("control/FrameShm.zig");
+    _ = @import("control/Server.zig");
+    _ = @import("control/Instance.zig");
+    _ = @import("control/client.zig");
+    _ = @import("control/Sync.zig");
+    _ = @import("control/e2e_test.zig");
+    _ = ls;
+    _ = ctl;
+    _ = detach;
     _ = @import("play/Watchdog.zig");
     _ = @import("play/input_test.zig");
     _ = @import("play/Engine.zig");
+    _ = @import("play/GameSaves.zig");
     _ = @import("play/Viewer.zig");
     _ = @import("play/Game.zig");
     _ = @import("play/Terminal.zig");

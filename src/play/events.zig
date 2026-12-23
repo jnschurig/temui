@@ -1,14 +1,15 @@
 //! The play loop's one blocking call (D8): wait until a deadline, terminal
-//! input or a resize, whichever comes first. No busy-spinning.
+//! input, a resize or the control socket, whichever comes first. No
+//! busy-spinning.
 //!
 //! POSIX: `poll` on stdin, a self-pipe (SIGWINCH, and a graceful
-//! termination: `session.enableGracefulTermination`) and the stdio
-//! containment pipe, with the timeout floored to whole ms and the sub-ms
-//! rest slept with `nanosleep`. Windows: `WaitForMultipleObjects` on the
-//! termination event, the console input handle and a high-resolution
-//! waitable timer; console `KEY_EVENT`s become `keys.Input`s
-//! (`console_keys.translate`, in `Wake.keys`), and
-//! `WINDOW_BUFFER_SIZE_EVENT` a resize.
+//! termination: `session.enableGracefulTermination`), the stdio containment
+//! pipe and the control sockets, with the timeout floored to whole ms and
+//! the sub-ms rest slept with `nanosleep`. Windows:
+//! `WaitForMultipleObjects` on the termination event, the console input
+//! handle, the control sockets' event and a high-resolution waitable timer;
+//! console `KEY_EVENT`s become `keys.Input`s (`console_keys.translate`, in
+//! `Wake.keys`), and `WINDOW_BUFFER_SIZE_EVENT` a resize.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,6 +19,7 @@ const detect = @import("../term/detect.zig");
 const session = @import("../term/session.zig");
 const keys = @import("../term/keys.zig");
 const console_keys = @import("../term/console_keys.zig");
+const Server = @import("../control/Server.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const c = std.c;
@@ -51,6 +53,8 @@ pub const Options = struct {
     /// The stdio containment pipe's read end (POSIX), if any.
     stdio: ?Fd = null,
     handback: ?Handback = null,
+    /// The control socket, if there is one. May change between waits.
+    control: ?*const Server = null,
 };
 
 /// What ended a wait. Several fields can be set at once; all empty means
@@ -66,6 +70,8 @@ pub const Wake = struct {
     resized: bool = false,
     /// The stdio pipe has data to drain.
     stdio_ready: bool = false,
+    /// The control server has something to do (`Server.service`).
+    control: bool = false,
     /// A termination signal (Windows: a console close) asked the run to
     /// end (`session.terminationRequested`): stop at once and tear down.
     terminate: bool = false,
@@ -147,13 +153,20 @@ pub fn wakeFd(self: *const Events) Fd {
 }
 
 /// Waits until `deadline_ns` (on `Io.Clock.awake`; null: no deadline),
-/// terminal input, a resize, stdio data or a termination, whichever comes
-/// first. Never returns before the deadline when nothing else happened.
-/// EINTR counts as a wake (with nothing set). Input the handback holds is
-/// returned at once, and a termination already requested at once, alone.
+/// terminal input, a resize, stdio data, the control server or a
+/// termination, whichever comes first. Never returns before the deadline
+/// when nothing else happened. EINTR counts as a wake (with nothing set).
+/// Input the handback holds is returned at once, and a termination already
+/// requested at once, alone.
 pub fn wait(self: *Events, deadline_ns: ?i96) !Wake {
     if (session.terminationRequested()) return .{ .terminate = true };
-    var w = try self.waitHandback(deadline_ns);
+    var deadline = deadline_ns;
+    const control_at = if (self.opts.control) |s| s.nextDeadline() else null;
+    if (control_at) |t| deadline = @min(deadline orelse t, t);
+    var w = try self.waitHandback(deadline);
+    if (control_at) |t| if (self.now() >= t) {
+        w.control = true;
+    };
     w.terminate = session.terminationRequested();
     return w;
 }
@@ -205,7 +218,7 @@ fn pollTimeoutMs(deadline_ns: ?i96, now_ns: i96) c_int {
 }
 
 fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
-    var fds: [3]c.pollfd = undefined;
+    var fds: [3 + Server.max_poll_fds]c.pollfd = undefined;
     var n: usize = 0;
     fds[n] = .{ .fd = self.winch_read, .events = c.POLL.IN, .revents = 0 };
     n += 1;
@@ -219,6 +232,8 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
         fds[n] = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
         n += 1;
     }
+    const control_i = n;
+    if (self.opts.control) |s| n += s.pollFds(fds[control_i..][0..Server.max_poll_fds]);
 
     const ready = c.poll(&fds, @intCast(n), pollTimeoutMs(deadline_ns, self.now()));
     if (ready < 0) {
@@ -262,6 +277,9 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
         }
     }
     if (self.opts.stdio != null and fds[stdio_i].revents != 0) wake.stdio_ready = true;
+    for (fds[control_i..n]) |fd| if (fd.revents != 0) {
+        wake.control = true;
+    };
     return wake;
 }
 
@@ -283,13 +301,19 @@ extern "kernel32" fn GetNumberOfConsoleInputEvents(in: win.HANDLE, n: *win.DWORD
 extern "kernel32" fn ReadConsoleInputW(in: win.HANDLE, records: [*]InputRecord, len: win.DWORD, read: *win.DWORD) callconv(.winapi) win.BOOL;
 
 fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
-    var handles: [3]win.HANDLE = undefined;
+    var handles: [4]win.HANDLE = undefined;
     // First: `WaitForMultipleObjects` reports the lowest index signalled.
     handles[0] = self.term_event;
     var n: win.DWORD = 1;
     const in_i = n;
     if (self.opts.in) |h| {
         handles[n] = h;
+        n += 1;
+    }
+    // Before the timer, or a loop that is always late would never see it.
+    const control_i = n;
+    if (self.opts.control) |s| {
+        handles[n] = s.ready.event;
         n += 1;
     }
     var ms: win.DWORD = INFINITE;
@@ -309,7 +333,8 @@ fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
     if (deadline_ns != null) _ = CancelWaitableTimer(self.timer);
     if (r == WAIT_TIMEOUT) return .{};
     if (r >= n) return error.WaitFailed;
-    // The termination event: `wait` reports it.
+    if (self.opts.control != null and r == WAIT_OBJECT_0 + control_i) return .{ .control = true };
+    // The termination event (`wait` reports it), or the timer.
     if (self.opts.in == null or r != WAIT_OBJECT_0 + in_i) return .{};
     return self.readConsole(self.opts.in.?);
 }

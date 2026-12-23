@@ -273,7 +273,8 @@ pub fn logFn(
     global.log(level, scope, format, args);
 }
 
-fn pid() u32 {
+/// This process's id.
+pub fn pid() u32 {
     return switch (builtin.os.tag) {
         .windows => std.os.windows.GetCurrentProcessId(),
         else => @intCast(std.c.getpid()),

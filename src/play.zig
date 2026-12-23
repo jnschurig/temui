@@ -81,6 +81,8 @@ pub fn run(
         .panel_layout = opts.status_line.browser,
         .save_dir = save_dir,
         .save_system = p.save_system,
+        .kind = .play,
+        .env = env,
     }, &p.tuning, &term, level);
     cfg.system_dir = p.system_dir;
     cfg.save_dir = p.save_dir;
@@ -116,10 +118,10 @@ pub fn run(
     var l: Loop = .{ .s = &s, .end_ns = end_ns, .over = s.over(name, p.system) };
 
     l.run() catch |err| {
-        // After SIGHUP the terminal is gone and a draw fails: still a
-        // graceful end, so the saves are written.
-        if (!session.terminationRequested()) return err;
-        log.info("{t} after a termination signal; ending gracefully", .{err});
+        // Once the terminal is gone a draw fails, maybe before its SIGHUP
+        // comes: still a graceful end, so the saves are written.
+        if (!session.endRequested()) return err;
+        log.info("{t}: the terminal is gone, or a termination signal came; ending gracefully", .{err});
     };
 
     // A graceful end (quit, `--duration`, input closed, a termination
@@ -181,7 +183,9 @@ const Loop = struct {
             deadline = time.earliest(deadline, s.store.deadline());
             if (!is_windows) deadline = time.earliest(deadline, s.term.decoder.deadline());
 
-            const wake = try s.wait(deadline, log) orelse return;
+            const wake = try s.wait(deadline, &s.game, true, log) orelse return;
+            const served = s.game.clock().now();
+            if (l.finish(s.serve(&s.game, wake, served), served)) return;
             if (wake.resized) try s.resized(s.term.events.winSize(), true);
 
             const t = s.game.clock().now();

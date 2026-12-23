@@ -73,8 +73,10 @@ base_frame: u64,
 frames: u64 = 0,
 /// Times the schedule was re-based because emulation fell behind.
 rebases: u64 = 0,
-/// Frames granted by `step` while paused and not yet run.
+/// Frames granted by `stepN` while paused and not yet run.
 step_credit: u64 = 0,
+/// Times a pause or a resume dropped credit: a step ended early.
+steps_cut: u64 = 0,
 
 pub fn init(fps: f64, speed: Speed, paused: bool, now_ns: i96) Pacer {
     std.debug.assert(fps > 0);
@@ -103,7 +105,7 @@ pub fn rebaseAt(p: *Pacer, now_ns: i96) void {
     p.base_frame = p.frames;
 }
 
-/// How many frames should run now. Paused: the frames `step` granted.
+/// How many frames should run now. Paused: the frames `stepN` granted.
 /// Unthrottled: `maxInt(u64)` (the caller bounds the batch by time). If the
 /// next frame is more than `max_lag_ns` late, the schedule is re-based first
 /// (counted in `rebases`) and one frame is due.
@@ -142,20 +144,25 @@ pub fn nextDeadline(p: *const Pacer) ?i96 {
 
 pub fn pause(p: *Pacer) void {
     p.paused = true;
-    p.step_credit = 0;
+    p.cutStep();
 }
 
 /// Restarts the schedule at `now_ns`, so there is no catch-up burst.
 pub fn resumeAt(p: *Pacer, now_ns: i96) void {
     if (!p.paused) return;
     p.paused = false;
-    p.step_credit = 0;
+    p.cutStep();
     p.rebaseAt(now_ns);
 }
 
-/// While paused, grants exactly one more frame; otherwise ignored.
-pub fn step(p: *Pacer) void {
-    if (p.paused) p.step_credit += 1;
+fn cutStep(p: *Pacer) void {
+    if (p.step_credit > 0) p.steps_cut += 1;
+    p.step_credit = 0;
+}
+
+/// While paused, grants exactly `n` more frames; otherwise ignored.
+pub fn stepN(p: *Pacer, n: u64) void {
+    if (p.paused) p.step_credit +|= n;
 }
 
 pub fn setSpeed(p: *Pacer, speed: Speed, now_ns: i96) void {
@@ -259,7 +266,7 @@ test "pause runs nothing; step grants exactly one frame each" {
     try testing.expectEqual(0, p.due(10 * ns_per_s));
     try testing.expectEqual(null, p.nextDeadline());
     for (0..5) |_| {
-        p.step();
+        p.stepN(1);
         const n = p.due(10 * ns_per_s);
         try testing.expectEqual(1, n);
         p.ran(n);
@@ -271,7 +278,20 @@ test "pause runs nothing; step grants exactly one frame each" {
 
 test "step is ignored while running" {
     var p: Pacer = .init(60, .normal, false, 0);
-    p.step();
+    p.stepN(1);
+    try testing.expectEqual(0, p.step_credit);
+}
+
+test "stepN's credit lasts over several batches; a pause or resume drops it" {
+    var p: Pacer = .init(60, .normal, true, 0);
+    p.stepN(10);
+    try testing.expectEqual(10, p.due(0));
+    p.ran(4);
+    try testing.expectEqual(6, p.due(0));
+    p.pause();
+    try testing.expectEqual(0, p.due(0));
+    p.stepN(10);
+    p.resumeAt(0);
     try testing.expectEqual(0, p.step_credit);
 }
 

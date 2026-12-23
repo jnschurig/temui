@@ -20,6 +20,14 @@ pub const play = struct {
     pub const events = @import("play/events.zig");
 };
 
+/// The control protocol's client side.
+pub const control = struct {
+    pub const client = @import("control/client.zig");
+    pub const proto = @import("control/proto.zig");
+    pub const registry = @import("control/registry.zig");
+    pub const rundir = @import("control/rundir.zig");
+};
+
 pub const host = @import("libretro/host.zig");
 pub const log = @import("log.zig");
 /// Test helpers, for the bench's own tests.

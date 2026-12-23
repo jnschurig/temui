@@ -20,6 +20,8 @@ const keys = @import("../term/keys.zig");
 const session = @import("../term/session.zig");
 const state = @import("../state.zig");
 const layout = @import("../saves/layout.zig");
+const dirs = @import("../fs/dirs.zig");
+const registry = @import("../control/registry.zig");
 const map = @import("../controls/map.zig");
 const ControlsHost = @import("../controls/Host.zig");
 const statusline = @import("../ui/statusline.zig");
@@ -62,6 +64,9 @@ pub const Launch = struct {
     /// `layout.saveDir`'s; null: saving is off.
     save_dir: ?[]const u8,
     save_system: layout.System,
+    /// `play` or the browser, as other programs see the game.
+    kind: registry.Kind,
+    env: *const std.process.Environ.Map,
 };
 
 /// `Game.start`'s config, as `play` and the browser launch a game: from
@@ -89,8 +94,10 @@ pub fn gameConfig(l: Launch, t: *const cli.Tuning, term: *Terminal, level: state
             .dir = l.save_dir,
             .system = l.save_system,
             .autosave_interval = t.saves.autosave_interval,
-            .@"resume" = t.saves.@"resume",
+            .load_resume = t.saves.@"resume",
+            .write_resume = t.saves.@"resume",
         },
+        .serve = .{ .kind = l.kind, .system = l.save_system, .env = dirs.envFromProcess(l.env) },
     };
 }
 
@@ -112,13 +119,17 @@ pub fn drawControls(s: *Session, game: ?*Game) !void {
     s.controls_dirty = false;
 }
 
-/// Arms the watchdog and waits for `deadline`, a key, a resize or a
-/// termination, then drains the core's stdio if it has output. Null: quit
-/// (a termination signal, or the terminal input closed), logged to `log`
-/// (the host's `std.log.scoped`).
-pub fn wait(s: *Session, deadline: ?i96, comptime log: type) !?Events.Wake {
+/// Arms the watchdog and waits for `deadline`, a key, a resize, the control
+/// socket of `game` (the loaded one, if any; `game_shown`: not behind the
+/// browser) or a termination, then drains the core's stdio if it has output.
+/// Null: quit (a termination signal, or the terminal input closed), logged
+/// to `log` (the host's `std.log.scoped`). The host then calls `serve`.
+pub fn wait(s: *Session, deadline: ?i96, game: ?*Game, game_shown: bool, comptime log: type) !?Events.Wake {
+    const socket = if (game) |g| g.beforeWait(!game_shown or s.controls.isOpen()) else null;
+    // Set for each wait: a game comes and goes with its server.
+    s.term.events.opts.control = if (game) |g| g.controlServer() else null;
     try s.term.armWatchdog(s.diag);
-    const wake = s.term.events.wait(deadline) catch |err| {
+    const wake = s.term.events.wait(time.earliest(deadline, socket)) catch |err| {
         s.diag.set("waiting for input failed: {t}", .{err});
         return err;
     };
@@ -132,6 +143,13 @@ pub fn wait(s: *Session, deadline: ?i96, comptime log: type) !?Events.Wake {
     }
     if (wake.stdio_ready) if (s.term.drainPtr()) |d| d.drain(stdio.LogSink{});
     return wake;
+}
+
+/// Runs what the control socket's clients of `game` asked for, if `wake`
+/// says they did, and the game's part of a finished sync.
+pub fn serve(s: *Session, game: ?*Game, wake: Events.Wake, t: i96) Game.Outcome {
+    const g = game orelse return .{};
+    return g.serve(&s.modes, wake.control, t, &s.mfx);
 }
 
 /// The window changed to `ws`: the controls screen lays out again, and is
@@ -189,12 +207,14 @@ pub fn applyEffects(s: *Session, t: i96) Game.Outcome {
     return s.game.applyEffects(&s.mfx, t);
 }
 
-/// The arms of a game's outcome both hosts take: the keyboard recheck and
-/// saving the level. Returns `o` for the host to finish: quit, the
-/// browser's arms, then `open_controls` (`openControls` from `gameOrigin`).
+/// The arms of a game's outcome both hosts take: the keyboard recheck,
+/// saving the level and a client's pause under the controls screen. Returns
+/// `o` for the host to finish: quit, the browser's arms, then
+/// `open_controls` (`openControls` from `gameOrigin`).
 pub fn outcome(s: *Session, o: Game.Outcome, t: i96) Game.Outcome {
     if (o.recheck_keyboard) s.term.recheckKeyboard(t);
     if (o.audio_changed) if (s.game.audioLevel()) |l| s.store.setAudio(l, t);
+    if (o.stay_paused) s.controls.was_running = false;
     return o;
 }
 
