@@ -1,20 +1,11 @@
-//! Core log routing. Cores log through a variadic C callback; `core_log.c`
-//! formats each message and calls `temui_core_log_sink`, which forwards it to
-//! `sink` (the file log under the `core` scope by default).
-
 const std = @import("std");
 
-/// The function to hand to cores in `retro_log_callback.log`
-/// (`retro_log_printf_t`). Defined in `core_log.c`.
 pub extern fn temui_core_log(level: c_int, fmt: ?[*:0]const u8, ...) callconv(.c) void;
 
 const Sink = *const fn (level: std.log.Level, msg: []const u8) void;
 
-/// Where formatted core messages go. Tests swap this to capture them.
 pub var sink: Sink = &toFileLog;
 
-/// Maps a `retro_log_level` (DEBUG=0, INFO=1, WARN=2, ERROR=3) to a std level.
-/// Out-of-range values are logged as warnings rather than dropped.
 fn mapLevel(level: c_int) std.log.Level {
     return switch (level) {
         0 => .debug,
@@ -66,7 +57,6 @@ fn withCapture() Sink {
     return prev;
 }
 
-/// Calls the C shim through the callback type cores use.
 const LogFn = *const fn (c_int, ?[*:0]const u8, ...) callconv(.c) void;
 const logp: LogFn = &temui_core_log;
 
@@ -117,7 +107,6 @@ test "truncates long messages with an ellipsis" {
 test "truncation does not split a UTF-8 sequence" {
     const prev = withCapture();
     defer sink = prev;
-    // 1019 ASCII bytes, then 3-byte characters: one straddles byte 1020.
     var msg: [1500:0]u8 = @splat('x');
     var i: usize = 1019;
     while (i + 3 <= msg.len) : (i += 3) @memcpy(msg[i..][0..3], "\u{3042}");

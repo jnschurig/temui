@@ -72,11 +72,6 @@ src/cores/text.zig
 src/detect_cmd.zig
 src/lib.zig
 src/libretro/core_log.c
-src/libretro/core_log.zig
-src/libretro/DynLib.zig
-src/libretro/env.zig
-src/libretro/host.zig
-src/libretro/pixels.zig
 src/log_files.zig
 src/log.zig
 src/main.zig

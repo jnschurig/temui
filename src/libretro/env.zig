@@ -1,6 +1,3 @@
-//! Pure helpers for the environment callback: command names, the core option
-//! store, and the log-once set. No I/O; the host does the logging.
-
 const std = @import("std");
 const c = @import("libretro");
 
@@ -8,9 +5,6 @@ const prefix = "RETRO_ENVIRONMENT_";
 
 const Entry = struct { cmd: c_uint, name: []const u8 };
 
-/// Every `RETRO_ENVIRONMENT_*` command in the vendored header, by number.
-/// Built at comptime from the translated declarations, so it follows the
-/// header. Experimental commands carry the 0x10000 bit in their number.
 const table = blk: {
     @setEvalBranchQuota(100_000);
     const decls = std.meta.declarations(c);
@@ -19,10 +13,8 @@ const table = blk: {
     for (decls) |decl_name| {
         if (!std.mem.startsWith(u8, decl_name, prefix)) continue;
         const short = decl_name[prefix.len..];
-        // Flag bits, not commands.
         if (std.mem.eql(u8, short, "EXPERIMENTAL") or std.mem.eql(u8, short, "PRIVATE")) continue;
         const cmd: c_uint = @intCast(@field(c, decl_name));
-        // Keep the first name for a number, should an alias ever appear.
         for (entries[0..n]) |e| {
             if (e.cmd == cmd) break;
         } else {
@@ -34,8 +26,6 @@ const table = blk: {
     break :blk final;
 };
 
-/// The command's name without the `RETRO_ENVIRONMENT_` prefix, or null for a
-/// number the header doesn't define.
 pub fn name(cmd: c_uint) ?[]const u8 {
     for (table) |e| {
         if (e.cmd == cmd) return e.name;
@@ -43,12 +33,8 @@ pub fn name(cmd: c_uint) ?[]const u8 {
     return null;
 }
 
-/// A `--option key=value` override.
 pub const Override = struct { key: []const u8, value: []const u8 };
 
-/// Core options in the legacy `SET_VARIABLES` format ("Description; a|b|c",
-/// default first). Overrides are fixed before load; declarations arrive during
-/// load. Every string handed to the core lives until `deinit` (unload).
 pub const Options = struct {
     arena: std.heap.ArenaAllocator,
     overrides: []const Override,
@@ -57,7 +43,6 @@ pub const Options = struct {
 
     const Declared = struct { key: []const u8, values: []const [:0]const u8 };
 
-    /// Copies `overrides`.
     pub fn init(gpa: std.mem.Allocator, overrides: []const Override) !Options {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
@@ -72,9 +57,6 @@ pub const Options = struct {
         self.* = undefined;
     }
 
-    /// Handles `SET_VARIABLES`: replaces the declared set with the
-    /// `{ NULL, NULL }`-terminated array. Malformed entries are skipped with a
-    /// warning. Older strings stay valid, since the core may still hold them.
     pub fn setVariables(self: *Options, list: [*c]const c.struct_retro_variable) error{OutOfMemory}!void {
         const a = self.arena.allocator();
         self.declared.clearRetainingCapacity();
@@ -98,8 +80,6 @@ pub const Options = struct {
         }
     }
 
-    /// Handles `GET_VARIABLE`: the override if it names a declared value
-    /// (the last one wins), else the default. Null for an undeclared key.
     pub fn get(self: *const Options, key: []const u8) ?[*:0]const u8 {
         const d = self.find(key) orelse return null;
         var i = self.overrides.len;
@@ -115,11 +95,8 @@ pub const Options = struct {
         return d.values[0].ptr;
     }
 
-    /// Checks the overrides against the declarations. Call after load: the
-    /// core declares its options during `retro_set_environment`/`retro_init`.
     pub fn validate(self: *Options) error{OutOfMemory}!void {
         outer: for (self.overrides, 0..) |o, i| {
-            // Only the last override for a key is used (see `get`).
             for (self.overrides[i + 1 ..]) |later| {
                 if (std.mem.eql(u8, later.key, o.key)) continue :outer;
             }
@@ -148,7 +125,6 @@ pub const Options = struct {
     }
 };
 
-/// Splits "Description; a|b|c" into NUL-terminated values.
 fn parseValues(a: std.mem.Allocator, raw: []const u8) error{ Malformed, OutOfMemory }![]const [:0]const u8 {
     const sep = std.mem.find(u8, raw, "; ") orelse return error.Malformed;
     const list = raw[sep + 2 ..];
@@ -173,16 +149,12 @@ const Joined = struct {
     }
 };
 
-/// Remembers which commands were already logged, so an unsupported command a
-/// core calls every frame is logged once. Allocation-free: once full, further
-/// new commands are not logged (a core uses far fewer than `capacity`).
 pub const SeenSet = struct {
     cmds: [capacity]c_uint = undefined,
     len: usize = 0,
 
     pub const capacity = 128;
 
-    /// True the first time `cmd` is seen.
     pub fn firstTime(self: *SeenSet, cmd: c_uint) bool {
         for (self.cmds[0..self.len]) |s| {
             if (s == cmd) return false;
@@ -200,7 +172,7 @@ test "command names" {
     try testing.expectEqualStrings("GET_VARIABLE", name(15).?);
     try testing.expectEqualStrings("SET_PIXEL_FORMAT", name(c.RETRO_ENVIRONMENT_SET_PIXEL_FORMAT).?);
     try testing.expectEqualStrings("SET_MEMORY_MAPS", name(36 | 0x10000).?);
-    try testing.expectEqual(null, name(36)); // experimental bit missing
+    try testing.expectEqual(null, name(36));
     try testing.expectEqual(null, name(0x10000));
     try testing.expectEqual(null, name(0x20000));
     try testing.expectEqual(null, name(9999));
@@ -258,7 +230,7 @@ test "malformed declarations are ignored with a warning" {
 
 test "overrides: valid, invalid value, undeclared key, last wins" {
     var o: Options = try .init(testing.allocator, &.{
-        .{ .key = "a_fmt", .value = "cmyk" }, // overridden below: no warning
+        .{ .key = "a_fmt", .value = "cmyk" },
         .{ .key = "a_fmt", .value = "rgb565" },
         .{ .key = "a_speed", .value = "warp" },
         .{ .key = "a_ghost", .value = "1" },
