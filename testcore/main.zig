@@ -88,7 +88,7 @@ const Format = enum { xrgb8888, rgb565, rgb1555 };
 
 // Layout (rows).
 const bars_end = 160;
-const seed_strip = .{ 160, 176 };
+const seed_strip = .{ spec.content_crc_row, spec.content_crc_row + 16 };
 const gradient = .{ 176, 192 };
 const boxes = .{ 200, 216 };
 
@@ -108,6 +108,7 @@ const Game = struct {
     loaded: bool = false,
     format: Format = .xrgb8888,
     seed: u32 = 0,
+    content: []const u8 = &.{},
     frame: u32 = 0,
     /// 0: never hang.
     hang_after: u32 = 0,
@@ -240,6 +241,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     };
     const data = @as([*]const u8, @ptrCast(data_ptr))[0..gi.size];
     game.seed = std.hash.Crc32.hash(data);
+    game.content = data;
 
     if (optionValue(pixel_format_key)) |value| {
         game.format = if (std.mem.eql(u8, value, "rgb565"))
@@ -333,6 +335,7 @@ export fn retro_run() void {
     // The host loads SRAM (or a state) between the load and the first frame.
     if (game.fresh) {
         game.fresh = false;
+        game.seed = std.hash.Crc32.hash(game.content);
         if (game.frame == 0) game.frame = spec.sramFrames(&game.sram);
     }
     game.frame +%= 1;

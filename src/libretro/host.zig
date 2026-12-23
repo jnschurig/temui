@@ -9,6 +9,8 @@ const DynLib = @import("DynLib.zig");
 const env = @import("env.zig");
 const pixels = @import("pixels.zig");
 const core_log = @import("core_log.zig");
+const symbols = @import("symbols.zig");
+const Symbols = symbols.Symbols;
 
 const log = std.log.scoped(.libretro);
 
@@ -57,56 +59,6 @@ pub const SystemInfo = struct {
     name: []const u8,
     version: []const u8,
 };
-
-/// Every `retro_*` entry point, resolved by name when a core is opened. The
-/// types are spelled out rather than taken from the header's `extern fn`
-/// declarations: referencing those makes some backends (x86_64 debug) emit
-/// relocations against symbols that temui itself never defines.
-const Symbols = struct {
-    retro_set_environment: *const fn (c.retro_environment_t) callconv(.c) void,
-    retro_set_video_refresh: *const fn (c.retro_video_refresh_t) callconv(.c) void,
-    retro_set_audio_sample: *const fn (c.retro_audio_sample_t) callconv(.c) void,
-    retro_set_audio_sample_batch: *const fn (c.retro_audio_sample_batch_t) callconv(.c) void,
-    retro_set_input_poll: *const fn (c.retro_input_poll_t) callconv(.c) void,
-    retro_set_input_state: *const fn (c.retro_input_state_t) callconv(.c) void,
-    retro_init: *const fn () callconv(.c) void,
-    retro_deinit: *const fn () callconv(.c) void,
-    retro_api_version: *const fn () callconv(.c) c_uint,
-    retro_get_system_info: *const fn (*c.struct_retro_system_info) callconv(.c) void,
-    retro_get_system_av_info: *const fn (*c.struct_retro_system_av_info) callconv(.c) void,
-    retro_set_controller_port_device: *const fn (c_uint, c_uint) callconv(.c) void,
-    retro_reset: *const fn () callconv(.c) void,
-    retro_run: *const fn () callconv(.c) void,
-    retro_serialize_size: *const fn () callconv(.c) usize,
-    retro_serialize: *const fn (?*anyopaque, usize) callconv(.c) bool,
-    retro_unserialize: *const fn (?*const anyopaque, usize) callconv(.c) bool,
-    retro_cheat_reset: *const fn () callconv(.c) void,
-    retro_cheat_set: *const fn (c_uint, bool, [*c]const u8) callconv(.c) void,
-    retro_load_game: *const fn (*const c.struct_retro_game_info) callconv(.c) bool,
-    retro_load_game_special: *const fn (c_uint, [*c]const c.struct_retro_game_info, usize) callconv(.c) bool,
-    retro_unload_game: *const fn () callconv(.c) void,
-    retro_get_region: *const fn () callconv(.c) c_uint,
-    retro_get_memory_data: *const fn (c_uint) callconv(.c) ?*anyopaque,
-    retro_get_memory_size: *const fn (c_uint) callconv(.c) usize,
-};
-
-/// Resolves every field of `Symbols` through `lookup`. On a miss, `missing` is
-/// set to the symbol's name.
-fn resolveSymbols(
-    ctx: anytype,
-    comptime lookup: fn (@TypeOf(ctx), [:0]const u8) ?*anyopaque,
-    missing: *[]const u8,
-) error{MissingSymbol}!Symbols {
-    var s: Symbols = undefined;
-    inline for (@typeInfo(Symbols).@"struct".field_names) |name| {
-        const p = lookup(ctx, name) orelse {
-            missing.* = name;
-            return error.MissingSymbol;
-        };
-        @field(s, name) = @ptrCast(@alignCast(p));
-    }
-    return s;
-}
 
 fn lookupLib(lib: *const DynLib, name: [:0]const u8) ?*anyopaque {
     return lib.lookup(name);
@@ -201,12 +153,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnosti
         return error.LoadGameFailed;
     }
     errdefer sym.retro_unload_game();
-    // An allocation failed in a callback during load (e.g. a partial option
-    // set): fail the load rather than run with incomplete state.
-    if (s.oom) {
-        s.oom = false;
-        return error.OutOfMemory;
-    }
+    try failOnCallbackOom(s);
 
     sym.retro_get_system_av_info(&s.av);
     try s.options.validate();
@@ -284,7 +231,7 @@ fn openCore(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnos
     errdefer lib.close();
 
     var missing: []const u8 = "";
-    const sym = resolveSymbols(&lib, lookupLib, &missing) catch {
+    const sym = symbols.resolve(&lib, lookupLib, &missing) catch {
         diag.set("{s} is not a libretro core: missing symbol {s}", .{ path, missing });
         return error.MissingSymbol;
     };
@@ -363,10 +310,12 @@ pub fn reset() void {
 pub fn runFrame() error{OutOfMemory}!void {
     const s = loaded();
     s.sym.retro_run();
-    if (s.oom) {
-        s.oom = false;
-        return error.OutOfMemory;
-    }
+    try failOnCallbackOom(s);
+}
+
+fn failOnCallbackOom(s: *State) error{OutOfMemory}!void {
+    defer s.oom = false;
+    if (s.oom) return error.OutOfMemory;
 }
 
 /// The latest frame the core presented (0×0 before the first).
@@ -665,7 +614,7 @@ fn pixel(f: Frame, x: usize, y: usize) [3]u8 {
     return f.rgb[(y * f.width + x) * 3 ..][0..3].*;
 }
 
-test "load errors: missing file, not a library, missing symbol" {
+test "load errors: missing file, not a library" {
     var diag: Diagnostic = .{};
     var cfg = testConfig(&.{});
 
@@ -678,18 +627,6 @@ test "load errors: missing file, not a library, missing symbol" {
     cfg.core_path = cfg.rom_path;
     try testing.expectError(error.CoreOpenFailed, load(testing.allocator, testing.io, cfg, &diag));
     try testing.expect(!isLoaded());
-
-    // A library missing one symbol (a fake lookup that lacks retro_serialize).
-    const Fake = struct {
-        fn dummy() callconv(.c) void {}
-        fn lookup(_: void, name: [:0]const u8) ?*anyopaque {
-            if (std.mem.eql(u8, name, "retro_serialize")) return null;
-            return @ptrCast(@constCast(&dummy));
-        }
-    };
-    var missing: []const u8 = "";
-    try testing.expectError(error.MissingSymbol, resolveSymbols({}, Fake.lookup, &missing));
-    try testing.expectEqualStrings("retro_serialize", missing);
 }
 
 test "the test core resolves and loads; system info" {
@@ -721,6 +658,33 @@ test "probe: the test core's info, a non-library, and load afterwards" {
     try runFrame();
     try testing.expectEqualStrings("temui test core", systemInfo().name);
     try testing.expectError(error.AlreadyLoaded, probe(testing.allocator, testing.io, cfg.core_path, &diag));
+}
+
+test "load: any failed allocation is reported and undone" {
+    const loadAndUnload = struct {
+        fn run(gpa: std.mem.Allocator, options: []const env.Override) !void {
+            var diag: Diagnostic = .{};
+            try load(gpa, testing.io, testConfig(options), &diag);
+            unload();
+        }
+    }.run;
+    const warned_about: []const env.Override = &.{.{ .key = testcore.pixel_format_key, .value = "cmyk" }};
+    for ([_][]const env.Override{ &.{}, warned_about }) |options| {
+        try testing.checkAllAllocationFailures(testing.allocator, loadAndUnload, .{options});
+    }
+    try testing.expect(!isLoaded());
+}
+
+test "a core can read the ROM's bytes after load" {
+    try loadTestCore(&.{});
+    defer unload();
+    try runFrame();
+    const rom_crc = std.hash.Crc32.hash(romData().?);
+    const f = frame();
+    for (0..32) |bit| {
+        const lit = pixel(f, bit * 8, testcore.content_crc_row)[0] == 255;
+        try testing.expectEqual(rom_crc >> @intCast(31 - bit) & 1 == 1, lit);
+    }
 }
 
 test "60 frames twice from a fresh load are identical" {

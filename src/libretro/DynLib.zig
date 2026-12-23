@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const zig_unwinder = @import("zig_unwinder_0_17_1.zig");
 
 const DynLib = @This();
 
@@ -58,8 +59,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8, reason: *std.I
 
 pub fn lookup(self: *const DynLib, name: [:0]const u8) ?*anyopaque {
     if (builtin.os.tag == .windows) return win.GetProcAddress(self.handle, name.ptr);
-    // dlsym takes a hidden return-address argument on some libcs; never tail-call it.
-    return @call(.never_tail, std.c.dlsym, .{ self.handle, name.ptr });
+    return dlsymNeverTail(self.handle, name);
+}
+
+fn dlsymNeverTail(handle: *anyopaque, name: [:0]const u8) ?*anyopaque {
+    return @call(.never_tail, std.c.dlsym, .{ handle, name.ptr });
 }
 
 /// The library may stay mapped (macOS never unloads some images), so cores
@@ -69,30 +73,9 @@ pub fn close(self: *DynLib) void {
         _ = win.FreeLibrary(self.handle);
     } else {
         _ = std.c.dlclose(self.handle);
-        forgetUnloaded(self.io);
+        zig_unwinder.forgetUnloadedLibraries(self.io);
     }
     self.* = undefined;
-}
-
-/// Makes the stack unwinder re-read the loaded libraries. Zig 0.17.1's
-/// (ELF) caches each library's address range and unwind tables, and only
-/// rebuilds them for an address outside every cached range: a library
-/// loaded where an unloaded one was is then unwound with the old tables,
-/// reading unmapped memory, and the segfault handler deadlocks on the
-/// unwinder's lock. Debug builds unwind on every allocation (their
-/// allocators record stack traces), including inside a core's callbacks.
-fn forgetUnloaded(io: std.Io) void {
-    if (builtin.mode != .debug) return;
-    const SelfInfo = std.debug.SelfInfo;
-    if (SelfInfo == void or !@hasField(SelfInfo, "ranges")) return;
-    const si = std.debug.getSelfDebugInfo() catch return;
-    si.rwlock.lockUncancelable(io);
-    defer si.rwlock.unlock(io);
-    // Frees the modules, ranges and cache; the lock is left alone.
-    si.deinit(io);
-    si.modules = .empty;
-    si.ranges = .empty;
-    si.unwind_cache = null;
 }
 
 const LOAD_WITH_ALTERED_SEARCH_PATH = 0x8;
@@ -102,3 +85,16 @@ const win = struct {
     extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) c_int;
 };
+
+const testing = std.testing;
+
+test "close: the unwinder forgets the library" {
+    if (!zig_unwinder.caches_unloaded_libraries) return error.SkipZigTest;
+    var reason: std.Io.Writer = .fixed(&.{});
+    var lib = try open(testing.allocator, testing.io, @import("test_options").test_core_path, &reason);
+    var addresses: [8]usize = undefined;
+    _ = std.debug.captureCurrentStackTrace(.{}, &addresses);
+    try testing.expect(try zig_unwinder.rememberedLibraries() > 0);
+    lib.close();
+    try testing.expectEqual(0, try zig_unwinder.rememberedLibraries());
+}

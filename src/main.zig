@@ -423,6 +423,8 @@ test {
     _ = @import("libretro/pixels.zig");
     _ = @import("libretro/env.zig");
     _ = @import("libretro/host.zig");
+    _ = @import("libretro/symbols.zig");
+    _ = @import("libretro/DynLib.zig");
     _ = @import("ppm.zig");
     _ = @import("cores/catalog.zig");
     _ = @import("cores/text.zig");

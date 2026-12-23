@@ -16,6 +16,7 @@ pub const sram_size = 8192;
 /// into every colour channel of row `ram_row` (black while it is zero).
 pub const ram_size = 2048;
 pub const ram_row = 220;
+pub const content_crc_row = 160;
 
 /// Option keys (each declared by the core; see `main.zig`'s doc comment).
 pub const pixel_format_key = "temui_test_pixel_format";
