@@ -8,12 +8,13 @@ Game mode can attach to N selected instances and send each input to all of them 
 ## Context
 - D15 — game mode targets one instance by default; this item adds groups.
 - D6 — inputs are frame-numbered over the control protocol.
-- Builds on the grid's selection and focus (item 14) and the viewer's input forwarding (item 13).
+- D5 — temui shows one instance per pane, so a group's instances are in other panes or not shown at all.
+- Builds on the session list (item 14) and the viewer's input forwarding (item 13).
 
 ## In scope
-- Selecting a group of instances in the grid.
+- Selecting a group of instances in the session list.
 - Game mode with a group: each input is sent to every instance in the group.
-- Showing which instances belong to the group.
+- Showing which instances belong to the group, in the session list and in each member's viewer.
 - Protocol support for group input if a new command is needed.
 
 ## Out of scope
@@ -22,13 +23,13 @@ Game mode can attach to N selected instances and send each input to all of them 
 
 ## Acceptance sketch
 - One keypress reaches every instance in the group.
-- The group is visible in the grid.
+- The group is visible in the session list.
 - Leaving game mode releases all held keys in every instance.
 
 ## Depends on
 - [12](./12-control-protocol-and-registry.md) — control protocol.
 - [13](./13-attach-detach-viewer.md) — input forwarding.
-- [14](./14-grid-and-command-palette.md) — grid selection.
+- [14](./14-sessions-and-command-palette.md) — the session list.
 
 ## Open questions for the cycle's interview
 - Apply each input on the same frame number in every instance, or as soon as it arrives?
