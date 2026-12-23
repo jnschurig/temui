@@ -12,6 +12,7 @@
 //!   bench-wake          run temui-bench wake (pass options after --)
 //!   bench-control       run temui-bench control (pass options after --)
 //!   bench-test          temui-bench's unit tests, after check-tests
+//!   lint                every linter, from the package in lint/
 //!
 //! Options beside the standard -Dtarget and -Doptimize:
 //!
@@ -146,6 +147,16 @@ pub fn build(b: *std.Build) !void {
     }
 
     addBench(b, target, check_tests);
+    addLint(b);
+}
+
+fn addLint(b: *std.Build) void {
+    const run = std.Build.Step.Run.create(b, "lint package");
+    run.addFileArg(.zig_exe);
+    run.addArgs(&.{ "build", "lint" });
+    run.setCwd(b.path("lint"));
+    run.has_side_effects = true;
+    b.step("lint", "Run every linter (lint/, a package of its own)").dependOn(&run.step);
 }
 
 /// `check-tests` (scripts/check_tests.zig): fails naming every file under

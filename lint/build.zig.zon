@@ -1,0 +1,12 @@
+.{
+    .name = .temui_lint,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xf03a8e0965b96d77,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "unconverted.txt",
+    },
+}
