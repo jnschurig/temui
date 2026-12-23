@@ -14,7 +14,7 @@ Watch and control a running instance from any terminal, then detach and leave it
 ## In scope
 - `temui attach <instance> [--fps N] [--audio]`.
 - Receive frames (shared memory when local) and render them with item 04's renderers.
-- Forward keyboard input from the viewer to a `play` or browser instance. **A `run` instance is watch-only:** a viewer never forwards input to it (scripts still drive it with `set_input`).
+- Forward keyboard input from the viewer to a `play` or browser instance, and to a **playable** `run` instance: one started from the TUI's session manager (item 14). **Any other `run` instance is watch-only:** a viewer never forwards input to it (scripts still drive it with `set_input`). An instance is playable or not from its start, and says so in its metadata and `info`, so every viewer treats it alike.
 - Speed and pause controls from the viewer: `+`/`=`, `-` and `0` change the focused instance's speed, as they do in `play` (like a focused buffer in nvim).
 - A setting that auto-attaches to new headless runs as they appear (polling the registry): each opens as a viewer, runs at the run's rate and closes on its `exit` event.
 - `kill` from the viewer asks before killing a session another client watches (`info.viewers`, `you_attached`), then sends `force`.
@@ -27,6 +27,7 @@ Watch and control a running instance from any terminal, then detach and leave it
 
 ## Acceptance sketch
 - Attach to a `run --detach` instance, watch, detach, reattach: the game state persists. Keys pressed in the viewer never reach it.
+- Attach to a playable instance, play, detach, reattach, and play on.
 - With auto-attach on, a new headless run opens a viewer by itself, which closes when the run ends.
 - Two viewers attached at once with different fps settings both work.
 - `--audio` plays sound in the viewer, and only there.
@@ -37,6 +38,7 @@ Watch and control a running instance from any terminal, then detach and leave it
 - [12](./12-control-protocol-and-registry.md) — protocol and registry.
 
 ## Open questions for the cycle's interview
+- How is an instance made playable: a `run` flag that the session manager passes (and scripts can too), and its name?
 - Audio handoff: stream samples over the socket, or does the instance open the device itself?
 - When two viewers send input, who wins?
 - What happens when a viewer is slower than its requested fps (drop to newest frame)?
