@@ -379,11 +379,10 @@ pub fn handle(s: *Screen, input: keys.Input, out: *Effects) void {
         .err => return if (e.kind == .press) s.closeOverlay(out),
         .prompt => unreachable,
     };
-    const table: []const Binding = switch (s.layer) {
-        .list => &list_keys,
-        .view => &view_keys,
-    };
-    const a = actionFor(table, e) orelse return;
+    const a = switch (s.layer) {
+        .list => actionFor(&list_keys, e),
+        .view => actionFor(&view_keys, e),
+    } orelse return;
     if (e.kind == .repeat and !repeats(a)) return;
     s.run(a, out);
 }

@@ -344,7 +344,6 @@ const Probes = struct {
         var enc: [Io.Dir.max_path_bytes * 4 / 3 + 4]u8 = undefined;
         switch (t) {
             .shm => {
-                if (p.shm.len > 31) return error.ShmNameTooLong; // macOS limit
                 try kitty_objects.writeShm(p.shm, &pixel);
                 p.made.insert(.shm);
                 try w.print("\x1b_Gi={d},s=1,v=1,a=q,f=32,t=s,S=4;{s}\x1b\\", .{ id, b64.encode(&enc, p.shm) });

@@ -156,6 +156,11 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     if (glibc_2_28_pty.grantpt(master) != 0 or glibc_2_28_pty.unlockpt(master) != 0) return error.PtyFailed;
     var slave_buf: [128]u8 = undefined;
     const slave = try std.mem.printSentinel(&slave_buf, "{s}", .{glibc_2_28_pty.ptsname(master) orelse return error.PtyFailed}, 0);
+    var log_mark = log_end: {
+        const earlier_runs = try readLog(gpa, spawn.log_path);
+        defer gpa.free(earlier_runs);
+        break :log_end earlier_runs.len;
+    };
     const pid = try forkChild(&child, .{ .master = master, .slave = slave, .controlling = controlling });
 
     var out: std.ArrayList(u8) = .empty;
@@ -170,7 +175,6 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     var since = now();
     var next_step: usize = 0;
     var out_mark: ?usize = null;
-    var log_mark: usize = 0;
     var acting: ?Acting = null;
     defer if (acting) |*a| a.thread.join();
     while (true) {

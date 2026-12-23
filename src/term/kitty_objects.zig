@@ -9,6 +9,8 @@ const session = @import("session.zig");
 
 const posix = builtin.os.tag != .windows;
 
+const macos_shm_name_max = 31;
+
 pub fn defaultTmpDir() []const u8 {
     if (posix) if (c.getenv("TMPDIR")) |p| {
         const s = std.mem.span(p);
@@ -27,6 +29,7 @@ pub fn writeFile(path: [:0]const u8, bytes: []const u8) !void {
 }
 
 pub fn writeShm(name: [:0]const u8, bytes: []const u8) !void {
+    if (name.len > macos_shm_name_max) return error.ShmNameTooLong;
     const flags: c_int = @bitCast(c.O{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true });
     const fd = c.shm_open(name, flags, @as(c.mode_t, 0o600));
     if (fd < 0) return error.ShmOpen;

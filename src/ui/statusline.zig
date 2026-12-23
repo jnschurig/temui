@@ -600,6 +600,16 @@ test "very wide windows are capped" {
     try testing.expectEqual(max_cols, text.width(got.text));
 }
 
+test "three full segments on a very wide window fit the buffer" {
+    var buf: [max_len]u8 = undefined;
+    const bars: [seg_cap]["─".len]u8 = @splat("─".*);
+    const long: []const u8 = @ptrCast(&bars);
+    const layout: Layout = .{ .left = &.{.hint}, .center = &.{.game}, .right = &.{.hint} };
+    const got = format(&buf, .{ .mode = .tui, .message = &.{long}, .game = long }, layout, 5000);
+    try testing.expectEqual(max_cols, text.width(got.text));
+    try testing.expect(got.text.len > 3 * (seg_cap - "─".len));
+}
+
 test "game input disabled: the flag and its alert range" {
     const st: State = .{ .mode = .tui, .flag = .game_disabled, .game = game, .stats = steady };
     var buf: [max_len]u8 = undefined;

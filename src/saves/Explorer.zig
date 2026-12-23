@@ -436,11 +436,11 @@ pub fn handle(x: *Explorer, input: keys.Input, out: *Effects) Allocator.Error!vo
                 if (e.kind == .press) out.push(.{ .handoff = e });
                 return;
             }
-            const mode_table: []const Binding = switch (x.mode) {
-                .load => &load_keys,
-                .save => &save_keys,
+            const mode_action = switch (x.mode) {
+                .load => actionFor(&load_keys, e),
+                .save => actionFor(&save_keys, e),
             };
-            break :blk actionFor(mode_table, e) orelse actionFor(&list_keys, e) orelse return;
+            break :blk mode_action orelse actionFor(&list_keys, e) orelse return;
         },
         .filter => actionFor(&filter_keys, e) orelse return,
         .name => actionFor(&prompt_keys, e) orelse return,

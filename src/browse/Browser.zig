@@ -647,12 +647,11 @@ pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator
         if (e.kind == .press) try b.run(.menu, e, now, out);
         return;
     }
-    const table: []const Binding = switch (b.context()) {
-        .browse => &browse_keys,
-        .search => &search_keys,
-        .path => &path_keys,
-    };
-    const action = actionFor(table, e) orelse return;
+    const action = switch (b.context()) {
+        .browse => actionFor(&browse_keys, e),
+        .search => actionFor(&search_keys, e),
+        .path => actionFor(&path_keys, e),
+    } orelse return;
     // A held key repeats moving and editing, never opening a layer.
     if (e.kind == .repeat and !repeats(action)) return;
     try b.run(action, e, now, out);
@@ -2503,7 +2502,7 @@ fn eventFor(spec: KeySpec) keys.Event {
 
 test "key tables: each entry dispatches to its action, and help lists it" {
     const tables = [_][]const Binding{ &(browse_keys ++ common_keys), &(common_keys ++ search_keys), &(common_keys ++ path_keys), &(common_keys ++ help_keys) };
-    for (tables, help_sections) |table, section| {
+    inline for (tables, help_sections) |table, section| {
         var buf: std.Io.Writer.Allocating = .init(testing.allocator);
         defer buf.deinit();
         for (section.bindings) |b| {
@@ -2560,7 +2559,7 @@ test "key tables: a key no table has does nothing in any context" {
         .{ .open = '/', .table = &search_keys },
         .{ .open = ':', .table = &path_keys },
     };
-    for (contexts) |ctx| {
+    inline for (contexts) |ctx| {
         if (ctx.open) |o| _ = try h.char(o);
         for (universe.items) |e| {
             if (actionFor(&common_keys, e) != null or actionFor(ctx.table, e) != null) continue;

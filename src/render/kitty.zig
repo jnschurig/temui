@@ -277,7 +277,7 @@ pub const Kitty = struct {
     fn objectName(k: *const Kitty, buf: []u8, obj: Object) ![:0]const u8 {
         return switch (obj.transport) {
             .file => std.mem.printSentinel(buf, "{s}/tty-graphics-protocol-{s}-{d}-{d}-{d}.rgba", .{ k.tmp_dir, k.prefix, k.pid, k.pair, obj.serial }, 0),
-            .shm => std.mem.printSentinel(buf[0..@min(buf.len, 32)], "/{s}-{d}-{d}-{d}", .{ k.prefix, k.pid, k.pair, obj.serial }, 0) catch error.ShmNameTooLong,
+            .shm => std.mem.printSentinel(buf, "/{s}-{d}-{d}-{d}", .{ k.prefix, k.pid, k.pair, obj.serial }, 0),
             .zlib => unreachable,
         };
     }

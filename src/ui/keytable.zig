@@ -120,14 +120,25 @@ pub fn KeyTable(Action: type) type {
 
         /// The action of the first binding in `table` with a key that
         /// matches `e`.
-        pub fn actionFor(table: []const Binding, e: keys.Event) ?Action {
+        pub fn actionFor(comptime table: []const Binding, e: keys.Event) ?Action {
             return if (bindingFor(table, e)) |b| b.action else null;
         }
 
         /// The first binding in `table` with a key that matches `e`.
-        pub fn bindingFor(table: []const Binding, e: keys.Event) ?Binding {
+        pub fn bindingFor(comptime table: []const Binding, e: keys.Event) ?Binding {
+            comptime requireShiftedFirst(table);
             for (table) |b| for (b.keys) |k| if (k.matches(e)) return b;
             return null;
+        }
+
+        fn requireShiftedFirst(comptime table: []const Binding) void {
+            var listed: std.EnumSet(keys.Named) = .empty;
+            for (table) |b| for (b.keys) |k| switch (k) {
+                .named => |n| listed.insert(n),
+                .shift_named => |n| if (listed.contains(n))
+                    @compileError("list Shift-" ++ label(n) ++ " before " ++ label(n) ++ ", which matches it too"),
+                else => {},
+            };
         }
     };
 }

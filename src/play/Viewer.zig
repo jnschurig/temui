@@ -103,21 +103,21 @@ const Layer = struct {
     lines: []const []const u8,
     hash: u64,
     /// The faint lines (`boxes.drawDimmed`).
-    dim: u64 = 0,
+    faint: boxes.LineSet = .empty,
 
-    fn init(rect: Rect, lines: []const []const u8, faint: u64) Layer {
+    fn init(rect: Rect, lines: []const []const u8, faint: boxes.LineSet) Layer {
         var h: std.hash.Wyhash = .init(0);
         for (lines) |line| {
             h.update(line);
             h.update("\n");
         }
-        return .{ .rect = rect, .lines = lines, .hash = h.final(), .dim = faint };
+        return .{ .rect = rect, .lines = lines, .hash = h.final(), .faint = faint };
     }
 
     fn eql(a: ?Layer, b: ?Layer) bool {
         const x = a orelse return b == null;
         const y = b orelse return false;
-        return std.meta.eql(x.rect, y.rect) and x.lines.len == y.lines.len and x.hash == y.hash and x.dim == y.dim;
+        return std.meta.eql(x.rect, y.rect) and x.lines.len == y.lines.len and x.hash == y.hash and x.faint.eql(y.faint);
     }
 };
 
@@ -219,7 +219,7 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: time
 const MenuText = struct {
     lines: []const []const u8,
     /// The faint lines: the load menu's empty slots.
-    dim: u64 = 0,
+    faint: boxes.LineSet = .empty,
 };
 
 /// The lines for the menu `view` shows: `p  pause / resume`, after the
@@ -231,7 +231,7 @@ fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
     const items = view.menu.?;
     std.debug.assert(items.len < v.menu_lines.len);
     var n: usize = 0;
-    var faint: u64 = 0;
+    var faint: boxes.LineSet = .empty;
     if (view.audio_menu) {
         v.menu_lines[0] = audioHeader(&v.menu_header, src.audio);
         n = 1;
@@ -249,12 +249,12 @@ fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
         const buf = &v.menu_text[i];
         v.menu_lines[n] = if (view.state_menu != null and item.action == .slot) blk: {
             const slot = src.slots[item.key - '1'];
-            if (slot == .empty and view.state_menu == .load) faint |= @as(u64, 1) << @intCast(n);
+            if (slot == .empty and view.state_menu == .load) faint.set(n);
             break :blk slotLine(buf, item.key, slot);
         } else std.mem.print(buf, "{c}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
         n += 1;
     }
-    return .{ .lines = v.menu_lines[0..n], .dim = faint };
+    return .{ .lines = v.menu_lines[0..n], .faint = faint };
 }
 
 /// `3  12-10 14:02`, `3  empty`, `3  unreadable`.
@@ -402,10 +402,10 @@ fn place(v: *Viewer, src: Source, image: Rect) Layers {
     var l: Layers = .{};
     if (view.menu != null) {
         const m = v.menuLines(view, src);
-        if (boxes.layout(m.lines, .bottom, image)) |r| l.menu = .init(r, m.lines, m.dim);
+        if (boxes.layout(m.lines, .bottom, image)) |r| l.menu = .init(r, m.lines, m.faint);
     }
     if (view.box) |b| {
-        if (boxes.layout(b.lines, .center, image)) |r| l.box = .init(r, b.lines, 0) else l.overflow = b.lines;
+        if (boxes.layout(b.lines, .center, image)) |r| l.box = .init(r, b.lines, .empty) else l.overflow = b.lines;
     }
     return l;
 }
@@ -467,7 +467,7 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
         v.force = false;
     }
     if (layers_changed) {
-        if (want.menu) |m| try boxes.drawDimmed(w, m.rect, m.lines, v.basic_color, m.dim);
+        if (want.menu) |m| try boxes.drawDimmed(w, m.rect, m.lines, v.basic_color, m.faint);
         if (want.box) |b| try boxes.draw(w, b.rect, b.lines, v.basic_color);
         if (want.menu != null or want.box != null)
             log.debug("layers: menu {any}, box {any}", .{ want.menu != null, want.box != null });
@@ -1137,7 +1137,8 @@ test "the state menus: a header, each slot's time or empty, empty slots faint in
     try testing.expectEqualStrings("5  unreadable", m.lines[5]);
     try testing.expectEqualStrings("e  named states…", m.lines[10]);
     // Faint: the empty slots only.
-    try testing.expectEqual(@as(u64, 0b11_1101_0110), m.dim);
+    for (slots, 1..) |slot, line| try testing.expectEqual(slot == .empty, m.faint.isSet(line));
+    try testing.expectEqual(7, m.faint.count());
     const out = h.take();
     try testing.expect(contains(out, "\x1b[2m1  empty"));
     try testing.expect(!contains(out, "\x1b[2m3  "));
@@ -1150,6 +1151,6 @@ test "the state menus: a header, each slot's time or empty, empty slots faint in
     src.slots = &slots;
     try v.update(src, &h.stats, 1);
     try testing.expectEqualStrings("save state", v.drawn.?.menu.?.lines[0]);
-    try testing.expectEqual(@as(u64, 0), v.drawn.?.menu.?.dim);
+    try testing.expectEqual(0, v.drawn.?.menu.?.faint.count());
     try testing.expect(!contains(h.take(), "\x1b[2m"));
 }
