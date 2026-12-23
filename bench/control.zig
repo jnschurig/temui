@@ -190,9 +190,9 @@ fn throughput(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
             .frames = o.frames,
             .rounds = o.rounds,
             .fps = fps,
-            .time = costOf("s", c, samples, scratch),
-            .cycles = if (procstat.has_usage) costOf("cycles", c, samples, scratch) else null,
-            .instructions = if (procstat.has_usage) costOf("instructions", c, samples, scratch) else null,
+            .time = costOf("s", c, samples, scratch).?,
+            .cycles = costOf("cycles", c, samples, scratch),
+            .instructions = costOf("instructions", c, samples, scratch),
             .events_per_s = if (c.fps() != null) events else null,
         };
         try out.print("{s:<20} {d:>9.0} ", .{ c.label(), res.fps });
@@ -213,9 +213,11 @@ fn throughput(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
 /// One run, without its start.
 const Sample = struct { s: f64, events_per_s: f64, cycles: f64, instructions: f64 };
 
-fn costOf(comptime what: []const u8, c: Case, samples: []const [case_count]Sample, scratch: []f64) Cost {
+/// Null where a round's `no_server` run measured nothing.
+fn costOf(comptime what: []const u8, c: Case, samples: []const [case_count]Sample, scratch: []f64) ?Cost {
     for (scratch, samples) |*x, round| {
         const base = @field(round[@backingInt(Case.no_server)], what);
+        if (base == 0) return null;
         x.* = 100 * (@field(round[@backingInt(c)], what) / base - 1);
     }
     const m = median(scratch); // sorts them
@@ -538,6 +540,14 @@ test "median of odd and even counts" {
     try testing.expectEqual(2, median(&odd));
     var even = [_]f64{ 4, 1, 3, 2 };
     try testing.expectEqual(2.5, median(&even));
+}
+
+test "a cost needs something to compare with" {
+    var round: [case_count]Sample = @splat(.{ .s = 2, .events_per_s = 0, .cycles = 0, .instructions = 0 });
+    round[@backingInt(Case.server)].s = 3;
+    var scratch: [1]f64 = undefined;
+    try testing.expectEqual(Cost{ .median = 50, .min = 50, .max = 50 }, costOf("s", .server, &.{round}, &scratch).?);
+    try testing.expectEqual(null, costOf("cycles", .server, &.{round}, &scratch));
 }
 
 test "a short run reports every case, count and idle state" {

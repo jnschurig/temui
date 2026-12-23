@@ -182,7 +182,8 @@ pub fn cpuNs(pids: []const Proc) u64 {
     return total;
 }
 
-/// What a process has used since it started.
+/// What a process has used since it started. Without hardware counters, as
+/// in some virtual machines, instructions and cycles stay 0.
 pub const Usage = struct { cpu_ns: u64, instructions: u64, cycles: u64 };
 
 /// Whether `usage` and `usageAtExit` work on this OS.
@@ -262,8 +263,8 @@ test "usage of this process grows; a process that isn't there has none" {
     spin(5);
     const b = usage(c.getpid()).?;
     try testing.expect(b.cpu_ns > a.cpu_ns);
-    try testing.expect(b.instructions > a.instructions);
-    try testing.expect(b.cycles > a.cycles);
+    if (b.instructions != 0) try testing.expect(b.instructions > a.instructions);
+    if (b.cycles != 0) try testing.expect(b.cycles > a.cycles);
     try testing.expectEqual(null, usage(-5));
     try testing.expectEqual(null, usageAtExit(c.getpid())); // not a child
 }

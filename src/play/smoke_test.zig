@@ -84,11 +84,14 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     try testing.expect(std.mem.find(u8, out, marker) == null);
 
     // The summary, after the terminal is restored. A loaded machine runs
-    // fewer frames, never more than 60 fps allows (D14). (1.5 s, so the
-    // one-second stats line is logged before the duration ends.)
+    // fewer frames, never more than 60 fps allows (D14): one at once, then
+    // 60 a second, over the summary's own time, which starts before
+    // `--duration` does. (1.5 s, so the one-second stats line is logged
+    // before the duration ends.)
     const frames = try summaryFrames(out, leave);
-    if (frames < 1 or frames > 92) {
-        std.debug.print("summary reports {d} frames\n", .{frames});
+    const fps = try summaryFps(out, leave);
+    if (frames < 1 or fps > 60.0 + 1.0 / 1.5 + 0.01) {
+        std.debug.print("summary reports {d} frames, {d} fps\n", .{ frames, fps });
         return error.TestUnexpectedResult;
     }
     try expectContains(r.log_text, "info(play): --duration reached");
@@ -238,6 +241,14 @@ fn summaryFrames(out: []const u8, from: usize) !u64 {
     var i = at;
     while (i > 0 and std.ascii.isDigit(out[i - 1])) i -= 1;
     return std.fmt.parseInt(u64, out[i..at], 10);
+}
+
+fn summaryFps(out: []const u8, from: usize) !f64 {
+    const frames_at = std.mem.findPos(u8, out, from, " frames in ") orelse return error.NoSummary;
+    const label = "emu ";
+    const at = (std.mem.findPos(u8, out, frames_at, label) orelse return error.NoSummary) + label.len;
+    const end = std.mem.findPos(u8, out, at, " fps") orelse return error.NoSummary;
+    return std.fmt.parseFloat(f64, out[at..end]);
 }
 
 test "play reads a config file, a dotted flag beats it, and a broken one stops before the terminal" {
