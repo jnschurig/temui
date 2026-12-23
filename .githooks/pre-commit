@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+tool_paths=$(mise bin-paths | paste -sd: -)
+git_dir=$(git rev-parse --absolute-git-dir)
+index=$(git rev-parse --path-format=absolute --git-path index)
+
+staged="$git_dir/lint-staged"
+trap 'rm -rf "$staged"' EXIT
+rm -rf "$staged"
+git checkout-index --all --prefix="$staged/"
+mkdir -p lint/zig-pkg lint/.zig-cache
+ln -s "$root/lint/zig-pkg" "$staged/lint/zig-pkg"
+ln -s "$root/lint/.zig-cache" "$staged/lint/.zig-cache"
+
+cd "$staged/lint"
+export PATH="$tool_paths:$PATH"
+export GIT_DIR="$git_dir" GIT_INDEX_FILE="$index" GIT_WORK_TREE="$staged"
+zig build lint

@@ -48,6 +48,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Build
         run: zig build

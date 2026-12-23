@@ -21,9 +21,26 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Check formatting
         run: zig fmt --check .
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Fetch main's list of unconverted files
+        run: git fetch --depth=1 origin main:refs/remotes/origin/main
+
+      - name: Run every linter
+        run: zig build lint
 
   cross:
     name: cross-compile (Linux, Windows)
@@ -33,6 +50,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       # macOS targets need the macOS SDK (miniaudio's Core Audio backend), so
       # they are built by the cross-macos job.
@@ -119,6 +137,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Build macOS targets
         run: zig build cross-macos -Doptimize=ReleaseSafe
@@ -187,6 +206,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Unit tests
         # --test-timeout names a hanging test (the slowest takes ~15 s).
