@@ -53,7 +53,7 @@ pub const Kitty = struct {
     objects: std.ArrayList(Object) = .empty,
     obj_head: usize = 0,
     rgba: []u8 = &.{},
-    zbuf: []u8 = &.{},
+    compressed: Io.Writer.Allocating,
     window: []u8 = &.{},
     last: ?struct { rect: Rect, box: Rect } = null,
 
@@ -78,6 +78,7 @@ pub const Kitty = struct {
             .pair = pair,
             .ids = .{ 2 * pair + 1, 2 * pair + 2 },
             .transports = order,
+            .compressed = .init(gpa),
             .tmp_dir = tmp_dir,
             .prefix = prefix,
             .pid = if (posix) c.getpid() else 0,
@@ -88,7 +89,7 @@ pub const Kitty = struct {
         k.reap(std.math.maxInt(i96));
         k.objects.deinit(k.gpa);
         k.gpa.free(k.rgba);
-        k.gpa.free(k.zbuf);
+        k.compressed.deinit();
         k.gpa.free(k.window);
         k.gpa.free(k.tmp_dir);
         k.gpa.free(k.prefix);
@@ -230,18 +231,13 @@ pub const Kitty = struct {
     }
 
     fn compress(k: *Kitty, raw: []const u8) ![]const u8 {
-        const cap = raw.len + raw.len / 1024 + 64;
-        if (k.zbuf.len < cap) {
-            k.gpa.free(k.zbuf);
-            k.zbuf = &.{};
-            k.zbuf = try k.gpa.alloc(u8, cap);
-        }
         if (k.window.len == 0) k.window = try k.gpa.alloc(u8, flate.max_window_len);
-        var w: Io.Writer = .fixed(k.zbuf);
-        var z = try flate.Compress.init(&w, k.window, .zlib, .fastest);
+        k.compressed.clearRetainingCapacity();
+        try k.compressed.ensureTotalCapacity(flate.max_window_len);
+        var z = try flate.Compress.init(&k.compressed.writer, k.window, .zlib, .fastest);
         try z.writer.writeAll(raw);
         try z.finish();
-        return w.buffered();
+        return k.compressed.written();
     }
 };
 
@@ -507,6 +503,21 @@ test "runtime fallback: failed shm and file move on to zlib for good" {
     }
     try testing.expectEqual(Transport.zlib, k.transport());
     try testing.expectEqual(@as(usize, 0), k.outstanding());
+}
+
+test "zlib: frames that don't compress still fit" {
+    const gpa = testing.allocator;
+    var k: Kitty = try .init(gpa, testing.io, golden.cell_px, zlib_only, .{});
+    defer k.deinit();
+    var random: std.Random.DefaultPrng = .init(1);
+    for ([_][2]usize{ .{ 1, 1 }, .{ 256, 224 }, .{ 1024, 1024 } }) |size| {
+        const rgb = try gpa.alloc(u8, size[0] * size[1] * 3);
+        defer gpa.free(rgb);
+        random.random().bytes(rgb);
+        const back = try inflate(gpa, try k.compress(rgb));
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, rgb, back);
+    }
 }
 
 test "init drops shm and file off POSIX and keeps the order" {
