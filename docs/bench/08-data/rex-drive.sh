@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Drives bare `temui` (the ROM browser) in a Rex pane beside the caller's
 # (REX_SESSION/REX_BLOCK) through the rex CLI. After each action it saves the
 # pane's text (`rex capture`) and a screenshot of the Rex window. Usage:
@@ -32,7 +32,8 @@ typ() {
 	printf '%s\n' "$1" | fold -w1 | while IFS= read -r c; do key "$c"; done
 }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
-B=$(rex split -s "$REX_SESSION" -b "$REX_BLOCK" --split=right --ratio 60 --focus=false --keep-open --json -c "$ROMS" -- ${WRAP:-} \
+read -ra wrap <<<"${WRAP:-}"
+B=$(rex split -s "$REX_SESSION" -b "$REX_BLOCK" --split=right --ratio 60 --focus=false --keep-open --json -c "$ROMS" -- ${wrap[@]+"${wrap[@]}"} \
 	"$BIN" --verbose --log-file "$OUT/$SC.log" "$@" | jq -r '.block_ids[0]') || exit 1
 echo "block $B"
 pause 2
@@ -65,11 +66,11 @@ play() {
 # Starts in the saved directory; path prompt, help, re-read, Ctrl-C.
 browse() {
 	snap start-saved
-	key :; typ "~/ga"; key tab; pause 0.5; snap complete-1
+	key :; typ '~'; typ /ga; key tab; pause 0.5; snap complete-1
 	typ r; key tab; pause 0.5; snap complete-2
 	key enter; pause 0.8; snap path-enter
 	key :; typ nope; key enter; pause 0.5; snap path-missing
-	key escape; key ?; pause 0.3; snap help
+	key escape; key '?'; pause 0.3; snap help
 	key j; key j; key G; pause 0.3; snap help-bottom
 	key escape; key R; pause 0.5; snap reread
 	key /; typ "?zz"; pause 0.3; snap search-question

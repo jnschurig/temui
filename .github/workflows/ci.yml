@@ -60,7 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           for bin in zig-out/linux-x86_64/temui zig-out/linux-aarch64/temui; do
-            readelf -d "$bin" | grep -q 'NEEDED.*\[libc\.so\.6\]' \
+            dynamic=$(readelf -d "$bin")
+            grep -q 'NEEDED.*\[libc\.so\.6\]' <<<"$dynamic" \
               || { echo "::error file=$bin::no NEEDED libc.so.6"; exit 1; }
             max=$(readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/GLIBC_//' | sort -uV | tail -1)
             echo "$bin: max GLIBC_$max"
@@ -142,8 +143,9 @@ jobs:
         run: |
           set -euo pipefail
           for bin in zig-out/macos-x86_64/temui zig-out/macos-aarch64/temui; do
-            otool -L "$bin"
-            if otool -L "$bin" | tail -n +2 | grep -q '\.framework/'; then
+            linked=$(otool -L "$bin")
+            echo "$linked"
+            if tail -n +2 <<<"$linked" | grep '\.framework/' >/dev/null; then
               echo "::error file=$bin::links a framework"
               exit 1
             fi

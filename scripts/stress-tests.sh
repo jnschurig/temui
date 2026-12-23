@@ -17,8 +17,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 1
 
 # Extra arguments for `zig build`, e.g. STRESS_BUILD_ARGS=-Dtest-filter=input_test.
-# shellcheck disable=SC2086
-zig build test-bin ${STRESS_BUILD_ARGS:-} || exit 1
+read -ra build_args <<<"${STRESS_BUILD_ARGS:-}"
+zig build test-bin ${build_args[@]+"${build_args[@]}"} || exit 1
 bin=$root/zig-out/bin/temui-tests
 out=$(mktemp -d "${TMPDIR:-/tmp}/temui-stress.XXXXXX")
 cpus=$(getconf _NPROCESSORS_ONLN)
@@ -28,8 +28,7 @@ shards=$((cpus / 2))
 shards=${STRESS_SHARDS:-$shards}
 
 load=()
-cleanup() { [ ${#load[@]} -gt 0 ] && kill "${load[@]}" 2>/dev/null; }
-trap cleanup EXIT
+trap '[ ${#load[@]} -gt 0 ] && kill "${load[@]}" 2>/dev/null' EXIT
 trap 'exit 130' INT TERM
 for _ in $(seq "$cpus"); do
   (while :; do :; done) &
@@ -61,7 +60,7 @@ run_shard() {
     if command -v gdb >/dev/null; then
       gdb -p "$pid" -batch -ex 'thread apply all bt' >"$log.threads" 2>&1
       if grep -qE 'Could not attach|not permitted' "$log.threads"; then
-        sudo -n gdb -p "$pid" -batch -ex 'thread apply all bt' >"$log.threads" 2>&1
+        { sudo -n gdb -p "$pid" -batch -ex 'thread apply all bt'; } >"$log.threads" 2>&1
       fi
     fi
     kill -KILL "$pid" 2>/dev/null

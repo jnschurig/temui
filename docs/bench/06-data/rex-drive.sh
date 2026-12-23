@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Drives temui in a Rex pane beside the caller's (REX_SESSION/REX_BLOCK) through
 # the rex CLI, taking screenshots of the Rex window. Usage:
 #   rex-drive.sh OUTDIR REX_WINDOW_NUMBER SCENARIO [temui play args...]
@@ -12,7 +12,8 @@ n=0
 shot() { n=$((n + 1)); screencapture -x -o -l "$WIN" "$OUT/$SC-$(printf %02d $n)-$1.png"; }
 key() { rex send-key -s "$REX_SESSION" -b "$B" "$@"; }
 pause() { perl -e "select(undef,undef,undef,$1)"; }
-B=$(rex split -s "$REX_SESSION" -b "$REX_BLOCK" --split=right --ratio 60 --focus=false --keep-open --json -c "$PWD" -- ${WRAP:-} \
+read -ra wrap <<<"${WRAP:-}"
+B=$(rex split -s "$REX_SESSION" -b "$REX_BLOCK" --split=right --ratio 60 --focus=false --keep-open --json -c "$PWD" -- ${wrap[@]+"${wrap[@]}"} \
 	"$BIN" play "$ROM" --core "$CORE" --verbose --log-file "$OUT/$SC.log" "$@" | jq -r '.block_ids[0]') || exit 1
 echo "block $B"
 pause 2
@@ -66,7 +67,7 @@ focus() {
 	key --action release e
 	rex focus -s "$REX_SESSION" "$B"; pause 0.4
 	printf 'eeee q\r\003\003' | pbcopy
-	if [ -n "${REX_CLIENT_ID:-}" ]; then rex -C "$REX_CLIENT_ID" do pane.paste; pause 0.6; shot pasted; fi
+	if [ -n "${REX_CLIENT_ID:-}" ]; then rex -C "$REX_CLIENT_ID" "do" pane.paste; pause 0.6; shot pasted; fi
 	printf '%s' "$clip" | pbcopy
 	rex focus -s "$REX_SESSION" "$REX_BLOCK"
 	key ctrl+] space q enter; pause 1
