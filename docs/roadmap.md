@@ -144,14 +144,14 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 13 · Attach / detach viewer
 - **Goal:** watch and control a headless instance, then leave it running.
-- **Scope:** `temui attach`; per-viewer fps; speed control; `--audio` handoff; input forwarding (headless runs are watch-only); auto-attaching to new headless runs; detaching without killing the instance.
+- **Scope:** `temui attach`; per-viewer fps; speed control; `--audio` handoff; input forwarding (headless runs are watch-only, unless started from the TUI); auto-attaching to new headless runs; detaching without killing the instance.
 - **Decisions:** D5, D6, D8, D10.
 - **Acceptance sketch:** attach to a `run --detach` instance, watch, detach, and reattach; the game state persists. Two viewers at different fps rates work at the same time.
 - **Seed:** [roadmap/13-attach-detach-viewer.md](roadmap/13-attach-detach-viewer.md)
 
 ### 14 · Grid and command palette
-- **Goal:** see many instances at once, and do anything `ctl` can from the TUI.
-- **Scope:** tiled multi-instance view; a session side pane; a command palette that sends the same commands as `ctl`; instances spawned from outside appear live.
+- **Goal:** see many instances at once, manage sessions from a menu, and do anything `ctl` can from the TUI.
+- **Scope:** tiled multi-instance view; a session manager (Space `k`) that lists, starts, attaches, detaches and kills sessions in split panes; a command palette that sends the same commands as `ctl`; instances spawned from outside appear live.
 - **Decisions:** D5, D6, D7 (ASCII for dense grids), D15.
 - **Acceptance sketch:** a 3×3 grid stays responsive. An instance spawned by `ctl` appears without a refresh. Every palette command has a `ctl` equivalent.
 - **Seed:** [roadmap/14-grid-and-command-palette.md](roadmap/14-grid-and-command-palette.md)
