@@ -174,5 +174,6 @@ Before changing code, each cleanup step re-checked its findings against
   lines, and the browser smoke test matches `info(app): `.
 - `fs/path.zig`'s `//!` still opens with "Logical paths for the browser",
   though the module is now shared.
-- `spikes/termbench` is not built since #16. It is kept as a record and was
-  excluded from the std renames.
+- `spikes/termbench` is not built since #16. It was kept as a record and
+  excluded from the std renames, then deleted; `00d05cf` is the last commit
+  that has it.

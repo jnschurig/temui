@@ -11,7 +11,7 @@ Work items are listed in dependency order. Each is sized for one `/spec-and-dev`
 
 A seed with a "Before anything else" section depends on something outside temui that changes quickly: do that recheck before the interview, even if the seed looks current.
 
-Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks before the work that depends on them. Their output can change a decision; if it does, amend `decisions.md` before starting the dependent item.
+Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks before the work that depends on them. Their output can change a decision; if it does, amend `decisions.md` before starting the dependent item. Spike code is throwaway and lives in `spikes/`, which git ignores; the results are committed to `docs/spikes/`. A spike that needs CI is force-added (`git add -f`) on a branch that is never merged.
 
 ## Overview
 
