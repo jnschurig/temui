@@ -740,14 +740,14 @@ test "120 s at 1x, audio-paced: no underruns, steady fill, fps within 0.1 %" {
 
     try s.run(start + ns_per_s);
     try testing.expect(s.e.audio_paced);
-    try testing.expect(s.o.playing.load(.monotonic));
-    const underruns = s.o.underruns.load(.monotonic);
+    try testing.expect(s.o.shared.playing.load(.monotonic));
+    const underruns = s.o.shared.underruns.load(.monotonic);
     const frames = s.e.frameSeq();
     s.checking = true;
     try s.run(start + secs * ns_per_s);
 
-    try testing.expectEqual(underruns, s.o.underruns.load(.monotonic));
-    try testing.expectEqual(0, s.o.overruns.load(.monotonic));
+    try testing.expectEqual(underruns, s.o.shared.underruns.load(.monotonic));
+    try testing.expectEqual(0, s.o.main.overruns);
     const tgt = pace.target(device_rate);
     const per_frame = device_rate / 60;
     try testing.expect(s.min_fill >= tgt - period);
@@ -772,7 +772,7 @@ test "pause, resume and speed changes: refill of at most 4 frames, no burst leav
     // Pause: silent, nothing runs, the stale audio is dropped.
     s.e.apply(.pause, s.fc.t);
     try testing.expect(!s.e.audio_paced);
-    try testing.expect(!s.o.playing.load(.monotonic));
+    try testing.expect(!s.o.shared.playing.load(.monotonic));
     try testing.expectEqual(0, s.o.fillFrames());
     const frames = s.e.frameSeq();
     s.max_ran = 0;
@@ -788,13 +788,13 @@ test "pause, resume and speed changes: refill of at most 4 frames, no burst leav
     // Resume: refill, then play.
     s.e.apply(.@"resume", s.fc.t);
     try testing.expect(try s.e.tick(s.fc.t, no_budget) <= 4);
-    try testing.expect(s.o.playing.load(.monotonic));
+    try testing.expect(s.o.shared.playing.load(.monotonic));
     try s.run(s.fc.t + ns_per_s);
 
     // 2x: wall clock from now, one frame due, not a burst.
     s.e.apply(.faster, s.fc.t);
     try testing.expect(!s.e.audio_paced);
-    try testing.expect(!s.o.playing.load(.monotonic));
+    try testing.expect(!s.o.shared.playing.load(.monotonic));
     try testing.expectEqual(1, try s.e.tick(s.fc.t, no_budget));
     const at_2x = s.e.frameSeq();
     s.max_ran = 0;
@@ -807,10 +807,10 @@ test "pause, resume and speed changes: refill of at most 4 frames, no burst leav
     s.e.apply(.reset_speed, s.fc.t);
     try testing.expect(s.e.audio_paced);
     try testing.expect(try s.e.tick(s.fc.t, no_budget) <= 4);
-    try testing.expect(s.o.playing.load(.monotonic));
-    const underruns = s.o.underruns.load(.monotonic);
+    try testing.expect(s.o.shared.playing.load(.monotonic));
+    const underruns = s.o.shared.underruns.load(.monotonic);
     try s.run(s.fc.t + ns_per_s);
-    try testing.expectEqual(underruns, s.o.underruns.load(.monotonic));
+    try testing.expectEqual(underruns, s.o.shared.underruns.load(.monotonic));
     try testing.expectEqual(0, s.e.stats().rebases);
 }
 
@@ -819,7 +819,7 @@ fn framesIn(secs: i96, muted: bool, volume_pct: u8) !u64 {
     var s: Sim = .{};
     try s.init(.{});
     defer s.deinit();
-    s.o.muted.store(muted, .monotonic);
+    s.o.shared.muted.store(muted, .monotonic);
     s.o.setVolume(volume_pct);
     try s.run(s.fc.t + secs * ns_per_s);
     return s.e.frameSeq();
@@ -845,7 +845,8 @@ test "a device failure mid-run goes on with the wall clock, no stall or burst" {
     try s.run(s.fc.t + 5 * ns_per_s);
     try testing.expect(s.e.audio_paced);
 
-    s.o.lost.store(true, .release); // as the stop notification does
+    const lost: Output.Events = .{ .run = .init(.lost) };
+    s.o.events = &lost;
     const at = s.e.frameSeq();
     try testing.expectEqual(1, try s.e.tick(s.fc.t, no_budget));
     try testing.expect(!s.e.audio_paced);

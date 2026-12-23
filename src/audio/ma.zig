@@ -18,6 +18,10 @@ pub fn version() []const u8 {
 pub const Failure = struct {
     code: c_int,
 
+    pub const invalid_args: c_int = -2;
+    pub const no_backend: c_int = -203;
+    pub const no_device: c_int = -204;
+
     pub fn description(f: Failure) []const u8 {
         return std.mem.span(temui_ma_result_description(f.code));
     }
@@ -27,7 +31,7 @@ pub const Failure = struct {
 
 /// Fills all `frames` interleaved stereo frames of `out`. Runs on the device's
 /// real-time thread: it must not allocate, lock or log.
-pub const DataFn = *const fn (user: ?*anyopaque, out: [*]f32, frames: u32) callconv(.c) void;
+pub const RealtimeDataFn = *const fn (user: ?*anyopaque, out: [*]f32, frames: u32) callconv(.c) void;
 /// Runs on a miniaudio or backend thread.
 pub const EventFn = *const fn (user: ?*anyopaque, event: Event) callconv(.c) void;
 
@@ -45,7 +49,7 @@ pub const Event = enum(c_int) {
 const LogFn = *const fn (user: ?*anyopaque, level: c_int, msg: [*:0]const u8) callconv(.c) void;
 
 const CConfig = extern struct {
-    on_data: DataFn,
+    on_data: RealtimeDataFn,
     on_event: EventFn,
     on_log: LogFn,
     user: ?*anyopaque,
@@ -83,7 +87,7 @@ pub const Device = struct {
     info: Info,
 
     pub const Config = struct {
-        on_data: DataFn,
+        on_data: RealtimeDataFn,
         on_event: EventFn,
         user: ?*anyopaque,
         /// A hint; backends may grant more (see `Info.period_frames`).
@@ -193,8 +197,14 @@ test version {
 }
 
 test "Failure.description" {
-    // MA_INVALID_ARGS
-    try std.testing.expectEqualStrings("Invalid argument", (Failure{ .code = -2 }).description());
+    for ([_]struct { c_int, []const u8 }{
+        .{ Failure.invalid_args, "Invalid argument" },
+        .{ Failure.no_backend, "No backend" },
+        .{ Failure.no_device, "No device" },
+    }) |case| {
+        const code, const description = case;
+        try std.testing.expectEqualStrings(description, (Failure{ .code = code }).description());
+    }
 }
 
 const test_tone = @import("test_tone.zig");

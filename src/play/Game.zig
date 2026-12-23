@@ -526,10 +526,10 @@ fn openAudio(g: *Game, cfg: Config, now: i96) error{OutOfMemory}!void {
             return;
         },
     };
-    o.volume_step = cfg.volume_step;
+    o.main.volume_step = cfg.volume_step;
     o.setVolume(cfg.volume);
-    o.muted.store(cfg.muted, .monotonic);
-    log.info("audio: volume {d} %{s}, step {d}", .{ o.volumePercent(), if (cfg.muted) " (muted)" else "", o.volume_step });
+    o.shared.muted.store(cfg.muted, .monotonic);
+    log.info("audio: volume {d} %{s}, step {d}", .{ o.volumePercent(), if (cfg.muted) " (muted)" else "", o.main.volume_step });
     g.audio = o;
     g.no_audio = .none;
     g.engine.setAudio(o, now);
@@ -864,7 +864,7 @@ pub fn audioLevel(g: *const Game) ?state.Audio {
 /// For the audio menu and the status line.
 fn audioStatus(g: *const Game) Viewer.AudioStatus {
     const o = g.audio orelse return .{ .none = g.no_audio_text };
-    if (o.lost.load(.acquire)) return .{ .none = "the audio device stopped" };
+    if (o.deviceLost()) return .{ .none = "the audio device stopped" };
     return .{ .on = .{ .volume = o.volumePercent(), .muted = o.isMuted() } };
 }
 
@@ -873,8 +873,8 @@ fn audioStatus(g: *const Game) Viewer.AudioStatus {
 pub fn audioSummary(g: *const Game, w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (g.audio) |o| return writeAudioSummary(w, .{ .on = .{
         .rate = o.rate,
-        .underruns = o.underruns.load(.monotonic),
-        .overruns = o.overruns.load(.monotonic),
+        .underruns = o.shared.underruns.load(.monotonic),
+        .overruns = o.main.overruns,
     } });
     try writeAudioSummary(w, .{ .off = g.no_audio });
 }
@@ -899,8 +899,8 @@ pub fn status(g: *Game, now: i96) stats_line.State {
         .rebases = g.engine.stats().rebases,
         .audio = if (g.audio) |o| .{
             .fill_ms = @intCast(@min(o.fillNs() / std.time.ns_per_ms, std.math.maxInt(u32))),
-            .underruns = o.underruns.load(.monotonic),
-            .overruns = o.overruns.load(.monotonic),
+            .underruns = o.shared.underruns.load(.monotonic),
+            .overruns = o.main.overruns,
         } else null,
     };
 }
