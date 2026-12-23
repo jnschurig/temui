@@ -60,6 +60,8 @@ pub fn build(b: *std.Build) !void {
     test_options.addOptionPath("testcore_rom", b.path("testdata/testcore.rom"));
     // A real libretro .sig (no library), a parse-and-verify vector for key 1.
     test_options.addOptionPath("sig_vector", b.path("testdata/sig/snes9x_libretro.so.sig"));
+    // The protocol's documentation: its examples are parsed.
+    test_options.addOptionPath("protocol_doc", b.path("docs/protocol.md"));
     // The built binary, for the end-to-end `play` smoke test (a subprocess).
     test_options.addOptionPath("temui_exe", exe.getEmittedBin());
     // One option per file, so editing a golden invalidates the cached test run.

@@ -1158,3 +1158,71 @@ test "requests through the line buffer" {
         try testing.expectEqual(3, n);
     }
 }
+
+test "docs/protocol.md has every command, event, error code and button, and its examples parse" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const doc = try Io.Dir.cwd().readFileAlloc(testing.io, @import("test_options").protocol_doc, arena, .limited(1 << 20));
+
+    var requests: std.EnumSet(Command) = .empty;
+    var results: std.EnumSet(Command) = .empty;
+    var events: std.EnumSet(EventKind) = .empty;
+    // The request that the next reply answers.
+    var asked: ?Request = null;
+    var in_example = false;
+    var lines = std.mem.splitScalar(u8, doc, '\n');
+    while (lines.next()) |full| {
+        const line = std.mem.trimEnd(u8, full, "\r");
+        if (std.mem.startsWith(u8, line, "```")) {
+            in_example = std.mem.eql(u8, line, "```json");
+            asked = null;
+            continue;
+        }
+        if (!in_example) continue;
+        errdefer std.debug.print("for: {s}\n", .{line});
+
+        if (std.mem.find(u8, line, "\"cmd\":") != null) {
+            asked = switch (try parsed(arena, line)) {
+                .request => |r| r,
+                // An example of an error.
+                .refused => |r| .{ .id = r.id.?, .args = .{ .info = .{} } },
+            };
+            requests.insert(asked.?.args);
+            continue;
+        }
+        switch (try parseMessage(arena, line)) {
+            .unknown_event => return error.UnknownEvent,
+            .event => |e| events.insert(e),
+            .reply => |r| {
+                const q = asked orelse return error.ReplyWithoutRequest;
+                try testing.expect(q.id.eql(r.id.?));
+                switch (r.outcome) {
+                    .failed => |f| try testing.expect(f.known() != null),
+                    .ok => |v| switch (@as(Command, q.args)) {
+                        inline else => |cmd| {
+                            _ = try parseResult(cmd, arena, v);
+                            results.insert(cmd);
+                        },
+                    },
+                }
+            },
+        }
+    }
+    try testing.expect(requests.eql(.full));
+    try testing.expect(results.eql(.full));
+    try testing.expect(events.eql(.full));
+
+    inline for (.{ Command, EventKind }) |T| for (std.meta.fieldNames(T)) |name|
+        try expectInDoc(doc, try arena.print("\n### `{s}`", .{name}));
+    inline for (.{ ErrorCode, ExitReason }) |T| for (std.meta.fieldNames(T)) |name|
+        try expectInDoc(doc, try arena.print("\n| `{s}` |", .{name}));
+    inline for (.{ map.Button, Space, Transport }) |T| for (std.meta.fieldNames(T)) |name|
+        try expectInDoc(doc, try arena.print("`{s}`", .{name}));
+}
+
+fn expectInDoc(doc: []const u8, text: []const u8) !void {
+    if (std.mem.find(u8, doc, text) != null) return;
+    std.debug.print("docs/protocol.md lacks: {s}\n", .{std.mem.trim(u8, text, "\n")});
+    return error.Undocumented;
+}
