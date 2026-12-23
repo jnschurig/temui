@@ -13,6 +13,9 @@ See many instances at once in a tiled view, and run any control command from the
 ## In scope
 - `temui grid` and a grid view inside the TUI shell: tiles laid out to fit the terminal, focus moves with `h`/`j`/`k`/`l`.
 - Per-tile renderer and fps choice based on tile size (e.g. ASCII when small).
+- A side pane that can be toggled, like a browser's vertical tabs, listing the sessions with attached/detached, uptime, fps and `--frames` progress (all in `info` and `ls --json` since 12).
+- `+`/`=`, `-` and `0` change the focused instance's speed, as in `play` and in 13's viewer.
+- `kill` asks before killing a session another client watches, then sends `force`.
 - Command palette (e.g. `:`) with completion, sending protocol commands; every palette command has a `ctl` equivalent.
 - Live updates: instances spawned or killed from outside appear or disappear without a refresh.
 - Enter game mode on the focused tile.
@@ -24,6 +27,7 @@ See many instances at once in a tiled view, and run any control command from the
 ## Acceptance sketch
 - A 3×3 grid of test-core instances stays responsive.
 - An instance spawned with `temui ctl spawn` appears in the grid within a second.
+- The side pane shows a `--frames N` run's progress, and drops the run when it ends.
 - Every palette command maps 1:1 to a `ctl` command (checked by a test).
 - Entering and leaving game mode on a tile works.
 
