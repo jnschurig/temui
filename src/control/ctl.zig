@@ -898,7 +898,7 @@ test "ctl raw: one connection for many commands" {
         try testing.expectEqualStrings("{\"id\":3,\"ok\":true,\"result\":{\"frame\":500}}\n", r.stdout);
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
     }
-    try in.expectNone();
+    try in.waitForNone();
 }
 
 test "ctl: an ambiguous instance" {

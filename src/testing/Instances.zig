@@ -83,6 +83,16 @@ pub fn expectNone(in: *const Instances) !void {
     try testing.expectEqual(0, l.entries.len);
 }
 
+pub fn waitForNone(in: *const Instances) !void {
+    const d: wait.Deadline = .start(testing.io, "every instance to be gone");
+    while (true) {
+        var l = try in.list();
+        defer l.deinit();
+        if (l.entries.len == 0) return;
+        try d.tick();
+    }
+}
+
 pub fn expectNoFiles(in: *const Instances) !void {
     var dir = try Io.Dir.cwd().openDir(testing.io, in.path, .{ .iterate = true });
     defer dir.close(testing.io);
