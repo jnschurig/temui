@@ -17,7 +17,6 @@ const caps = @import("../term/caps.zig");
 const text = @import("../term/text.zig");
 const Renderer = @import("../render/Renderer.zig");
 const sgr = @import("../render/sgr.zig");
-const Engine = @import("Engine.zig");
 const Modes = @import("Modes.zig");
 const common = @import("../ui/common.zig");
 const Stats = @import("Stats.zig");

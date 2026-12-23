@@ -440,7 +440,7 @@ pub fn optionWarnings() []const []const u8 {
 }
 
 fn loaded() *State {
-    return &(state orelse unreachable);
+    return &state.?;
 }
 
 fn cstr(p: [*c]const u8) []const u8 {

@@ -11,7 +11,6 @@
 //! it done (`onResult`), so after a failure the next check writes again.
 
 const std = @import("std");
-const Io = std.Io;
 const host = @import("../libretro/host.zig");
 const lr = @import("libretro");
 const layout = @import("layout.zig");

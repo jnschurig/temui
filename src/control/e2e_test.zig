@@ -9,7 +9,7 @@ const testing = std.testing;
 const client = @import("client.zig");
 const proto = @import("proto.zig");
 const registry = @import("registry.zig");
-const FrameShm = @import("FrameShm.zig");
+const frame_shm = @import("frame_shm.zig");
 const Instances = @import("../testing/Instances.zig");
 const pty = @import("../testing/pty.zig");
 const wait = @import("../testing/wait.zig");
@@ -109,7 +109,7 @@ fn runScript(in: *const Instances, inputs: []const Input, stride: u64) ![]u8 {
 
     var dir = try Io.Dir.cwd().openDir(testing.io, in.path, .{});
     defer dir.close(testing.io);
-    var shm: FrameShm.Reader = try .open(testing.io, dir, &registry.nameOf(id, .frame));
+    var shm: frame_shm.Reader = try .open(testing.io, dir, &registry.nameOf(id, .frame));
     defer shm.close();
     var pixels: std.ArrayList(u8) = .empty;
     defer pixels.deinit(gpa);

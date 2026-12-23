@@ -32,8 +32,6 @@ const log = std.log.scoped(.controls);
 
 const Screen = @This();
 
-const KeySpec = keytable.KeySpec;
-
 /// The reserved keys: none is bindable, and the leader closes the screen.
 pub const Config = keyname.Reserved;
 

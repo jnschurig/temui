@@ -199,8 +199,8 @@ pub fn run(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
         .output = r.out.items,
         .required = r.required.items,
         .outcome = switch (status) {
-            0 => .{ .value = r.result orelse unreachable },
-            1 => .{ .failed = r.err orelse unreachable },
+            0 => .{ .value = r.result.? },
+            1 => .{ .failed = r.err.? },
             else => return error.OutOfMemory,
         },
     };
@@ -349,7 +349,7 @@ const Run = struct {
                 return;
             },
             .table_end => blk: {
-                const f = r.stack.pop() orelse unreachable;
+                const f = r.stack.pop().?;
                 std.mem.sort(Entry, f.entries.items, {}, entryLess);
                 break :blk .{ .table = f.entries.items };
             },
@@ -364,7 +364,7 @@ const Run = struct {
             return;
         }
         const top = &r.stack.items[r.stack.items.len - 1];
-        try top.entries.append(r.arena, .{ .key = top.key orelse unreachable, .value = v });
+        try top.entries.append(r.arena, .{ .key = top.key.?, .value = v });
         top.key = null;
     }
 };

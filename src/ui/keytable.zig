@@ -97,7 +97,7 @@ pub fn label(n: keys.Named) []const u8 {
 
 /// A screen's key tables over its `Action` enum: bindings, help sections,
 /// and the lookups that dispatch an event through a table.
-pub fn KeyTable(comptime Action: type) type {
+pub fn KeyTable(Action: type) type {
     return struct {
         pub const Binding = struct {
             keys: []const KeySpec,

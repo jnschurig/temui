@@ -39,7 +39,6 @@ const dirs = @import("fs/dirs.zig");
 const layout = @import("saves/layout.zig");
 const log_mod = @import("log.zig");
 const host = @import("libretro/host.zig");
-const caps = @import("term/caps.zig");
 const session = @import("term/session.zig");
 const keys = @import("term/keys.zig");
 const text = @import("term/text.zig");

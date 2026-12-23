@@ -1,6 +1,6 @@
 //! The control protocol's transport (D6): AF_UNIX stream sockets on every
 //! OS, small enough to fold into the play loop's one wait
-//! (`play/events.zig`).
+//! (`play/Events.zig`).
 //!
 //! The instance's side never blocks: `listen`, `accept`, `read` and `write`
 //! on non-blocking sockets. The client's side (`connect`) blocks, with a

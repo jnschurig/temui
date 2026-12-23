@@ -135,7 +135,7 @@ pub const Occlusion = struct {
 /// cells. Cells in `force` count as changed (a full redraw forces the whole
 /// row); cells in `skip` never do, and no run crosses them (they are under
 /// a box the caller draws).
-pub fn ChangedRuns(comptime Cell: type) type {
+pub fn ChangedRuns(Cell: type) type {
     return struct {
         new: []const Cell,
         old: []const Cell,

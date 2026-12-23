@@ -38,6 +38,7 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 const replies = @import("replies.zig");
+const text = @import("text.zig");
 
 const Event = keys.Event;
 const Input = keys.Input;
@@ -304,7 +305,7 @@ pub const Decoder = struct {
             d.utf8_len += 1;
             if (d.utf8_len < d.utf8_need) return null;
             d.utf8_need = 0;
-            const cp = std.unicode.utf8Decode(d.utf8[0..d.utf8_len]) catch return null;
+            const cp = text.decodeCodePoint(d.utf8[0..d.utf8_len]) orelse return null;
             var ev: Event = .char(cp);
             ev.mods.alt = d.utf8_alt;
             return d.legacy(.{ .key = ev });

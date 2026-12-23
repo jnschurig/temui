@@ -185,7 +185,7 @@ fn simulate(p: *Pacer, start_ns: i96, end_ns: i96, jitter: *const fn (u64) i96) 
     while (now < end_ns) : (wakes += 1) {
         const n = p.due(now);
         p.ran(n);
-        const next = p.nextDeadline() orelse unreachable;
+        const next = p.nextDeadline().?;
         now = @max(now + 1, next + jitter(wakes));
     }
     return p.frames;

@@ -174,7 +174,7 @@ fn isTempName(n: []const u8) bool {
 
 /// On Windows an open or loaded file can't be replaced or deleted; say so
 /// plainly.
-pub fn inUse(comptime E: type, err: E) (E || error{InUse}) {
+pub fn inUse(E: type, err: E) (E || error{InUse}) {
     if (builtin.os.tag == .windows) switch (err) {
         error.AccessDenied, error.FileBusy => return error.InUse,
         else => {},

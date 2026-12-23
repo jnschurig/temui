@@ -25,7 +25,7 @@ const proto = @import("proto.zig");
 const registry = @import("registry.zig");
 const rundir = @import("rundir.zig");
 const sock = @import("sock.zig");
-const FrameShm = @import("FrameShm.zig");
+const frame_shm = @import("frame_shm.zig");
 
 /// How long an instance may take to answer, unless the command itself takes
 /// time (`waits`).
@@ -75,7 +75,7 @@ pub const Parsed = struct {
 pub const Result = union(enum) { ok: Parsed, err: cli.Error };
 
 const states = "1-9, quick, a state name or an absolute path";
-const button_names = text.joinList(std.meta.fieldNames(map.Button), " or ");
+const button_names = text.joinList(@typeInfo(map.Button).@"enum".field_names, " or ");
 
 const Fail = error{Usage};
 
@@ -299,7 +299,7 @@ fn number(s: []const u8) ?u64 {
 
 /// A state as `run --state` names them. Null when it isn't one, or not one
 /// this command takes.
-fn stateRef(comptime T: type, s: []const u8) ?T {
+fn stateRef(T: type, s: []const u8) ?T {
     const r: T = switch (layout.StateArg.parse(s, builtin.os.tag) catch return null) {
         .path => |path| .{ .path = path },
         .which => |w| switch (w) {
@@ -479,8 +479,8 @@ const Run = struct {
         return r.fail("other clients of {f} keep replacing the frame; try --inline", .{Which{ .meta = r.meta }});
     }
 
-    fn readShm(r: *Run, pixels: *std.ArrayList(u8), f: proto.ShmFrame) !FrameShm.Reader.Frame {
-        var reader: FrameShm.Reader = try .open(r.io, r.dir, &registry.nameOf(r.meta.id[0..registry.id_len].*, .frame));
+    fn readShm(r: *Run, pixels: *std.ArrayList(u8), f: proto.ShmFrame) !frame_shm.Reader.Frame {
+        var reader: frame_shm.Reader = try .open(r.io, r.dir, &registry.nameOf(r.meta.id[0..registry.id_len].*, .frame));
         defer reader.close();
         return reader.read(r.arena, pixels, f.slot, f.seq);
     }
@@ -823,7 +823,7 @@ test "ctl and ls: drive a run from the command line" {
         for ([_][]const u8{ "\nname     bot\n", "\nkind     run (detached)\n", "\nstate    paused\n", "\nframe    5\n", "\nviewers  0\n", "\nmemory   save_ram system_ram\n", "\nframes   shm inline\n" }) |part|
             try testing.expect(std.mem.find(u8, r.stdout, part) != null);
     }
-    const running = try std.fmt.allocPrint(testing.allocator, "temui: no instance 'zz9'; running: {s} (bot)\n", .{id});
+    const running = try testing.allocator.print("temui: no instance 'zz9'; running: {s} (bot)\n", .{id});
     defer testing.allocator.free(running);
     try in.expectRun(&.{ "ctl", "zz9", "info" }, 1, "", running);
     {

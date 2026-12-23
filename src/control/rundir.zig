@@ -76,7 +76,7 @@ pub const Failure = struct {
     }
 };
 
-fn Result(comptime T: type) type {
+fn Result(T: type) type {
     return union(enum) { ok: T, err: Failure };
 }
 

@@ -6,7 +6,7 @@ const std = @import("std");
 
 /// Room for `n` effects of type `T`. Pushing past `n` is a bug (asserted):
 /// size it for the most one call can push.
-pub fn Effects(comptime T: type, comptime n: usize) type {
+pub fn Effects(T: type, comptime n: usize) type {
     return struct {
         const Self = @This();
 

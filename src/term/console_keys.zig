@@ -1,5 +1,5 @@
 //! Windows console `KEY_EVENT` records → `keys.Event` (item 06). Pure, so
-//! it compiles and is tested on every OS; `events.zig` feeds it the records
+//! it compiles and is tested on every OS; `Events.zig` feeds it the records
 //! that `ReadConsoleInputW` returns once `ENABLE_VIRTUAL_TERMINAL_INPUT` is
 //! off.
 //!

@@ -24,6 +24,16 @@ fn cpWidth(cp: u21) u2 {
     return 1;
 }
 
+pub fn decodeCodePoint(sequence: []const u8) ?u21 {
+    return switch (sequence.len) {
+        1 => sequence[0],
+        2 => std.unicode.utf8Decode2(sequence[0..2].*) catch null,
+        3 => std.unicode.utf8Decode3(sequence[0..3].*) catch null,
+        4 => std.unicode.utf8Decode4(sequence[0..4].*) catch null,
+        else => unreachable,
+    };
+}
+
 fn isControl(cp: u21) bool {
     return cp < 0x20 or (cp >= 0x7f and cp < 0xa0);
 }
@@ -35,7 +45,7 @@ const Unit = struct { len: usize, bytes: []const u8, cells: u2 };
 fn unitAt(s: []const u8, i: usize) Unit {
     const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return bad;
     if (i + n > s.len) return bad;
-    const cp = std.unicode.utf8Decode(s[i .. i + n]) catch return bad;
+    const cp = decodeCodePoint(s[i .. i + n]) orelse return bad;
     if (isControl(cp)) return .{ .len = n, .bytes = "?", .cells = 1 };
     return .{ .len = n, .bytes = s[i .. i + n], .cells = cpWidth(cp) };
 }
@@ -198,7 +208,7 @@ fn escUnitAt(s: []const u8, i: usize, wtf8: bool) EscUnit {
         const cp: u21 = (@as(u21, b & 0x0F) << 12) | (@as(u21, seq[1] & 0x3F) << 6) | (seq[2] & 0x3F);
         return escCodePoint(3, cp);
     }
-    const cp = std.unicode.utf8Decode(seq) catch return escByte(1, b);
+    const cp = decodeCodePoint(seq) orelse return escByte(1, b);
     if (cp < 0xA0) return escByte(n, @intCast(cp)); // C1
     if (isBidiControl(cp)) return escCodePoint(n, cp);
     return escText(seq, displayWidth(cp));

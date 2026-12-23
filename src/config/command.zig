@@ -253,7 +253,6 @@ pub fn template(w: *Writer) Writer.Error!void {
 // ---- Tests --------------------------------------------------------------------
 
 const testing = std.testing;
-const lua = @import("lua.zig");
 const map = @import("../controls/map.zig");
 
 /// `source` as `config.lua`, with `require "controls"` as at startup

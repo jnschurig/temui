@@ -17,7 +17,7 @@ pub const term = struct {
 };
 
 pub const play = struct {
-    pub const events = @import("play/events.zig");
+    pub const events = @import("play/Events.zig");
 };
 
 /// The control protocol's client side.

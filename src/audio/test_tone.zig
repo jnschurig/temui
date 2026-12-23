@@ -10,7 +10,7 @@ pub const Right = enum { same, inverted };
 
 /// Fills `out`, interleaved stereo `i16` or `f32` (full scale ±1), with the
 /// tone at `rate`, continuing from `phase`.
-pub fn fill(comptime T: type, out: []T, phase: *u32, rate: f64, right: Right) void {
+pub fn fill(T: type, out: []T, phase: *u32, rate: f64, right: Right) void {
     const step: u32 = @intFromFloat(@round(spec.tone_hz * 4294967296.0 / rate));
     var i: usize = 0;
     while (i < out.len) : (i += 2) {

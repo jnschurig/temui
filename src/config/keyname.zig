@@ -159,7 +159,7 @@ pub fn parseGame(text: []const u8) ?keys.Key {
     if (std.ascii.eqlIgnoreCase(text, "space")) return .{ .char = ' ' };
     const n = std.unicode.utf8ByteSequenceLength(if (text.len > 0) text[0] else 0) catch 0;
     if (n > 0 and n == text.len) {
-        const c = std.unicode.utf8Decode(text) catch return null;
+        const c = term_text.decodeCodePoint(text) orelse return null;
         return if (printable(c)) .{ .char = keys.lower(c) } else null;
     }
     for (game_words) |g| if (std.ascii.eqlIgnoreCase(text, g[0])) return .{ .named = g[1] };
@@ -198,7 +198,7 @@ pub fn formatGame(k: keys.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
 pub const max_game_name = blk: {
     var n: usize = "U+10FFFF".len;
     for (game_words) |g| n = @max(n, g[0].len);
-    for (std.meta.fieldNames(keys.Named)) |t| n = @max(n, t.len);
+    for (@typeInfo(keys.Named).@"enum".field_names) |t| n = @max(n, t.len);
     break :blk n;
 };
 

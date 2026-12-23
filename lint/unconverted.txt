@@ -46,7 +46,7 @@ src/control/client.zig
 src/control/ctl.zig
 src/control/detach.zig
 src/control/e2e_test.zig
-src/control/FrameShm.zig
+src/control/frame_shm.zig
 src/control/InputQueue.zig
 src/control/Instance.zig
 src/control/LineBuf.zig
@@ -93,7 +93,7 @@ src/log.zig
 src/main.zig
 src/play.zig
 src/play/Engine.zig
-src/play/events.zig
+src/play/Events.zig
 src/play/FixedHold.zig
 src/play/Game.zig
 src/play/GameSaves.zig

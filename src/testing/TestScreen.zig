@@ -79,7 +79,7 @@ pub fn feed(s: *TestScreen, bytes: []const u8) !void {
             continue;
         }
         const n = try std.unicode.utf8ByteSequenceLength(bytes[i]);
-        const cp = try std.unicode.utf8Decode(bytes[i .. i + n]);
+        const cp = text.decodeCodePoint(bytes[i .. i + n]) orelse return error.InvalidUtf8;
         s.putChar(cp, s.bg_set or s.reverse);
         i += n;
     }

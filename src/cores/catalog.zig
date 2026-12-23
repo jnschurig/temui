@@ -117,7 +117,7 @@ pub const max_core_name = 64;
 // ---- For messages ----------------------------------------------------
 
 /// `snes, nes, gb, gbc`.
-pub const systems_text = term_text.joinList(std.meta.fieldNames(System), ", ");
+pub const systems_text = term_text.joinList(@typeInfo(System).@"enum".field_names, ", ");
 
 /// `.sfc, .smc, .nes, .gb, .gbc`.
 pub const rom_extensions_text = term_text.joinList(&extension_names, ", ");

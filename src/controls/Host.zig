@@ -200,7 +200,6 @@ fn close(h: *Host, t: i96) Origin {
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
-const builtin = @import("builtin");
 const ConfigFile = @import("../config/Config.zig");
 const Modes = @import("../play/Modes.zig");
 const lr = @import("libretro");

@@ -7,7 +7,7 @@ Watch and control a running instance from any terminal, then detach and leave it
 
 ## Context
 - D5 — `temui attach` connects as a viewer; detaching never kills the instance.
-- D6 — the viewer uses the same protocol as `ctl` ([protocol.md](../protocol.md)). Item 12 built the transport: `attach {fps}` sends `frame` events that point into the shared-memory frame file, and an `exit` event with its reason; `src/control/client.zig` and `FrameShm.Reader` are the client side.
+- D6 — the viewer uses the same protocol as `ctl` ([protocol.md](../protocol.md)). Item 12 built the transport: `attach {fps}` sends `frame` events that point into the shared-memory frame file, and an `exit` event with its reason; `src/control/client.zig` and `frame_shm.Reader` are the client side.
 - D8 — each viewer sets its own presentation rate; speed control.
 - D10 — only one process plays audio; `--audio` moves audio to the attaching viewer.
 

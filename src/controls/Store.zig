@@ -123,7 +123,6 @@ fn write(s: *const Store, io: Io, gpa: Allocator, p: []const u8) !void {
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 const builtin = @import("builtin");
-const lua = @import("../config/lua.zig");
 const load = @import("../config/load.zig");
 const schema = @import("../config/schema.zig");
 
@@ -154,7 +153,7 @@ const Fixture = struct {
     }
 
     /// Runs `config.lua` and `controls.lua` in the dir; the store over them.
-    fn load_(f: *Fixture) !Store {
+    fn loadStore(f: *Fixture) !Store {
         const a = f.arena.allocator();
         const explicit = try Io.Dir.path.join(a, &.{ f.dir, "config.lua" });
         const l = switch (try load.load(testing.io, a, .{ .explicit = explicit, .env = .{}, .controls = true })) {
@@ -175,7 +174,7 @@ test "a remap is saved and read back; the header is written" {
     var f: Fixture = try .init();
     defer f.deinit();
     try f.write("config.lua", req);
-    var s = try f.load_();
+    var s = try f.loadStore();
     try testing.expect(s.required);
     try testing.expectEqual(null, s.get(.snes).saved);
 
@@ -186,7 +185,7 @@ test "a remap is saved and read back; the header is written" {
     try s.save(testing.io, testing.allocator);
 
     try testing.expect(std.mem.startsWith(u8, try f.read("controls.lua"), file.header));
-    const again = try f.load_();
+    const again = try f.loadStore();
     try testing.expect(again.mapping(.snes).eql(&m));
     try testing.expectEqual(Config.ControlsFrom.@"controls.lua", again.get(.snes).source);
     try testing.expectEqual(null, again.get(.nes).saved);
@@ -202,7 +201,7 @@ test "hand-edited values survive a save of another system; reset removes only it
         \\return { nes = { { keys = { a = "M",  b = "n" } } },
         \\  gb = { { keys = { start = "enter" } }, { keys = { a = "\\" } } } }
     );
-    var s = try f.load_();
+    var s = try f.loadStore();
     const nes = s.mapping(.nes).*;
     const gb = s.mapping(.gb).*;
     try testing.expect(nes.get(.{ .port = 0, .button = .a }).?.eql(.{ .char = 'm' }));
@@ -211,7 +210,7 @@ test "hand-edited values survive a save of another system; reset removes only it
     _ = m.bind(.{ .port = 1, .button = .a }, .{ .char = 'z' });
     s.set(.snes, m);
     try s.save(testing.io, testing.allocator);
-    var back = try f.load_();
+    var back = try f.loadStore();
     try testing.expect(back.mapping(.nes).eql(&nes));
     try testing.expect(back.mapping(.gb).eql(&gb));
     try testing.expect(back.mapping(.snes).eql(&m));
@@ -223,7 +222,7 @@ test "hand-edited values survive a save of another system; reset removes only it
     try testing.expect(back.mapping(.gb).eql(&def));
     try testing.expectEqual(Config.ControlsFrom.default, back.get(.gb).source);
     try back.save(testing.io, testing.allocator);
-    const last = try f.load_();
+    const last = try f.loadStore();
     try testing.expectEqual(null, last.get(.gb).saved);
     try testing.expect(last.mapping(.gb).eql(&def));
     try testing.expect(last.mapping(.nes).eql(&nes));
@@ -239,7 +238,7 @@ test "config.lua setting a system: overridden, and reset says so" {
         \\return { controls = c }
     );
     try f.write("controls.lua", "return { nes = { { keys = { a = 'm' } } }, gb = { { keys = { a = 'm' } } } }");
-    var s = try f.load_();
+    var s = try f.loadStore();
     try testing.expect(s.overridden(.nes));
     try testing.expect(!s.overridden(.gb));
     try testing.expect(s.mapping(.nes).get(.{ .port = 0, .button = .a }).?.eql(.{ .char = 'q' }));
@@ -254,7 +253,7 @@ test "a config that doesn't require controls; no path saves nothing" {
     var f: Fixture = try .init();
     defer f.deinit();
     try f.write("config.lua", "return {}");
-    const s = try f.load_();
+    const s = try f.loadStore();
     try testing.expect(!s.required);
     try testing.expect(!s.overridden(.snes));
 
@@ -282,7 +281,7 @@ test "a failed save keeps the session's change and the old file" {
     defer f.deinit();
     try f.write("config.lua", req);
     try f.write("controls.lua", "return {}");
-    var s = try f.load_();
+    var s = try f.loadStore();
     var m = s.mapping(.snes).*;
     _ = m.bind(.{ .port = 0, .button = .a }, .{ .char = 'm' });
     s.set(.snes, m);

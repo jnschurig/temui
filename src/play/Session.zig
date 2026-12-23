@@ -28,7 +28,7 @@ const statusline = @import("../ui/statusline.zig");
 const Game = @import("Game.zig");
 const Modes = @import("Modes.zig");
 const Terminal = @import("Terminal.zig");
-const Events = @import("events.zig");
+const Events = @import("Events.zig");
 const stdio = @import("stdio.zig");
 
 const Session = @This();
@@ -124,7 +124,7 @@ pub fn drawControls(s: *Session, game: ?*Game) !void {
 /// browser) or a termination, then drains the core's stdio if it has output.
 /// Null: quit (a termination signal, or the terminal input closed), logged
 /// to `log` (the host's `std.log.scoped`). The host then calls `serve`.
-pub fn wait(s: *Session, deadline: ?i96, game: ?*Game, game_shown: bool, comptime log: type) !?Events.Wake {
+pub fn wait(s: *Session, deadline: ?i96, game: ?*Game, game_shown: bool, log: type) !?Events.Wake {
     const socket = if (game) |g| g.beforeWait(!game_shown or s.controls.isOpen()) else null;
     // Set for each wait: a game comes and goes with its server.
     s.term.events.opts.control = if (game) |g| g.controlServer() else null;
@@ -165,7 +165,7 @@ pub fn resized(s: *Session, ws: ?caps.WinSize, game_shown: bool) !void {
 /// Hands each of `wake`'s keys to `h.key(in, t)` (`!bool`, true to quit),
 /// including the decoder's held key once it expires (POSIX). Returns true
 /// to quit. The raw bytes go to `log` (debug).
-pub fn feedKeys(s: *Session, wake: Events.Wake, t: i96, h: anytype, comptime log: type) !bool {
+pub fn feedKeys(s: *Session, wake: Events.Wake, t: i96, h: anytype, log: type) !bool {
     if (is_windows) {
         for (wake.keys) |in| if (try h.key(in, t)) return true;
         return false;
@@ -255,7 +255,7 @@ pub fn backToGame(s: *Session, handoff: ?keys.Event, t: i96) !Game.Outcome {
 }
 
 /// A termination signal came: nothing more is drawn (logged to `log`).
-pub fn terminated(comptime log: type) bool {
+pub fn terminated(log: type) bool {
     if (!session.terminationRequested()) return false;
     log.info("termination signal; quitting", .{});
     return true;

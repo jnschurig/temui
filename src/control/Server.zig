@@ -3,7 +3,7 @@
 //! does is its host's `Handler`.
 //!
 //! Everything runs on the loop's thread, between frames, and never blocks:
-//! `play/events.zig` waits on the sockets with everything else the loop
+//! `play/Events.zig` waits on the sockets with everything else the loop
 //! waits for, and reports `Wake.control` when there is something to
 //! `service`. A loop that never waits asks `dueForPoll` instead.
 //!
@@ -567,7 +567,7 @@ const testing = std.testing;
 const wait = @import("../testing/wait.zig");
 const logs = @import("../testing/logs.zig");
 const tmp_paths = @import("../testing/tmp.zig");
-const Events = @import("../play/events.zig");
+const Events = @import("../play/Events.zig");
 
 /// A server whose clock the test sets, and a host with simple answers. The
 /// clients block, so a test reads only what the server has already sent.

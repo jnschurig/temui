@@ -143,7 +143,7 @@ pub const Buttons = struct {
     down: host.Buttons = @splat(false),
 
     const wants = "a list of pressed buttons, or an object of button to true or false (" ++
-        term_text.joinList(std.meta.fieldNames(map.Button), " or ") ++ ")";
+        term_text.joinList(@typeInfo(map.Button).@"enum".field_names, " or ") ++ ")";
 
     pub fn of(pressed: []const map.Button) Buttons {
         var b: Buttons = .{};
@@ -421,7 +421,7 @@ const Decoder = struct {
     const Error = error{ OutOfMemory, Refused };
 
     fn refuse(d: *Decoder, code: ErrorCode, comptime fmt: []const u8, args: anytype) Error {
-        d.failure = .{ .code = code, .message = try std.fmt.allocPrint(d.arena, fmt, args) };
+        d.failure = .{ .code = code, .message = try d.arena.print(fmt, args) };
         return error.Refused;
     }
 
@@ -447,7 +447,7 @@ const Decoder = struct {
         if (c == .hello) if (o.get("protocol")) |p| if (p == .integer and p.integer != version) {
             d.failure = .{
                 .code = .unsupported_protocol,
-                .message = try std.fmt.allocPrint(d.arena, "protocol {d} isn't supported; this instance speaks {d}", .{ p.integer, version }),
+                .message = try d.arena.print("protocol {d} isn't supported; this instance speaks {d}", .{ p.integer, version }),
                 .supported = &.{version},
             };
             return error.Refused;
@@ -457,7 +457,7 @@ const Decoder = struct {
         }
     }
 
-    fn fields(d: *Decoder, comptime T: type, o: *const std.json.ObjectMap) Error!T {
+    fn fields(d: *Decoder, T: type, o: *const std.json.ObjectMap) Error!T {
         const info = @typeInfo(T).@"struct";
         for (o.keys()) |key| {
             if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "cmd")) continue;
@@ -482,7 +482,7 @@ const Decoder = struct {
 
     /// Stricter than std.json, which takes `"5"` or `5.0` for a whole
     /// number. Null: not a `T`.
-    fn value(d: *Decoder, comptime T: type, v: Value) Allocator.Error!?T {
+    fn value(d: *Decoder, T: type, v: Value) Allocator.Error!?T {
         if (T == []const u8) return if (v == .string) v.string else null;
         return switch (@typeInfo(T)) {
             .bool => if (v == .bool) v.bool else null,
@@ -499,13 +499,13 @@ const Decoder = struct {
     }
 };
 
-fn wantsOf(comptime T: type) []const u8 {
+fn wantsOf(T: type) []const u8 {
     if (T == []const u8) return "a string";
     return switch (@typeInfo(T)) {
         .bool => "true or false",
         .int => "a whole number, 0 or more",
         .float => "a number",
-        .@"enum" => term_text.joinList(term_text.quoted(std.meta.fieldNames(T)), " or "),
+        .@"enum" => term_text.joinList(term_text.quoted(@typeInfo(T).@"enum".field_names), " or "),
         else => T.wants,
     };
 }
@@ -559,7 +559,7 @@ pub const Hello = struct {
     temui: []const u8,
     instance: registry.Metadata,
     /// The commands it takes. Text: a newer instance has more.
-    commands: []const []const u8 = std.meta.fieldNames(Command),
+    commands: []const []const u8 = @typeInfo(Command).@"enum".field_names,
 };
 
 pub const SpaceInfo = struct {
@@ -602,7 +602,7 @@ pub const Info = struct {
     transports: []const []const u8,
 };
 
-/// A frame in the shared-memory file (`FrameShm.zig`): in `slot`, for as
+/// A frame in the shared-memory file (`frame_shm.zig`): in `slot`, for as
 /// long as the slot's sequence number is `seq`.
 pub const ShmFrame = struct {
     transport: enum { shm } = .shm,
@@ -796,7 +796,7 @@ pub fn parseResult(comptime cmd: Command, arena: Allocator, v: Value) MessageErr
     return fromValue(@FieldType(Result, @tagName(cmd)), arena, v);
 }
 
-fn fromValue(comptime T: type, arena: Allocator, v: Value) MessageError!T {
+fn fromValue(T: type, arena: Allocator, v: Value) MessageError!T {
     return std.json.parseFromValueLeaky(T, arena, v, lenient) catch |err| return bad(err);
 }
 
@@ -871,7 +871,7 @@ test "every command's request: its wire form, and back" {
         var out: Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
         try writeRequest(&out.writer, .{ .id = .{ .integer = 7 }, .args = c[0] });
-        const want = try std.fmt.allocPrint(testing.allocator, "{{\"id\":7,\"cmd\":{s}}}\n", .{c[1]});
+        const want = try testing.allocator.print("{{\"id\":7,\"cmd\":{s}}}\n", .{c[1]});
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, out.written());
         try expectArgs(want[0 .. want.len - 1], c[0]);
@@ -922,7 +922,7 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"attach\",\"fps\":241", "field 'fps' must be from 0.001 to 240" },
         .{ "\"kill\",\"force\":1", "field 'force' must be true or false" },
     }) |c| {
-        const line = try std.fmt.allocPrint(testing.allocator, "{{\"id\":1,\"cmd\":{s}}}", .{c[0]});
+        const line = try testing.allocator.print("{{\"id\":1,\"cmd\":{s}}}", .{c[0]});
         defer testing.allocator.free(line);
         try expectRefused(line, .invalid_request, c[1]);
     }
@@ -1065,7 +1065,7 @@ test "every command's reply: its wire form, and back" {
         seen.insert(c[0]);
         var out: Io.Writer.Allocating = .init(a);
         try writeReply(&out.writer, .{ .string = "r1" }, c[0]);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"id\":\"r1\",\"ok\":true,\"result\":{s}}}\n", .{c[1]}), out.written());
+        try testing.expectEqualStrings(try a.print("{{\"id\":\"r1\",\"ok\":true,\"result\":{s}}}\n", .{c[1]}), out.written());
         const m = try parseMessage(a, out.written());
         try testing.expect(m.reply.id.?.eql(.{ .string = "r1" }));
         switch (c[0]) {
@@ -1082,7 +1082,7 @@ test "every error code: its wire form, and back" {
     for (std.enums.values(ErrorCode)) |code| {
         var out: Io.Writer.Allocating = .init(a);
         try writeError(&out.writer, null, .{ .code = code, .message = "no" });
-        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"id\":null,\"ok\":false,\"error\":{{\"code\":\"{t}\",\"message\":\"no\"}}}}\n", .{code}), out.written());
+        try testing.expectEqualStrings(try a.print("{{\"id\":null,\"ok\":false,\"error\":{{\"code\":\"{t}\",\"message\":\"no\"}}}}\n", .{code}), out.written());
         const m = try parseMessage(a, out.written());
         try testing.expectEqual(null, m.reply.id);
         try testing.expectEqual(code, m.reply.outcome.failed.known().?);
@@ -1213,11 +1213,11 @@ test "docs/protocol.md has every command, event, error code and button, and its 
     try testing.expect(results.eql(.full));
     try testing.expect(events.eql(.full));
 
-    inline for (.{ Command, EventKind }) |T| for (std.meta.fieldNames(T)) |name|
+    inline for (.{ Command, EventKind }) |T| for (@typeInfo(T).@"enum".field_names) |name|
         try expectInDoc(doc, try arena.print("\n### `{s}`", .{name}));
-    inline for (.{ ErrorCode, ExitReason }) |T| for (std.meta.fieldNames(T)) |name|
+    inline for (.{ ErrorCode, ExitReason }) |T| for (@typeInfo(T).@"enum".field_names) |name|
         try expectInDoc(doc, try arena.print("\n| `{s}` |", .{name}));
-    inline for (.{ map.Button, Space, Transport }) |T| for (std.meta.fieldNames(T)) |name|
+    inline for (.{ map.Button, Space, Transport }) |T| for (@typeInfo(T).@"enum".field_names) |name|
         try expectInDoc(doc, try arena.print("`{s}`", .{name}));
 }
 

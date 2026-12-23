@@ -30,7 +30,7 @@ const GameSaves = @import("../play/GameSaves.zig");
 const rundir = @import("rundir.zig");
 const registry = @import("registry.zig");
 const proto = @import("proto.zig");
-const FrameShm = @import("FrameShm.zig");
+const frame_shm = @import("frame_shm.zig");
 const InputQueue = @import("InputQueue.zig");
 const Server = @import("Server.zig");
 const term_text = @import("../term/text.zig");
@@ -100,7 +100,7 @@ claim: registry.Claim,
 meta: registry.Metadata,
 server: Server,
 /// Null: it couldn't be created, so frames only go inline.
-shm: ?FrameShm.Writer,
+shm: ?frame_shm.Writer,
 queue: InputQueue = .{},
 /// By the client's slot.
 steps: [Server.max_clients]?Step = @splat(null),
@@ -161,7 +161,7 @@ pub fn start(i: *Instance, gpa: Allocator, io: Io, engine: *Engine, saves: *Game
     errdefer i.server.deinit();
 
     const g = host.avInfo().geometry;
-    i.shm = FrameShm.Writer.create(io, i.run.dir, i.claim.fileName(.frame), g.max_width, g.max_height) catch |err| shm: {
+    i.shm = frame_shm.Writer.create(io, i.run.dir, i.claim.fileName(.frame), g.max_width, g.max_height) catch |err| shm: {
         log.warn("no shared-memory frames: {s}", .{reason.of(err)});
         break :shm null;
     };
@@ -751,7 +751,7 @@ test "registered from start to stop, and hello says as what" {
     const m = try proto.parseMessage(arena.allocator(), (try c.line()).?);
     const h = try proto.parseResult(.hello, arena.allocator(), m.reply.outcome.ok);
     try testing.expectEqualDeep(f.i.meta, h.instance);
-    try testing.expectEqual(std.meta.fieldNames(proto.Command).len, h.commands.len);
+    try testing.expectEqual(@typeInfo(proto.Command).@"enum".field_names.len, h.commands.len);
     try testing.expectEqualStrings("bot", h.instance.name.?);
     try testing.expectEqualStrings("snes", h.instance.system.?);
     try testing.expectEqualStrings("temui test core", h.instance.core);
@@ -1187,7 +1187,7 @@ test "grab_frame: the latest frame, the same over both transports" {
     const at_slot = (try grabbed(&c, arena.allocator())).shm;
     var dir = try Io.Dir.cwd().openDir(testing.io, f.dir, .{});
     defer dir.close(testing.io);
-    var r: FrameShm.Reader = try .open(testing.io, dir, &f.i.claim.fileName(.frame));
+    var r: frame_shm.Reader = try .open(testing.io, dir, &f.i.claim.fileName(.frame));
     defer r.close();
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);

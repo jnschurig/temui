@@ -27,7 +27,6 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
-const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
 const common = @import("../ui/common.zig");
 const panel = @import("../ui/panel.zig");
@@ -317,10 +316,6 @@ const Harness = struct {
     fn destroy(h: *Harness) void {
         h.bytes.deinit();
         testing.allocator.destroy(h);
-    }
-
-    fn press(h: *Harness, e: keys.Event) void {
-        _ = h.ctl.press(e);
     }
 
     fn char(h: *Harness, c: u21) void {

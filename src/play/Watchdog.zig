@@ -20,7 +20,7 @@ const Io = std.Io;
 const session = @import("../term/session.zig");
 const key_decoder = @import("../term/key_decoder.zig");
 const console_keys = @import("../term/console_keys.zig");
-const Events = @import("events.zig");
+const Events = @import("Events.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const c = std.c;

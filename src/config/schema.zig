@@ -644,7 +644,7 @@ fn positive(v: Value) ?f64 {
     return if (x >= min_number and x <= max_number) x else null;
 }
 
-const renderer_names = term_text.joinList(term_text.quoted(&[_][]const u8{"auto"} ++ std.meta.fieldNames(Backend)), " or ");
+const renderer_names = term_text.joinList(term_text.quoted(&[_][]const u8{"auto"} ++ @typeInfo(Backend).@"enum".field_names), " or ");
 
 /// A renderer name; null is `auto`.
 fn renderer(v: Value) error{Invalid}!?Backend {
@@ -681,8 +681,8 @@ pub fn quickKey(text: []const u8) ?keyname.Key {
 const max_autosave_interval = 86400;
 
 /// `"a", "b" or "c"`.
-fn choices(comptime E: type) []const u8 {
-    return comptime term_text.joinList(term_text.quoted(std.meta.fieldNames(E)), " or ");
+fn choices(E: type) []const u8 {
+    return comptime term_text.joinList(term_text.quoted(@typeInfo(E).@"enum".field_names), " or ");
 }
 
 // ---- Keys ----------------------------------------------------------------------
@@ -817,7 +817,7 @@ fn boolKey(comptime p: []const u8, comptime doc: []const u8) Key {
     return .{ .path = p, .doc = doc, .expected = "true or false", .text = .boolean, .apply = S.apply };
 }
 
-fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, comptime all_commands: bool) Key {
+fn enumKey(comptime p: []const u8, E: type, comptime doc: []const u8, comptime all_commands: bool) Key {
     const S = struct {
         fn apply(ctx: *Ctx, v: Value) Fail!void {
             if (v != .string) return error.Invalid;
@@ -828,7 +828,7 @@ fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, c
 }
 
 const component_expected = "a component: " ++ choices(statusline.Component);
-const segments = std.meta.fieldNames(statusline.Layout);
+const segments = @typeInfo(statusline.Layout).@"struct".field_names;
 
 fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
     const S = struct {

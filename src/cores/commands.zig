@@ -159,8 +159,6 @@ fn notInstalled(ctx: *const Context, core: []const u8) !void {
 // ---- install ---------------------------------------------------------
 
 /// The failure was printed and logged; move on to the next name.
-const Reported = log_mod.Reported;
-
 pub const windows_aarch64_msg = "the libretro buildbot publishes no cores for windows-aarch64; download an ARM64 core yourself and pass --core <path>";
 pub const macos_note = "macOS cores are not signed by libretro; pinned by hash only";
 
