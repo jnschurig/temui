@@ -239,9 +239,9 @@ pub fn nextDeadline(s: *const Server) ?i96 {
     return at;
 }
 
-/// For a loop that never waits: whether to look at the sockets now, with a
-/// wait that returns at once. At most once per ms, so an unthrottled run
-/// doesn't make a system call every frame.
+/// For a loop that never waits: whether to `service` the sockets now, which
+/// never blocks. At most once per ms, so an unthrottled run doesn't make a
+/// system call every frame.
 pub fn dueForPoll(s: *Server, now_ns: i96) bool {
     if (now_ns < s.poll_after) return false;
     s.poll_after = now_ns + poll_interval_ns;

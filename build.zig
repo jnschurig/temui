@@ -7,8 +7,10 @@
 //!   check-tests         every file with tests is imported by its test root
 //!   cross               the six release targets, zig-out/<os>-<arch>/;
 //!                       cross-linux, cross-windows and cross-macos build two
-//!   bench               zig-out/bin/temui-bench (renderer benchmarks)
+//!   bench               zig-out/bin/temui-bench (renderer, wake and control
+//!                       server benchmarks)
 //!   bench-wake          run temui-bench wake (pass options after --)
+//!   bench-control       run temui-bench control (pass options after --)
 //!   bench-test          temui-bench's unit tests, after check-tests
 //!
 //! Options beside the standard -Dtarget and -Doptimize:
@@ -164,40 +166,45 @@ fn addCheckTests(b: *std.Build) *std.Build.Step {
     return step;
 }
 
-/// `temui-bench` (bench/): renderer encode and live-terminal benchmarks.
+/// `temui-bench` (bench/): renderer encode, live-terminal, wake and control
+/// server benchmarks.
 /// Never built by the default, `test` or `cross` steps. CI runs `bench-test`
 /// on Linux and macOS, so a change to temui that breaks the bench fails there.
 fn addBench(b: *std.Build, target: std.Build.ResolvedTarget, check_tests: *std.Build.Step) void {
     // Measurements need optimized code, so the bench has its own optimize
     // option; `-Doptimize` (temui's) does not apply to it.
     const optimize = b.option(std.lang.Optimize, "bench-optimize", "Optimize mode for temui-bench (default fast)") orelse .fast;
-    const testcore = makeTestCore(b, target, optimize);
-    const options = b.addOptions();
-    options.addOption([]const u8, "optimize", @tagName(optimize));
-    options.addOptionPath("test_core_path", testcore.getEmittedBin());
-    options.addOptionPath("testcore_rom", b.path("testdata/testcore.rom"));
-
-    const exe = b.addExecutable(.{ .name = "temui-bench", .root_module = benchModule(b, target, optimize, options) });
-    b.step("bench", "Build temui-bench (renderer benchmarks)").dependOn(&b.addInstallArtifact(exe, .{}).step);
+    const exe = b.addExecutable(.{ .name = "temui-bench", .root_module = benchModule(b, target, optimize) });
+    b.step("bench", "Build temui-bench (renderer, wake and control server benchmarks)").dependOn(&b.addInstallArtifact(exe, .{}).step);
     // Speed checks that tests don't make (D14): reported, never failed on.
     const wake = b.addRunArtifact(exe);
     wake.addArg("wake");
     wake.addPassthruArgs();
     b.step("bench-wake", "Run temui-bench wake (deadline wake accuracy; pass options after --)").dependOn(&wake.step);
 
+    const control = b.addRunArtifact(exe);
+    control.addArg("control");
+    control.addPassthruArgs();
+    b.step("bench-control", "Run temui-bench control (the control server's cost; pass options after --)").dependOn(&control.step);
+
     // Its own tests (scenes, stats) keep safety checks on.
-    const tests = b.addTest(.{ .root_module = benchModule(b, target, .debug, options) });
+    const tests = b.addTest(.{ .root_module = benchModule(b, target, .debug) });
     const test_step = b.step("bench-test", "Run temui-bench unit tests");
     test_step.dependOn(check_tests);
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
+/// The bench, with the temui and the test core it runs built as it is.
 fn benchModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
-    options: *std.Build.Step.Options,
 ) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption([]const u8, "optimize", @tagName(optimize));
+    options.addOptionPath("temui_exe", makeExe(b, target, optimize).getEmittedBin());
+    options.addOptionPath("test_core_path", makeTestCore(b, target, optimize).getEmittedBin());
+    options.addOptionPath("testcore_rom", b.path("testdata/testcore.rom"));
     return b.createModule(.{
         .root_source_file = b.path("bench/main.zig"),
         .target = target,

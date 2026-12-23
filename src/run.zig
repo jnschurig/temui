@@ -206,12 +206,17 @@ const Run = struct {
 
     /// Waits until there is something to do. Unthrottled there always is:
     /// then it only looks at the sockets, and not more than once per ms.
+    /// Not with a wait that returns at once: on macOS that gives up the CPU
+    /// for some 10 us, 1 % of the run, where `service` takes 1 us to find
+    /// nothing (docs/bench/12-control.md).
     fn wait(r: *Run) !Events.Wake {
         const e = &r.engine;
         const now = r.clock.now();
         if (e.speed() == .max and !e.paused()) {
-            if (r.instance) |i| if (i.server.dueForPoll(now)) return r.events.wait(now);
-            return .{ .terminate = session.terminationRequested() };
+            return .{
+                .control = if (r.instance) |i| i.server.dueForPoll(now) else false,
+                .terminate = session.terminationRequested(),
+            };
         }
         var d = time.earliest(e.nextDeadline(now), r.saves.nextCheck());
         // A client may be waiting for its state to be written.

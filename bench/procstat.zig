@@ -18,6 +18,7 @@ extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *anyopaque) c_i
 /// processes such as `login`, which sits between a terminal and its shell.
 const PROC_PIDT_SHORTBSDINFO = 13;
 const RUSAGE_INFO_V2 = 2;
+const RUSAGE_INFO_V4 = 4;
 
 /// `struct proc_bsdshortinfo` (64 bytes).
 const ShortInfo = extern struct {
@@ -37,7 +38,19 @@ const RusageV2 = extern struct {
     _rest: [160 - 32]u8,
 };
 
+/// `struct rusage_info_v4` (296 bytes).
+const RusageV4 = extern struct {
+    uuid: [16]u8,
+    user_time: u64,
+    system_time: u64,
+    _more: [248 - 32]u8,
+    instructions: u64,
+    cycles: u64,
+    _rest: [296 - 264]u8,
+};
+
 comptime {
+    std.debug.assert(@sizeOf(RusageV4) == 296 and @offsetOf(RusageV4, "instructions") == 248);
     std.debug.assert(@sizeOf(ShortInfo) == 64 and @offsetOf(ShortInfo, "comm") == 16);
     std.debug.assert(@sizeOf(RusageV2) == 160 and @offsetOf(RusageV2, "user_time") == 16);
 }
@@ -169,6 +182,37 @@ pub fn cpuNs(pids: []const Proc) u64 {
     return total;
 }
 
+/// What a process has used since it started.
+pub const Usage = struct { cpu_ns: u64, instructions: u64, cycles: u64 };
+
+/// Whether `usage` and `usageAtExit` work on this OS.
+pub const has_usage = is_macos;
+
+/// Null: there is no such process, or this OS doesn't say (`has_usage`).
+/// One that has exited but wasn't waited for still counts.
+pub fn usage(pid: i32) ?Usage {
+    if (comptime !is_macos) return null;
+    var ru: RusageV4 = undefined;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, &ru) != 0) return null;
+    return .{ .cpu_ns = ticksToNs(ru.user_time + ru.system_time), .instructions = ru.instructions, .cycles = ru.cycles };
+}
+
+extern "c" fn waitid(idtype: c_int, id: c_uint, info: *align(8) [104]u8, options: c_int) c_int;
+
+/// Waits until the child `pid` has exited, and leaves it to be waited for;
+/// all it used. Null as `usage`, then without waiting.
+pub fn usageAtExit(pid: i32) ?Usage {
+    if (comptime !is_macos) return null;
+    const P_PID = 1;
+    const WEXITED = 0x4;
+    const WNOWAIT = 0x20;
+    var info: [104]u8 align(8) = undefined; // siginfo_t
+    while (waitid(P_PID, @intCast(pid), &info, WEXITED | WNOWAIT) != 0) {
+        if (std.c.errno(@as(c_int, -1)) != .INTR) return null;
+    }
+    return usage(pid);
+}
+
 /// This process's user+system CPU in ns (all threads); 0 on Windows.
 pub fn selfCpuNs() u64 {
     if (comptime builtin.os.tag == .windows) return 0;
@@ -210,6 +254,18 @@ test "cpu time of this process increases after a busy loop" {
     // Both clocks moved forward. How far depends on the machine's load (D14).
     try testing.expect(b > a);
     try testing.expect(s1 > s0);
+}
+
+test "usage of this process grows; a process that isn't there has none" {
+    if (!has_usage) return error.SkipZigTest;
+    const a = usage(c.getpid()).?;
+    spin(5);
+    const b = usage(c.getpid()).?;
+    try testing.expect(b.cpu_ns > a.cpu_ns);
+    try testing.expect(b.instructions > a.instructions);
+    try testing.expect(b.cycles > a.cycles);
+    try testing.expectEqual(null, usage(-5));
+    try testing.expectEqual(null, usageAtExit(c.getpid())); // not a child
 }
 
 test "names, parents, overrides" {

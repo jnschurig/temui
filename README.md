@@ -40,12 +40,13 @@ zig build                                 # native binary: zig-out/bin/temui
 zig build test                            # unit tests, several processes at once (-Dtest-shards=N)
 zig build cross -Doptimize=ReleaseSafe    # all six targets: zig-out/<os>-<arch>/ (macOS host)
 zig build cross-linux cross-windows -Doptimize=ReleaseSafe   # the four that build on any host
-zig build bench                           # renderer benchmarks: zig-out/bin/temui-bench
+zig build bench                           # benchmarks: zig-out/bin/temui-bench
+zig build bench-control                   # what the control server costs (about a minute)
 ```
 
 The two macOS targets need the macOS SDK (for Core Audio's headers, used by miniaudio), so they build only on a Mac; `cross-macos` builds just those. Linux and Windows build from any host.
 
-`temui-bench encode` times each renderer backend without a terminal; `temui-bench live` draws in the current terminal at a paced 60 fps and reports frame rate, frame-interval p99 and CPU (`temui-bench --help`).
+`temui-bench encode` times each renderer backend without a terminal; `temui-bench live` draws in the current terminal at a paced 60 fps and reports frame rate, frame-interval p99 and CPU; `temui-bench control` measures what the control server costs a headless run ([results](docs/bench/12-control.md)). `temui-bench --help` lists the options.
 
 ## Cores
 
