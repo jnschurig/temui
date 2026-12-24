@@ -1,6 +1,3 @@
-//! Everything a `temui core` command touches, injected so tests can point
-//! it at a tmp cores dir, a loopback server, a test key and another platform.
-
 const std = @import("std");
 const Io = std.Io;
 const Writer = Io.Writer;
@@ -14,38 +11,22 @@ const Context = @This();
 
 gpa: std.mem.Allocator,
 io: Io,
-/// The cores directory, opened for iteration, or null when it doesn't exist
-/// (`list` and `remove` treat that as nothing installed).
 cores_dir: ?Io.Dir,
 cores_path: []const u8,
 source: Source,
-/// A fixed clock for tests; null is the real clock.
 fixed_now: ?Io.Timestamp = null,
-/// Results.
 out: *Writer,
-/// Errors, notes and the progress line.
 err: *Writer,
-/// Whether `err` is a terminal, so a progress line may be drawn on it.
 stderr_tty: bool,
-/// Download progress for another thread to read (install on launch). When
-/// set, no progress line is drawn on `err`.
 counters: ?*Fetcher.Counters = null,
 
-/// Where cores come from and how they are checked: the same for
-/// `temui core` and the browser's install on launch (`Source.fromProcess`).
 pub const Source = struct {
     platform: catalog.Platform,
-    /// The buildbot's nightly root, without a trailing `/`.
     base_url: []const u8,
     keys: []const sig.Key,
     fetch: Fetcher.Options,
-    /// Size caps, counted as bytes stream; tests lower them.
     limits: Limits = .{},
 
-    /// The real process: the base URL (`chooseBaseUrl`, with `configured`
-    /// the config's `cores.buildbot_url`), the native platform, libretro's
-    /// keys and the environment's proxies. `InvalidBaseUrl`: `badBaseUrl`
-    /// explains.
     pub fn fromProcess(environ_map: *const std.process.Environ.Map, configured: ?[]const u8) error{InvalidBaseUrl}!Source {
         return .{
             .platform = .native(),
@@ -69,20 +50,15 @@ pub fn now(c: *const Context) Io.Timestamp {
     return c.fixed_now orelse Io.Timestamp.now(c.io, .real);
 }
 
-/// The store over `cores_dir`, or null when there is no cores dir.
 pub fn store(c: *const Context) ?Store {
     const dir = c.cores_dir orelse return null;
     return .{ .io = c.io, .dir = dir, .path = c.cores_path, .platform = c.source.platform };
 }
 
 pub const FromProcessError = error{
-    /// `TEMUI_BUILDBOT_URL` fails `fetch.checkUrl`; `badBaseUrl` explains.
     InvalidBaseUrl,
 } || Io.Dir.OpenError || Io.Dir.CreateDirPathOpenError || Io.Cancelable;
 
-/// The real process: `Source.fromProcess`. With `create`, the cores dir is
-/// created if missing (install, update); otherwise a missing one is
-/// `cores_dir = null`. Call `deinit`.
 pub fn fromProcess(
     gpa: std.mem.Allocator,
     io: Io,
@@ -94,7 +70,6 @@ pub fn fromProcess(
     err: *Writer,
 ) FromProcessError!Context {
     const source = try Source.fromProcess(environ_map, configured);
-    // Before the dir is opened, so a failure here can't leak it.
     const stderr_tty = try Io.File.stderr().isTty(io);
     const cwd = Io.Dir.cwd();
     const dir: ?Io.Dir = if (create)
@@ -121,8 +96,6 @@ pub fn deinit(c: *Context) void {
     c.cores_dir = null;
 }
 
-/// The base URL from `TEMUI_BUILDBOT_URL` (unset or empty means the
-/// default), with trailing slashes dropped.
 pub fn baseUrl(env_value: ?[]const u8) error{InvalidBaseUrl}![]const u8 {
     const v = env_value orelse return default_base_url;
     if (v.len == 0) return default_base_url;
@@ -131,17 +104,11 @@ pub fn baseUrl(env_value: ?[]const u8) error{InvalidBaseUrl}![]const u8 {
     return trimmed;
 }
 
-/// `TEMUI_BUILDBOT_URL` when set and not empty (checked here), else
-/// `configured` (the config's `cores.buildbot_url`, checked when the config
-/// was read), else the default.
 pub fn chooseBaseUrl(env_value: ?[]const u8, configured: ?[]const u8) error{InvalidBaseUrl}![]const u8 {
     if (env_value) |v| if (v.len > 0) return baseUrl(v);
     return configured orelse default_base_url;
 }
 
-/// The message for `InvalidBaseUrl`, with `{f}`: `env_value` (the
-/// environment's `TEMUI_BUILDBOT_URL`) redacted, no `temui: ` prefix and no
-/// newline.
 pub fn badBaseUrl(env_value: []const u8) BadBaseUrl {
     return .{ .env_value = env_value };
 }
@@ -172,7 +139,6 @@ test "chooseBaseUrl: the environment, then the config, then the default" {
     try testing.expectEqualStrings("https://cfg.example", try chooseBaseUrl(null, "https://cfg.example"));
     try testing.expectEqualStrings("https://cfg.example", try chooseBaseUrl("", "https://cfg.example"));
     try testing.expectEqualStrings(default_base_url, try chooseBaseUrl(null, null));
-    // A bad environment value is an error, never a fallback to the config.
     try testing.expectError(error.InvalidBaseUrl, chooseBaseUrl("http://env.example", "https://cfg.example"));
 }
 

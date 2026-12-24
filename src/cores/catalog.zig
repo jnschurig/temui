@@ -1,12 +1,7 @@
-//! What the buildbot offers and how names map to it: platforms, the built-in
-//! system→core map, ROM extensions and core-name rules. Pure, so every
-//! platform is testable on any host.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const term_text = @import("../term/text.zig");
 
-/// The six release targets (D2).
 pub const Platform = enum {
     linux_x86_64,
     linux_aarch64,
@@ -15,8 +10,6 @@ pub const Platform = enum {
     windows_x86_64,
     windows_aarch64,
 
-    /// The platform this binary was built for. Other targets are a compile
-    /// error, since temui only ships the six above.
     pub fn native() Platform {
         const arch = builtin.cpu.arch;
         return switch (builtin.os.tag) {
@@ -27,8 +20,6 @@ pub const Platform = enum {
         };
     }
 
-    /// The directory under the buildbot's nightly root, or null where the
-    /// buildbot publishes nothing (windows-aarch64).
     pub fn buildbotDir(p: Platform) ?[]const u8 {
         return switch (p) {
             .linux_x86_64 => "linux/x86_64",
@@ -48,7 +39,6 @@ pub const Platform = enum {
         };
     }
 
-    /// Whether the buildbot publishes `.sig` files for this platform.
     pub fn signed(p: Platform) bool {
         return switch (p) {
             .linux_x86_64, .linux_aarch64, .windows_x86_64 => true,
@@ -56,7 +46,6 @@ pub const Platform = enum {
         };
     }
 
-    /// `linux-aarch64`, as used in messages and in `zig build cross`.
     pub fn name(p: Platform) []const u8 {
         return switch (p) {
             .linux_x86_64 => "linux-x86_64",
@@ -75,7 +64,6 @@ pub const System = enum {
     gb,
     gbc,
 
-    /// The default core, then its alternative (if any).
     pub fn cores(s: System) []const []const u8 {
         return switch (s) {
             .snes => &.{"snes9x"},
@@ -88,7 +76,6 @@ pub const System = enum {
         return s.cores()[0];
     }
 
-    /// The alternative core, or null.
     pub fn alternative(s: System) ?[]const u8 {
         const c = s.cores();
         return if (c.len > 1) c[1] else null;
@@ -99,13 +86,11 @@ pub const System = enum {
     }
 };
 
-/// The ROM extensions and their systems.
 const rom_extensions = [_]struct { []const u8, System }{
     .{ ".sfc", .snes }, .{ ".smc", .snes }, .{ ".nes", .nes },
     .{ ".gb", .gb },    .{ ".gbc", .gbc },
 };
 
-/// The system a ROM's extension maps to (case-insensitive), or null.
 pub fn systemForRom(path: []const u8) ?System {
     const ext = std.Io.Dir.path.extension(path);
     for (rom_extensions) |m| if (std.ascii.eqlIgnoreCase(ext, m[0])) return m[1];
@@ -114,15 +99,10 @@ pub fn systemForRom(path: []const u8) ?System {
 
 pub const max_core_name = 64;
 
-// ---- For messages ----------------------------------------------------
-
-/// `snes, nes, gb, gbc`.
 pub const systems_text = term_text.joinList(@typeInfo(System).@"enum".field_names, ", ");
 
-/// `.sfc, .smc, .nes, .gb, .gbc`.
 pub const rom_extensions_text = term_text.joinList(&extension_names, ", ");
 
-/// `.sfc, .smc, .nes, .gb or .gbc`.
 pub const rom_extensions_or = term_text.joinList(&extension_names, " or ");
 
 const extension_names = blk: {
@@ -131,11 +111,8 @@ const extension_names = blk: {
     break :blk out;
 };
 
-/// What `validCoreName` takes: `[a-z0-9_], 1-64 characters`.
 pub const core_name_rule = std.fmt.comptimePrint("[a-z0-9_], 1-{d} characters", .{max_core_name});
 
-/// A buildbot core name: `[a-z0-9_]`, 1–64 characters. Anything else could
-/// smuggle a path or URL piece into the download URL or the cores dir.
 pub fn validCoreName(n: []const u8) bool {
     if (n.len == 0 or n.len > max_core_name) return false;
     for (n) |c| switch (c) {
@@ -145,10 +122,8 @@ pub fn validCoreName(n: []const u8) bool {
     return true;
 }
 
-/// A command-line name: a system, which picks its default core, or a core.
 pub const Resolved = struct {
     core: []const u8,
-    /// Set when the argument named a system.
     system: ?System = null,
 };
 
@@ -158,7 +133,6 @@ pub fn resolveArg(arg: []const u8) error{InvalidName}!Resolved {
     return .{ .core = arg };
 }
 
-/// The systems `core` serves in the built-in map (empty for other cores).
 pub fn systemsFor(core: []const u8) std.EnumSet(System) {
     var set: std.EnumSet(System) = .empty;
     for (std.enums.values(System)) |s| {
@@ -167,12 +141,6 @@ pub fn systemsFor(core: []const u8) std.EnumSet(System) {
     return set;
 }
 
-/// The system `rom` is played as. `--core` (`core_arg`, empty when not
-/// given) wins when it names a system or a catalog core, as it picks the
-/// core; then the ROM's extension. A core shared by several systems
-/// (`gambatte`: GB and GBC) leaves the choice to the extension. Null when
-/// neither places it (a core path with an unknown extension, the test
-/// core). `saves/layout` and `controls/map` both place a ROM by this rule.
 pub fn placeRom(rom: []const u8, core_arg: []const u8) ?System {
     if (System.fromName(core_arg)) |s| return s;
     const by_ext = systemForRom(rom);
@@ -182,16 +150,12 @@ pub fn placeRom(rom: []const u8, core_arg: []const u8) ?System {
     return it.next() orelse by_ext;
 }
 
-/// Room for the longest library file name.
 pub const LibNameBuf = [max_core_name + "_libretro.dylib".len]u8;
 
-/// `{core}_libretro.{ext}`. `core` must be a valid core name.
 pub fn libFileName(buf: *LibNameBuf, core: []const u8, platform: Platform) []const u8 {
     std.debug.assert(validCoreName(core));
     return std.mem.print(buf, "{s}_libretro.{s}", .{ core, platform.libExt() }) catch unreachable;
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -236,7 +200,6 @@ test "placeRom: --core first, then the extension" {
     try testing.expectEqual(System.nes, placeRom("/r/Game.bin", "nes").?);
     try testing.expectEqual(System.nes, placeRom("/r/Game.bin", "fceumm").?);
     try testing.expectEqual(System.snes, placeRom("/r/Game.gb", "snes").?);
-    // A core shared by GB and GBC keeps the extension's choice.
     try testing.expectEqual(System.gbc, placeRom("/r/Game.gbc", "gambatte").?);
     try testing.expectEqual(System.gb, placeRom("/r/Game.gb", "gambatte").?);
     try testing.expectEqual(System.gb, placeRom("/r/Game.bin", "gambatte").?);

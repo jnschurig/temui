@@ -1,14 +1,7 @@
-//! Formatting for core-acquisition output: untrusted text made safe to print
-//! or log, URLs without credentials, hash prefixes and dates.
-
 const std = @import("std");
 const clean = @import("../term/text.zig");
 const time = @import("../time.zig");
 
-/// Prints `s` with control characters (C0, DEL, C1 including ESC) and
-/// invalid UTF-8 replaced by `?`, so text from the network or a core can't
-/// inject terminal escape sequences. A raw 0x80–0x9F byte is invalid UTF-8,
-/// so it is caught too.
 const Sanitized = struct {
     s: []const u8,
 
@@ -21,8 +14,6 @@ pub fn sanitized(s: []const u8) Sanitized {
     return .{ .s = s };
 }
 
-/// Prints a URL without its `user:password@` part, sanitized. Used for every
-/// URL that is printed or logged (proxy URLs carry credentials).
 const Redacted = struct {
     url: []const u8,
 
@@ -46,20 +37,16 @@ pub fn redacted(url: []const u8) Redacted {
 
 const hex_prefix_len = 12;
 
-/// The first 12 lowercase hex characters of a SHA-256.
 pub fn hexPrefix(hash: [32]u8) [hex_prefix_len]u8 {
     return std.fmt.bytesToHex(hash[0 .. hex_prefix_len / 2].*, .lower);
 }
 
-/// `YYYY-MM-DD` (UTC) for seconds since the Unix epoch.
 pub fn dateOf(epoch_s: u64) [10]u8 {
     const t = time.utcParts(epoch_s);
     var buf: [10]u8 = undefined;
     _ = std.mem.print(&buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ t.year, t.month, t.day }) catch unreachable;
     return buf;
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -71,15 +58,10 @@ fn expectFmt(want: []const u8, value: anytype) !void {
 
 test "sanitized replaces escape sequences and control characters" {
     try expectFmt("plain 1.2.3", sanitized("plain 1.2.3"));
-    // CSI clear screen.
     try expectFmt("v?[2J1", sanitized("v\x1b[2J1"));
-    // OSC 52 (clipboard write), BEL-terminated.
     try expectFmt("?]52;c;aGk=?", sanitized("\x1b]52;c;aGk=\x07"));
-    // CR, LF, TAB, DEL.
     try expectFmt("a?b?c?d?", sanitized("a\rb\nc\td\x7f"));
-    // C1 CSI as a code point (U+009B) and as a raw byte.
     try expectFmt("??", sanitized("\u{9b}\x9b"));
-    // Printable UTF-8 is kept.
     try expectFmt("Gambatte é", sanitized("Gambatte é"));
 }
 
@@ -90,7 +72,6 @@ test "redacted drops credentials" {
     try expectFmt("https://h/x", redacted("https://u:p@a@h/x"));
     try expectFmt("https://buildbot.libretro.com/nightly", redacted("https://buildbot.libretro.com/nightly"));
     try expectFmt("proxy:1", redacted("u:p@proxy:1"));
-    // Redirect URLs are untrusted too.
     try expectFmt("https://h/?", redacted("https://h/\x1b"));
 }
 

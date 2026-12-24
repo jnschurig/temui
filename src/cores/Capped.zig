@@ -1,11 +1,3 @@
-//! A writer that forwards to `inner` and fails once more than `max_bytes`
-//! would have passed through. The count is of bytes actually written, never
-//! a declared size (`Content-Length`, a zip header), so a zip bomb or an
-//! endless body stops at the cap. Shared by extraction and HTTP fetch.
-//!
-//! `Writer` errors are only `WriteFailed`; check `exceeded` to tell the cap
-//! apart from a failure of `inner`.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const Capped = @This();
@@ -24,7 +16,6 @@ pub fn init(inner: *Writer, max_bytes: u64, buffer: []u8) Capped {
     };
 }
 
-/// `error.TooLarge` if the cap was hit, else the `WriteFailed` it was given.
 pub fn mapError(c: *const Capped, err: Writer.Error) error{ TooLarge, WriteFailed } {
     return if (c.exceeded) error.TooLarge else err;
 }
