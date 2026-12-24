@@ -1,17 +1,3 @@
-//! temui-bench: renderer benchmarks (roadmap item 04).
-//!
-//!   encode  encodes N frames per backend/transport into memory and reports
-//!           ms/frame and bytes/frame; no terminal needed, any OS.
-//!   live    draws frames in the real terminal at a paced 60 fps through
-//!           the production renderer and measures what the terminal
-//!           acknowledges (spike 02's method); POSIX only.
-//!   wake    times the play loop's deadline wakes (`Events.wait`): how
-//!           late they land, and the CPU the waiting uses.
-//!   control runs headless temuis and measures what the control server
-//!           costs them, unused, watched and side by side.
-//!
-//! Built only by `zig build bench` (ReleaseFast unless -Dbench-optimize).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const temui = @import("temui");
@@ -30,7 +16,6 @@ pub const std_options: std.Options = .{
     .logFn = temui.log.logFn,
 };
 
-/// Restores the terminal (if `live` has a session) before the default panic.
 pub const panic = std.debug.FullPanic(panicRestoring);
 
 fn panicRestoring(msg: []const u8, first_trace_addr: ?usize) noreturn {
@@ -85,10 +70,8 @@ const Options = struct {
     cells: ?[2]u32 = null,
     out: ?[]const u8 = null,
     log_file: ?[]const u8 = null,
-    /// Null: the mode's default.
     frames: ?u32 = null,
     rounds: u32 = 5,
-    /// Null: the mode's default.
     duration_s: ?f64 = null,
     fps: f64 = 60,
     renderer: ?caps.Backend = null,
@@ -108,7 +91,6 @@ fn parseDims(s: []const u8) ?[2]u32 {
     return .{ a, b };
 }
 
-/// Returns the options, or a message for the user.
 fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, err: []const u8, help } {
     if (args.len == 0) return .{ .err = "missing mode (encode, live, wake or control)" };
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .help;
@@ -279,7 +261,6 @@ pub fn main(init: std.process.Init) !u8 {
                 .max_inflight = opts.max_inflight,
                 .term_pids = opts.term_pids[0..opts.term_pid_count],
             }, bench_options.optimize) catch |err| {
-                // anyerror: on Windows `live.run` can only fail one way.
                 const e: anyerror = err;
                 if (e == error.NotATerminal) {
                     try stderr.writeAll("temui-bench: live needs a terminal on stdin and stdout (POSIX)\n");
@@ -297,7 +278,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ok => if (res.pass) 0 else 1,
             };
         },
-        .wake, .control => unreachable, // handled above
+        .wake, .control => unreachable,
     }
 }
 
@@ -306,8 +287,6 @@ fn writeLine(w: *Io.Writer, value: anytype) !void {
     try w.writeByte('\n');
     try w.flush();
 }
-
-// ---------------------------------------------------------------- encode
 
 const EncodeResult = struct {
     type: []const u8 = "encode",
@@ -325,7 +304,6 @@ const EncodeResult = struct {
     ms_per_frame: f64,
     max_ms: f64,
     bytes_per_frame: f64,
-    /// Kitty: a runtime error moved it off the requested transport.
     fell_back: bool,
 };
 
@@ -341,7 +319,6 @@ const encode_cases = [_]EncodeCase{
     .{ .backend = .ascii, .ascii_color = .none },
 };
 
-/// Spike 02's encode targets (ms/frame), where there is one.
 fn target(c: EncodeCase) ?f64 {
     if (c.backend != .kitty) return null;
     return switch (c.transport.?) {
@@ -378,7 +355,6 @@ fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options
         var r: Renderer = try .init(gpa, io, choice, .{ .kitty = .{ .prefix = "temui-bench" } });
         defer r.deinit();
 
-        // Warm-up: the first frame is a full redraw and sizes the buffers.
         aw.clearRetainingCapacity();
         try r.present(&aw.writer, loop.frame(0), rect, .{});
         reapAll(&r);
@@ -394,8 +370,6 @@ fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options
             total_ns += dt;
             max_ns = @max(max_ns, dt);
             bytes += aw.written().len;
-            // Nothing reads the shm/file objects here; unlink them now
-            // (untimed) instead of letting thousands pile up.
             reapAll(&r);
         }
         const fell_back = if (r.impl == .kitty) r.impl.kitty.transport() != c.transport.? else false;
@@ -435,8 +409,6 @@ fn encode(gpa: std.mem.Allocator, io: Io, loop: *const scene.Loop, opts: Options
 fn reapAll(r: *Renderer) void {
     if (r.impl == .kitty and temui.render.kitty.posix) r.impl.kitty.reap(std.math.maxInt(i96));
 }
-
-// ---------------------------------------------------------------- tests
 
 test {
     _ = scene;

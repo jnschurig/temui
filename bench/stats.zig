@@ -1,22 +1,14 @@
-//! Live-run statistics from ack timestamps, byte counts and CPU deltas.
-//! Ported from `spikes/termbench/stats.zig`.
-
 const std = @import("std");
 
 pub const target_fps = 60;
 const s_ns = std.time.ns_per_s;
 
 pub const Input = struct {
-    /// Monotonic ns when the run's first frame was sent.
     start_ns: u64,
-    /// Monotonic ns when the run ended (wall time = end - start).
     end_ns: u64,
-    /// Ack (presentation) timestamps for this run's frames, ascending.
     acks: []const u64,
-    /// Bytes written to stdout during the run (frames, DSRs).
     bytes: u64,
     self_cpu_ns: u64,
-    /// Null when the terminal's processes could not be sampled.
     term_cpu_ns: ?u64 = null,
 };
 
@@ -24,18 +16,15 @@ pub const Stats = struct {
     frames: u64,
     wall_s: f64,
     avg_fps: f64,
-    /// Over full 1-s windows from start; avg when the run is under 1 s.
     min_fps: f64,
     max_fps: f64,
     windows: u64,
-    /// 99th-percentile interval between consecutive acks ("1% low").
     p99_frame_ms: f64,
     bytes_per_s: f64,
     self_cpu_pct: f64,
     self_ms_per_frame: f64,
     term_cpu_pct: ?f64,
     term_ms_per_frame: ?f64,
-    /// Every full 1-s window had ≥ 60 acked frames.
     pass: bool,
 };
 
@@ -43,14 +32,12 @@ fn f(x: u64) f64 {
     return @floatFromInt(x);
 }
 
-/// `scratch` must hold at least `in.acks.len` values.
 pub fn compute(in: Input, scratch: []u64) Stats {
     const wall_ns = @max(in.end_ns -| in.start_ns, 1);
     const wall_s = f(wall_ns) / s_ns;
     const frames: u64 = in.acks.len;
     const avg = f(frames) / wall_s;
 
-    // Acked frames per full 1-s window.
     const windows = wall_ns / s_ns;
     var min_fps: f64 = avg;
     var max_fps: f64 = avg;
@@ -79,7 +66,6 @@ pub fn compute(in: Input, scratch: []u64) Stats {
             prev = a;
         }
         std.mem.sort(u64, iv, {}, std.sort.asc(u64));
-        // Nearest rank.
         const rank = (iv.len * 99 + 99) / 100;
         p99_ms = f(iv[rank - 1]) / std.time.ns_per_ms;
     }
@@ -110,8 +96,6 @@ pub fn compute(in: Input, scratch: []u64) Stats {
 const testing = std.testing;
 const start: u64 = 5 * s_ns;
 
-/// `per_window[k]` acks evenly spread over window k (offset so none sits on
-/// a window boundary).
 fn evenAcks(buf: []u64, per_window: []const u64) []u64 {
     var n: usize = 0;
     for (per_window, 0..) |count, k| {

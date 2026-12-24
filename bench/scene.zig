@@ -1,8 +1,3 @@
-//! Frame sources for the bench: two synthetic scenes ported from spike 02's
-//! termbench (`scroll`: every pixel changes each frame; `sprites`: ≈10 %
-//! changes), and the in-repo test core (D14). Each is pre-rendered into one
-//! loop of RGB24 frames, so the timed loop only encodes and writes.
-
 const std = @import("std");
 const temui = @import("temui");
 const host = temui.host;
@@ -10,19 +5,14 @@ const host = temui.host;
 pub const Source = enum { scroll, sprites, testcore };
 
 const tile = 16;
-/// The tile map repeats every 8 tiles (128 px) and the scroll moves 1 px per
-/// frame, so 128 frames is one seamless loop.
 const map_tiles = 8;
 pub const loop_frames = tile * map_tiles;
 
 const sprite_size = 32;
-/// 6 sprites change ≈10–15 % of a 256×224 frame per frame.
 const sprite_count = 6;
 
 const Rgb = [3]u8;
 
-/// Mid-range colours: shading adds -45..+45, so channels never saturate and
-/// every scrolled pixel actually changes.
 const palette = [_]Rgb{
     .{ 70, 120, 180 }, .{ 90, 160, 80 },  .{ 170, 110, 70 }, .{ 120, 90, 160 },
     .{ 180, 170, 90 }, .{ 80, 150, 150 }, .{ 150, 80, 100 }, .{ 110, 110, 110 },
@@ -40,10 +30,9 @@ fn hash(x: u32, y: u32) u32 {
     return h;
 }
 
-/// A bevelled tile map: per-tile colour, diagonal gradient inside the tile.
 fn background(x: u32, y: u32) Rgb {
     const base = palette[hash((x / tile) % map_tiles, (y / tile) % map_tiles) % palette.len];
-    const shade: i32 = @intCast(((x % tile) + (y % tile)) * 3); // 0..90
+    const shade: i32 = @intCast(((x % tile) + (y % tile)) * 3);
     var px: Rgb = undefined;
     for (&px, base) |*o, b| o.* = @intCast(@as(i32, b) - 45 + shade);
     return px;
@@ -51,8 +40,6 @@ fn background(x: u32, y: u32) Rgb {
 
 const Pos = struct { x: i32, y: i32 };
 
-/// Lissajous paths with integer frequencies, so each sprite is back where it
-/// started after `loop_frames`.
 fn spritePos(i: u32, f: u32, w: u32, h: u32) Pos {
     const tau = 2 * std.math.pi;
     const t: f64 = @as(f64, @floatFromInt(f % loop_frames)) / loop_frames;
@@ -69,7 +56,6 @@ fn spritePos(i: u32, f: u32, w: u32, h: u32) Pos {
     };
 }
 
-/// A striped disc; null outside the disc (transparent).
 fn spritePixel(i: u32, dx: u32, dy: u32) ?Rgb {
     const ex: i32 = @as(i32, @intCast(2 * dx)) - (sprite_size - 1);
     const ey: i32 = @as(i32, @intCast(2 * dy)) - (sprite_size - 1);
@@ -83,7 +69,6 @@ fn put(out: []u8, idx: usize, px: Rgb) void {
     out[idx * 3 ..][0..3].* = px;
 }
 
-/// Renders frame `f` of a synthetic scene into `out` (w*h*3 bytes, RGB24).
 pub fn render(scene: Source, w: u32, h: u32, f: u32, out: []u8) void {
     std.debug.assert(scene != .testcore);
     std.debug.assert(out.len == @as(usize, w) * h * 3);
@@ -105,18 +90,14 @@ pub fn render(scene: Source, w: u32, h: u32, f: u32, out: []u8) void {
     }
 }
 
-/// Where to find the test core, for `Source.testcore`.
 pub const TestCore = struct {
     core_path: []const u8,
     rom_path: []const u8,
-    /// Save/system directory handed to the core.
     scratch_dir: []const u8,
 };
 
-/// The test core's moving bar crosses its 256-px frame in 256 frames.
 pub const testcore_frames = 256;
 
-/// One pre-rendered loop of RGB24 frames.
 pub const Loop = struct {
     data: []u8,
     frame_len: usize,
@@ -124,7 +105,6 @@ pub const Loop = struct {
     width: u32,
     height: u32,
 
-    /// A synthetic scene at `w`×`h`.
     pub fn initScene(gpa: std.mem.Allocator, scene: Source, w: u32, h: u32) !Loop {
         const frame_len = @as(usize, w) * h * 3;
         const data = try gpa.alloc(u8, frame_len * loop_frames);
@@ -132,7 +112,6 @@ pub const Loop = struct {
         return .{ .data = data, .frame_len = frame_len, .count = loop_frames, .width = w, .height = h };
     }
 
-    /// Frames 1–256 of the test core (its native 256×224).
     pub fn initTestCore(gpa: std.mem.Allocator, io: std.Io, tc: TestCore) !Loop {
         var diag: host.Diagnostic = .{};
         host.load(gpa, io, .{
@@ -178,8 +157,6 @@ pub const Loop = struct {
         };
     }
 };
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 

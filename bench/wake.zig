@@ -1,8 +1,3 @@
-//! `temui-bench wake`: how late the play loop's deadline wakes are
-//! (`Events.wait`, D8). The unit tests only check that a wake is never
-//! early and that the wait doesn't spin (D14); how close to the deadline it
-//! lands depends on the machine and its load, so it's measured here.
-
 const std = @import("std");
 const temui = @import("temui");
 const bench_options = @import("bench_options");
@@ -16,16 +11,12 @@ pub const Result = struct {
     optimize: []const u8 = bench_options.optimize,
     waits: u32,
     interval_ms: f64,
-    /// Wake time minus deadline, in µs.
     late_min_us: f64,
     late_median_us: f64,
     late_p99_us: f64,
     late_max_us: f64,
-    /// Wakes before the deadline (always 0 unless `wait` is broken).
     early: u32,
-    /// Calls beyond one per deadline (a resize wakes the wait early).
     extra_calls: u32,
-    /// This thread's CPU time as a share of the time it waited.
     cpu_pct: f64,
 };
 

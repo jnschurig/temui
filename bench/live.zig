@@ -1,11 +1,3 @@
-//! `temui-bench live`: draws a frame loop in the real terminal through the
-//! production renderer, paced (default 60 fps, missed slots dropped), with
-//! `CSI 5 n` after every frame. A reader thread timestamps the `CSI 0 n`
-//! replies (they come back in order), so the writer never waits for a round
-//! trip; it only blocks when `max_inflight` frames are unacknowledged. This
-//! is spike 02's acknowledgement method (termbench), on temui's renderer,
-//! session and detection. POSIX only.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const temui = @import("temui");
@@ -27,15 +19,11 @@ pub const Config = struct {
     loop: *const scene.Loop,
     source: scene.Source,
     duration_s: f64,
-    /// 0 = unpaced.
     fps: f64,
     renderer: ?caps.Backend,
-    /// Kitty: try this transport first (inline zlib stays as the fallback).
     transport: ?caps.Transport,
-    /// Draw into the top-left `cols`×`rows` cells instead of the window.
     cells: ?[2]u32,
     max_inflight: u32,
-    /// Fail when frames are outstanding and no ack arrives for this long.
     ack_timeout_s: f64 = 1,
     term_pids: []const i32,
 };
@@ -52,9 +40,7 @@ pub const Result = struct {
     frame_w: u32,
     frame_h: u32,
     backend: caps.Backend,
-    /// Kitty: the transport in use at the end (null otherwise).
     transport: ?caps.Transport,
-    /// Kitty: a runtime error moved it off the first transport in the order.
     transport_fell_back: bool,
     ascii_color: ?caps.AsciiColor,
     rect_cols: u32,
@@ -64,22 +50,15 @@ pub const Result = struct {
     status: Status,
     reason: ?[]const u8 = null,
     frames_sent: u64,
-    /// Paced: frame slots skipped because the writer was late.
     slots_dropped: u64,
-    /// Every outstanding ack arrived after the run ended (within 5 s).
     drained: bool,
-    /// Mean wall time of `present` plus the write, per frame.
     present_ms: f64,
     bytes_per_frame: f64,
-    /// Bytes that arrived on stdin and weren't acks, DA1s or keys we use.
     stray_input_bytes: u64,
     term_procs: procstat.Discovery,
     stats: stats.Stats,
-    /// status ok and every full 1-s window ≥ 60 fps.
     pass: bool,
 };
-
-// ---------------------------------------------------------------- clock
 
 const nowNs = procstat.nowNs;
 
@@ -97,23 +76,14 @@ fn realtimeIn(ns: u64) c.timespec {
     return ts;
 }
 
-// ---------------------------------------------------------------- reader
-
-/// Ring of ack timestamps; index = ack number mod len.
 const ring_len = 1 << 20;
 
-/// Background thread reading terminal replies and keys from `fd`.
 const Reader = struct {
     fd: c.fd_t,
     ack_ns: []u64,
-    /// Total DSR acks seen. Written only by the reader thread.
     acks: std.atomic.Value(u64) = .init(0),
-    /// Total DA1 replies seen (resync sentinel).
     da1s: std.atomic.Value(u64) = .init(0),
-    /// Ctrl-C or `q` was pressed, the terminal went away, or a read failed
-    /// (then `read_errno` is set first).
     quit: std.atomic.Value(bool) = .init(false),
-    /// The errno of a failed read, or 0. A failed run, not an interrupted one.
     read_errno: std.atomic.Value(c_int) = .init(0),
     stray: std.atomic.Value(u64) = .init(0),
     stop: std.atomic.Value(bool) = .init(false),
@@ -131,8 +101,6 @@ const Reader = struct {
     }
 
     fn start(r: *Reader) !void {
-        // The default stack: glibc refuses (EINVAL) one too small for the
-        // binary's static TLS, as 256 KiB was for the bench's test binary.
         r.thread = try std.Thread.spawn(.{}, readLoop, .{r});
     }
 
@@ -154,7 +122,6 @@ const Reader = struct {
         return r.waitFor(&r.da1s, target, deadline_ns);
     }
 
-    /// Blocks until `counter >= target`, the deadline passes, or quit.
     fn waitFor(r: *Reader, counter: *const std.atomic.Value(u64), target: u64, deadline_ns: u64) u64 {
         var n = counter.load(.acquire);
         if (n >= target) return n;
@@ -165,7 +132,6 @@ const Reader = struct {
             if (n >= target or r.quit.load(.acquire)) return n;
             const now = nowNs();
             if (now >= deadline_ns) return n;
-            // Wake at least every 50 ms to notice quit.
             var abs = realtimeIn(@min(deadline_ns - now, 50 * ms));
             _ = c.pthread_cond_timedwait(&r.cond, &r.mutex, &abs);
         }
@@ -179,15 +145,12 @@ const Reader = struct {
             if (c.poll(&fds, 1, 100) <= 0) continue;
             const n = c.read(r.fd, &buf, buf.len);
             if (n == 0) {
-                // The terminal went away.
                 r.quit.store(true, .release);
                 return;
             }
             if (n < 0) {
                 const e = c._errno().*;
                 if (e == @backingInt(c.E.INTR) or e == @backingInt(c.E.AGAIN)) continue;
-                // The fd failed (POLLERR, POLLNVAL): polling again would
-                // spin until the deadline.
                 r.read_errno.store(e, .release);
                 r.quit.store(true, .release);
                 return;
@@ -205,8 +168,6 @@ const Reader = struct {
                     },
                     .da1 => new_da1s += 1,
                     .ctrl_c => {
-                        // A second Ctrl-C means the main thread is stuck
-                        // (e.g. blocked writing to a frozen terminal).
                         if (r.quit.swap(true, .acq_rel)) {
                             session.restore();
                             c._exit(130);
@@ -229,12 +190,8 @@ const Reader = struct {
 
 const writeAll = temui.term.session.writeFd;
 
-// ---------------------------------------------------------------- run
-
 pub const Error = error{ NotATerminal, TerminalNotResponding };
 
-/// Runs one live measurement. The terminal is restored before returning.
-/// `NotATerminal`: stdin/stdout aren't a terminal (nothing was drawn).
 pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, cfg: Config, optimize: []const u8) !Result {
     if (comptime builtin.os.tag == .windows) return error.NotATerminal;
 
@@ -245,11 +202,8 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
     defer session.restore();
 
     const cs = try temui.term.detect.run(arena, io, env, .{});
-    // Includes the kitty z-index (item 05), which the 02/04 baselines were
-    // measured without: see docs/bench/04-renderers.md.
     var choice = caps.select(cs, cfg.renderer, .posix);
     if (cfg.transport) |t| {
-        // Inline zlib stays last: the kitty backend needs it as a fallback.
         choice.transports = if (t == .zlib) .init(&.{.zlib}) else .init(&.{ t, .zlib });
     }
     const win = cs.winsize orelse return error.NotATerminal;
@@ -275,8 +229,6 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
 
-    // Resync: replies come in order, so once a fresh DA1 is answered no
-    // stale reply can arrive later.
     try writeAll(1, "\x1b[c");
     if (reader.waitDa1(1, nowNs() + drain_ns) < 1 and (!reader.quit.load(.acquire) or reader.read_errno.load(.acquire) != 0))
         return error.TerminalNotResponding;
@@ -296,8 +248,6 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
     var present_ns: u64 = 0;
     var last_acks = base;
     var last_progress = start;
-    // When the next frame is due. Missed slots are dropped, not caught up in
-    // a burst, so stutter shows up in min fps.
     var due = start;
     var status: Status = .ok;
     var reason: ?[]const u8 = null;
@@ -324,7 +274,6 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
             reason = try arena.print("no ack for {d} s", .{cfg.ack_timeout_s});
             break;
         }
-        // Backpressure: wait while max_inflight frames are unacknowledged.
         if (base + sent - acks >= cfg.max_inflight) {
             _ = reader.waitAcks(base + sent - cfg.max_inflight + 1, @min(deadline, last_progress + timeout_ns + 1));
             continue;
@@ -337,15 +286,10 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
             log.warn("live: {d} frames, ack ring full; run cut short", .{sent});
             break;
         }
-        // Nothing outstanding: the ack timeout starts with this frame, not
-        // at the last ack (a pacing sleep may be longer than it).
         if (base + sent == acks) last_progress = now;
         if (period_ns > 0) {
             due += period_ns;
             if (due <= now) {
-                // A whole slot or more was missed: drop those slots but keep
-                // the schedule's phase (re-basing on `now` would drift late
-                // by every wake-up's overshoot).
                 const missed = (now - due) / period_ns + 1;
                 dropped += missed;
                 due += missed * period_ns;
@@ -369,8 +313,6 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
     const self_cpu = procstat.selfCpuNs() - self0;
     const term_cpu: ?u64 = if (disc.procs.len > 0) procstat.cpuNs(disc.procs) -| term0 else null;
 
-    // Drain outstanding acks so file/shm objects are consumed before
-    // `deinit` unlinks them.
     const drained = status != .interrupted and reader.waitAcks(base + sent, nowNs() + drain_ns) >= base + sent;
     const transport: ?caps.Transport = if (r.impl == .kitty) r.impl.kitty.transport() else null;
     aw.clearRetainingCapacity();
@@ -430,7 +372,6 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, env: *c
     };
 }
 
-/// Prints one run's summary (after the terminal is restored).
 pub fn printSummary(w: *std.Io.Writer, res: Result) !void {
     const s = res.stats;
     try w.print("terminal: {s}   window: ", .{res.terminal orelse "unknown"});
@@ -466,12 +407,9 @@ pub fn printSummary(w: *std.Io.Writer, res: Result) !void {
     });
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 
 test "the reader stops on a read error instead of spinning" {
-    // A directory polls readable but fails every read (EISDIR).
     const fd = c.open(".", .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
     try testing.expect(fd >= 0);
     defer _ = c.close(fd);
@@ -480,6 +418,5 @@ test "the reader stops on a read error instead of spinning" {
     try r.start();
     var d: temui.testing.wait.Deadline = .start(testing.io, "the reader to give up");
     while (!r.quit.load(.acquire)) try d.tick();
-    // A failure, not the user stopping the run.
     try testing.expect(r.read_errno.load(.acquire) != 0);
 }
