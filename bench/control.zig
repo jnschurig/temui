@@ -27,6 +27,7 @@ const Case = enum {
     server,
     viewer_60,
     viewer_240,
+    watcher,
 
     fn fps(c: Case) ?f64 {
         return switch (c) {
@@ -47,6 +48,7 @@ const Case = enum {
             .server => "server, no clients",
             .viewer_60 => "one viewer, 60 fps",
             .viewer_240 => "one viewer, 240 fps",
+            .watcher => "one watcher",
         };
     }
 
@@ -71,6 +73,7 @@ pub const Throughput = struct {
     cycles: ?Cost,
     instructions: ?Cost,
     events_per_s: ?f64,
+    dropped: ?u64,
 };
 
 pub const Cost = struct { median: f64, min: f64, max: f64 };
@@ -94,7 +97,24 @@ pub const Idle = struct {
     cpu_pct: ?f64,
 };
 
+pub const Watched = struct {
+    type: []const u8 = "control-watched",
+    optimize: []const u8 = bench_options.optimize,
+    rounds: u32,
+    seconds: f64,
+    reads: usize = watch_reads.len,
+    events: u64,
+    dropped: u64,
+    cpu_pct: ?struct { without: f64, with: f64, cost: Cost },
+};
+
 const counts = [_]usize{ 1, 2, 4, 8 };
+
+const watch_reads = reads: {
+    var out: [16]proto.WatchRead = undefined;
+    for (&out, 0..) |*r, i| r.* = .{ .space = "system_ram", .addr = i * 64, .len = 2 };
+    break :reads out;
+};
 
 pub fn run(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
     var b: Bench = try .init(gpa, io, environ);
@@ -102,6 +122,7 @@ pub fn run(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, o: O
     try throughput(&b, o, out, jw);
     try sideBySide(&b, o, out, jw);
     try idle(&b, o, out, jw);
+    try watched(&b, o, out, jw);
 }
 
 fn report(out: *Io.Writer, jw: ?*Io.Writer, res: anytype) !void {
@@ -130,7 +151,8 @@ fn throughput(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
             const s = seconds(@max(t.wall_ns - start.wall_ns, 1));
             round[@backingInt(c)] = .{
                 .s = s,
-                .events_per_s = toF(t.events) / s,
+                .events_per_s = toF(t.events.seen) / s,
+                .dropped = t.events.dropped,
                 .cycles = toF(t.usage.cycles -| start.usage.cycles),
                 .instructions = toF(t.usage.instructions -| start.usage.instructions),
             };
@@ -155,7 +177,12 @@ fn throughput(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
             .time = costOf("s", c, samples, scratch).?,
             .cycles = costOf("cycles", c, samples, scratch),
             .instructions = costOf("instructions", c, samples, scratch),
-            .events_per_s = if (c.fps() != null) events else null,
+            .events_per_s = if (c.fps() != null or c == .watcher) events else null,
+            .dropped = if (c == .watcher) dropped: {
+                var n: u64 = 0;
+                for (samples) |round| n += round[k].dropped;
+                break :dropped n;
+            } else null,
         };
         try out.print("{s:<20} {d:>9.0} ", .{ c.label(), res.fps });
         if (res.events_per_s) |e| try out.print("{d:>9.1}  ", .{e}) else try out.print("{s:>9}  ", .{"-"});
@@ -167,12 +194,13 @@ fn throughput(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
                 "-"});
         }
         if (c.target()) |t| try out.print("time <= {d}: {s}", .{ t, verdict(res.time.median <= t) });
+        if (res.dropped) |n| try out.print("{d} of {d} events dropped", .{ n, o.frames * o.rounds });
         try out.writeByte('\n');
         try report(out, jw, res);
     }
 }
 
-const Sample = struct { s: f64, events_per_s: f64, cycles: f64, instructions: f64 };
+const Sample = struct { s: f64, events_per_s: f64, dropped: u64 = 0, cycles: f64, instructions: f64 };
 
 fn costOf(comptime what: []const u8, c: Case, samples: []const [case_count]Sample, scratch: []f64) ?Cost {
     for (scratch, samples) |*x, round| {
@@ -248,6 +276,52 @@ fn idle(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
             try out.writeAll("not measured on this OS\n");
         try report(out, jw, res);
     }
+}
+
+const watch_target_pct = 1;
+
+fn watched(b: *Bench, o: Options, out: *Io.Writer, jw: ?*Io.Writer) !void {
+    var i = try b.start(&.{ "--speed", "1" });
+    defer i.end(b);
+    try b.sleep(0.5);
+    const columns = try b.gpa.alloc([3]f64, o.rounds);
+    defer b.gpa.free(columns);
+    var events: Events = .{};
+    var measured = true;
+    for (columns, 0..) |*row, round| {
+        for (0..2) |k| {
+            const watching = (round + k) % 2 == 1;
+            if (watching) try watch(b, &i.conn.?);
+            const before = try cpuOf(i.pid);
+            const t0 = b.now();
+            if (watching) {
+                try eventsFor(b, &i.conn.?, o.duration_s, &events);
+            } else try b.sleep(o.duration_s);
+            const after = try cpuOf(i.pid);
+            const wall = b.now() - t0;
+            if (watching) try unwatch(b, &i.conn.?);
+            if (before == null) measured = false else row[@intFromBool(watching)] = 100 * toF(after.? - before.?) / toF(wall);
+        }
+        if (measured) row[2] = row[1] - row[0];
+    }
+
+    var res: Watched = .{ .rounds = o.rounds, .seconds = o.duration_s, .events = events.seen, .dropped = events.dropped, .cpu_pct = null };
+    if (measured) {
+        const scratch = try b.gpa.alloc(f64, o.rounds);
+        defer b.gpa.free(scratch);
+        var costs: [3]Cost = undefined;
+        for (&costs, 0..) |*cost, k| {
+            for (scratch, columns) |*x, row| x.* = row[k];
+            cost.* = .{ .median = median(scratch), .min = std.mem.min(f64, scratch), .max = std.mem.max(f64, scratch) };
+        }
+        res.cpu_pct = .{ .without = costs[0].median, .with = costs[1].median, .cost = costs[2] };
+    }
+    try out.print("\n{s:<20} {s:>10}   ({d} reads per frame, {d} events, {d} dropped)\n", .{ "60 fps", "CPU", watch_reads.len, res.events, res.dropped });
+    if (res.cpu_pct) |p| {
+        try out.print("{s:<20} {d:>9.3}%\n{s:<20} {d:>9.3}%\n", .{ "no watcher", p.without, "one watcher", p.with });
+        try out.print("{s:<20} {d:>9.3}%  ({d:.3} to {d:.3})  <= {d}%: {s}\n", .{ "difference", p.cost.median, p.cost.min, p.cost.max, watch_target_pct, verdict(p.cost.median <= watch_target_pct) });
+    } else try out.writeAll("not measured on this OS\n");
+    try report(out, jw, res);
 }
 
 fn cpuOf(pid: u32) !?u64 {
@@ -330,7 +404,7 @@ const Bench = struct {
         });
     }
 
-    const Timed = struct { wall_ns: i96, events: u64, usage: procstat.Usage };
+    const Timed = struct { wall_ns: i96, events: Events, usage: procstat.Usage };
 
     fn timed(b: *Bench, c: Case, frames: u64) !Timed {
         var buf: [32]u8 = undefined;
@@ -338,12 +412,12 @@ const Bench = struct {
         const t0 = b.now();
         var child = try b.spawn(if (c.served()) &.{ "--frames", n } else &.{ "--frames", n, "--no-server" });
         errdefer child.kill(b.io);
-        var events: u64 = 0;
-        if (c.fps()) |fps| {
+        var events: Events = .{};
+        if (c.fps() != null or c == .watcher) {
             var conn = try b.connect();
             defer conn.close();
-            try attachTo(b, &conn, fps);
-            events = try drain(b, &conn);
+            if (c.fps()) |fps| try attachTo(b, &conn, fps) else try watch(b, &conn);
+            try eventsFor(b, &conn, null, &events);
         }
         const none: procstat.Usage = .{ .cpu_ns = 0, .instructions = 0, .cycles = 0 };
         const usage = if (procstat.has_usage) procstat.usageAtExit(child.id.?) orelse return error.NoSuchProcess else none;
@@ -436,20 +510,40 @@ fn attachTo(b: *Bench, conn: *client.Conn, fps: f64) !void {
     }
 }
 
-fn drain(b: *Bench, conn: *client.Conn) !u64 {
+fn watch(b: *Bench, conn: *client.Conn) !void {
     var arena: std.heap.ArenaAllocator = .init(b.gpa);
     defer arena.deinit();
-    var frames: u64 = 0;
+    if (try conn.call(.watch_ram, arena.allocator(), .{ .reads = &watch_reads }) == .failed) return error.Refused;
+}
+
+fn unwatch(b: *Bench, conn: *client.Conn) !void {
+    var arena: std.heap.ArenaAllocator = .init(b.gpa);
+    defer arena.deinit();
+    if (try conn.call(.unwatch_ram, arena.allocator(), .{}) == .failed) return error.Refused;
+}
+
+const Events = struct { seen: u64 = 0, dropped: u64 = 0 };
+
+fn eventsFor(b: *Bench, conn: *client.Conn, s: ?f64, events: *Events) !void {
+    var arena: std.heap.ArenaAllocator = .init(b.gpa);
+    defer arena.deinit();
+    const t0 = b.now();
     while (try conn.line()) |line| {
         _ = arena.reset(.retain_capacity);
         switch (try proto.parseMessage(arena.allocator(), line)) {
-            .event => |e| if (e == .frame) {
-                frames += 1;
+            .event => |e| switch (e) {
+                .frame => events.seen += 1,
+                .ram => |ram| {
+                    events.seen += 1;
+                    events.dropped += ram.skipped;
+                },
+                .exit => {},
             },
             else => {},
         }
+        if (s) |limit| if (seconds(b.now() - t0) >= limit) return;
     }
-    return frames;
+    if (s != null) return error.Disconnected;
 }
 
 fn median(v: []f64) f64 {
@@ -494,7 +588,7 @@ test "a cost has the median and the extremes of the rounds, in any order" {
     try testing.expectEqual(Cost{ .median = 50, .min = -50, .max = 150 }, costOf("s", .server, &rounds, &scratch).?);
 }
 
-test "a short run reports every case, count and idle state" {
+test "a short run reports every case, count, idle state and the watched run" {
     const gpa = testing.allocator;
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -510,5 +604,5 @@ test "a short run reports every case, count and idle state" {
         defer v.deinit();
         try testing.expectStringStartsWith(v.value.object.get("type").?.string, "control-");
     }
-    try testing.expectEqual(case_count + counts.len + 2, n);
+    try testing.expectEqual(case_count + counts.len + 3, n);
 }

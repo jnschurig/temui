@@ -4,6 +4,7 @@ const DynLib = @import("DynLib.zig");
 const env = @import("env.zig");
 const pixels = @import("pixels.zig");
 const core_log = @import("core_log.zig");
+const memmap = @import("memmap.zig");
 const symbols = @import("symbols.zig");
 const Symbols = symbols.Symbols;
 
@@ -30,6 +31,7 @@ pub const LoadError = error{
 };
 
 pub const max_rom_bytes = 1 << 30;
+const max_rom_copy = 64 << 20;
 
 pub const Buttons = [16]bool;
 
@@ -60,6 +62,8 @@ const State = struct {
     save_dir: [:0]const u8,
     rom_path: [:0]const u8,
     rom_data: ?[]u8,
+    rom_copy: ?[]u8,
+    map: ?memmap.Map = null,
     info: c.struct_retro_system_info,
     av: c.struct_retro_system_av_info = .{},
     format: pixels.Format = .rgb1555,
@@ -78,6 +82,8 @@ const State = struct {
         gpa.free(s.save_dir);
         gpa.free(s.rom_path);
         if (s.rom_data) |d| gpa.free(d);
+        if (s.rom_copy) |d| gpa.free(d);
+        if (s.map) |*m| m.deinit();
         s.rgb.deinit(gpa);
         s.audio.deinit(gpa);
     }
@@ -229,6 +235,8 @@ fn initState(
         },
     };
     errdefer if (rom_data) |d| gpa.free(d);
+    const rom_copy = if (info.need_fullpath) try copyRom(gpa, io, config.rom_path, max_rom_copy) else null;
+    errdefer if (rom_copy) |d| gpa.free(d);
     var options: env.Options = try .init(gpa, config.options);
     errdefer options.deinit();
     const system_dir = try gpa.dupeSentinel(u8, config.system_dir, 0);
@@ -245,7 +253,22 @@ fn initState(
         .save_dir = save_dir,
         .rom_path = rom_path,
         .rom_data = rom_data,
+        .rom_copy = rom_copy,
         .info = info,
+    };
+}
+
+fn copyRom(gpa: std.mem.Allocator, io: std.Io, path: []const u8, max: usize) error{OutOfMemory}!?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max + 1)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => {
+            log.info("{s} is larger than {d} bytes; its ROM can't be read as memory", .{ path, max });
+            return null;
+        },
+        else => {
+            log.info("cannot read {s}: {t}; its ROM can't be read as memory", .{ path, err });
+            return null;
+        },
     };
 }
 
@@ -315,6 +338,15 @@ pub fn unserialize(buf: []const u8) error{UnserializeFailed}!void {
 
 pub fn romData() ?[]const u8 {
     return loaded().rom_data;
+}
+
+pub fn rom() ?[]const u8 {
+    const s = loaded();
+    return s.rom_data orelse s.rom_copy;
+}
+
+pub fn memoryMap() ?*const memmap.Map {
+    return if (loaded().map) |*m| m else null;
 }
 
 pub fn romPath() []const u8 {
@@ -441,6 +473,14 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
             });
             return true;
         },
+        c.RETRO_ENVIRONMENT_SET_MEMORY_MAPS => {
+            const sent: *const c.struct_retro_memory_map = @ptrCast(@alignCast(data orelse return false));
+            const empty = sent.num_descriptors == 0 or sent.descriptors == null;
+            const map: ?memmap.Map = if (empty) null else try .init(s.gpa, sent);
+            if (s.map) |*old| old.deinit();
+            s.map = map;
+            return true;
+        },
         c.RETRO_ENVIRONMENT_SET_HW_RENDER => {
             log.warn("core asked for hardware rendering, which temui does not support (D3)", .{});
             return false;
@@ -518,6 +558,11 @@ fn testConfig(options: []const env.Override) Config {
         .save_dir = dir,
         .options = options,
     };
+}
+
+pub fn sendTestMap(descriptors: []const memmap.Descriptor) !void {
+    var sent: c.struct_retro_memory_map = .{ .descriptors = descriptors.ptr, .num_descriptors = @intCast(descriptors.len) };
+    try testing.expect(environment(c.RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &sent));
 }
 
 pub fn loadTestCore(options: []const env.Override) !void {
@@ -603,11 +648,71 @@ test "load: any failed allocation is reported and undone" {
             unload();
         }
     }.run;
+    const lv = logs.quiet();
+    defer logs.restore(lv);
     const warned_about: []const env.Override = &.{.{ .key = testcore.pixel_format_key, .value = "cmyk" }};
-    for ([_][]const env.Override{ &.{}, warned_about }) |options| {
+    for ([_][]const env.Override{ &.{}, warned_about, with_map }) |options| {
         try testing.checkAllAllocationFailures(testing.allocator, loadAndUnload, .{options});
     }
     try testing.expect(!isLoaded());
+}
+
+const with_map: []const env.Override = &.{.{ .key = testcore.memory_map_key, .value = "on" }};
+
+test "the core's memory map: kept as sent, replaced by a later one, gone after unload" {
+    const bus = testcore.bus;
+    try loadTestCore(with_map);
+    {
+        defer unload();
+        const ram = memory(c.RETRO_MEMORY_SYSTEM_RAM).?;
+        const sram = memory(c.RETRO_MEMORY_SAVE_RAM).?;
+        const m = memoryMap().?;
+        try testing.expectEqual(7, m.descriptors.len);
+        try testing.expectEqualStrings(bus.named.name, std.mem.span(m.descriptors[0].@"addrspace"));
+
+        const v: memmap.View = .{ .regions = m.regions };
+        ram[3] = 0xA5;
+        ram[bus.ram_page.offset] = 2;
+        sram[0x105] = 0x5A;
+        sram[bus.sram_page.offset + bus.sram_page.len - 1] = 1;
+        try testing.expect(v.equal(bus.mirror.start + 3, &.{0xA5}));
+        try testing.expect(v.equal(bus.mirror.start + 3 * bus.mirror.len + 3, &.{0xA5}));
+        try testing.expect(v.equal(bus.split.start + 0x205, &.{0x5A}));
+        try testing.expect(v.equal(bus.split.start + 0x305, &.{0x5A}));
+        try testing.expect(v.equal(bus.ram_page.start - 1, &.{ 1, 2 }));
+        try testing.expect(v.equal(bus.fixed.start, &testcore.fixed_bytes));
+        try testing.expectEqualDeep(@as(?memmap.Problem, .{ .unmapped = bus.hole.start }), v.check(bus.hole.start - 1, 2, .read));
+        try testing.expectEqualDeep(@as(?memmap.Problem, .{ .read_only = bus.fixed.start }), v.check(bus.fixed.start - 1, 2, .write));
+
+        var one = [_]memmap.Descriptor{.{ .ptr = ram.ptr, .start = 0x9000, .len = 0x10 }};
+        var sent: c.struct_retro_memory_map = .{ .descriptors = &one, .num_descriptors = one.len };
+        try testing.expect(environment(c.RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &sent));
+        one[0].start = 0;
+        try testing.expectEqual(1, memoryMap().?.descriptors.len);
+        try testing.expectEqual(0x9000, memoryMap().?.regions[0].start);
+
+        sent.num_descriptors = 0;
+        try testing.expect(environment(c.RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &sent));
+        try testing.expectEqual(null, memoryMap());
+        try testing.expect(environment(c.RETRO_ENVIRONMENT_SET_MEMORY_MAPS, @constCast(&c.struct_retro_memory_map{ .descriptors = &one, .num_descriptors = 1 })));
+    }
+    try loadTestCore(&.{});
+    defer unload();
+    try testing.expectEqual(null, memoryMap());
+}
+
+test "the ROM's copy: up to the limit, none beyond it or without a file" {
+    const path = testConfig(&.{}).rom_path;
+    try loadTestCore(&.{});
+    defer unload();
+    const want = rom().?;
+    try testing.expectEqual(romData().?.ptr, want.ptr);
+
+    const copy = (try copyRom(testing.allocator, testing.io, path, want.len)).?;
+    defer testing.allocator.free(copy);
+    try testing.expectEqualSlices(u8, want, copy);
+    try testing.expectEqual(null, try copyRom(testing.allocator, testing.io, path, want.len - 1));
+    try testing.expectEqual(null, try copyRom(testing.allocator, testing.io, "does-not-exist/rom", want.len));
 }
 
 test "a core can read the ROM's bytes after load" {

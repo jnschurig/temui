@@ -130,7 +130,7 @@ fn addCheckTests(b: *std.Build) *std.Build.Step {
 fn addBench(b: *std.Build, target: std.Build.ResolvedTarget, check_tests: *std.Build.Step) void {
     const optimize = b.option(std.lang.Optimize, "bench-optimize", "Optimize mode for temui-bench (default fast)") orelse .fast;
     const exe = b.addExecutable(.{ .name = "temui-bench", .root_module = benchModule(b, target, optimize) });
-    b.step("bench", "Build temui-bench (renderer, wake and control server benchmarks)").dependOn(&b.addInstallArtifact(exe, .{}).step);
+    b.step("bench", "Build temui-bench (renderer, wake, control server and memory benchmarks)").dependOn(&b.addInstallArtifact(exe, .{}).step);
     const wake = b.addRunArtifact(exe);
     wake.addArg("wake");
     wake.addPassthruArgs();
@@ -140,6 +140,11 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget, check_tests: *std.B
     control.addArg("control");
     control.addPassthruArgs();
     b.step("bench-control", "Run temui-bench control (the control server's cost; pass options after --)").dependOn(&control.step);
+
+    const memory = b.addRunArtifact(exe);
+    memory.addArg("memory");
+    memory.addPassthruArgs();
+    b.step("bench-memory", "Run temui-bench memory (reads by bus address; pass options after --)").dependOn(&memory.step);
 
     const tests = b.addTest(.{ .root_module = benchModule(b, target, .debug) });
     const test_step = b.step("bench-test", "Run temui-bench unit tests");

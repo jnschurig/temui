@@ -161,7 +161,7 @@ Every instance is a separate OS process. Instances register themselves in a per-
 - spawn, list (both done by the client, D5), attach / detach, kill
 - pause / resume / step N, set speed
 - set input, save / load state
-- list memory spaces, read / write RAM, grab frame
+- list memory spaces, read / write RAM (one place, or several at once), grab frame
 - set viewer frame rate
 
 Frame pixels travel over shared memory when the client is local. Inputs sent over the socket take effect on a specific frame number, so a given sequence of steps and inputs always replays to the same result (assuming the core itself is deterministic). The TUI command palette and `temui ctl` send the same commands, so a person in the TUI and an outside agent or script have the same power. For example, either can spawn an instance and see it appear in the other's view.
@@ -171,7 +171,14 @@ Frame pixels travel over shared memory when the client is local. Inputs sent ove
 - **Frames** go through a shared-memory file, `<id>.frame`, in the runtime directory: a regular file mapped by both sides (`mmap`, a section on Windows), not `shm_open`, so it has the directory's permissions and is swept with the entry. It has two slots with sequence numbers, by which a reader detects a frame overwritten while it was copying. `inline` (base64 in the reply) is the fallback.
 - **Viewers never slow an instance.** Each has its own rate, up to 240 fps, and gets the newest frame, never a queue. A frame is copied only for a `grab_frame` or a due event. All socket I/O is non-blocking, and a client that lets 8 MiB of output pile up is disconnected.
 - **Input** from the socket and the keyboard is combined per button with OR, so an agent can drive a game that a person is watching.
-- **Memory** is addressed by libretro region (`save_ram`, `rtc`, `system_ram`, `video_ram`) and offset. Console bus addresses are [29](roadmap/29-memory-bus-addressing.md), an additive `bus` space.
+- **Memory** is addressed by libretro region (`save_ram`, `rtc`, `system_ram`, `video_ram`) and offset, and since [29](roadmap/29-memory-bus-addressing.md) also by:
+  - `bus`, the console's CPU bus addresses, as RAM maps write them. They are translated through the memory map the core sends, used alone, or else through a built-in layout over the regions (SNES, NES, GB, GBC). snes9x sends no map, so the SNES always uses the layout. No code is specific to a core or a system: a new system adds data, or nothing if its core sends a good map. Bank switches aren't followed, because cores send their map once.
+  - `rom`, the ROM file as loaded, read-only, for tools that identify a game or look up its tables.
+  - `batch_ram` compares, reads and writes several places between the same two frames, so a client that decides and then writes can't be overtaken by a frame.
+
+  - `watch_ram` sends chosen places, in any space, after every frame, so that a tool sees each frame's values without asking for them. The game never waits for a watcher: beyond 1 MiB of waiting events, further ones are dropped, and the next event says how many. A client that must not miss any uses `step`. It samples from a hook in `Engine` that runs once after every emulated frame and knows nothing of the protocol, for Lua (27) to use too.
+
+  All spaces are served by one module, `src/memory/Memory.zig`, which knows nothing of the protocol, so that Lua (27) can use it too. The translation is written from `libretro.h`; nothing is vendored.
 - **`kill`** is refused while another client watches, unless it says `force`. Scripts that own an instance send `force`, so a person watching can't block them.
 - **A covered game** (under the browser, the controls screen or the state explorer) still answers, but refuses `step` and `resume`.
 
@@ -182,6 +189,8 @@ Frame pixels travel over shared memory when the client is local. Inputs sent ove
 | A server without clients costs at most 1 % | 0.12 %, within the noise |
 | One 60 fps viewer costs at most 5 % | 0.14 %, within the noise |
 | A paused instance uses under 0.1 % CPU | 0.0000 % |
+
+Reads by `bus` address cost 4 to 10 ns each, plus the copy. A `watch_ram` of 16 small places at 60 fps costs 0.02 % of a CPU core, against a target of 1 % ([results](bench/29-memory.md)).
 
 Eight unthrottled instances together ran at 96 % of eight times one alone. An unthrottled run looks at its sockets at most once per ms, and without `poll`: on macOS even a zero-timeout `poll` gives up the CPU for about 10 µs, which cost 2.25 %.
 
@@ -426,7 +435,7 @@ states/<system>/<rom>/slot1.state … slot9.state, quick.state, resume.state, na
 - A test waits for a condition, never for a fixed time: it polls with a deadline that fails naming what it waited for (`src/testing/wait.zig`), and smoke-test steps wait for the log line or output the previous key should cause (`Step.log`, `Step.out`). The deadline is a hang guard: generous, not a speed check.
 - Time-driven logic (the watchdog, holds, pacing) is tested on a fake clock, stepped by the test.
 - Bounds that hold on any machine stay: a wake is never early, a wait doesn't spin (its CPU time is a fraction of the time waited), a run has no more frames than the core's rate allows.
-- Speed is measured, never asserted, by opt-in steps that report numbers and never fail: `zig build bench-wake` (deadline wake accuracy), `temui-bench`. CI runs `zig build test --test-timeout 2m`, so a hang names its test; `scripts/stress-tests.sh` runs the tests repeatedly beside a busy loop per CPU to shake out flakes.
+- Speed is measured, never asserted, by opt-in steps that report numbers and never fail: `zig build bench-wake` (deadline wake accuracy), `zig build bench-memory` (reads by bus address), `temui-bench`. CI runs `zig build test --test-timeout 2m`, so a hang names its test; `scripts/stress-tests.sh` runs the tests repeatedly beside a busy loop per CPU to shake out flakes.
 - `zig build test` runs the unit tests in several processes at once (shards: `scripts/test_runner.zig`, `-Dtest-shards=N`), so a test may not depend on which tests ran before it in its process, nor share a file, port or directory with another.
 
 **Alternatives rejected.**

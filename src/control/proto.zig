@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Stringify = std.json.Stringify;
 const host = @import("../libretro/host.zig");
+const Memory = @import("../memory/Memory.zig");
 const map = @import("../controls/map.zig");
 const Pacer = @import("../play/Pacer.zig");
 const layout = @import("../saves/layout.zig");
@@ -17,6 +18,9 @@ pub const version: u32 = 1;
 pub const max_request = 4 * 1024 * 1024;
 pub const max_output = 8 * 1024 * 1024;
 pub const max_ram = 1024 * 1024;
+pub const max_batch = 256;
+pub const max_watch_reads = 256;
+pub const max_watch_bytes = 64 * 1024;
 pub const max_step = 1_000_000;
 pub const max_fps: f64 = 240;
 
@@ -33,6 +37,9 @@ pub const Command = enum {
     memory,
     read_ram,
     write_ram,
+    batch_ram,
+    watch_ram,
+    unwatch_ram,
     grab_frame,
     attach,
     set_viewer_fps,
@@ -50,6 +57,8 @@ pub const ErrorCode = enum {
     frame_in_past,
     queue_full,
     out_of_range,
+    unmapped,
+    read_only,
     unsupported,
     io_error,
     too_many_clients,
@@ -202,7 +211,7 @@ pub const Slot = union(enum) {
     }
 };
 
-pub const Space = enum { save_ram, rtc, system_ram, video_ram };
+pub const Space = Memory.Space;
 
 pub const Transport = enum { shm, @"inline" };
 
@@ -240,29 +249,84 @@ pub const Args = union(Command) {
     save_state: StateRef(.save),
     load_state: StateRef(.load),
     memory: Empty,
-    read_ram: struct {
-        space: []const u8,
-        addr: u64,
-        len: u64,
-
-        pub fn check(a: @This()) ?[]const u8 {
-            return if (a.len > max_ram) std.fmt.comptimePrint("field 'len' must be at most {d}", .{max_ram}) else null;
-        }
-    },
-    write_ram: struct {
-        space: []const u8,
-        addr: u64,
-        data: Bytes,
-
-        pub fn check(a: @This()) ?[]const u8 {
-            return if (a.data.bytes.len > max_ram) std.fmt.comptimePrint("field 'data' must hold at most {d} bytes", .{max_ram}) else null;
-        }
-    },
+    read_ram: RamRead,
+    write_ram: RamBytes,
+    batch_ram: BatchRam,
+    watch_ram: WatchRam,
+    unwatch_ram: Empty,
     grab_frame: struct { transport: Transport = .shm },
     attach: Fps,
     set_viewer_fps: Fps,
     detach: Empty,
     kill: struct { force: bool = false },
+};
+
+pub const RamRead = struct {
+    space: []const u8,
+    addr: u64,
+    len: u64,
+
+    pub fn check(a: RamRead) ?[]const u8 {
+        return if (a.len > max_ram) std.fmt.comptimePrint("field 'len' must be at most {d}", .{max_ram}) else null;
+    }
+};
+
+pub const RamBytes = struct {
+    space: []const u8,
+    addr: u64,
+    data: Bytes,
+
+    pub fn check(a: RamBytes) ?[]const u8 {
+        return if (a.data.bytes.len > max_ram) std.fmt.comptimePrint("field 'data' must hold at most {d} bytes", .{max_ram}) else null;
+    }
+};
+
+pub const BatchRam = struct {
+    expect: ?[]const RamBytes = null,
+    reads: ?[]const RamRead = null,
+    writes: ?[]const RamBytes = null,
+
+    pub fn check(a: BatchRam) ?[]const u8 {
+        var entries: usize = 0;
+        var bytes: u64 = 0;
+        for ([_][]const RamBytes{ a.expect orelse &.{}, a.writes orelse &.{} }) |l| {
+            entries += l.len;
+            for (l) |e| bytes += e.data.bytes.len;
+        }
+        for (a.reads orelse &.{}) |e| {
+            entries += 1;
+            bytes += e.len;
+        }
+        if (entries == 0) return "give at least one entry in 'expect', 'reads' or 'writes'";
+        if (entries > max_batch) return std.fmt.comptimePrint("'expect', 'reads' and 'writes' can have at most {d} entries in all", .{max_batch});
+        if (bytes > max_ram) return std.fmt.comptimePrint("'expect', 'reads' and 'writes' can have at most {d} bytes in all", .{max_ram});
+        return null;
+    }
+};
+
+pub const WatchRam = struct {
+    reads: []const WatchRead,
+    on_change: bool = false,
+
+    pub fn check(a: WatchRam) ?[]const u8 {
+        if (a.reads.len == 0) return "give at least one entry in 'reads'";
+        if (a.reads.len > max_watch_reads) return std.fmt.comptimePrint("'reads' can have at most {d} entries", .{max_watch_reads});
+        var bytes: u64 = 0;
+        for (a.reads) |e| bytes += e.len;
+        if (bytes > max_watch_bytes) return std.fmt.comptimePrint("'reads' can have at most {d} bytes in all", .{max_watch_bytes});
+        return null;
+    }
+};
+
+pub const WatchRead = struct {
+    space: []const u8,
+    addr: u64,
+    len: u64,
+
+    pub fn check(a: WatchRead) ?[]const u8 {
+        if (a.len >= 1 and a.len <= max_watch_bytes) return null;
+        return std.fmt.comptimePrint("field 'len' must be from 1 to {d}", .{max_watch_bytes});
+    }
 };
 
 pub const SetSpeed = struct {
@@ -365,11 +429,16 @@ const Decoder = struct {
     arena: Allocator,
     id: ?Id = null,
     failure: Failure = undefined,
+    entry: ?struct { list: []const u8, index: usize } = null,
 
     const Error = error{ OutOfMemory, Refused };
 
     fn refuse(d: *Decoder, code: ErrorCode, comptime fmt: []const u8, args: anytype) Error {
-        d.failure = .{ .code = code, .message = try d.arena.print(fmt, args) };
+        const message = try d.arena.print(fmt, args);
+        d.failure = .{
+            .code = code,
+            .message = if (d.entry) |e| try d.arena.print("'{s}'[{d}]: {s}", .{ e.list, e.index, message }) else message,
+        };
         return error.Refused;
     }
 
@@ -407,7 +476,7 @@ const Decoder = struct {
     fn fields(d: *Decoder, T: type, o: *const std.json.ObjectMap) Error!T {
         const info = @typeInfo(T).@"struct";
         for (o.keys()) |key| {
-            if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "cmd")) continue;
+            if (d.entry == null and (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "cmd"))) continue;
             inline for (info.field_names) |name| {
                 if (std.mem.eql(u8, key, name)) break;
             } else return d.refuse(.invalid_request, "unknown field '{s}'", .{shown(key)});
@@ -419,12 +488,24 @@ const Decoder = struct {
             var given = o.get(name);
             if (optional and given != null and given.? == .null) given = null;
             @field(r, name) = if (given) |v|
-                try d.value(Child, v) orelse return d.refuse(.invalid_request, "field '{s}' must be {s}", .{ name, comptime wantsOf(Child) })
+                try (if (comptime isList(Child)) d.list(@typeInfo(Child).pointer.child, name, v) else d.value(Child, v)) orelse return d.refuse(.invalid_request, "field '{s}' must be {s}", .{ name, comptime wantsOf(Child) })
             else
                 attrs.defaultValue(F) orelse return d.refuse(.invalid_request, "missing field '{s}'", .{name});
         }
         if (@hasDecl(T, "check")) if (r.check()) |why| return d.refuse(.invalid_request, "{s}", .{why});
         return r;
+    }
+
+    fn list(d: *Decoder, T: type, name: []const u8, v: Value) Error!?[]const T {
+        if (v != .array) return null;
+        const out = try d.arena.alloc(T, v.array.items.len);
+        for (out, v.array.items, 0..) |*entry, e, index| {
+            d.entry = .{ .list = name, .index = index };
+            if (e != .object) return d.refuse(.invalid_request, "an entry must be an object", .{});
+            entry.* = try d.fields(T, &e.object);
+        }
+        d.entry = null;
+        return out;
     }
 
     fn value(d: *Decoder, T: type, v: Value) Allocator.Error!?T {
@@ -443,8 +524,13 @@ const Decoder = struct {
     }
 };
 
+fn isList(T: type) bool {
+    return T != []const u8 and @typeInfo(T) == .pointer;
+}
+
 fn wantsOf(T: type) []const u8 {
     if (T == []const u8) return "a string";
+    if (isList(T)) return "a list of objects";
     return switch (@typeInfo(T)) {
         .bool => "true or false",
         .int => "a whole number, 0 or more",
@@ -502,6 +588,27 @@ pub const Hello = struct {
 pub const SpaceInfo = struct {
     space: []const u8,
     size: u64,
+    read_only: ?bool = null,
+    source: ?[]const u8 = null,
+    ranges: ?[]const Memory.Range = null,
+
+    pub fn jsonStringify(s: SpaceInfo, jw: anytype) !void {
+        try jw.beginObject();
+        try writeFields(jw, s);
+        try jw.endObject();
+    }
+};
+
+pub const Batch = struct {
+    frame: u64,
+    matched: bool,
+    data: ?[]const Bytes = null,
+
+    pub fn jsonStringify(b: Batch, jw: anytype) !void {
+        try jw.beginObject();
+        try writeFields(jw, b);
+        try jw.endObject();
+    }
 };
 
 pub const Info = struct {
@@ -580,6 +687,9 @@ pub const Result = union(Command) {
     memory: struct { spaces: []const SpaceInfo },
     read_ram: struct { frame: u64, data: Bytes },
     write_ram: At,
+    batch_ram: Batch,
+    watch_ram: struct { frame: u64, data: []const ?Bytes },
+    unwatch_ram: struct { frame: u64, skipped: u64 },
     grab_frame: Grab,
     attach: Viewing,
     set_viewer_fps: Viewing,
@@ -600,11 +710,18 @@ pub const ExitReason = enum {
     @"error",
 };
 
-pub const EventKind = enum { frame, exit };
+pub const EventKind = enum { frame, ram, exit };
 
 pub const Event = union(EventKind) {
     frame: ShmFrame,
+    ram: Ram,
     exit: Exit,
+};
+
+pub const Ram = struct {
+    frame: u64,
+    skipped: u64,
+    data: []const ?Bytes,
 };
 
 pub const Exit = struct { reason: ExitReason, frame: u64 };
@@ -761,6 +878,15 @@ test "every command's request: its wire form, and back" {
         .{ .{ .memory = .{} }, "\"memory\"" },
         .{ .{ .read_ram = .{ .space = "system_ram", .addr = 0, .len = 16 } }, "\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":16" },
         .{ .{ .write_ram = .{ .space = "save_ram", .addr = 9, .data = .{ .bytes = "\x00\xff" } } }, "\"write_ram\",\"space\":\"save_ram\",\"addr\":9,\"data\":\"AP8=\"" },
+        .{ .{ .batch_ram = .{
+            .expect = &.{.{ .space = "bus", .addr = 1, .data = .{ .bytes = "\x01" } }},
+            .reads = &.{ .{ .space = "save_ram", .addr = 0, .len = 2 }, .{ .space = "rom", .addr = 3, .len = 0 } },
+            .writes = &.{.{ .space = "bus", .addr = 4, .data = .{ .bytes = "\xff" } }},
+        } }, "\"batch_ram\",\"expect\":[{\"space\":\"bus\",\"addr\":1,\"data\":\"AQ==\"}],\"reads\":[{\"space\":\"save_ram\",\"addr\":0,\"len\":2},{\"space\":\"rom\",\"addr\":3,\"len\":0}],\"writes\":[{\"space\":\"bus\",\"addr\":4,\"data\":\"/w==\"}]" },
+        .{ .{ .batch_ram = .{ .writes = &.{.{ .space = "bus", .addr = 4, .data = .{ .bytes = "" } }} } }, "\"batch_ram\",\"writes\":[{\"space\":\"bus\",\"addr\":4,\"data\":\"\"}]" },
+        .{ .{ .watch_ram = .{ .reads = &.{ .{ .space = "bus", .addr = 1, .len = 2 }, .{ .space = "rom", .addr = 0, .len = 4 } } } }, "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":1,\"len\":2},{\"space\":\"rom\",\"addr\":0,\"len\":4}],\"on_change\":false" },
+        .{ .{ .watch_ram = .{ .reads = &.{.{ .space = "bus", .addr = 1, .len = 2 }}, .on_change = true } }, "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":1,\"len\":2}],\"on_change\":true" },
+        .{ .{ .unwatch_ram = .{} }, "\"unwatch_ram\"" },
         .{ .{ .grab_frame = .{ .transport = .@"inline" } }, "\"grab_frame\",\"transport\":\"inline\"" },
         .{ .{ .attach = .{ .fps = 60 } }, "\"attach\",\"fps\":60" },
         .{ .{ .set_viewer_fps = .{ .fps = 0.5 } }, "\"set_viewer_fps\",\"fps\":0.5" },
@@ -791,7 +917,7 @@ test "request fields: other forms and defaults" {
 }
 
 test "the checked commands are these, each with a check the decoder can see" {
-    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .attach, .set_viewer_fps });
+    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps });
     inline for (comptime std.enums.values(Command)) |cmd|
         try testing.expectEqual(checked.contains(cmd), @hasDecl(@FieldType(Args, @tagName(cmd)), "check"));
 }
@@ -823,6 +949,22 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"load_state\",\"path\":\"a.state\"", "field 'path' must be an absolute path" },
         .{ "\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048577", "field 'len' must be at most 1048576" },
         .{ "\"write_ram\",\"space\":\"system_ram\",\"addr\":0,\"data\":\"A\"", "field 'data' must be base64" },
+        .{ "\"batch_ram\"", "give at least one entry in 'expect', 'reads' or 'writes'" },
+        .{ "\"batch_ram\",\"reads\":[],\"expect\":null", "give at least one entry in 'expect', 'reads' or 'writes'" },
+        .{ "\"batch_ram\",\"reads\":{}", "field 'reads' must be a list of objects" },
+        .{ "\"batch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1},7]", "'reads'[1]: an entry must be an object" },
+        .{ "\"batch_ram\",\"reads\":[{\"space\":\"bus\",\"len\":1}]", "'reads'[0]: missing field 'addr'" },
+        .{ "\"batch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1048577}]", "'reads'[0]: field 'len' must be at most 1048576" },
+        .{ "\"batch_ram\",\"expect\":[{\"space\":\"bus\",\"addr\":0,\"data\":\"A\"}]", "'expect'[0]: field 'data' must be base64" },
+        .{ "\"batch_ram\",\"writes\":[{\"space\":\"bus\",\"addr\":0,\"data\":\"\",\"len\":1}]", "'writes'[0]: unknown field 'len'" },
+        .{ "\"batch_ram\",\"writes\":[{\"id\":1,\"space\":\"bus\",\"addr\":0,\"data\":\"\"}]", "'writes'[0]: unknown field 'id'" },
+        .{ "\"batch_ram\",\"writes\":[{\"space\":\"bus\",\"addr\":0,\"data\":\"\"}],\"read\":[]", "unknown field 'read'" },
+        .{ "\"batch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1}],\"writes\":1", "field 'writes' must be a list of objects" },
+        .{ "\"watch_ram\"", "missing field 'reads'" },
+        .{ "\"watch_ram\",\"reads\":[]", "give at least one entry in 'reads'" },
+        .{ "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1},{\"space\":\"bus\",\"addr\":0,\"len\":0}]", "'reads'[1]: field 'len' must be from 1 to 65536" },
+        .{ "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":65537}]", "'reads'[0]: field 'len' must be from 1 to 65536" },
+        .{ "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1}],\"on_change\":1", "field 'on_change' must be true or false" },
         .{ "\"grab_frame\",\"transport\":\"tcp\"", "field 'transport' must be \"shm\" or \"inline\"" },
         .{ "\"attach\",\"fps\":0", "field 'fps' must be from 0.001 to 240" },
         .{ "\"attach\",\"fps\":241", "field 'fps' must be from 0.001 to 240" },
@@ -848,6 +990,38 @@ test "a write past 1 MiB is refused; exactly 1 MiB isn't" {
         try testing.expect(line.len <= max_request);
         if (n <= max_ram) try expectArgs(line, args) else try expectRefused(line, .invalid_request, "field 'data' must hold at most 1048576 bytes");
     }
+}
+
+test "a batch's limits count all three lists" {
+    const one: RamRead = .{ .space = "bus", .addr = 0, .len = 1 };
+    const byte: RamBytes = .{ .space = "bus", .addr = 0, .data = .{ .bytes = "x" } };
+    const reads: [max_batch]RamRead = @splat(one);
+    const Case = struct { BatchRam, ?[]const u8 };
+    const too_many = "'expect', 'reads' and 'writes' can have at most 256 entries in all";
+    const too_big = "'expect', 'reads' and 'writes' can have at most 1048576 bytes in all";
+    const most: RamRead = .{ .space = "bus", .addr = 0, .len = max_ram - 1 };
+    for ([_]Case{
+        .{ .{ .reads = &reads }, null },
+        .{ .{ .reads = &reads, .writes = &.{byte} }, too_many },
+        .{ .{ .reads = reads[2..], .expect = &.{byte}, .writes = &.{byte} }, null },
+        .{ .{ .reads = reads[1..], .expect = &.{byte}, .writes = &.{byte} }, too_many },
+        .{ .{ .reads = &.{ most, one } }, null },
+        .{ .{ .reads = &.{most}, .expect = &.{byte} }, null },
+        .{ .{ .reads = &.{most}, .expect = &.{byte}, .writes = &.{byte} }, too_big },
+    }) |c| try testing.expectEqualDeep(c[1], c[0].check());
+}
+
+test "a watch's limits" {
+    const one: WatchRead = .{ .space = "bus", .addr = 0, .len = 1 };
+    const reads: [max_watch_reads + 1]WatchRead = @splat(one);
+    const most: WatchRead = .{ .space = "bus", .addr = 0, .len = max_watch_bytes - 1 };
+    const Case = struct { []const WatchRead, ?[]const u8 };
+    for ([_]Case{
+        .{ reads[1..], null },
+        .{ &reads, "'reads' can have at most 256 entries" },
+        .{ &.{ most, one }, null },
+        .{ &.{ most, one, one }, "'reads' can have at most 65536 bytes in all" },
+    }) |c| try testing.expectEqualDeep(c[1], (WatchRam{ .reads = c[0] }).check());
 }
 
 test "a state's path, name or slot" {
@@ -917,6 +1091,10 @@ const test_shm: ShmFrame = .{ .frame = 60, .width = 256, .height = 224, .slot = 
 
 test "every command's reply: its wire form, and back" {
     const spaces = [_]SpaceInfo{.{ .space = "system_ram", .size = 2048 }};
+    const all_spaces = [_]SpaceInfo{
+        .{ .space = "rom", .size = 16, .read_only = true },
+        .{ .space = "bus", .size = 65536, .source = "core", .ranges = &.{.{ .start = 4096, .len = 2, .read_only = true }} },
+    };
     const cases = [_]struct { Result, []const u8 }{
         .{ .{ .hello = .{ .temui = "0.1.0", .instance = test_meta, .commands = &.{ "hello", "info" } } }, "{\"protocol\":1,\"temui\":\"0.1.0\",\"instance\":{\"version\":1,\"id\":\"abcdef\",\"name\":null,\"pid\":9,\"kind\":\"run\",\"detached\":false,\"frame_limit\":null,\"protocol\":1,\"temui\":\"0.1.0\",\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":null,\"started\":1000,\"socket\":\"/run/abcdef.sock\"},\"commands\":[\"hello\",\"info\"]}" },
         .{ .{ .info = .{
@@ -950,8 +1128,13 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .save_state = .{ .path = "/s/slot1.state", .frame = 5 } }, "{\"path\":\"/s/slot1.state\",\"frame\":5}" },
         .{ .{ .load_state = .{ .path = "/s/slot1.state", .frame = 5 } }, "{\"path\":\"/s/slot1.state\",\"frame\":5}" },
         .{ .{ .memory = .{ .spaces = &spaces } }, "{\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}]}" },
+        .{ .{ .memory = .{ .spaces = &all_spaces } }, "{\"spaces\":[{\"space\":\"rom\",\"size\":16,\"read_only\":true},{\"space\":\"bus\",\"size\":65536,\"source\":\"core\",\"ranges\":[{\"start\":4096,\"len\":2,\"read_only\":true}]}]}" },
         .{ .{ .read_ram = .{ .frame = 3, .data = .{ .bytes = "abcd" } } }, "{\"frame\":3,\"data\":\"YWJjZA==\"}" },
         .{ .{ .write_ram = .{ .frame = 3 } }, "{\"frame\":3}" },
+        .{ .{ .batch_ram = .{ .frame = 3, .matched = true, .data = &.{ .{ .bytes = "\x00\x01" }, .{ .bytes = "" } } } }, "{\"frame\":3,\"matched\":true,\"data\":[\"AAE=\",\"\"]}" },
+        .{ .{ .batch_ram = .{ .frame = 3, .matched = false } }, "{\"frame\":3,\"matched\":false}" },
+        .{ .{ .watch_ram = .{ .frame = 3, .data = &.{.{ .bytes = "\x00\x01" }} } }, "{\"frame\":3,\"data\":[\"AAE=\"]}" },
+        .{ .{ .unwatch_ram = .{ .frame = 3, .skipped = 2 } }, "{\"frame\":3,\"skipped\":2}" },
         .{ .{ .grab_frame = .{ .shm = test_shm } }, "{\"transport\":\"shm\",\"frame\":60,\"width\":256,\"height\":224,\"slot\":1,\"seq\":12}" },
         .{ .{ .grab_frame = .{ .@"inline" = .{ .frame = 60, .width = 1, .height = 1, .data = .{ .bytes = "\x01\x02\x03" } } } }, "{\"transport\":\"inline\",\"frame\":60,\"width\":1,\"height\":1,\"data\":\"AQID\"}" },
         .{ .{ .attach = .{ .fps = 60, .viewers = 1 } }, "{\"fps\":60,\"viewers\":1}" },
@@ -1007,6 +1190,7 @@ test "events: their wire form, and back" {
     const a = arena.allocator();
     for ([_]struct { Event, []const u8 }{
         .{ .{ .frame = test_shm }, "{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":60,\"width\":256,\"height\":224,\"slot\":1,\"seq\":12}\n" },
+        .{ .{ .ram = .{ .frame = 61, .skipped = 2, .data = &.{ .{ .bytes = "\x00\x01" }, null } } }, "{\"event\":\"ram\",\"frame\":61,\"skipped\":2,\"data\":[\"AAE=\",null]}\n" },
         .{ .{ .exit = .{ .reason = .frame_limit, .frame = 600 } }, "{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":600}\n" },
         .{ .{ .exit = .{ .reason = .@"error", .frame = 0 } }, "{\"event\":\"exit\",\"reason\":\"error\",\"frame\":0}\n" },
     }) |c| {
@@ -1027,8 +1211,8 @@ test "a client reads what a newer instance adds" {
     try testing.expectEqual(null, e.reply.outcome.failed.known());
     try testing.expectEqualStrings("on_fire", e.reply.outcome.failed.code);
     try testing.expectEqualStrings("speed", (try parseMessage(a, "{\"event\":\"speed\",\"speed\":2}")).unknown_event);
-    const mem = try parseMessage(a, "{\"id\":1,\"ok\":true,\"result\":{\"spaces\":[{\"space\":\"bus\",\"size\":1}]}}");
-    try testing.expectEqualStrings("bus", (try parseResult(.memory, a, mem.reply.outcome.ok)).spaces[0].space);
+    const mem = try parseMessage(a, "{\"id\":1,\"ok\":true,\"result\":{\"spaces\":[{\"space\":\"vram2\",\"size\":1,\"source\":\"new\",\"more\":0}]}}");
+    try testing.expectEqualStrings("vram2", (try parseResult(.memory, a, mem.reply.outcome.ok)).spaces[0].space);
 
     for ([_][]const u8{ "", "[]", "{}", "{\"id\":1}", "{\"id\":1,\"ok\":true}", "{\"id\":1,\"ok\":1,\"result\":{}}", "{\"id\":[],\"ok\":true,\"result\":{}}", "{\"event\":1}", "{\"event\":\"exit\"}" }) |line|
         try testing.expectError(error.BadMessage, parseMessage(a, line));

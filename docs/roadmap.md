@@ -36,7 +36,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 15 | [Gamepad](roadmap/15-gamepad.md) | next | 11 | ☐ |
 | 16 | [Release pipeline](roadmap/16-release-pipeline.md) | next | 01 | ☐ |
 | 17 | [Sixel renderer](roadmap/17-sixel-renderer.md) | later | 04 | ☐ |
-| 18 | [Python client](roadmap/18-python-client.md) | later | 12 | ☐ |
+| 18 | [Python client](roadmap/18-python-client.md) | later | 12, 29 | ☐ |
 | 19 | [libtemui embed](roadmap/19-libtemui-embed.md) | later | 12 | ☐ |
 | 20 | [Packaging](roadmap/20-packaging.md) | later | 16 | ☐ |
 | 21 | [More systems](roadmap/21-more-systems.md) | later | 03, 07, 11 | ☐ |
@@ -44,9 +44,9 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 23 | [Zipped ROMs](roadmap/23-zipped-roms.md) | later | 08 | ☐ |
 | 24 | [Crisp scaling](roadmap/24-crisp-scaling.md) | next | 04 | ☐ |
 | 26 | [Status line truncation](roadmap/26-status-line-truncation.md) | next | 06 | ☐ |
-| 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12 | ☐ |
+| 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12, 29 | ☐ |
 | 28 | [First-run config offer](roadmap/28-first-run-config-offer.md) | next | 10, 11 | ☐ |
-| 29 | [Memory by bus address](roadmap/29-memory-bus-addressing.md) | next | 12 | ☐ |
+| 29 | [Memory by bus address](roadmap/29-memory-bus-addressing.md) | next | 12 | ☑ 2026-12-24 |
 
 ---
 
@@ -226,4 +226,4 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 - **Seed:** [roadmap/28-first-run-config-offer.md](roadmap/28-first-run-config-offer.md)
 
 ### 29 · Memory by bus address
-- **Goal:** read and write memory by the console's CPU bus addresses, through the core's memory maps or a per-system fallback layout (split from 12). **Decisions:** D6. **Acceptance sketch:** snes9x, fceumm and gambatte read the same bytes by `bus` as by `system_ram`. **Seed:** [roadmap/29-memory-bus-addressing.md](roadmap/29-memory-bus-addressing.md)
+- **Goal:** read and write memory by the console's CPU bus addresses, through the core's memory maps or a per-system fallback layout (split from 12). **Scope added 2026-12-23:** a read-only `rom` space, `batch_ram` (compare, read and write several places between two frames), and `watch_ram` (chosen addresses sent after every frame). **Decisions:** D6. **Acceptance sketch:** snes9x, fceumm and gambatte read the same bytes by `bus` as by `system_ram`. **Seed:** [roadmap/29-memory-bus-addressing.md](roadmap/29-memory-bus-addressing.md)

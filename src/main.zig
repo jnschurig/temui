@@ -390,7 +390,10 @@ test {
     _ = @import("audio/test_tone.zig");
     _ = @import("libretro/pixels.zig");
     _ = @import("libretro/env.zig");
+    _ = @import("libretro/memmap.zig");
     _ = @import("libretro/host.zig");
+    _ = @import("memory/layouts.zig");
+    _ = @import("memory/Memory.zig");
     _ = @import("libretro/symbols.zig");
     _ = @import("libretro/DynLib.zig");
     _ = @import("ppm.zig");
@@ -477,6 +480,8 @@ test {
     _ = @import("control/InputQueue.zig");
     _ = @import("control/frame_shm.zig");
     _ = @import("control/Server.zig");
+    _ = @import("control/Watch.zig");
+    _ = @import("control/Interrupt.zig");
     _ = @import("control/Instance.zig");
     _ = @import("control/client.zig");
     _ = @import("control/Sync.zig");

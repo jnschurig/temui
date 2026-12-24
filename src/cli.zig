@@ -849,10 +849,16 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --frame <n>         From this frame on (default: the next one)
         \\  save-state <state>      Save to 1-9, quick, a name or an absolute path
         \\  load-state <state>      Load one of these, or resume
-        \\  memory                  List its memory spaces and their sizes
+        \\  memory                  List its memory spaces: sizes, and what is mapped on the bus
         \\  read-ram <space> <address> <length>
         \\  write-ram <space> <address> <hex>
-        \\                          Bytes at an offset in a space: system_ram 0x10 00ff
+        \\                          Bytes at an offset in a space (system_ram 0x10 00ff), in
+        \\                          the ROM file (rom, read-only), or at an address of the
+        \\                          console's CPU (bus 0x7E0000)
+        \\  watch-ram <space> <address> <length> [<space> <address> <length> ...]
+        \\                          Print the bytes at these places after every frame, one line
+        \\                          each, until the instance ends or Ctrl-C
+        \\      --on-change         Only when a byte differs from the last line
         \\  grab-frame --out <file> Write the last frame as a PPM image
         \\      --inline            Get it over the socket, not through shared memory
         \\  kill                    End it, saving as it does on a normal exit

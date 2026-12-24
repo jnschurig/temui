@@ -1,0 +1,8 @@
+{"type":"memory","optimize":"fast","map":"one plain region","regions":1,"bytes":1048576,"reads":4096,"ns_min":21865.4990234375,"ns_median":21975.311279296875,"ns_max":22365.692138671875}
+{"type":"memory","optimize":"fast","map":"one plain region","regions":1,"bytes":1,"reads":16777216,"ns_min":4.1229153871536255,"ns_median":4.129777312278748,"ns_max":4.1439210176467896}
+{"type":"memory","optimize":"fast","map":"sameboy, GBC","regions":11,"bytes":57344,"reads":65536,"ns_min":1496.0517883300781,"ns_median":1614.1815185546875,"ns_max":1661.5454406738281}
+{"type":"memory","optimize":"fast","map":"sameboy, GBC","regions":11,"bytes":1,"reads":8388608,"ns_min":10.339011788368225,"ns_median":10.437379360198975,"ns_max":10.472267866134644}
+{"type":"memory","optimize":"fast","map":"SNES fallback","regions":2,"bytes":131072,"reads":32768,"ns_min":1426.7247619628906,"ns_median":1427.5093078613281,"ns_max":1507.6357421875}
+{"type":"memory","optimize":"fast","map":"SNES fallback","regions":2,"bytes":1,"reads":8388608,"ns_min":7.237250566482544,"ns_median":7.358277797698975,"ns_max":7.358963370323181}
+{"type":"memory","optimize":"fast","map":"every byte apart","regions":1,"bytes":1048576,"reads":16,"ns_min":5743122.375,"ns_median":5756039.0625,"ns_max":5757473.9375}
+{"type":"memory","optimize":"fast","map":"every byte apart","regions":1,"bytes":1,"reads":16777216,"ns_min":5.057183384895325,"ns_median":5.057305097579956,"ns_max":5.0584375858306885}

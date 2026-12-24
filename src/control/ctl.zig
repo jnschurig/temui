@@ -18,6 +18,7 @@ const registry = @import("registry.zig");
 const rundir = @import("rundir.zig");
 const sock = @import("sock.zig");
 const frame_shm = @import("frame_shm.zig");
+const Interrupt = @import("Interrupt.zig");
 
 const timeout_s = 5;
 const timeout: Io.Duration = .fromSeconds(timeout_s);
@@ -34,6 +35,7 @@ pub const Sub = enum {
     memory,
     @"read-ram",
     @"write-ram",
+    @"watch-ram",
     @"grab-frame",
     kill,
     raw,
@@ -49,7 +51,18 @@ pub const Action = union(enum) {
     ask: proto.Args,
     write_ram: struct { space: []const u8, addr: u64, hex: []const u8 },
     grab_frame: struct { out: []const u8, transport: proto.Transport },
+    watch_ram: Watched,
     raw,
+};
+
+pub const Watched = struct {
+    buf: [proto.max_watch_reads]proto.WatchRead = @splat(.{ .space = "", .addr = 0, .len = 0 }),
+    len: usize = 0,
+    on_change: bool = false,
+
+    fn args(w: *const Watched) proto.WatchRam {
+        return .{ .reads = w.buf[0..w.len], .on_change = w.on_change };
+    }
 };
 
 pub const Parsed = struct {
@@ -81,6 +94,8 @@ const Parser = struct {
     released: bool = false,
     given: usize = 0,
     pos: [3][]const u8 = undefined,
+    watched: Watched = .{},
+    watched_bytes: u64 = 0,
     force: bool = false,
     in_reply: bool = false,
     out_path: ?[]const u8 = null,
@@ -132,6 +147,10 @@ const Parser = struct {
                 p.force = true;
                 return;
             }
+            if (eql(name, "--on-change") and sub == .@"watch-ram") {
+                p.watched.on_change = true;
+                return;
+            }
             if (eql(name, "--inline") and sub == .@"grab-frame") {
                 p.in_reply = true;
                 return;
@@ -167,6 +186,7 @@ const Parser = struct {
             .info, .pause, .@"resume", .memory, .@"grab-frame", .kill, .raw => 0,
             .step, .speed, .@"save-state", .@"load-state" => 1,
             .@"read-ram", .@"write-ram" => 3,
+            .@"watch-ram" => return p.watch(arg),
             .input => {
                 p.given += 1;
                 var it = std.mem.tokenizeScalar(u8, arg, ',');
@@ -184,6 +204,27 @@ const Parser = struct {
         };
         if (p.given == most) return p.fail(.{ .kind = .unexpected_argument, .arg = arg });
         p.pos[p.given] = arg;
+        p.given += 1;
+    }
+
+    fn watch(p: *Parser, arg: []const u8) Fail!void {
+        const w = &p.watched;
+        switch (p.given % place_names.len) {
+            0 => {
+                if (w.len == w.buf.len) return p.bad("<space>", arg, std.fmt.comptimePrint("in one of at most {d} places", .{proto.max_watch_reads}));
+                w.buf[w.len].space = arg;
+                w.len += 1;
+            },
+            1 => w.buf[w.len - 1].addr = try p.address(arg),
+            2 => {
+                const len = number(arg) orelse 0;
+                if (len < 1 or len > proto.max_watch_bytes) return p.bad("<length>", arg, std.fmt.comptimePrint("1 to {d}", .{proto.max_watch_bytes}));
+                p.watched_bytes += len;
+                if (p.watched_bytes > proto.max_watch_bytes) return p.bad("<length>", arg, std.fmt.comptimePrint("at most {d} in all places together", .{proto.max_watch_bytes}));
+                w.buf[w.len - 1].len = len;
+            },
+            else => unreachable,
+        }
         p.given += 1;
     }
 
@@ -244,6 +285,11 @@ const Parser = struct {
                 if (hex.len / 2 > proto.max_ram) return p.bad("<hex>", "more", std.fmt.comptimePrint("at most {d} bytes", .{proto.max_ram}));
                 return .{ .write_ram = .{ .space = at.space, .addr = at.addr, .hex = hex } };
             },
+            .@"watch-ram" => {
+                const n = p.given % place_names.len;
+                if (p.given == 0 or n != 0) return p.missing(place_names[n], "ctl watch-ram");
+                return .{ .watch_ram = p.watched };
+            },
             .@"grab-frame" => return .{ .grab_frame = .{
                 .out = p.out_path orelse return p.missing("--out", "ctl grab-frame"),
                 .transport = if (p.in_reply) .@"inline" else .shm,
@@ -252,12 +298,16 @@ const Parser = struct {
     }
 
     const Place = struct { space: []const u8, addr: u64 };
+    const place_names = [_][]const u8{ "<space>", "<address>", "<length>" };
 
     fn place(p: *Parser, comptime command: []const u8, comptime last: []const u8) Fail!Place {
         const names = [_][]const u8{ "<space>", "<address>", last };
         if (p.given < names.len) return p.missing(names[p.given], command);
-        const addr = number(p.pos[1]) orelse return p.bad("<address>", p.pos[1], "an offset, such as 16 or 0x10");
-        return .{ .space = p.pos[0], .addr = addr };
+        return .{ .space = p.pos[0], .addr = try p.address(p.pos[1]) };
+    }
+
+    fn address(p: *Parser, arg: []const u8) Fail!u64 {
+        return number(arg) orelse p.bad("<address>", arg, "an offset or a bus address, such as 16 or 0x7E0000");
     }
 
     fn missing(p: *Parser, what: []const u8, command: []const u8) Fail {
@@ -333,6 +383,13 @@ const Run = struct {
         if (r.ctl.action == .raw) return r.raw(&c);
         defer c.close();
         if (r.ctl.action == .grab_frame) return r.grabFrame(&c);
+        if (r.ctl.action == .watch_ram) return r.watch(&c) catch |err| switch (err) {
+            error.WriteFailed => {
+                r.stdout.end = 0;
+                return r.fail("can't write to stdout, so the watch has ended", .{});
+            },
+            else => |e| return e,
+        };
         const args: proto.Args = switch (r.ctl.action) {
             .ask => |a| a,
             .write_ram => |w| .{
@@ -347,7 +404,7 @@ const Run = struct {
                     },
                 },
             },
-            .grab_frame, .raw => unreachable,
+            .grab_frame, .watch_ram, .raw => unreachable,
         };
         if (args == .step or args == .save_state) c.setTimeout(null) catch |err| return r.lost(err);
         const v = try r.ask(&c, args) orelse return;
@@ -356,7 +413,7 @@ const Run = struct {
                 const result = proto.parseResult(t, r.arena, v) catch |err| return r.lost(err);
                 try print(r.stdout, t, a, result);
             },
-            .hello, .grab_frame, .attach, .set_viewer_fps, .detach => unreachable,
+            .hello, .batch_ram, .watch_ram, .unwatch_ram, .grab_frame, .attach, .set_viewer_fps, .detach => unreachable,
         }
     }
 
@@ -379,7 +436,10 @@ const Run = struct {
     }
 
     fn ask(r: *Run, c: *client.Conn, args: proto.Args) !?std.json.Value {
-        const reply = c.request(r.arena, args) catch |err| return r.lost(err);
+        return r.answer(c.request(r.arena, args) catch |err| return r.lost(err));
+    }
+
+    fn answer(r: *Run, reply: client.Conn.Reply) !?std.json.Value {
         if (r.ctl.json) {
             try r.stdout.print("{s}\n", .{reply.line});
             return if (reply.outcome == .ok) null else error.Failed;
@@ -450,6 +510,41 @@ const Run = struct {
         var reader: frame_shm.Reader = try .open(r.io, r.dir, &registry.nameOf(r.meta.id[0..registry.id_len].*, .frame));
         defer reader.close();
         return reader.read(r.arena, pixels, f.slot, f.seq);
+    }
+
+    fn watch(r: *Run, c: *client.Conn) !void {
+        const interrupt = Interrupt.install();
+        const reply = c.request(r.arena, .{ .watch_ram = r.ctl.action.watch_ram.args() }) catch |err| return r.lost(err);
+        c.setTimeout(null) catch |err| return r.lost(err);
+        if (!interrupt.begin()) return;
+        if (try r.answer(reply)) |v| {
+            const now = proto.parseResult(.watch_ram, r.arena, v) catch |err| return r.lost(err);
+            try printWatched(r.stdout, .{ .frame = now.frame, .skipped = 0, .data = now.data });
+        }
+        try r.stdout.flush();
+        if (!interrupt.end()) return;
+
+        var each: std.heap.ArenaAllocator = .init(r.arena);
+        while (c.line() catch |err| return r.lost(err)) |l| {
+            _ = each.reset(.retain_capacity);
+            const message = proto.parseMessage(each.allocator(), l) catch |err| return r.lost(err);
+            if (!interrupt.begin()) return;
+            if (r.ctl.json) try r.stdout.print("{s}\n", .{l});
+            const ended = switch (message) {
+                .event => |e| switch (e) {
+                    .ram => |ram| ended: {
+                        if (!r.ctl.json) try printWatched(r.stdout, ram);
+                        break :ended false;
+                    },
+                    .exit => true,
+                    .frame => false,
+                },
+                .reply, .unknown_event => false,
+            };
+            try r.stdout.flush();
+            if (!interrupt.end() or ended) return;
+        }
+        return r.lost(error.Disconnected);
     }
 
     fn raw(r: *Run, c: *client.Conn) !void {
@@ -566,12 +661,23 @@ fn print(w: *Io.Writer, comptime cmd: proto.Command, args: @FieldType(proto.Args
         .load_state => try w.print("loaded at frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) }),
         .memory => {
             if (v.spaces.len == 0) try w.writeAll("no memory spaces\n");
-            for (v.spaces) |s| try w.print("{f}  {d}\n", .{ text.escaped(s.space), s.size });
+            for (v.spaces) |*s| try printSpace(w, s);
         },
         .read_ram => try hexDump(w, args.addr, v.data.bytes),
         .write_ram => try w.print("written after frame {d}\n", .{v.frame}),
         .kill => try w.print("killed at frame {d}\n", .{v.frame}),
         else => comptime unreachable,
+    }
+}
+
+fn printSpace(w: *Io.Writer, s: *const proto.SpaceInfo) Io.Writer.Error!void {
+    try w.print("{f}  {d}", .{ text.escaped(s.space), s.size });
+    if (s.read_only orelse false) try w.writeAll("  read-only");
+    if (s.source) |source| try w.print("  {f} map", .{text.escaped(source)});
+    try w.writeByte('\n');
+    for (s.ranges orelse &.{}) |r| {
+        try w.print("  0x{X:0>6}-0x{X:0>6}", .{ r.start, r.start +| (r.len -| 1) });
+        try w.writeAll(if (r.read_only) "  read-only\n" else "\n");
     }
 }
 
@@ -600,6 +706,15 @@ fn printInfo(w: *Io.Writer, i: *const proto.Info) Io.Writer.Error!void {
     try w.writeByte('\n');
 }
 
+fn printWatched(w: *Io.Writer, ram: proto.Ram) Io.Writer.Error!void {
+    try w.print("{d}", .{ram.frame});
+    for (ram.data) |d| {
+        if (d) |b| try w.print("  {x}", .{b.bytes}) else try w.writeAll("  -");
+    }
+    if (ram.skipped > 0) try w.print("  ({d} skipped)", .{ram.skipped});
+    try w.writeByte('\n');
+}
+
 fn hexDump(w: *Io.Writer, addr: u64, bytes: []const u8) Io.Writer.Error!void {
     var i: usize = 0;
     while (i < bytes.len) : (i += 16) {
@@ -617,6 +732,7 @@ fn hexDump(w: *Io.Writer, addr: u64, bytes: []const u8) Io.Writer.Error!void {
 
 const testing = std.testing;
 const test_options = @import("test_options");
+const testcore = @import("testcore_spec");
 const rep = @import("../testing/strings.zig").rep;
 const wait = @import("../testing/wait.zig");
 const Instances = @import("../testing/Instances.zig");
@@ -657,6 +773,10 @@ test "parse: every command" {
     try expectAction(&.{ "bot", "load-state", abs_state }, .{ .ask = .{ .load_state = .{ .path = abs_state } } });
     try expectAction(&.{ "bot", "read-ram", "system_ram", "0x10", "16" }, .{ .ask = .{ .read_ram = .{ .space = "system_ram", .addr = 16, .len = 16 } } });
     try expectAction(&.{ "bot", "write-ram", "save_ram", "8", "00fF" }, .{ .write_ram = .{ .space = "save_ram", .addr = 8, .hex = "00fF" } });
+    var watched: Watched = .{ .len = 2, .on_change = true };
+    watched.buf[0] = .{ .space = "bus", .addr = 0x7E0000, .len = 2 };
+    watched.buf[1] = .{ .space = "rtc", .addr = 8, .len = 1 };
+    try expectAction(&.{ "bot", "watch-ram", "bus", "0x7E0000", "2", "--on-change", "rtc", "8", "1" }, .{ .watch_ram = watched });
     try expectAction(&.{ "bot", "grab-frame", "--out", "f.ppm" }, .{ .grab_frame = .{ .out = "f.ppm", .transport = .shm } });
     try expectAction(&.{ "bot", "grab-frame", "--inline", "--out=f.ppm" }, .{ .grab_frame = .{ .out = "f.ppm", .transport = .@"inline" } });
     try expectAction(&.{ "bot", "kill" }, .{ .ask = .{ .kill = .{} } });
@@ -670,6 +790,12 @@ test "parse: options of every command" {
     try testing.expectEqualStrings("l", p.log_file.?);
     try testing.expect(parse(&.{"--help"}).ok.help);
     try testing.expect(parse(&.{ "bot", "step", "-h" }).ok.help);
+}
+
+fn tooManyPlaces() []const [:0]const u8 {
+    var args: []const [:0]const u8 = &.{ "bot", "watch-ram" };
+    for (0..proto.max_watch_reads) |_| args = args ++ &[_][:0]const u8{ "rtc", "0", "1" };
+    return args ++ &[_][:0]const u8{"bus"};
 }
 
 test "parse: usage errors" {
@@ -700,11 +826,19 @@ test "parse: usage errors" {
         .{ &.{ "bot", "save-state", "resume" }, "<state> must be 1-9, quick, " },
         .{ &.{ "bot", "load-state" }, "ctl load-state requires '<state>'" },
         .{ &.{ "bot", "read-ram", "rtc" }, "ctl read-ram requires '<address>'" },
-        .{ &.{ "bot", "read-ram", "rtc", "x", "1" }, "<address> must be an offset, " },
+        .{ &.{ "bot", "read-ram", "rtc", "x", "1" }, "<address> must be an offset or a bus address, " },
         .{ &.{ "bot", "read-ram", "rtc", "0", "1048577" }, "<length> must be 1 to 1048576; got '1048577'" },
         .{ &.{ "bot", "write-ram", "rtc", "0" }, "ctl write-ram requires '<hex>'" },
         .{ &.{ "bot", "write-ram", "rtc", "0", "abc" }, "<hex> must be bytes as pairs of hex digits, " },
         .{ &.{ "bot", "write-ram", "rtc", "0", "0x" }, "<hex> must be bytes as pairs of hex digits, " },
+        .{ &.{ "bot", "read-ram", "rtc", "0", "1", "--on-change" }, "unknown option '--on-change'" },
+        .{ &.{ "bot", "watch-ram" }, "ctl watch-ram requires '<space>'" },
+        .{ &.{ "bot", "watch-ram", "rtc" }, "ctl watch-ram requires '<address>'" },
+        .{ &.{ "bot", "watch-ram", "rtc", "0", "1", "bus", "0" }, "ctl watch-ram requires '<length>'" },
+        .{ &.{ "bot", "watch-ram", "rtc", "x", "1" }, "<address> must be an offset or a bus address, " },
+        .{ &.{ "bot", "watch-ram", "rtc", "0", "0" }, "<length> must be 1 to 65536; got '0'" },
+        .{ &.{ "bot", "watch-ram", "rtc", "0", "65536", "rtc", "0", "1" }, "<length> must be at most 65536 in all places together; got '1'" },
+        .{ comptime tooManyPlaces(), "<space> must be in one of at most 256 places; got 'bus'" },
         .{ &.{ "bot", "grab-frame" }, "ctl grab-frame requires '--out'" },
     }) |c| {
         var buf: [1024]u8 = undefined;
@@ -724,6 +858,37 @@ test "hex dump: full and partial lines" {
     try hexDump(&w, 0x10, "0123456789abcdef\x00\xffA");
     try testing.expectEqualStrings("00000010  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  |0123456789abcdef|\n" ++
         "00000020  00 ff 41 " ++ comptime rep("   ", 13) ++ "  |..A|\n", w.buffered());
+}
+
+test "memory spaces: size, kind and ranges" {
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    for (&[_]proto.SpaceInfo{
+        .{ .space = "system_ram", .size = 2048 },
+        .{ .space = "rom", .size = 16, .read_only = true },
+        .{ .space = "bus", .size = 0x1000000, .source = "core", .ranges = &.{
+            .{ .start = 0, .len = 0x2000, .read_only = false },
+            .{ .start = 0xFFFFFF, .len = 1, .read_only = true },
+            .{ .start = 0x80000000, .len = 0x10, .read_only = false },
+        } },
+    }) |*s| try printSpace(&w, s);
+    try testing.expectEqualStrings(
+        \\system_ram  2048
+        \\rom  16  read-only
+        \\bus  16777216  core map
+        \\  0x000000-0x001FFF
+        \\  0xFFFFFF-0xFFFFFF  read-only
+        \\  0x80000000-0x8000000F
+        \\
+    , w.buffered());
+}
+
+test "watched memory: values, unreadable places and skipped events" {
+    var buf: [128]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try printWatched(&w, .{ .frame = 7, .skipped = 0, .data = &.{ .{ .bytes = "\x00\xff" }, null, .{ .bytes = "A" } } });
+    try printWatched(&w, .{ .frame = 90, .skipped = 82, .data = &.{null} });
+    try testing.expectEqualStrings("7  00ff  -  41\n90  -  (82 skipped)\n", w.buffered());
 }
 
 fn spawnBot(in: *const Instances, extra: []const []const u8) !void {
@@ -750,7 +915,12 @@ test "ctl and ls: drive a run from the command line" {
     try in.expectRun(&.{ "ctl", "bot", "speed", "slower" }, 0, "speed 1x\n", "");
     try in.expectRun(&.{ "ctl", "bot", "input", "a", "--frame", "9" }, 0, "in effect from frame 9\n", "");
     try in.expectRun(&.{ "ctl", "bot", "input", "a", "--frame", "5" }, 1, "", "): frame 5 isn't ahead: the last frame run is 5\n");
-    try in.expectRun(&.{ "ctl", "bot", "memory" }, 0, "save_ram  8192\nsystem_ram  2048\n", "");
+    {
+        const r = try in.run(&.{ "ctl", "bot", "memory" });
+        defer r.deinit();
+        try testing.expectStringStartsWith(r.stdout, "save_ram  8192\nsystem_ram  2048\nrom  ");
+        try testing.expectStringEndsWith(r.stdout, "  read-only\n");
+    }
     try in.expectRun(&.{ "ctl", "bot", "write-ram", "system_ram", "0x10", "00ff41" }, 0, "written after frame 5\n", "");
     try in.expectRun(&.{ "ctl", "bot", "read-ram", "system_ram", "17", "2" }, 0, "00000011  ff 41 " ++ comptime rep("   ", 14) ++ "  |.A|\n", "");
     try in.expectRun(&.{ "ctl", "bot", "save-state", "1" }, 1, "", "no save directory");
@@ -765,7 +935,7 @@ test "ctl and ls: drive a run from the command line" {
         const r = try in.run(&.{ "ctl", id, "info" });
         defer r.deinit();
         try testing.expectStringStartsWith(r.stdout, "id       ");
-        for ([_][]const u8{ "\nname     bot\n", "\nkind     run (detached)\n", "\nstate    paused\n", "\nframe    5\n", "\nviewers  0\n", "\nmemory   save_ram system_ram\n", "\nframes   shm inline\n" }) |part|
+        for ([_][]const u8{ "\nname     bot\n", "\nkind     run (detached)\n", "\nstate    paused\n", "\nframe    5\n", "\nviewers  0\n", "\nmemory   save_ram system_ram rom\n", "\nframes   shm inline\n" }) |part|
             try testing.expect(std.mem.find(u8, r.stdout, part) != null);
     }
     const running = try testing.allocator.print("temui: no instance 'zz9'; running: {s} (bot)\n", .{id});
@@ -786,6 +956,24 @@ test "ctl and ls: drive a run from the command line" {
     try in.expectRun(&.{ "ctl", "bot", "kill", "--force" }, 0, "killed at frame 5\n", "");
     try viewer.expectLast("\"kill\"");
     try in.expectNone();
+}
+
+test "ctl: the bus, through the core's map" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    try spawnBot(&in, &.{ "--option", testcore.memory_map_key ++ "=on" });
+    {
+        const r = try in.run(&.{ "ctl", "bot", "memory" });
+        defer r.deinit();
+        try testing.expectStringEndsWith(r.stdout, "  read-only\nbus  4294967296  core map\n" ++
+            "  0x000000-0x0007FF\n  0x004000-0x0040FF\n  0x006000-0x0061FF\n  0x006200-0x0062FF  read-only\n");
+    }
+    try in.expectRun(&.{ "ctl", "bot", "write-ram", "bus", "0x0810", "00ff41" }, 0, "written after frame 0\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "bus", "0x1011", "2" }, 1, "", "): nothing is mapped at 0x1011 in bus\n");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "bus", "0x1811", "2" }, 0, "00001811  ff 41 " ++ comptime rep("   ", 14) ++ "  |.A|\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "system_ram", "0x11", "2" }, 0, "00000011  ff 41 " ++ comptime rep("   ", 14) ++ "  |.A|\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "write-ram", "bus", "0x6200", "00" }, 1, "", "): bus is read-only at 0x6200\n");
 }
 
 test "ctl grab-frame: the golden, over shared memory and inline" {
@@ -873,6 +1061,161 @@ test "ctl raw ends though stdin closes after the last answer, or stays open when
         try testing.expectEqualStrings("", output.reader(1).buffered());
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
     }
+}
+
+const Watching = struct {
+    child: std.process.Child,
+    buf: Io.File.MultiReader.Buffer(2),
+    output: Io.File.MultiReader,
+
+    const patience: Io.Timeout = .{ .duration = .{ .raw = wait.default_timeout, .clock = .awake } };
+
+    fn init(w: *Watching, in: *const Instances, places: []const []const u8) !void {
+        const args = try std.mem.concat(testing.allocator, []const u8, &.{ &.{ "ctl", "bot", "watch-ram" }, places });
+        defer testing.allocator.free(args);
+        w.child = try in.spawnPiped(args, .ignore);
+        w.output.init(testing.allocator, testing.io, w.buf.toStreams(), &.{ w.child.stdout.?, w.child.stderr.? });
+    }
+
+    fn deinit(w: *Watching) void {
+        w.output.deinit();
+        w.child.kill(testing.io);
+    }
+
+    fn waitForLines(w: *Watching, n: usize) !void {
+        while (std.mem.countScalar(u8, w.output.reader(0).buffered(), '\n') < n) try w.output.fill(64, patience);
+    }
+
+    fn end(w: *Watching, code: u8) !void {
+        while (w.output.fill(64, patience)) |_| {} else |err| try testing.expectEqual(error.EndOfStream, err);
+        errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ w.output.reader(0).buffered(), w.output.reader(1).buffered() });
+        try testing.expectEqual(std.process.Child.Term{ .exited = code }, try w.child.wait(testing.io));
+    }
+
+    fn expect(w: *Watching, stdout: []const u8, stderr: []const u8) !void {
+        try testing.expectEqualStrings(stdout, w.output.reader(0).buffered());
+        if (stderr.len == 0) try testing.expectEqualStrings("", w.output.reader(1).buffered());
+        try testing.expect(std.mem.find(u8, w.output.reader(1).buffered(), stderr) != null);
+    }
+};
+
+test "ctl watch-ram: every frame of a stepped run, until it exits" {
+    const Case = struct { places: []const []const u8, now: []const u8, later: []const u8 };
+    for ([_]Case{
+        .{
+            .places = &.{ "save_ram", "0", "4", "system_ram", "0x7F0", "2" },
+            .now = "0  00000000  00ff\n",
+            .later = "1  01000000  00ff\n2  02000000  00ff\n3  03000000  00ff\n",
+        },
+        .{
+            .places = &.{ "--on-change", "save_ram", "1", "1" },
+            .now = "0  00\n",
+            .later = "",
+        },
+        .{
+            .places = &.{ "save_ram", "0", "1", "--json" },
+            .now = "{\"id\":2,\"ok\":true,\"result\":{\"frame\":0,\"data\":[\"AA==\"]}}\n",
+            .later = "{\"event\":\"ram\",\"frame\":1,\"skipped\":0,\"data\":[\"AQ==\"]}\n" ++
+                "{\"event\":\"ram\",\"frame\":2,\"skipped\":0,\"data\":[\"Ag==\"]}\n" ++
+                "{\"event\":\"ram\",\"frame\":3,\"skipped\":0,\"data\":[\"Aw==\"]}\n" ++
+                "{\"event\":\"exit\",\"reason\":\"kill\",\"frame\":3}\n",
+        },
+    }) |case| {
+        var in: Instances = try .init();
+        defer in.deinit();
+        defer in.killAll();
+        try spawnBot(&in, &.{});
+        try in.expectRun(&.{ "ctl", "bot", "write-ram", "system_ram", "0x7F0", "00ff" }, 0, "written after frame 0\n", "");
+        var w: Watching = undefined;
+        try w.init(&in, case.places);
+        defer w.deinit();
+        try w.waitForLines(1);
+        try in.expectRun(&.{ "ctl", "bot", "step", "3" }, 0, "frame 3\n", "");
+        try in.expectRun(&.{ "ctl", "bot", "kill" }, 0, "killed at frame 3\n", "");
+        try w.end(0);
+        const want = try std.mem.concat(testing.allocator, u8, &.{ case.now, case.later });
+        defer testing.allocator.free(want);
+        try w.expect(want, "");
+    }
+}
+
+test "ctl watch-ram: a refused watch" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    try spawnBot(&in, &.{});
+    try in.expectRun(&.{ "ctl", "bot", "watch-ram", "save_ram", "0", "1", "bus", "0", "1" }, 1, "", "there is no memory space 'bus' here\n");
+    try in.expectRun(&.{ "ctl", "bot", "watch-ram", "save_ram", "0x2000", "1", "--json" }, 1, "{\"id\":2,\"ok\":false,\"error\":{\"code\":\"out_of_range\",\"message\":\"'reads'[0]: save_ram has 8192 bytes; 1 at 8192 go past its end\"}}\n", "");
+}
+
+test "ctl watch-ram: Ctrl-C ends it with whole lines, paused or running" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_][]const []const u8{ &.{}, &.{ "ctl", "bot", "resume" } }) |before| {
+        var in: Instances = try .init();
+        defer in.deinit();
+        defer in.killAll();
+        try spawnBot(&in, &.{});
+        var w: Watching = undefined;
+        try w.init(&in, &.{ "save_ram", "0", "4" });
+        defer w.deinit();
+        try w.waitForLines(1);
+        if (before.len > 0) {
+            const r = try in.run(before);
+            defer r.deinit();
+            try w.waitForLines(20);
+        }
+        try testing.expectEqual(0, std.c.kill(w.child.id.?, .INT));
+        try w.end(0);
+        const stdout = w.output.reader(0).buffered();
+        try testing.expectStringEndsWith(stdout, "\n");
+        try testing.expectEqualStrings("", w.output.reader(1).buffered());
+        var lines = std.mem.splitScalar(u8, stdout[0 .. stdout.len - 1], '\n');
+        var frame: u32 = 0;
+        while (lines.next()) |l| : (frame += 1) {
+            var buf: [32]u8 = undefined;
+            const value = std.mem.toBytes(std.mem.nativeToLittle(u32, frame));
+            try testing.expectEqualStrings(try std.mem.print(&buf, "{d}  {x}", .{ frame, &value }), l);
+        }
+    }
+}
+
+test "ctl watch-ram: a reader that goes ends it" {
+    const io = testing.io;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    try spawnBot(&in, &.{});
+    try in.expectRun(&.{ "ctl", "bot", "resume" }, 0, "running from frame 0\n", "");
+    var child = try in.spawnPiped(&.{ "ctl", "bot", "watch-ram", "save_ram", "0", "4" }, .ignore);
+    defer child.kill(io);
+    child.stdout.?.close(io);
+    child.stdout = null;
+    var buf: [256]u8 = undefined;
+    var stderr = child.stderr.?.readerStreaming(io, &buf);
+    const said = try stderr.interface.allocRemaining(testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(said);
+    try testing.expectEqualStrings("temui: can't write to stdout, so the watch has ended\n", said);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, try child.wait(io));
+}
+
+test "ctl watch-ram: an instance that goes without an exit event" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    var instance = try in.spawn(&.{ "run", "--headless", "--rom", test_options.testcore_rom, "--paused", "--name", "bot" });
+    defer instance.kill(testing.io);
+    testing.allocator.free(try in.waitForOne());
+    var w: Watching = undefined;
+    try w.init(&in, &.{ "save_ram", "0", "1" });
+    defer w.deinit();
+    try w.waitForLines(1);
+    if (builtin.os.tag == .windows) {
+        instance.kill(testing.io);
+    } else {
+        try testing.expectEqual(0, std.c.kill(instance.id.?, .KILL));
+        _ = try instance.wait(testing.io);
+    }
+    try w.end(1);
+    try w.expect("0  00\n", "(bot) has ended, or closed the connection\n");
 }
 
 test "ctl: an ambiguous instance" {
