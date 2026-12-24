@@ -256,7 +256,7 @@ const Parser = struct {
     fn place(p: *Parser, comptime command: []const u8, comptime last: []const u8) Fail!Place {
         const names = [_][]const u8{ "<space>", "<address>", last };
         if (p.given < names.len) return p.missing(names[p.given], command);
-        const addr = number(p.pos[1]) orelse return p.bad("<address>", p.pos[1], "an offset, such as 16 or 0x10");
+        const addr = number(p.pos[1]) orelse return p.bad("<address>", p.pos[1], "an offset or a bus address, such as 16 or 0x7E0000");
         return .{ .space = p.pos[0], .addr = addr };
     }
 
@@ -356,7 +356,7 @@ const Run = struct {
                 const result = proto.parseResult(t, r.arena, v) catch |err| return r.lost(err);
                 try print(r.stdout, t, a, result);
             },
-            .hello, .grab_frame, .attach, .set_viewer_fps, .detach => unreachable,
+            .hello, .batch_ram, .grab_frame, .attach, .set_viewer_fps, .detach => unreachable,
         }
     }
 
@@ -566,12 +566,23 @@ fn print(w: *Io.Writer, comptime cmd: proto.Command, args: @FieldType(proto.Args
         .load_state => try w.print("loaded at frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) }),
         .memory => {
             if (v.spaces.len == 0) try w.writeAll("no memory spaces\n");
-            for (v.spaces) |s| try w.print("{f}  {d}\n", .{ text.escaped(s.space), s.size });
+            for (v.spaces) |*s| try printSpace(w, s);
         },
         .read_ram => try hexDump(w, args.addr, v.data.bytes),
         .write_ram => try w.print("written after frame {d}\n", .{v.frame}),
         .kill => try w.print("killed at frame {d}\n", .{v.frame}),
         else => comptime unreachable,
+    }
+}
+
+fn printSpace(w: *Io.Writer, s: *const proto.SpaceInfo) Io.Writer.Error!void {
+    try w.print("{f}  {d}", .{ text.escaped(s.space), s.size });
+    if (s.read_only orelse false) try w.writeAll("  read-only");
+    if (s.source) |source| try w.print("  {f} map", .{text.escaped(source)});
+    try w.writeByte('\n');
+    for (s.ranges orelse &.{}) |r| {
+        try w.print("  0x{X:0>6}-0x{X:0>6}", .{ r.start, r.start +| (r.len -| 1) });
+        try w.writeAll(if (r.read_only) "  read-only\n" else "\n");
     }
 }
 
@@ -617,6 +628,7 @@ fn hexDump(w: *Io.Writer, addr: u64, bytes: []const u8) Io.Writer.Error!void {
 
 const testing = std.testing;
 const test_options = @import("test_options");
+const testcore = @import("testcore_spec");
 const rep = @import("../testing/strings.zig").rep;
 const wait = @import("../testing/wait.zig");
 const Instances = @import("../testing/Instances.zig");
@@ -700,7 +712,7 @@ test "parse: usage errors" {
         .{ &.{ "bot", "save-state", "resume" }, "<state> must be 1-9, quick, " },
         .{ &.{ "bot", "load-state" }, "ctl load-state requires '<state>'" },
         .{ &.{ "bot", "read-ram", "rtc" }, "ctl read-ram requires '<address>'" },
-        .{ &.{ "bot", "read-ram", "rtc", "x", "1" }, "<address> must be an offset, " },
+        .{ &.{ "bot", "read-ram", "rtc", "x", "1" }, "<address> must be an offset or a bus address, " },
         .{ &.{ "bot", "read-ram", "rtc", "0", "1048577" }, "<length> must be 1 to 1048576; got '1048577'" },
         .{ &.{ "bot", "write-ram", "rtc", "0" }, "ctl write-ram requires '<hex>'" },
         .{ &.{ "bot", "write-ram", "rtc", "0", "abc" }, "<hex> must be bytes as pairs of hex digits, " },
@@ -724,6 +736,29 @@ test "hex dump: full and partial lines" {
     try hexDump(&w, 0x10, "0123456789abcdef\x00\xffA");
     try testing.expectEqualStrings("00000010  30 31 32 33 34 35 36 37  38 39 61 62 63 64 65 66  |0123456789abcdef|\n" ++
         "00000020  00 ff 41 " ++ comptime rep("   ", 13) ++ "  |..A|\n", w.buffered());
+}
+
+test "memory spaces: size, kind and ranges" {
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    for (&[_]proto.SpaceInfo{
+        .{ .space = "system_ram", .size = 2048 },
+        .{ .space = "rom", .size = 16, .read_only = true },
+        .{ .space = "bus", .size = 0x1000000, .source = "core", .ranges = &.{
+            .{ .start = 0, .len = 0x2000, .read_only = false },
+            .{ .start = 0xFFFFFF, .len = 1, .read_only = true },
+            .{ .start = 0x80000000, .len = 0x10, .read_only = false },
+        } },
+    }) |*s| try printSpace(&w, s);
+    try testing.expectEqualStrings(
+        \\system_ram  2048
+        \\rom  16  read-only
+        \\bus  16777216  core map
+        \\  0x000000-0x001FFF
+        \\  0xFFFFFF-0xFFFFFF  read-only
+        \\  0x80000000-0x8000000F
+        \\
+    , w.buffered());
 }
 
 fn spawnBot(in: *const Instances, extra: []const []const u8) !void {
@@ -750,7 +785,12 @@ test "ctl and ls: drive a run from the command line" {
     try in.expectRun(&.{ "ctl", "bot", "speed", "slower" }, 0, "speed 1x\n", "");
     try in.expectRun(&.{ "ctl", "bot", "input", "a", "--frame", "9" }, 0, "in effect from frame 9\n", "");
     try in.expectRun(&.{ "ctl", "bot", "input", "a", "--frame", "5" }, 1, "", "): frame 5 isn't ahead: the last frame run is 5\n");
-    try in.expectRun(&.{ "ctl", "bot", "memory" }, 0, "save_ram  8192\nsystem_ram  2048\n", "");
+    {
+        const r = try in.run(&.{ "ctl", "bot", "memory" });
+        defer r.deinit();
+        try testing.expectStringStartsWith(r.stdout, "save_ram  8192\nsystem_ram  2048\nrom  ");
+        try testing.expectStringEndsWith(r.stdout, "  read-only\n");
+    }
     try in.expectRun(&.{ "ctl", "bot", "write-ram", "system_ram", "0x10", "00ff41" }, 0, "written after frame 5\n", "");
     try in.expectRun(&.{ "ctl", "bot", "read-ram", "system_ram", "17", "2" }, 0, "00000011  ff 41 " ++ comptime rep("   ", 14) ++ "  |.A|\n", "");
     try in.expectRun(&.{ "ctl", "bot", "save-state", "1" }, 1, "", "no save directory");
@@ -765,7 +805,7 @@ test "ctl and ls: drive a run from the command line" {
         const r = try in.run(&.{ "ctl", id, "info" });
         defer r.deinit();
         try testing.expectStringStartsWith(r.stdout, "id       ");
-        for ([_][]const u8{ "\nname     bot\n", "\nkind     run (detached)\n", "\nstate    paused\n", "\nframe    5\n", "\nviewers  0\n", "\nmemory   save_ram system_ram\n", "\nframes   shm inline\n" }) |part|
+        for ([_][]const u8{ "\nname     bot\n", "\nkind     run (detached)\n", "\nstate    paused\n", "\nframe    5\n", "\nviewers  0\n", "\nmemory   save_ram system_ram rom\n", "\nframes   shm inline\n" }) |part|
             try testing.expect(std.mem.find(u8, r.stdout, part) != null);
     }
     const running = try testing.allocator.print("temui: no instance 'zz9'; running: {s} (bot)\n", .{id});
@@ -786,6 +826,24 @@ test "ctl and ls: drive a run from the command line" {
     try in.expectRun(&.{ "ctl", "bot", "kill", "--force" }, 0, "killed at frame 5\n", "");
     try viewer.expectLast("\"kill\"");
     try in.expectNone();
+}
+
+test "ctl: the bus, through the core's map" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    try spawnBot(&in, &.{ "--option", testcore.memory_map_key ++ "=on" });
+    {
+        const r = try in.run(&.{ "ctl", "bot", "memory" });
+        defer r.deinit();
+        try testing.expectStringEndsWith(r.stdout, "  read-only\nbus  4294967296  core map\n" ++
+            "  0x000000-0x0007FF\n  0x004000-0x0040FF\n  0x006000-0x0061FF\n  0x006200-0x0062FF  read-only\n");
+    }
+    try in.expectRun(&.{ "ctl", "bot", "write-ram", "bus", "0x0810", "00ff41" }, 0, "written after frame 0\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "bus", "0x1011", "2" }, 1, "", "): nothing is mapped at 0x1011 in bus\n");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "bus", "0x1811", "2" }, 0, "00001811  ff 41 " ++ comptime rep("   ", 14) ++ "  |.A|\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "system_ram", "0x11", "2" }, 0, "00000011  ff 41 " ++ comptime rep("   ", 14) ++ "  |.A|\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "write-ram", "bus", "0x6200", "00" }, 1, "", "): bus is read-only at 0x6200\n");
 }
 
 test "ctl grab-frame: the golden, over shared memory and inline" {

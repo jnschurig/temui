@@ -88,7 +88,7 @@ Opens the connection. `client`, optional, is a name for the instance's log.
 
 ```json
 {"id":1,"cmd":"hello","protocol":1,"client":"my-bot"}
-{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
 ```
 
 | Result field | |
@@ -104,7 +104,7 @@ What the instance runs, and how it is doing.
 
 ```json
 {"id":2,"cmd":"info"}
-{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072}],"transports":["shm","inline"]}}
+{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576},{"space":"bus","size":16777216}],"transports":["shm","inline"]}}
 ```
 
 | Result field | |
@@ -117,7 +117,7 @@ What the instance runs, and how it is doing.
 | `uptime` | Seconds since the game started. |
 | `viewers`, `you_attached` | How many connections are [attached](#attach), the asking one included, and whether it is one of them. |
 | `persist` | The directory it saves to. Null for a headless run without `--persist`. |
-| `spaces` | As [`memory`](#memory). |
+| `spaces` | The [`memory`](#memory) spaces, with only their `space` and `size`. |
 | `transports` | How it can hand out frames: `inline`, and `shm` unless the frame file couldn't be created. |
 
 ### `pause`
@@ -219,32 +219,95 @@ Loads a state: the same fields as `save_state`, and the slot `"resume"`, written
 
 ### `memory`
 
-Lists the memory spaces the core gives access to, by their size in bytes. The ones there can be are `save_ram`, `rtc`, `system_ram` and `video_ram`.
+Lists the memory spaces there are for this game.
 
 ```json
 {"id":12,"cmd":"memory"}
-{"id":12,"ok":true,"result":{"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072}]}}
+{"id":12,"ok":true,"result":{"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576,"read_only":true},{"space":"bus","size":16777216,"source":"fallback","ranges":[{"start":0,"len":8192,"read_only":false},{"start":8257536,"len":131072,"read_only":false}]}]}}
 ```
+
+| Space | `addr` is |
+|---|---|
+| `save_ram`, `rtc`, `system_ram`, `video_ram` | An offset in that memory, as the core hands it out. |
+| `rom` | An offset in the ROM file. |
+| `bus` | An address as the console's own CPU uses it, and as RAM maps and cheat lists write it: SNES `$7E0000`, NES `$0000`, Game Boy `$C000`. |
+
+| Field | |
+|---|---|
+| `size` | The space's size in bytes. For `bus` it is the extent of its addresses, not how much is there: most of it is unmapped. |
+| `read_only` | True for `rom`; absent when the space can be written. |
+| `source` | Only for `bus`: `core` when the core describes its memory itself, `fallback` when temui uses its own [layout](#bus-layouts). |
+| `ranges` | Only for `bus`: what is mapped, sorted by `start`. |
+
+**`rom`** is the file as loaded, with any header it has (iNES, an SNES copier's) and without patches that a core applies itself. It is absent when the core opens the file itself and the file is larger than 64 MiB or can't be read.
+
+**`bus`** is absent when the core doesn't describe its memory and temui has no layout for the system.
+
+- Every byte of a listed range can be read, and written unless the range is `read_only`. The list isn't exhaustive: mirrors work too but aren't listed, and it is cut at 1024 ranges.
+- An access may cross from one range into the next when no address between them is unmapped.
+- **Banks don't follow the game.** Cores describe their memory once, when the game loads. Where the console switches banks (GBC `$D000`, switchable ROM on NES and Game Boy, Game Boy cartridge RAM), `bus` shows the bank the core gave then, not the one the CPU sees now. The other GBC work RAM banks have addresses of their own, below.
+- I/O registers aren't there, unless the core lists them as memory. Reading never has the side effects it has on the console.
+
+#### Bus layouts
+
+The fallback, for cores that don't describe their memory (such as snes9x). It covers what the core hands out as `system_ram`, `save_ram` and `video_ram`; where the core gives less than a range holds, the rest is unmapped.
+
+| System | Addresses | |
+|---|---|---|
+| SNES | `$7E0000`–`$7FFFFF` | `system_ram` |
+| | `$0000`–`$1FFF` in banks `$00`–`$3F` and `$80`–`$BF` | Mirrors of its first 8 KiB |
+| NES | `$0000`–`$07FF` | `system_ram`, mirrored up to `$1FFF` |
+| | `$6000`–`$7FFF` | `save_ram`, its first 8 KiB |
+| GB, GBC | `$8000`–`$9FFF` | `video_ram`, bank 0 |
+| | `$A000`–`$BFFF` | `save_ram`, bank 0 |
+| | `$C000`–`$DFFF` | `system_ram`, its first 8 KiB, mirrored at `$E000`–`$FDFF` |
+| GBC | `$10000`–`$15FFF` | `system_ram`, banks 2 to 7. Not real bus addresses, but where Game Boy cores put them. |
+
+SNES cartridge ROM and RAM aren't on it, as their place depends on the cartridge: use `rom` and `save_ram`.
 
 ### `read_ram`
 
-Reads `len` bytes (at most 1 MiB) at the offset `addr` of a space. `data` is base64 (the standard alphabet, padded).
+Reads `len` bytes (at most 1 MiB) at `addr` of a [space](#memory). `data` is base64 (the standard alphabet, padded).
 
 ```json
-{"id":13,"cmd":"read_ram","space":"system_ram","addr":16,"len":4}
+{"id":13,"cmd":"read_ram","space":"bus","addr":8257552,"len":4}
 {"id":13,"ok":true,"result":{"frame":1560,"data":"AAH/EA=="}}
 ```
 
-A space that isn't listed is `unsupported`; reaching past the end of one is `out_of_range`.
+A space that isn't listed is `unsupported`. Reaching past the end of one is `out_of_range`, except on `bus`, where any address with nothing behind it is `unmapped`; the message names the first.
 
 ### `write_ram`
 
-Writes `data` (base64, at most 1 MiB of bytes) at the offset `addr` of a space. The next frame sees it. Errors as `read_ram`; nothing is written then.
+Writes `data` (base64, at most 1 MiB of bytes) at `addr` of a space. The next frame sees it. Errors as `read_ram`, and `read_only` for `rom` and the read-only parts of `bus`; nothing is written then.
 
 ```json
 {"id":14,"cmd":"write_ram","space":"system_ram","addr":16,"data":"/w=="}
 {"id":14,"ok":true,"result":{"frame":1560}}
+{"id":15,"cmd":"write_ram","space":"rom","addr":16,"data":"/w=="}
+{"id":15,"ok":false,"error":{"code":"read_only","message":"rom is read-only at 0x10"}}
 ```
+
+### `batch_ram`
+
+Compares, reads and writes several places at once, between the same two frames. A client that reads, decides and then writes with separate commands can be overtaken by frames in between; this can't.
+
+| Field | |
+|---|---|
+| `expect` | Optional: a list of `space`, `addr` and `data`. Unless all of these bytes are there, nothing is read or written. |
+| `reads` | Optional: a list of `space`, `addr` and `len`, as in `read_ram`. |
+| `writes` | Optional: a list of `space`, `addr` and `data`, as in `write_ram`. |
+
+```json
+{"id":16,"cmd":"batch_ram","expect":[{"space":"bus","addr":8257536,"data":"AQ=="}],"reads":[{"space":"save_ram","addr":0,"len":2}],"writes":[{"space":"bus","addr":8257540,"data":"/w=="}]}
+{"id":16,"ok":true,"result":{"frame":1560,"matched":true,"data":["AAE="]}}
+{"id":17,"cmd":"batch_ram","expect":[{"space":"bus","addr":8257536,"data":"Ag=="}],"writes":[{"space":"bus","addr":8257540,"data":"/w=="}]}
+{"id":17,"ok":true,"result":{"frame":1560,"matched":false}}
+```
+
+- `matched` is false when an expected byte differs. That isn't an error; there is no `data` then.
+- `data` has one entry for each of `reads`, with the values from before the writes. The writes are made in order.
+- At least one entry is needed, and at most 256 in the three lists together, with at most 1 MiB of bytes; otherwise it is `invalid_request`.
+- Any entry that `read_ram` or `write_ram` would refuse refuses the whole command, with the same code. The message starts with the entry, such as `'writes'[2]`, counted from 0. Nothing is written then.
 
 ### `grab_frame`
 
@@ -254,10 +317,10 @@ The last frame the game showed, as RGB24: three bytes a pixel, rows from the top
 - `inline` puts it into the reply, as base64 in `data`. That needs no shared memory, but costs far more. A frame too big for a reply line is `unsupported`.
 
 ```json
-{"id":15,"cmd":"grab_frame"}
-{"id":15,"ok":true,"result":{"transport":"shm","frame":1560,"width":256,"height":224,"slot":0,"seq":2}}
-{"id":16,"cmd":"grab_frame","transport":"inline"}
-{"id":16,"ok":true,"result":{"transport":"inline","frame":1560,"width":2,"height":1,"data":"/wAAAP8A"}}
+{"id":18,"cmd":"grab_frame"}
+{"id":18,"ok":true,"result":{"transport":"shm","frame":1560,"width":256,"height":224,"slot":0,"seq":2}}
+{"id":19,"cmd":"grab_frame","transport":"inline"}
+{"id":19,"ok":true,"result":{"transport":"inline","frame":1560,"width":2,"height":1,"data":"/wAAAP8A"}}
 ```
 
 Before the first frame it is `invalid_state`. `shm` is `unsupported` when `info`'s `transports` doesn't have it.
@@ -267,8 +330,8 @@ Before the first frame it is `invalid_state`. `shm` is `unsupported` when `info`
 Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game shows a new frame, at most `fps` times a second (0.001 to 240), and an [`exit` event](#exit) when the instance ends. Attaching again changes the rate.
 
 ```json
-{"id":17,"cmd":"attach","fps":60}
-{"id":17,"ok":true,"result":{"fps":60,"viewers":1}}
+{"id":20,"cmd":"attach","fps":60}
+{"id":20,"ok":true,"result":{"fps":60,"viewers":1}}
 ```
 
 `viewers` counts all attached connections, this one included. Viewers don't slow the game down: each has its own rate, and one that is behind gets the newest frame, not all it missed. `unsupported` when there is no shared memory.
@@ -278,8 +341,8 @@ Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game
 Changes the rate of an attached connection; `invalid_state` for one that isn't.
 
 ```json
-{"id":18,"cmd":"set_viewer_fps","fps":10}
-{"id":18,"ok":true,"result":{"fps":10,"viewers":1}}
+{"id":21,"cmd":"set_viewer_fps","fps":10}
+{"id":21,"ok":true,"result":{"fps":10,"viewers":1}}
 ```
 
 ### `detach`
@@ -287,8 +350,8 @@ Changes the rate of an attached connection; `invalid_state` for one that isn't.
 Ends the events. `viewers` is how many are left.
 
 ```json
-{"id":19,"cmd":"detach"}
-{"id":19,"ok":true,"result":{"viewers":0}}
+{"id":22,"cmd":"detach"}
+{"id":22,"ok":true,"result":{"viewers":0}}
 ```
 
 ### `kill`
@@ -296,10 +359,10 @@ Ends the events. `viewers` is how many are left.
 Ends the instance as a normal exit does, saving what it saves then. In the browser it closes the game, and the browser stays open.
 
 ```json
-{"id":20,"cmd":"kill"}
-{"id":20,"ok":false,"error":{"code":"in_use","message":"1 other client is watching it; send \"force\": true to end it anyway","viewers":1}}
-{"id":21,"cmd":"kill","force":true}
-{"id":21,"ok":true,"result":{"frame":1560}}
+{"id":23,"cmd":"kill"}
+{"id":23,"ok":false,"error":{"code":"in_use","message":"1 other client is watching it; send \"force\": true to end it anyway","viewers":1}}
+{"id":24,"cmd":"kill","force":true}
+{"id":24,"ok":true,"result":{"frame":1560}}
 ```
 
 While other connections are attached it is `in_use`, with their number in the error's `viewers`, unless `force` is true. **A script that owns its instance should always send `force`**, or a person who happens to be watching keeps it from cleaning up. Without `force` it is for tools that let a person end something others may be looking at.
@@ -347,6 +410,8 @@ The last line before the instance closes the connection. A connection that close
 | `frame_in_past` | An input for a frame that has run. |
 | `queue_full` | Too many inputs waiting. |
 | `out_of_range` | Past the end of a memory space. |
+| `unmapped` | Nothing is at that `bus` address. |
+| `read_only` | A write to `rom`, or to a read-only part of `bus`. |
 | `unsupported` | The core or the instance can't do it: no such memory space, no save states, no shared memory. |
 | `io_error` | A file couldn't be read or written. |
 | `too_many_clients` | Sent on connecting, with a null `id`. Closes the connection. |
@@ -360,6 +425,7 @@ The last line before the instance closes the connection. A connection that close
 
 - ignore fields and events it doesn't know,
 - take an error code it doesn't know as a plain failure,
+- skip memory spaces it doesn't know, and not assume that a whole space can be read: `bus` is mostly unmapped,
 - look in `hello`'s `commands` before relying on a command that wasn't there from the start.
 
 An instance is strict instead: a command or field it doesn't know is an error, so a typo, or something only a newer temui has, is never silently ignored. Anything that would break a client that keeps to these rules gets a new version number.
@@ -410,7 +476,7 @@ $ id=$(temui run --headless --detach --paused --rom testcore.rom --core ./temui_
 $ sock=$(jq -r .socket "$XDG_RUNTIME_DIR/temui/$id.json")
 $ ask() { { echo '{"id":0,"cmd":"hello","protocol":1}'; cat; } | socat -t 60 - "UNIX-CONNECT:$sock" | tail -n +2; }
 $ echo '{"id":1,"cmd":"info"}' | ask | jq -c '.result | {frame, paused, speed, spaces}'
-{"frame":0,"paused":true,"speed":"max","spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":2048}]}
+{"frame":0,"paused":true,"speed":"max","spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":2048},{"space":"rom","size":72}]}
 ```
 
 `-t 60` is how long socat waits for replies after its input has ended; make it longer than the longest `step`.
