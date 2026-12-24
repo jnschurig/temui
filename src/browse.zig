@@ -192,7 +192,7 @@ pub fn run(
 
     // A graceful end (quit, input closed, a termination signal): the resume
     // state, before `shutdown` unloads the game.
-    if (a.loaded != null) a.sess.game.writeResume();
+    if (a.game()) |g| g.writeResume();
 
     if (a.reader.pending()) {
         // A thread may be inside a call that never returns (a hard NFS
@@ -402,7 +402,7 @@ const App = struct {
 
             const t = a.now();
             if (try sess.feedKeys(wake, t, a, log)) return;
-            const paused = if (a.loaded != null) sess.game.engine.paused() else false;
+            const paused = if (a.game()) |g| g.engine.paused() else false;
             if (sess.afterKeys(paused, t)) {
                 if (a.gameShown()) {
                     if (try a.gameOutcome(sess.applyEffects(t), t)) return;
@@ -421,7 +421,7 @@ const App = struct {
 
     /// The loaded game, if any.
     fn game(a: *App) ?*Game {
-        return if (a.loaded != null) &a.sess.game else null;
+        return a.sess.loadedGame();
     }
 
     /// One key to the controls screen while it is open, else the game or
@@ -437,7 +437,7 @@ const App = struct {
     /// Acts on what the game's effects asked for. Returns true to quit.
     fn gameOutcome(a: *App, o_in: Game.Outcome, t: i96) !bool {
         const o = a.sess.outcome(o_in, t);
-        if (o.audio_changed) if (a.sess.game.audioLevel()) |l| {
+        if (o.audio_changed) if (a.game().?.audioLevel()) |l| {
             a.audio_level = l;
         };
         if (o.stay_paused) if (a.loaded) |*l| {
@@ -551,7 +551,7 @@ const App = struct {
     fn switchTo(a: *App, rom: []u8, core: []u8, installed: bool) !void {
         const stopped = a.loaded != null;
         if (stopped) {
-            a.sess.game.writeResume();
+            a.game().?.writeResume();
             a.stopGame();
         }
         try a.startGame(rom, core, installed, stopped);
@@ -574,7 +574,7 @@ const App = struct {
         };
         var diag: host.Diagnostic = .{};
         const level = a.audio_level orelse a.sess.store.startAudio(a.opts.tuning.volume);
-        a.sess.game.start(a.gpa, a.io, Session.gameConfig(.{
+        const started = a.sess.startGame(a.gpa, a.io, Session.gameConfig(.{
             .core = core,
             .rom = rom,
             .overlay = a.opts.overlay,
@@ -591,7 +591,7 @@ const App = struct {
             return a.launchFailed(rom, msg, stopped);
         };
         const stem = a.gpa.dupe(u8, Io.Dir.path.stem(rom)) catch |e| {
-            a.sess.game.stop();
+            a.sess.stopGame();
             return e;
         };
         keep = true;
@@ -600,9 +600,9 @@ const App = struct {
         log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
         log.info("controls: {t}", .{system});
         try a.browser.setLoaded(rom, stem);
-        a.sess.modes.prepareLaunch(stem, a.sess.controls.mapping(system), a.sess.game.quitResumes());
+        a.sess.modes.prepareLaunch(stem, a.sess.controls.mapping(system), started.quitResumes());
         // Clears the browser off the screen.
-        try a.sess.game.resumeView(a.sess.term.window(), a.sess.diag);
+        try started.resumeView(a.sess.term.window(), a.sess.diag);
 
         const dir = if (path.parent(rom, os)) |p| p.dir else null;
         // `--core` may be relative.
@@ -618,7 +618,7 @@ const App = struct {
         // Nothing below may race the thread (as `play`); the loop arms it
         // again.
         a.sess.term.watchdog.stop();
-        a.sess.game.stop();
+        a.sess.stopGame();
         a.browser.clearLoaded();
         a.sess.modes.config.game_name = "";
         a.sess.modes.config.quit_resumes = false;
@@ -633,9 +633,10 @@ const App = struct {
     /// in the ROM's directory with the ROM selected.
     fn openBrowser(a: *App, t: i96) !void {
         const l = &(a.loaded orelse return);
-        l.was_running = !a.sess.game.engine.paused();
-        if (l.was_running) a.sess.game.engine.apply(.pause, t);
-        for (0..host.max_ports) |port| a.sess.game.engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
+        const engine = &a.game().?.engine;
+        l.was_running = !engine.paused();
+        if (l.was_running) engine.apply(.pause, t);
+        for (0..host.max_ports) |port| engine.apply(.{ .set_input = .{ .port = @intCast(port), .buttons = @splat(false) } }, t);
         log.info("to the browser: game paused{s}", .{if (l.was_running) "" else " (it already was)"});
         l.shown = false;
         a.backdrop_stale = true;
@@ -666,7 +667,7 @@ const App = struct {
             a.sess.controls_dirty = true;
         }
         if (!l.shown) {
-            a.sess.game.writeResume();
+            a.game().?.writeResume();
             a.backdrop_stale = true;
             return a.stopGame();
         }
@@ -677,7 +678,7 @@ const App = struct {
         const name = if (p) |x| try a.gpa.dupe(u8, x.child_name) else null;
         errdefer if (name) |n| a.gpa.free(n);
 
-        a.sess.game.writeResume();
+        a.game().?.writeResume();
         a.stopGame();
         a.view.frame.flag = a.sess.modes.view().flag;
         if (a.browser.pending != null) {
@@ -693,8 +694,9 @@ const App = struct {
         const l = &(a.loaded orelse return);
         if (l.shown) return;
         l.shown = true;
-        try a.sess.game.resumeView(a.sess.term.window(), a.sess.diag);
-        if (l.was_running) a.sess.game.engine.apply(.@"resume", t);
+        const g = a.game().?;
+        try g.resumeView(a.sess.term.window(), a.sess.diag);
+        if (l.was_running) g.engine.apply(.@"resume", t);
         log.info("back to the game{s}", .{if (l.was_running) ", running" else ", paused"});
     }
 

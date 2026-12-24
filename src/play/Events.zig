@@ -445,6 +445,15 @@ test "SIGWINCH wakes a wait with no deadline" {
     try testing.expect(!again.resized);
 }
 
+test "SIGWINCH restarts the core's calls that it interrupts" {
+    if (is_windows) return error.SkipZigTest;
+    var ev: Events = try .init(testing.io, .{ .in = null, .out = undefined });
+    defer ev.deinit();
+    var installed: posix.Sigaction = undefined;
+    posix.sigaction(.WINCH, null, &installed);
+    try testing.expect(installed.flags & posix.SA.RESTART != 0);
+}
+
 test "input, stdio readiness and end of input" {
     if (is_windows) return error.SkipZigTest;
     var in: [2]c.fd_t = undefined;

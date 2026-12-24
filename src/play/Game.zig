@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const time = @import("../time.zig");
+const Pinned = @import("../Pinned.zig");
 const builtin = @import("builtin");
 const host = @import("../libretro/host.zig");
 const env = @import("../libretro/env.zig");
@@ -127,6 +128,7 @@ pub const Outcome = struct {
     }
 };
 
+pinned: Pinned,
 io: std.Io,
 engine: Engine,
 viewer: Viewer,
@@ -218,6 +220,7 @@ const NoAudio = union(enum) {
 /// Loads the core and ROM, then sets up the engine and viewer, in place.
 /// On failure `diag` says why and nothing stays loaded.
 pub fn start(g: *Game, gpa: std.mem.Allocator, io: std.Io, cfg: Config, diag: *host.Diagnostic) !void {
+    g.pinned.pin();
     g.io = io;
     g.gpa = gpa;
     g.drain = cfg.drain;
@@ -333,6 +336,7 @@ fn startServing(g: *Game, sv: Serve, now: i96) error{OutOfMemory}!void {
 /// writes still pending. The caller stops the watchdog first, and stops
 /// waiting on `controlServer`.
 pub fn stop(g: *Game) void {
+    g.pinned.assertNotMoved();
     g.sync.deinit();
     g.ex.x.deinit();
     g.ex.out.deinit();
@@ -390,6 +394,7 @@ fn tickInstance(g: *Game, covered: bool, now: i96) ?i96 {
 /// Runs the commands clients have sent, if they have (`control`:
 /// `Wake.control`), and this game's part of a sync that has finished.
 pub fn serve(g: *Game, modes: *Modes, control: bool, t: i96, fx: *Modes.Effects) Outcome {
+    g.pinned.assertNotMoved();
     g.remote.paused = null;
     if (control and g.serving) g.instance.service(t);
     if (g.sync.take()) |r| g.finishSync(r, t);
@@ -552,6 +557,7 @@ pub fn clock(g: *const Game) time.Clock {
 /// redraws the boxes and status line as due. A notice goes to `modes`. On
 /// failure `diag` says why.
 pub fn tick(g: *Game, now_in: i96, modes: *Modes, diag: *host.Diagnostic) !void {
+    g.pinned.assertNotMoved();
     if (g.explorerOpen()) return g.tickExplorer(now_in, modes, diag);
     if (g.ex.repaint) {
         g.ex.repaint = false;
@@ -654,6 +660,7 @@ pub fn resumeView(g: *Game, ws: ?caps.WinSize, diag: *host.Diagnostic) !void {
 /// Routes one key to the explorer while it is open, else to the shared
 /// `Modes`, then applies the effects.
 pub fn handle(g: *Game, modes: *Modes, in: keys.Input, t: i96, fx: *Modes.Effects) Outcome {
+    g.pinned.assertNotMoved();
     if (g.explorerOpen()) return g.explorerKey(modes, in, t, fx);
     modes.handle(in, t, g.engine.paused(), fx);
     return g.applyEffects(fx, t);
@@ -1495,9 +1502,14 @@ test "a game that can't be served is played with a notice, after another one" {
     var h: SaveHarness = undefined;
     try h.init();
     defer h.deinit();
+    try h.start(.{});
+    h.g.writeResume();
+    h.stop();
+    h.modes.notice = null;
     try h.start(.{ .serve = .{ .kind = .play, .system = .other, .env = .{ .temui_runtime_dir = "relative" } } });
     try testing.expect(h.g.controlServer() == null);
     try testing.expectStringStartsWith(h.modes.view().notice.?, "No control socket");
+    try testing.expectStringEndsWith(h.modes.view().notice.?, "; Resumed");
 }
 
 test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit prompt" {
@@ -1523,7 +1535,9 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     pressKey(&h, keys.Event.named(.enter));
     try testing.expectEqual(@as(usize, 1), h.g.ex.x.entries.len);
     try testing.expect(!std.mem.eql(u8, first, h.g.ex.x.entries[0].name));
-    try testing.expectStringStartsWith(h.g.ex.x.message().?, "Deleted '");
+    const deleted = try testing.allocator.print("Deleted '{s}'", .{first});
+    defer testing.allocator.free(deleted);
+    try testing.expectEqualStrings(deleted, h.g.ex.x.message().?);
 
     // Esc closes: back to TUI mode, still paused.
     pressKey(&h, keys.Event.named(.escape));
@@ -1537,6 +1551,25 @@ test "the explorer from TUI mode stays paused; delete; Ctrl-C reaches the quit p
     pressKey(&h, ctrl('c'));
     try testing.expect(!h.g.explorerOpen());
     try testing.expect(h.modes.view().box != null);
+}
+
+test "an explorer with no memory to open leaves the game running, and frees its listing once" {
+    var h: SaveHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .paused = false });
+    h.g.saves.save(.{ .named = "boss" });
+    try settleSaves(&h);
+    var none: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    h.g.ex.x.gpa = none.allocator();
+    typeKeys(&h, " le");
+    try testing.expect(none.has_induced_failure);
+    try testing.expect(!h.g.explorerOpen() and !h.g.engine.paused());
+    try h.tick();
+    try testing.expectEqualStrings("Can't open the named states: out of memory", h.modes.view().notice.?);
+    h.g.ex.x.gpa = testing.allocator;
+    typeKeys(&h, " le");
+    try testing.expect(h.g.explorerOpen());
 }
 
 test "the quick keys in the explorer's list act on the game; it stays open" {

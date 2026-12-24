@@ -666,6 +666,19 @@ test "a save's token comes back once it is written, or has failed" {
     try testing.expect(r.err != null);
 }
 
+test "every save under way has room for its result" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .dir = null, .system = .other });
+    var name: [8]u8 = undefined;
+    for (0..40) |i| {
+        try h.gs.saveTo(.{ .which = .{ .named = try std.mem.print(&name, "n{d}", .{i}) } }, i);
+    }
+    h.gs.settle();
+    for (0..40) |i| try testing.expectEqual(Result{ .token = i, .err = null }, h.gs.takeResult().?);
+}
+
 test "the core's own files: --save-dir, else under the save directory, else beside the ROM" {
     var h: Harness = undefined;
     try h.init();

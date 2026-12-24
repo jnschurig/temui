@@ -24,9 +24,10 @@ held: [capacity]Held = undefined,
 len: usize = 0,
 
 /// A press of `key` at `now`: holds it until `now + hold_ns`, or renews
-/// the hold to then. Call `expire(now)` first, so a hold that has run out
-/// isn't renewed.
+/// the hold to then.
 pub fn press(f: *FixedHold, key: keys.Key, now: i96) void {
+    var run_out: [capacity]keys.Key = undefined;
+    _ = f.expire(now, &run_out);
     const until = now + hold_ns;
     for (f.held[0..f.len]) |*h| if (h.key.eql(key)) {
         h.until = until;
@@ -142,6 +143,14 @@ test "two keys held at once expire independently" {
     f.press(k('e'), 200 * ms);
     f.releaseAll();
     try testing.expectEqual(0, f.len);
+}
+
+test "a press ends the holds that have run out" {
+    var f: FixedHold = .{};
+    f.press(k('e'), 0);
+    f.press(k('l'), 100 * ms);
+    try testing.expect(!f.isHeld(k('e')));
+    try testing.expectEqual(1, f.len);
 }
 
 test "past capacity, the hold that runs out soonest is evicted" {

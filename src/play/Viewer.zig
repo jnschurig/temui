@@ -148,6 +148,11 @@ const Layers = struct {
 };
 
 const menu_line_len = 48;
+comptime {
+    for (Modes.all_items ++ Modes.framerate_items ++ Modes.audio_items ++ Modes.state_items ++ Modes.quit_items_browser) |item| {
+        std.debug.assert("k  ".len + item.label.len <= menu_line_len);
+    }
+}
 const menu_header_len = 160;
 
 gpa: std.mem.Allocator,
@@ -758,10 +763,12 @@ test "the backdrop presents the dimmed frame and leaves the panel's cells alone"
     var v = try h.viewer(false);
     defer v.deinit(&h.stats);
     const panel: Rect = .{ .col = 10, .row = 3, .cols = 20, .rows = 5 };
-    try v.backdrop(testSource(1).frame, null, panel, null, &h.stats);
+    const white: [test_rgb.len]u8 = @splat(255);
+    const frame: Renderer.Frame = .{ .width = 8, .height = 6, .rgb = &white };
+    try v.backdrop(frame, null, panel, null, &h.stats);
     try testing.expect(h.take().len > 0);
     try testing.expectEqual(@as(?bool, true), v.dimmed);
-    const image = v.renderer.fitted(testSource(1).frame, v.rect, null);
+    const image = v.renderer.fitted(frame, v.rect, null);
     // A cell of the image outside the panel is drawn; one inside isn't.
     try testing.expect(h.screen.at(image.row, image.col).cp != ' ');
     try testing.expectEqual(@as(u21, ' '), h.screen.at(panel.row + 1, panel.col + 1).cp);

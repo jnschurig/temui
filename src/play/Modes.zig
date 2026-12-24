@@ -656,7 +656,6 @@ fn gameKey(m: *Modes, e_in: keys.Event, now: i96, paused: bool, out: *Effects) v
         },
         .legacy => {
             if (m.config.mapping.lookup(e) == null) return;
-            // `handle` has expired the holds that ran out.
             m.hold.press(normalized(e.key), now);
         },
         // Game mode is never entered.
@@ -1302,6 +1301,9 @@ test "Esc toggles on a press only, and backs out of the menu and a box first" {
     try testing.expectEqual(Mode.tui, h.m.view().mode);
     _ = h.key(named(.escape), 8);
     try testing.expectEqual(Mode.game, h.m.view().mode);
+    try testing.expectEqual(0, h.key(.{ .key = .{ .named = .escape }, .kind = .repeat }, 9).len);
+    try testing.expectEqual(0, h.key(.{ .key = .{ .named = .escape }, .kind = .release }, 10).len);
+    try testing.expectEqual(Mode.game, h.m.view().mode);
 }
 
 test "+ (or =), - and 0 change the speed in game mode too, once per press" {
@@ -1728,6 +1730,18 @@ test "legacy: a mode switch releases the fixed hold" {
     try testing.expect(!h.m.hold.isHeld(.{ .char = 'e' }));
 }
 
+test "kitty: keys held past the most that count do nothing" {
+    var h: Harness = .init(.{ .path = .kitty });
+    var many = map.System.snes.defaults();
+    for (0..max_held + 1) |i| {
+        const all = many.system.buttons();
+        _ = many.bind(.{ .port = @intCast(i / all.len), .button = all[i % all.len] }, .{ .char = 'α' + @as(u21, @intCast(i)) });
+    }
+    h.m.config.mapping = &many;
+    for (0..max_held + 1) |i| _ = h.key(press('α' + @as(u21, @intCast(i))), 0);
+    try testing.expectEqual(max_held, h.m.held_len);
+}
+
 test "focus-out releases every button" {
     var h: Harness = .init(.{ .path = .console });
     _ = h.key(press('e'), 0);
@@ -2135,13 +2149,14 @@ test "prepareLaunch: a fresh game in game mode, or TUI mode when disabled" {
     var h: Harness = .init(.{ .path = .kitty, .browser = true });
     toTui(&h);
     _ = h.key(press(' '), 10);
+    h.m.showNotice("of the game that was stopped", 10);
     // Another system's mapping: `m` is NES controller 2 A.
     var nes = map.System.nes.defaults();
     _ = nes.bind(.{ .port = 1, .button = .a }, .{ .char = 'm' });
     h.m.prepareLaunch("Other", &nes, false);
     var v = h.m.view();
     try testing.expectEqual(Mode.game, v.mode);
-    try testing.expect(v.menu == null and v.box == null);
+    try testing.expect(v.menu == null and v.box == null and v.notice == null);
     try testing.expect(!h.anyDown());
     try testing.expectEqualStrings("Other", h.m.config.game_name);
     _ = h.key(press('m'), 20);

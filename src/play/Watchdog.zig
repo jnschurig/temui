@@ -58,12 +58,28 @@ opts: Options,
 /// before `start`).
 busy_since_ns: std.atomic.Value(i64) = .init(0),
 stop_flag: std.atomic.Value(bool) = .init(false),
-/// Guards input reads, `held` and `scanner`.
-mutex: Io.Mutex = .init,
-held: [handback_len]Raw = undefined,
-held_len: usize = 0,
-scanner: CtrlCScanner = .{},
+shared: Shared = .{},
 thread: ?std.Thread = null,
+
+const Shared = struct {
+    mutex: Io.Mutex = .init,
+    only_through_lock: Input = .{},
+
+    fn lock(s: *Shared, io: Io) *Input {
+        s.mutex.lockUncancelable(io);
+        return &s.only_through_lock;
+    }
+
+    fn unlock(s: *Shared, io: Io) void {
+        s.mutex.unlock(io);
+    }
+};
+
+const Input = struct {
+    held: [handback_len]Raw = undefined,
+    held_len: usize = 0,
+    scanner: CtrlCScanner = .{},
+};
 
 pub fn init(io: Io, opts: Options) Watchdog {
     return .{ .io = io, .opts = opts };
@@ -103,14 +119,14 @@ pub fn handback(self: *Watchdog) Events.Handback {
 /// included. The Ctrl-C count starts over: the loop recovered.
 fn enterWait(ctx: *anyopaque, out: []Raw) usize {
     const self: *Watchdog = @ptrCast(@alignCast(ctx));
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+    const input = self.shared.lock(self.io);
+    defer self.shared.unlock(self.io);
     self.busy_since_ns.store(0, .release);
-    self.scanner = .{};
-    const n = @min(out.len, self.held_len);
-    @memcpy(out[0..n], self.held[0..n]);
-    std.mem.copyForwards(Raw, self.held[0 .. self.held_len - n], self.held[n..self.held_len]);
-    self.held_len -= n;
+    input.scanner = .{};
+    const n = @min(out.len, input.held_len);
+    @memcpy(out[0..n], input.held[0..n]);
+    std.mem.copyForwards(Raw, input.held[0 .. input.held_len - n], input.held[n..input.held_len]);
+    input.held_len -= n;
     return n;
 }
 
@@ -168,19 +184,19 @@ pub fn step(self: *Watchdog) Step {
 /// One locked read while the loop is stuck. Returns true on the second
 /// Ctrl-C.
 fn checkOnce(self: *Watchdog) bool {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+    const input = self.shared.lock(self.io);
+    defer self.shared.unlock(self.io);
     // The loop may have entered its wait while we took the lock.
     if (!self.stale()) return false;
     var scratch: [handback_len]Raw = undefined;
     const got = self.readInput(&scratch);
     // A full buffer still gets scanned, but the overflow is dropped.
-    const keep = @min(got.len, self.held.len - self.held_len);
-    @memcpy(self.held[self.held_len..][0..keep], got[0..keep]);
-    self.held_len += keep;
+    const keep = @min(got.len, input.held.len - input.held_len);
+    @memcpy(input.held[input.held_len..][0..keep], got[0..keep]);
+    input.held_len += keep;
     // Fed even when nothing was read, so a paste with no end marker times
     // out here too.
-    return self.scanner.feed(got, self.now()) >= 2;
+    return input.scanner.feed(got, self.now()) >= 2;
 }
 
 /// Waits up to a tick for input and reads what is there.
@@ -395,6 +411,71 @@ test "a responsive loop: the watchdog never reads" {
     // The bytes are still on the pipe, for the loop.
     var buf: [4]u8 = undefined;
     try testing.expectEqual(@as(isize, 2), c.read(p[0], &buf, buf.len));
+}
+
+test "a loop back in its wait by the time the watchdog has the lock keeps its input" {
+    if (is_windows) return error.SkipZigTest;
+    const p = try testPipe();
+    defer _ = c.close(p[0]);
+    defer _ = c.close(p[1]);
+    const CountedClock = struct {
+        reads: std.atomic.Value(u32) = .init(0),
+
+        fn read(ctx: ?*anyopaque) i96 {
+            const clock: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = clock.reads.fetchAdd(1, .release);
+            return 1000 * ms;
+        }
+    };
+    var clock: CountedClock = .{};
+    var wd: Watchdog = .init(testing.io, .{
+        .in = p[0],
+        .stale_ns = 50 * ms,
+        .tick_ms = 0,
+        .clock = .{ .custom = .{ .ctx = &clock, .nowFn = CountedClock.read } },
+    });
+    wd.busy_since_ns.store(1, .release);
+    _ = c.write(p[1], "k", 1);
+    {
+        _ = wd.shared.lock(testing.io);
+        const t = std.Thread.spawn(.{}, stepOnce, .{&wd}) catch |err| {
+            wd.shared.unlock(testing.io);
+            return err;
+        };
+        defer t.join();
+        defer wd.shared.unlock(testing.io);
+        const d: test_wait.Deadline = .start(testing.io, "the watchdog to find the loop stuck");
+        while (clock.reads.load(.acquire) == 0) try d.tick();
+        wd.busy_since_ns.store(0, .release);
+    }
+    var buf: [4]u8 = undefined;
+    var fds = [_]c.pollfd{.{ .fd = p[0], .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&fds, 1, 0));
+    try testing.expectEqual(@as(isize, 1), c.read(p[0], &buf, buf.len));
+}
+
+fn stepOnce(wd: *Watchdog) void {
+    _ = wd.step();
+}
+
+test "more input than the watchdog has room for: the first of it is kept, two Ctrl-Cs still quit" {
+    if (is_windows) return error.SkipZigTest;
+    const p = try testPipe();
+    defer _ = c.close(p[0]);
+    defer _ = c.close(p[1]);
+    var clock: FakeClock = .{ .t = 1000 * ms };
+    var wd = stepped(p, &clock);
+    wd.arm();
+    clock.t += 50 * ms;
+    const typed: [handback_len + 10]u8 = @splat('x');
+    _ = c.write(p[1], &typed, typed.len);
+    try testing.expectEqual(Step.checked, wd.step());
+    try testing.expectEqual(Step.checked, wd.step());
+    _ = c.write(p[1], "\x03\x03", 2);
+    try testing.expectEqual(Step.quit, wd.step());
+    var out: [handback_len]Raw = undefined;
+    const n = enterWait(&wd, &out);
+    try testing.expectEqualStrings(typed[0..handback_len], out[0..n]);
 }
 
 test "a loop that recovers gets the bytes through Events.wait, and the count starts over" {

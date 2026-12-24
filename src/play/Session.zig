@@ -34,9 +34,7 @@ const stdio = @import("stdio.zig");
 const Session = @This();
 const is_windows = builtin.os.tag == .windows;
 
-/// Valid while a game is loaded: all of `play`'s run, and the browser's
-/// while it has one. Started in place.
-game: Game = undefined,
+game: ?Game = null,
 modes: Modes,
 mfx: Modes.Effects = .{},
 /// The controls screen and every system's mapping; a game plays with its
@@ -101,11 +99,30 @@ pub fn gameConfig(l: Launch, t: *const cli.Tuning, term: *Terminal, level: state
     };
 }
 
+pub fn startGame(s: *Session, gpa: std.mem.Allocator, io: std.Io, cfg: Game.Config, diag: *host.Diagnostic) !*Game {
+    std.debug.assert(s.game == null);
+    s.game = @as(Game, undefined);
+    errdefer s.game = null;
+    const g = &s.game.?;
+    try g.start(gpa, io, cfg, diag);
+    return g;
+}
+
+pub fn stopGame(s: *Session) void {
+    s.game.?.stop();
+    s.game = null;
+}
+
+pub fn loadedGame(s: *Session) ?*Game {
+    return if (s.game) |*g| g else null;
+}
+
 /// The shown game's part of an iteration: its tick, then when it next
 /// needs one, `Modes`' deadlines included. On failure `diag` says why.
 pub fn tickGame(s: *Session, now: i96) !?i96 {
-    try s.game.tick(now, &s.modes, s.diag);
-    return time.earliest(s.game.deadline(s.game.clock().now()), s.modes.nextDeadline());
+    const g = &s.game.?;
+    try g.tick(now, &s.modes, s.diag);
+    return time.earliest(g.deadline(g.clock().now()), s.modes.nextDeadline());
 }
 
 /// Draws the open controls screen if it must be drawn again, over `game`
@@ -158,7 +175,7 @@ pub fn resized(s: *Session, ws: ?caps.WinSize, game_shown: bool) !void {
     if (ws) |w| s.controls.resize(w.cols, w.rows);
     if (s.controls.isOpen()) {
         s.controls_dirty = true;
-    } else if (game_shown) try s.game.resize(ws, s.diag);
+    } else if (game_shown) try s.game.?.resize(ws, s.diag);
     // Else closing the screen repaints the game at the size then.
 }
 
@@ -193,7 +210,7 @@ pub fn afterKeys(s: *Session, paused: bool, t: i96) bool {
 
 /// One key to the game (or its explorer), then its effects.
 pub fn gameKey(s: *Session, in: keys.Input, t: i96) Game.Outcome {
-    return s.game.handle(&s.modes, in, t, &s.mfx);
+    return s.game.?.handle(&s.modes, in, t, &s.mfx);
 }
 
 /// `Modes`' timers, then the effects queued so far.
@@ -204,7 +221,7 @@ pub fn tickModes(s: *Session, t: i96) Game.Outcome {
 
 /// The effects queued so far (a keyboard answer's, `Modes`' timers').
 pub fn applyEffects(s: *Session, t: i96) Game.Outcome {
-    return s.game.applyEffects(&s.mfx, t);
+    return s.game.?.applyEffects(&s.mfx, t);
 }
 
 /// The arms of a game's outcome both hosts take: the keyboard recheck,
@@ -213,7 +230,7 @@ pub fn applyEffects(s: *Session, t: i96) Game.Outcome {
 /// `open_controls` (`openControls` from `gameOrigin`).
 pub fn outcome(s: *Session, o: Game.Outcome, t: i96) Game.Outcome {
     if (o.recheck_keyboard) s.term.recheckKeyboard(t);
-    if (o.audio_changed) if (s.game.audioLevel()) |l| s.store.setAudio(l, t);
+    if (o.audio_changed) if (s.game.?.audioLevel()) |l| s.store.setAudio(l, t);
     if (o.stay_paused) s.controls.was_running = false;
     return o;
 }
@@ -225,7 +242,7 @@ pub fn gameOrigin(s: *const Session) ControlsHost.Origin {
 
 /// The loaded game, named `name`, for the controls screen to open over.
 pub fn over(s: *Session, name: []const u8, system: map.System) ControlsHost.Over {
-    return .{ .engine = &s.game.engine, .name = name, .system = system };
+    return .{ .engine = &s.game.?.engine, .name = name, .system = system };
 }
 
 /// Opens the controls screen from `origin`, over the loaded game if any.
@@ -249,7 +266,7 @@ pub fn controlsKey(s: *Session, in: keys.Input, t: i96) ControlsHost.Outcome {
 /// panel, at the window's size now, then `handoff` (Ctrl-C: the quit
 /// prompt, as from the game), if any. Returns its outcome.
 pub fn backToGame(s: *Session, handoff: ?keys.Event, t: i96) !Game.Outcome {
-    try s.game.resumeView(s.term.window(), s.diag);
+    try s.game.?.resumeView(s.term.window(), s.diag);
     const e = handoff orelse return .{};
     return s.gameKey(.{ .key = e }, t);
 }

@@ -305,11 +305,18 @@ export fn retro_get_region() c_uint {
     return c.RETRO_REGION_NTSC;
 }
 
+extern "c" fn atexit(hook: *const fn () callconv(.c) void) c_int;
+
+fn neverReturns() callconv(.c) void {
+    sleepForever();
+}
+
 export fn retro_run() void {
     if (!game.loaded) return;
     if (game.hang_after != 0 and game.frame >= game.hang_after) {
         // Tests wait for this line before acting on the hang.
         log(c.RETRO_LOG_INFO, "temui test core: hanging after %u frames\n", .{game.frame});
+        if (@import("builtin").os.tag != .windows) _ = atexit(neverReturns);
         sleepForever();
     }
     if (game.stall_after != 0 and game.frame == game.stall_after) {

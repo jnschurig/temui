@@ -92,9 +92,8 @@ pub fn run(
     // In place: the game and the controls host must not move, and `s`
     // doesn't.
     var s: Session = .{ .modes = undefined, .store = &store, .term = &term, .diag = diag };
-    const game = &s.game;
-    try game.start(gpa, io, cfg, diag);
-    defer game.stop();
+    const game = try s.startGame(gpa, io, cfg, diag);
+    defer s.stopGame();
     // Runs before the teardown above: nothing below may race the thread.
     defer term.watchdog.stop();
     try remember(gpa, io, env, &store, p.rom, p.core);
@@ -164,18 +163,19 @@ const Loop = struct {
     /// resize or a termination.
     fn run(l: *Loop) !void {
         const s = l.s;
+        const game = s.loadedGame().?;
         while (true) {
             // Checked first: once a termination signal came, nothing more
             // is drawn.
             if (Session.terminated(log)) return;
-            const now = s.game.clock().now();
+            const now = game.clock().now();
             if (l.end_ns) |e| if (now >= e) return log.info("--duration reached", .{});
 
             // The controls screen is drawn over the paused game, which doesn't
             // tick until it closes.
             var deadline: ?i96 = null;
             if (s.controls.isOpen()) {
-                try s.drawControls(&s.game);
+                try s.drawControls(game);
             } else deadline = try s.tickGame(now);
             s.store.tick(now);
 
@@ -183,14 +183,14 @@ const Loop = struct {
             deadline = time.earliest(deadline, s.store.deadline());
             if (!is_windows) deadline = time.earliest(deadline, s.term.decoder.deadline());
 
-            const wake = try s.wait(deadline, &s.game, true, log) orelse return;
-            const served = s.game.clock().now();
-            if (l.finish(s.serve(&s.game, wake, served), served)) return;
+            const wake = try s.wait(deadline, game, true, log) orelse return;
+            const served = game.clock().now();
+            if (l.finish(s.serve(game, wake, served), served)) return;
             if (wake.resized) try s.resized(s.term.events.winSize(), true);
 
-            const t = s.game.clock().now();
+            const t = game.clock().now();
             if (try s.feedKeys(wake, t, l, log)) return;
-            _ = s.afterKeys(s.game.engine.paused(), t);
+            _ = s.afterKeys(game.engine.paused(), t);
             const o = if (s.controls.isOpen()) s.applyEffects(t) else s.tickModes(t);
             if (l.finish(o, t)) return;
         }

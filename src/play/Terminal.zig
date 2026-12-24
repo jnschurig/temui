@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const time = @import("../time.zig");
+const Pinned = @import("../Pinned.zig");
 const builtin = @import("builtin");
 const cli = @import("../cli.zig");
 const Config = @import("../config/Config.zig");
@@ -53,6 +54,7 @@ pub const Options = struct {
     what: []const u8,
 };
 
+pinned: Pinned,
 choice: caps.Choice,
 /// `status_line.icons`, with `auto` resolved for this terminal.
 icons: statusline.Icons,
@@ -141,6 +143,7 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
     // tears down gracefully (saves included); `leave` undoes it.
     session.enableGracefulTermination(t.events.wakeFd());
     t.decoder = .init(if (t.path == .kitty) .kitty else .legacy);
+    t.pinned.pin();
 }
 
 /// Why the renderer was chosen, for the log.
@@ -163,6 +166,7 @@ const Why = struct {
 /// drained into the log, session restored, pipe closed. Unload any core
 /// first.
 pub fn leave(t: *Terminal) void {
+    t.pinned.assertNotMoved();
     t.watchdog.stop();
     session.disableGracefulTermination();
     t.events.deinit();
@@ -186,6 +190,7 @@ pub fn window(t: *const Terminal) caps.WinSize {
 /// Arms the watchdog once the loop runs, so detection and core loading
 /// never count. On failure `diag` says why.
 pub fn armWatchdog(t: *Terminal, diag: *host.Diagnostic) !void {
+    t.pinned.assertNotMoved();
     if (t.watchdog.thread != null) return;
     t.watchdog.start() catch |err| {
         diag.set("cannot start the watchdog thread: {t}", .{err});
