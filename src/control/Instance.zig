@@ -1537,7 +1537,9 @@ test "watch_ram: a large reply on the connection drops nothing" {
     try c.send("{\"id\":2,\"cmd\":\"batch_ram\",\"reads\":[" ++ comptime rep("{\"space\":\"save_ram\",\"addr\":0,\"len\":8192},", 127) ++
         "{\"space\":\"save_ram\",\"addr\":0,\"len\":8192}]}\n");
     const d: wait.Deadline = .start(testing.io, "the batch to be answered");
-    while (f.i.server.clients[0].?.out.items.len <= Server.max_ram_waiting) {
+    while (true) {
+        const cl = &f.i.server.clients[0].?;
+        if (cl.sent + cl.out.items.len - cl.out_start > Server.max_ram_waiting) break;
         try Fixture.turn(&f);
         if (d.expired()) return error.TestTimeout;
     }
