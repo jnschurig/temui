@@ -671,6 +671,7 @@ fn hexDump(w: *Io.Writer, addr: u64, bytes: []const u8) Io.Writer.Error!void {
 const testing = std.testing;
 const test_options = @import("test_options");
 const rep = @import("../testing/strings.zig").rep;
+const wait = @import("../testing/wait.zig");
 const Instances = @import("../testing/Instances.zig");
 const Remote = @import("../testing/ControlClient.zig");
 
@@ -899,6 +900,38 @@ test "ctl raw: one connection for many commands" {
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
     }
     try in.waitForNone();
+}
+
+test "ctl raw ends though stdin closes after the last answer, or stays open when the instance goes" {
+    const io = testing.io;
+    const patience: Io.Timeout = .{ .duration = .{ .raw = wait.default_timeout, .clock = .awake } };
+    const answer = "{\"id\":1,\"ok\":true,\"result\":{\"frame\":0}}\n";
+    for ([_]enum { stdin, instance }{ .stdin, .instance }) |ends_first| {
+        var in: Instances = try .init();
+        defer in.deinit();
+        defer in.killAll();
+        try spawnBot(&in, &.{});
+        var child = try in.spawnPiped(&.{ "ctl", "bot", "raw" }, .pipe);
+        defer child.kill(io);
+        var buf: Io.File.MultiReader.Buffer(2) = undefined;
+        var output: Io.File.MultiReader = undefined;
+        output.init(testing.allocator, io, buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer output.deinit();
+
+        try child.stdin.?.writeStreamingAll(io, "{\"id\":1,\"cmd\":\"pause\"}\n");
+        while (output.reader(0).buffered().len < answer.len) try output.fill(64, patience);
+        switch (ends_first) {
+            .stdin => {
+                child.stdin.?.close(io);
+                child.stdin = null;
+            },
+            .instance => in.killAll(),
+        }
+        while (output.fill(64, patience)) |_| {} else |err| try testing.expectEqual(error.EndOfStream, err);
+        try testing.expectEqualStrings(answer, output.reader(0).buffered());
+        try testing.expectEqualStrings("", output.reader(1).buffered());
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try child.wait(io));
+    }
 }
 
 test "ctl: an ambiguous instance" {

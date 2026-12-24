@@ -194,24 +194,28 @@ pub fn runWith(in: *const Instances, args: []const []const u8, stdin: ?[]const u
     };
 }
 
+pub fn spawnPiped(in: *const Instances, args: []const []const u8, stdin: std.process.SpawnOptions.StdIo) !std.process.Child {
+    var c: Command = try .init(in, args);
+    defer c.deinit();
+    return std.process.spawn(testing.io, .{
+        .argv = c.argv.items,
+        .environ_map = &c.environ,
+        .stdin = stdin,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .create_no_window = true,
+    });
+}
+
 fn runCommand(in: *const Instances, args: []const []const u8, stdin: ?[]const u8) !Output {
     const io = testing.io;
     const gpa = testing.allocator;
-    var c: Command = try .init(in, args);
-    defer c.deinit();
     const input: ?Io.File = if (stdin) |text| input: {
         try in.tmp.dir.writeFile(io, .{ .sub_path = "stdin", .data = text });
         break :input try in.tmp.dir.openFile(io, "stdin", .{});
     } else null;
     defer if (input) |f| f.close(io);
-    var child = try std.process.spawn(io, .{
-        .argv = c.argv.items,
-        .environ_map = &c.environ,
-        .stdin = if (input) |f| .{ .file = f } else .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .create_no_window = true,
-    });
+    var child = try in.spawnPiped(args, if (input) |f| .{ .file = f } else .ignore);
     defer child.kill(io);
     var buf: Io.File.MultiReader.Buffer(2) = undefined;
     var output: Io.File.MultiReader = undefined;

@@ -17,6 +17,7 @@ const build_options = @import("build_options");
 const lr = @import("libretro");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const Pinned = @import("../Pinned.zig");
 const host = @import("../libretro/host.zig");
 const env = @import("../libretro/env.zig");
 const dirs = @import("../fs/dirs.zig");
@@ -88,6 +89,7 @@ const Save = struct {
 /// Room in a reply line for all but an inline frame's pixels.
 const inline_overhead = 1024;
 
+pinned: Pinned = .{},
 gpa: Allocator,
 io: Io,
 engine: *Engine,
@@ -184,6 +186,7 @@ pub fn start(i: *Instance, gpa: Allocator, io: Io, engine: *Engine, saves: *Game
     };
     i.claim.publish(gpa, i.meta) catch |err| return i.cantServe(cfg.name, err, diag);
     engine.queue = &i.queue;
+    i.pinned.pin();
     log.info("instance {s}: listening on {s}", .{ i.meta.id, socket });
 }
 
@@ -222,6 +225,7 @@ fn utf8(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
 /// way, to answer them, so `GameSaves` must still be open. The engine stays
 /// usable.
 pub fn stop(i: *Instance, why: proto.ExitReason) void {
+    i.pinned.assertNotMoved();
     i.settleSteps(.exiting);
     i.saves.settle();
     i.settleSaves();
@@ -242,6 +246,7 @@ pub fn stop(i: *Instance, why: proto.ExitReason) void {
 
 /// Runs the commands that have arrived.
 pub fn service(i: *Instance, now: i96) void {
+    i.pinned.assertNotMoved();
     i.now = now;
     i.server.service(now, .{ .ctx = i, .handleFn = handle });
 }
@@ -249,6 +254,7 @@ pub fn service(i: *Instance, now: i96) void {
 /// Every turn of the loop: answers what has finished since the last one, and
 /// sends attached clients the frames they are due.
 pub fn tick(i: *Instance, now: i96) void {
+    i.pinned.assertNotMoved();
     i.settleSteps(.running);
     i.settleSaves();
     i.sendFrames(now);
@@ -1121,6 +1127,46 @@ test "a save's client may leave before it is written, and is answered though the
     f.stop(.kill);
     try b.expect("{\"id\":2,\"ok\":true,\"result\":{\"path\":");
     try b.expectClosed();
+}
+
+test "a save's result is not taken for that of the client that has its slot now" {
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    const Late = struct {
+        fn turn(ctx: *anyopaque) anyerror!void {
+            const fx: *Fixture = @ptrCast(@alignCast(ctx));
+            fx.i.service(fx.fc.t);
+        }
+
+        fn untilAsked(fx: *Fixture, token: GameSaves.Token) !void {
+            const d: @import("../testing/wait.zig").Deadline = .start(testing.io, "the save to be asked for");
+            while (fx.i.last_token < token) {
+                try fx.loop.turn();
+                if (fx.i.last_token < token) try d.tick();
+            }
+        }
+    };
+    var a = try f.client();
+    f.loop.turnFn = Late.turn;
+    try a.send("{\"id\":1,\"cmd\":\"save_state\",\"slot\":1}\n");
+    try Late.untilAsked(&f, 1);
+    f.saves.settle();
+    f.i.server.clients[0].?.dead = true;
+    try f.loop.turn();
+    try testing.expectEqual(null, f.i.server.clients[0]);
+    a.close();
+
+    var b = try f.client();
+    defer b.close();
+    try b.send("{\"id\":2,\"cmd\":\"save_state\",\"slot\":2}\n");
+    try Late.untilAsked(&f, 2);
+    f.i.tick(f.fc.t);
+    try testing.expectEqual(2, f.i.state_saves[0].?.token);
+    f.saves.settle();
+    f.i.tick(f.fc.t);
+    try testing.expectEqual(null, f.i.state_saves[0]);
+    try b.expect("{\"id\":2,\"ok\":true,\"result\":{\"path\":");
 }
 
 test "memory: listed, read and written, within its bounds" {

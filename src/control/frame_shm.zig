@@ -239,8 +239,7 @@ pub const Reader = struct {
         const size = @atomicLoad(u64, &headOf(&r.map).header.file_size, .monotonic);
         if (size != r.map.memory.len) try r.remap(size);
 
-        // Volatile: loaded once, so what is checked here is what is used.
-        const s = @as(*const volatile SlotHeader, &headOf(&r.map).slots[slot]).*;
+        const s = loadOnce(SlotHeader, &headOf(&r.map).slots[slot]);
         const len = @as(u128, s.width) * s.height * 3;
         if (s.offset < @sizeOf(Head) or s.offset + len > r.map.memory.len) {
             // Either half of an update, or not a frame file at all.
@@ -255,7 +254,7 @@ pub const Reader = struct {
 
     /// Whether what was copied from `slot` so far is all of `seq`'s frame.
     fn check(r: *const Reader, slot: u32, seq: u64) error{Torn}!void {
-        fence();
+        orderLoadsAndStores();
         if (@atomicLoad(u64, &headOf(&r.map).slots[slot].seq, .monotonic) != seq) return error.Torn;
     }
 
@@ -272,12 +271,17 @@ pub const Reader = struct {
     }
 };
 
+/// What is checked is then what is used, though the instance may be writing.
+fn loadOnce(T: type, shared: *const T) T {
+    return @as(*const volatile T, shared).*;
+}
+
 /// Marks a slot as being written, before anything in it changes, and returns
 /// the number for `endWrite`.
 fn beginWrite(s: *SlotHeader) u64 {
     const seq = s.seq;
     @atomicStore(u64, &s.seq, seq + 1, .monotonic);
-    fence();
+    orderLoadsAndStores();
     return seq + 2;
 }
 
@@ -289,7 +293,7 @@ fn endWrite(s: *SlotHeader, seq: u64) void {
 /// Keeps the loads and the stores before it before those after it, for the
 /// compiler and the CPU: what `@atomicStore` and `@atomicLoad` alone can't
 /// say about a store followed by a copy, or a copy followed by a load.
-inline fn fence() void {
+inline fn orderLoadsAndStores() void {
     switch (builtin.cpu.arch) {
         .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
         // The CPU keeps stores in order, and loads.
@@ -427,6 +431,30 @@ test "a slot rewritten between the copy and the check is torn" {
     try testing.expectError(error.Torn, r.read(testing.allocator, &buf, 0, 0));
     try testing.expectError(error.Torn, r.read(testing.allocator, &buf, 0, 1000));
     try testing.expectError(error.BadFrameFile, r.read(testing.allocator, &buf, slot_count, 2));
+}
+
+test "a frame the disk has no room for is an error before the mapping is touched, and the next one can succeed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w: Writer = try .create(testing.io, tmp.dir, test_name, 8, 6);
+    defer w.close();
+    var r: Reader = try .open(testing.io, tmp.dir, &test_name);
+    defer r.close();
+    const a = try publishSolid(&w, 8, 6, 1);
+
+    const unwritable = try tmp.dir.openFile(testing.io, &test_name, .{});
+    defer unwritable.close(testing.io);
+    const file = w.file;
+    w.file = unwritable;
+    const refused = publishSolid(&w, 8, 6, 2);
+    w.file = file;
+    if (refused) |_| return error.StoredWithoutRoom else |_| {}
+    try testing.expectEqual(0, w.head().slots[1].seq);
+    try expectSolid(&r, a, 8, 6, 1);
+
+    const b = try publishSolid(&w, 8, 6, 3);
+    try testing.expectEqual(1, b.slot);
+    try expectSolid(&r, b, 8, 6, 3);
 }
 
 test "a larger frame grows the file, and the reader follows" {

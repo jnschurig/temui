@@ -436,8 +436,8 @@ test "e2e: another user can't connect, for the directory's mode and the socket's
             testing.allocator.free(out.stderr);
         };
         if (r == null or r.?.term != .exited or r.?.term.exited != 0) {
-            // CI's runners have both, so there it must not go untested.
-            if (testing.environ.contains(testing.allocator, "GITHUB_ACTIONS") catch false) return error.NoOtherUser;
+            const required_on_ci = try testing.environ.contains(testing.allocator, "GITHUB_ACTIONS");
+            if (required_on_ci) return error.NoOtherUser;
             std.debug.print("skipped: needs passwordless sudo and python3 to connect as another user\n", .{});
             return error.SkipZigTest;
         }

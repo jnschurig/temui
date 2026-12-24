@@ -890,6 +890,12 @@ test "request fields: other forms and defaults" {
     try expectArgs("{\"id\":1,\"cmd\":\"set_input\",\"port\":0,\"buttons\":[],\"frame\":18446744073709551615}", .{ .set_input = .{ .port = 0, .buttons = .of(&.{}), .frame = std.math.maxInt(u64) } });
 }
 
+test "the checked commands are these, each with a check the decoder can see" {
+    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .attach, .set_viewer_fps });
+    inline for (comptime std.enums.values(Command)) |cmd|
+        try testing.expectEqual(checked.contains(cmd), @hasDecl(@FieldType(Args, @tagName(cmd)), "check"));
+}
+
 test "wrong fields are invalid requests that say why" {
     const Case = struct { []const u8, []const u8 };
     for ([_]Case{

@@ -13,6 +13,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const Pinned = @import("../Pinned.zig");
 const dirs = @import("../fs/dirs.zig");
 const client = @import("client.zig");
 const proto = @import("proto.zig");
@@ -87,6 +88,7 @@ queued: usize = 0,
 /// Under way, or finished and not yet taken, while `busy`.
 job: Job = undefined,
 busy: bool = false,
+pinned_while_busy: Pinned = .{},
 /// Null while `busy`: there was no thread to be had, and the job is done.
 thread: ?std.Thread = null,
 
@@ -96,6 +98,7 @@ pub fn init(gpa: Allocator, io: Io, env: ?dirs.Env) Sync {
 
 /// Waits for the operation under way, which stops at the next instance.
 pub fn deinit(s: *Sync) void {
+    if (s.busy) s.pinned_while_busy.assertNotMoved();
     if (s.thread) |t| {
         s.job.cancelled.store(true, .monotonic);
         t.join();
@@ -129,6 +132,7 @@ pub fn start(s: *Sync, running: bool) void {
     @memmove(s.queue[0..s.queued], s.queue[1..][0..s.queued]);
     s.job = .{ .gpa = s.gpa, .io = s.io, .env = s.env, .timeout = s.timeout, .own = s.own, .todo = next, .running = running };
     s.busy = true;
+    s.pinned_while_busy.pin();
     s.thread = std.Thread.spawn(.{}, Job.run, .{&s.job}) catch |err| failed: {
         log.warn("sync: can't start a thread: {t}", .{err});
         s.job.result = .{ .act = s.job.act(running), .alone = true };
@@ -140,7 +144,9 @@ pub fn start(s: *Sync, running: bool) void {
 /// The operation that has finished, if one has, for the loop to do on its
 /// own game and count.
 pub fn take(s: *Sync) ?Result {
-    if (!s.busy or !s.job.done.load(.acquire)) return null;
+    if (!s.busy) return null;
+    s.pinned_while_busy.assertNotMoved();
+    if (!s.job.done.load(.acquire)) return null;
     if (s.thread) |t| t.join();
     s.thread = null;
     s.busy = false;

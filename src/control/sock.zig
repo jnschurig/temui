@@ -588,6 +588,30 @@ test "a client's read times out" {
     try testing.expectEqual(Transfer.would_block, read(client, &b));
 }
 
+test "connecting gives up when nobody accepts and the queue is full" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: tmp_paths.PathBuf = undefined;
+    const path = tmp_paths.tmpPath(&buf, &tmp, "s.sock");
+    const ready: Ready = try .init();
+    defer ready.deinit();
+    const listener = try listen(path, ready);
+    defer close(listener);
+    var clients: [2 * backlog]Handle = undefined;
+    var n: usize = 0;
+    defer for (clients[0..n]) |s| close(s);
+    while (n < clients.len) : (n += 1) {
+        clients[n] = connect(path, .fromMilliseconds(20)) catch |err| return testing.expectEqual(error.Timeout, err);
+    }
+    return error.QueueNeverFull;
+}
+
+test "a timeout of zero isn't the system's zero, which waits forever" {
+    try testing.expectEqual(1, timeoutMs(.zero));
+    try testing.expectEqual(1, timeoutMs(.fromNanoseconds(1)));
+}
+
 test "a client's timeout can be lifted" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

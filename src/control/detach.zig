@@ -263,6 +263,29 @@ test "run --detach prints the id of a run that goes on by itself" {
     try in.expectNone();
 }
 
+test "run --detach starts a run that has more warnings than a pipe holds" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const windows_command_line_max = 32 * 1024;
+    const options = 64;
+    const key_len = if (is_windows) windows_command_line_max / options / 2 else 1100;
+    const padding: [key_len]u8 = @splat('x');
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena.allocator(), &.{ "run", "--headless", "--rom", rom, "--detach", "--paused" });
+    for (0..options) |i|
+        try args.appendSlice(arena.allocator(), &.{ "--option", try arena.allocator().print("{d}{s}=1", .{ i, &padding }) });
+
+    const r = try in.run(args.items);
+    defer r.deinit();
+    try testing.expectEqual(options, std.mem.countScalar(u8, r.stderr, '\n'));
+    try testing.expect(r.stderr.len > options * key_len);
+    try testing.expectEqual(registry.id_len + 1, r.stdout.len);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+}
+
 test "run --detach fails with the run's reason and status" {
     var in: Instances = try .init();
     defer in.deinit();

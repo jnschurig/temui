@@ -526,6 +526,7 @@ test "an entry that can't be removed is found again" {
     try expectLive(tmp.dir, 0);
     try testing.expect(exists(tmp.dir, &frame));
     try tmp.dir.deleteDir(testing.io, &frame);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = &frame, .data = "" });
     try expectLive(tmp.dir, 0);
     try testing.expectEqual(1, try tmp_mod.countEntries(tmp.dir));
 }
@@ -633,6 +634,7 @@ test "resolve: id, name, pid, then prefix" {
         testEntry("23aaaa", "abcdeg", 300),
         testEntry("botbot", null, 23),
         testEntry("q77777", null, 300),
+        testEntry("x88888", "200", 400),
     };
     const gpa = testing.allocator;
     const Case = struct { []const u8, ?usize };
@@ -645,7 +647,8 @@ test "resolve: id, name, pid, then prefix" {
         .{ "botb", 3 },
         .{ "23", 3 },
         .{ "23a", 2 },
-        .{ "200", 1 },
+        .{ "200", 5 },
+        .{ "400", 5 },
         .{ "", null },
         .{ "zz", null },
         .{ "bo t", null },

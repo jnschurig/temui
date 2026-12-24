@@ -733,7 +733,7 @@ test "replies keep the order of the requests past one that is answered later" {
     try testing.expectEqual(null, f.server.nextDeadline());
 
     f.server.finish(f.stepping.?, .{ .ok = .{ .step = .{ .frame = 5 } } });
-    try testing.expect(f.server.nextDeadline().? <= f.now);
+    try testing.expectEqual(0, f.server.nextDeadline());
     try a.expect("{\"id\":\"s\",\"ok\":true,\"result\":{\"frame\":5}}");
     try a.expect("{\"id\":2,\"ok\":true");
     try testing.expectEqual(null, f.server.nextDeadline());
@@ -863,7 +863,8 @@ test "a client that never reads is disconnected, and holds nobody up" {
     const d: wait.Deadline = .start(testing.io, "the client to be disconnected");
     while (f.find(a.number)) |cl| {
         try testing.expect(cl.unsent().len <= proto.max_output);
-        if (!cl.more) a.send("{\"id\":1,\"cmd\":\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048576}\n") catch {};
+        const read_ram = "{\"id\":1,\"cmd\":\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048576}\n";
+        if (!cl.more) a.send(read_ram ++ read_ram) catch {};
         const before = f.handled;
         f.service();
         // Behind on reading: one request at a time.
