@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("libretro");
 
 pub const Symbols = struct {
@@ -47,7 +48,13 @@ pub fn resolve(
     return s;
 }
 
+const backend_links_externs_only_named_in_typeof = builtin.zig_backend == .stage2_x86_64;
+
 comptime {
+    if (!backend_links_externs_only_named_in_typeof) checkAgainstHeader();
+}
+
+fn checkAgainstHeader() void {
     @setEvalBranchQuota(100_000);
     for (symbol_names, @typeInfo(Symbols).@"struct".field_types) |name, Pointer| {
         if (!@hasDecl(c, name)) @compileError(name ++ " is not in libretro.h");

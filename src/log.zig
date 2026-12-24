@@ -301,15 +301,17 @@ test "managed mode rolls at the cap and prunes" {
 test "a roll logs what its prune deleted, though the lock is held" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var l: Logger = undefined;
-    try l.openManaged(testing.allocator, testing.io, .debug, .{
-        .dir = tmp.dir,
-        .name = .{ .start = 1795473946, .pid = 42 },
-        .roll_bytes = 50,
-        .limits = .{ .max_files = 1 },
-    });
-    defer l.close();
-    l.log(.info, .t, "long enough to roll at once", .{});
+    {
+        var l: Logger = undefined;
+        try l.openManaged(testing.allocator, testing.io, .debug, .{
+            .dir = tmp.dir,
+            .name = .{ .start = 1795473946, .pid = 42 },
+            .roll_bytes = 50,
+            .limits = .{ .max_files = 1 },
+        });
+        defer l.close();
+        l.log(.info, .t, "long enough to roll at once", .{});
+    }
 
     var names: [4]log_files.Name = undefined;
     const got = try listLogs(tmp.dir, &names);

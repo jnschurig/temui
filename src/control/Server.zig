@@ -732,9 +732,10 @@ test "a client that never reads is disconnected, and holds nobody up" {
         try testing.expect(cl.unsent().len <= proto.max_output);
         const read_ram = "{\"id\":1,\"cmd\":\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048576}\n";
         if (!cl.more) a.send(read_ram ++ read_ram) catch {};
+        const behind_on_reading = cl.unsent().len > 0;
         const before = f.handled;
         f.service();
-        try testing.expect(f.handled <= before + 1);
+        if (behind_on_reading) try testing.expect(f.handled <= before + 1);
         if (d.expired()) return error.TestTimeout;
     }
     try testing.expect(f.handled * proto.max_ram > proto.max_output / 2);
