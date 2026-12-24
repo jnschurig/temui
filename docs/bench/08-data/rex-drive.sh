@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Drives bare `temui` (the ROM browser) in a Rex pane beside the caller's
-# (REX_SESSION/REX_BLOCK) through the rex CLI. After each action it saves the
-# pane's text (`rex capture`) and a screenshot of the Rex window. Usage:
-#   rex-drive.sh OUTDIR REX_WINDOW_NUMBER SCENARIO ROMS [temui args...]
-# ROMS is a tree with snes/ (holding a "mario" ROM) and gb/ (one ROM). The pane
-# starts in ROMS. Scenarios are the functions below. Logs: OUTDIR/SCENARIO.log,
-# captures: OUTDIR/SCENARIO-NN-name.{txt,png}.
 set -u
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 OUT=$1 WIN=$2 SC=$3 ROMS=$4; shift 4
@@ -18,8 +11,6 @@ snap() {
   rex capture -s "$REX_SESSION" -b "$B" >"$f.txt"
   screencapture -x -o -l "$WIN" "$f.png"
 }
-# send-key drops shifted characters given literally, so they are sent as
-# shift chords on their US-layout keys.
 chord() {
   case $1 in
   ' ') echo space ;; :) echo 'shift+[Semicolon]' ;; '?') echo 'shift+[Slash]' ;;
@@ -28,7 +19,6 @@ chord() {
   esac
 }
 key() { for k; do rex send-key -s "$REX_SESSION" -b "$B" "$(chord "$k")"; done; }
-# Types text one key at a time (a paste would be discarded).
 typ() {
   printf '%s\n' "$1" | fold -w1 | while IFS= read -r c; do key "$c"; done
 }
@@ -39,8 +29,6 @@ B=$(rex split -s "$REX_SESSION" -b "$REX_BLOCK" --split=right --ratio 60 --focus
 echo "block $B"
 pause 2
 
-# Launch, return with e, resume (i returns to the mode e was pressed in, TUI), switch to gb and back (a reload of the first
-# core in the same process), reset, and pause kept across e/i.
 play() {
   snap start
   key j
@@ -129,7 +117,6 @@ play() {
   key enter
   pause 1
 }
-# Starts in the saved directory; path prompt, help, re-read, Ctrl-C.
 browse() {
   snap start-saved
   key :
@@ -179,8 +166,6 @@ browse() {
   key enter
   pause 1
 }
-# A missing core: cancel the first install, then install and launch.
-# Pass --core <a core that isn't installed>.
 install() {
   key :
   typ "$ROMS/gb/"
@@ -213,11 +198,6 @@ install() {
   key enter
   pause 1
 }
-# A saved directory on a stuck mount (browser-state.json points into it):
-# the 3 s fallback, the path prompt's Enter read abandoned with Esc (the
-# prompt stays; a second Esc closes it), the reader busy with two stuck
-# reads, and quitting while they are stuck. STUCK names another
-# directory on the mount that hasn't been read.
 stuck() {
   pause 0.5
   snap waiting
@@ -241,8 +221,6 @@ stuck() {
   pause 1
   snap quit
 }
-# Launch and return on another renderer or input path (set WRAP="screen -q"
-# for game input disabled).
 quick() {
   snap start
   key enter

@@ -1,10 +1,4 @@
 #!/bin/sh
-# Guided manual checks for roadmap 06 (keyboard input and modes), for the
-# parts that need real key holds, focus changes, a paste or a terminal
-# without the kitty keyboard protocol. Each run logs at debug level to
-# .local/play-logs/06-<tag>/<run>.log. Build first: zig build -Doptimize=ReleaseFast
-#   docs/bench/06-data/checklist.sh ghostty  [ROM]   # kitty path; ROM runs snes9x too
-#   docs/bench/06-data/checklist.sh terminal         # Terminal.app: game input disabled
 set -u
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 TAG=${1:?usage: checklist.sh ghostty|terminal [ROM]}

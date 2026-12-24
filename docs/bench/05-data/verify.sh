@@ -1,9 +1,4 @@
 #!/bin/sh
-# Step 10 verification runs for roadmap 05 (temui play). Unattended except
-# for the resize segment. Run from anywhere:
-#   docs/bench/05-data/verify.sh ghostty
-#   docs/bench/05-data/verify.sh ghostty signals   # resume at the signal runs
-# Logs and results land in .local/play-logs/<tag>/. About 7 minutes.
 set -u
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 TAG=${1:?usage: verify.sh TAG (e.g. ghostty or rex)}
@@ -25,7 +20,6 @@ play() {
   name=$1; shift
   "$BIN" play "$ROM" --core "$CORE" --log-file "$L/$name.log" "$@"
 }
-# The run's summary and last stats, from its log.
 record() {
   sum=$(grep -o 'summary: .*' "$L/$1.log" | tail -1)
   fin=$(grep -o 'final stats: .*' "$L/$1.log" | tail -1)
@@ -53,9 +47,6 @@ if [ "$FROM" = speed ]; then
 fi
 
 banner "signals: SIGINT then SIGTERM after 3 s each"
-# temui runs in the foreground (stdin stays the terminal itself; a
-# background job would get /dev/null, or /dev/tty, which macOS can't poll,
-# and would ignore SIGINT); a background killer sends the signal.
 for s in INT TERM; do
   (
     sleep 3

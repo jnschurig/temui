@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Drives temui in a Rex pane beside the caller's (REX_SESSION/REX_BLOCK) through
-# the rex CLI, taking screenshots of the Rex window. Usage:
-#   rex-drive.sh OUTDIR REX_WINDOW_NUMBER SCENARIO [temui play args...]
-# Scenarios are the functions below. Logs: OUTDIR/SCENARIO.log, shots: OUTDIR/SCENARIO-NN-name.png.
 set -u
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 OUT=$1 WIN=$2 SC=$3; shift 3
@@ -121,8 +117,6 @@ disabled() {
   pause 1
 }
 focus() {
-  # Focus-out releases held buttons; a real paste (Rex's pane.paste, needs
-  # Remote Control) is discarded. Saves and restores the clipboard.
   clip=$(pbpaste)
   rex focus -s "$REX_SESSION" "$B"
   pause 0.4

@@ -1,9 +1,4 @@
 #!/bin/sh
-# Roadmap 09, step 8: the 10-minute audio pacing run with the test core.
-#   docs/bench/09-data/verify.sh TAG [seconds]      # e.g. ghostty, rex
-# TONE=off plays silent samples (same pacing, device still open).
-# Log: .local/play-logs/09/TAG-pace.log; results appended to
-# .local/play-logs/09/results.txt.
 set -u
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)" || exit 1
 TAG=${1:?usage: verify.sh TAG [seconds]}
@@ -20,7 +15,6 @@ rc=$?
   echo "== $TAG ($SECS s, tone ${TONE:-on}) rc=$rc"
   grep -o 'opened .*' "$LOG"
   grep -o 'summary: .*' "$LOG"
-  # Per-second stats after the first second: emu fps, buffered ms, counters.
   grep -o 'info(play): stats: .*' "$LOG" | sed 1d | awk '{
 		for (i = 1; i <= NF; i++) {
 			if ($i == "emu") e = $(i + 1)
