@@ -47,6 +47,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12, 29 | ☐ |
 | 28 | [First-run config offer](roadmap/28-first-run-config-offer.md) | next | 10, 11 | ☐ |
 | 29 | [Memory by bus address](roadmap/29-memory-bus-addressing.md) | next | 12 | ☑ 2026-12-24 |
+| 31 | [Saves on slow disks](roadmap/31-saves-on-slow-disks.md) | next | 12, 25 | ☐ |
 
 ---
 
@@ -227,3 +228,10 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 
 ### 29 · Memory by bus address
 - **Goal:** read and write memory by the console's CPU bus addresses, through the core's memory maps or a per-system fallback layout (split from 12). **Scope added 2026-12-23:** a read-only `rom` space, `batch_ram` (compare, read and write several places between two frames), and `watch_ram` (chosen addresses sent after every frame). **Decisions:** D6. **Acceptance sketch:** snes9x, fceumm and gambatte read the same bytes by `bus` as by `system_ram`. **Seed:** [roadmap/29-memory-bus-addressing.md](roadmap/29-memory-bus-addressing.md)
+
+### 31 · Saves on slow disks
+- **Goal:** closing the terminal or SIGTERM doesn't lose a save because the disk is slow (found in 29: the exit has 1 s in all, and SRAM is written last).
+- **Scope:** more time for file writes than for a stuck core; SRAM before the resume state; no fsync under the registry's lock; tests that slow the writes on purpose.
+- **Decisions:** D5, D11, D14.
+- **Acceptance sketch:** with every fsync slowed to 1 s, SIGTERM and SIGHUP leave both files complete; a hung core still ends about 1 s after the signal.
+- **Seed:** [roadmap/31-saves-on-slow-disks.md](roadmap/31-saves-on-slow-disks.md)
