@@ -220,8 +220,7 @@ fn costOf(comptime what: []const u8, c: Case, samples: []const [case_count]Sampl
         if (base == 0) return null;
         x.* = 100 * (@field(round[@backingInt(c)], what) / base - 1);
     }
-    const m = median(scratch); // sorts them
-    return .{ .median = m, .min = scratch[0], .max = scratch[scratch.len - 1] };
+    return .{ .median = median(scratch), .min = std.mem.min(f64, scratch), .max = std.mem.max(f64, scratch) };
 }
 
 // ---- Side by side ------------------------------------------------------------
@@ -548,6 +547,13 @@ test "a cost needs something to compare with" {
     var scratch: [1]f64 = undefined;
     try testing.expectEqual(Cost{ .median = 50, .min = 50, .max = 50 }, costOf("s", .server, &.{round}, &scratch).?);
     try testing.expectEqual(null, costOf("cycles", .server, &.{round}, &scratch));
+}
+
+test "a cost has the median and the extremes of the rounds, in any order" {
+    var rounds: [3][case_count]Sample = @splat(@splat(.{ .s = 2, .events_per_s = 0, .cycles = 0, .instructions = 0 }));
+    for (&rounds, [_]f64{ 3, 5, 1 }) |*round, s| round[@backingInt(Case.server)].s = s;
+    var scratch: [3]f64 = undefined;
+    try testing.expectEqual(Cost{ .median = 50, .min = -50, .max = 150 }, costOf("s", .server, &rounds, &scratch).?);
 }
 
 test "a short run reports every case, count and idle state" {

@@ -331,7 +331,9 @@ fn cachedLib(
     make: *const fn (*std.Build, std.Build.ResolvedTarget, std.lang.Optimize) *std.Build.Step.Compile,
 ) *std.Build.Step.Compile {
     const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
-    const key = b.fmt("{s}/{s}/{s}/{s}", .{ name, triple, target.result.cpu.model.name, @tagName(optimize) });
+    const cpu = target.result.cpu;
+    const features: []const u8 = std.mem.asBytes(&cpu.features.ints);
+    const key = b.fmt("{s}/{s}/{s}/{x}/{s}", .{ name, triple, cpu.model.name, features, @tagName(optimize) });
     if (static_libs.get(key)) |lib| return lib;
     const lib = make(b, target, optimize);
     static_libs.put(b.allocator, key, lib) catch @panic("OOM");
