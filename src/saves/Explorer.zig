@@ -1,34 +1,3 @@
-//! The named-state explorer's state machine (D15, roadmap 25): `keys.Input`
-//! in, `Effect`s out, in `Browser`'s and the controls `Screen`'s style.
-//! Pure: the host reads the listing (`States.listNamed`) and hands it over
-//! on `open` and after a delete (`setListing`), and carries out the saves,
-//! loads and deletes the effects ask for.
-//!
-//! It opens in one of two modes. **Load** opens in the list; Enter loads
-//! the selected state and closes. **Save** opens with the name prompt
-//! focused at the bottom, the list above it: Enter saves under the typed
-//! name (asking first when the name exists), Esc leaves the prompt for the
-//! list, where Enter saves over the selected state (asking first) and `n`
-//! reopens the prompt.
-//!
-//! Layers, bottom to top, each backed out of by Esc: the list (a kept
-//! filter, then closing), a prompt (the `/` filter, or the save name), then
-//! at most one overlay (a confirmation, help). The leader closes the
-//! explorer from every layer but the prompts, where a printable leader is
-//! typed as text. Ctrl-C closes it from every layer and is handed off, so
-//! it reaches the quit confirmation beneath. In the list, the quick keys
-//! are handed off (the explorer stays open).
-//!
-//! Whether a typed name is an existing state is the filesystem's call,
-//! through the `Exists` function the host passes to `open`
-//! (`States.namedExists`): on a case-insensitive filesystem "Boss" asks to
-//! overwrite "boss"; on a case-sensitive one they are two states. Tab
-//! completion and the filter fold ASCII case.
-//!
-//! Keys are dispatched only through the tables (`common_keys`, `list_keys`,
-//! `load_keys`, `save_keys`, `filter_keys`, `prompt_keys`, `help_keys`),
-//! which help is generated from.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -47,14 +16,11 @@ const log = std.log.scoped(.saves);
 
 const Explorer = @This();
 
-/// One named state: its name (owned by the listing) and save time.
 pub const Entry = States.Named;
 
 pub const empty_text = "No named states yet";
 pub const no_matches_text = "no matches";
 
-/// Whether a save under a name would replace a file (the filesystem's
-/// answer, its case rules included).
 pub const Exists = struct {
     ctx: *anyopaque,
     func: *const fn (ctx: *anyopaque, name: []const u8) bool,
@@ -64,31 +30,18 @@ pub const Exists = struct {
     }
 };
 
-/// The reserved keys: the leader closes the explorer (outside the
-/// prompts), and the quick save and load keys are handed off in the list.
 pub const Config = keyname.Reserved;
 
 pub const Effect = union(enum) {
-    /// Anything shown changed: redraw.
     redraw,
-    /// Save the game under this name (then `closed` follows).
     save: []const u8,
-    /// Load the named state (then `closed` follows).
     load: []const u8,
-    /// Delete the named state; the host then calls `setListing`.
     delete: []const u8,
-    /// The explorer closed: return to where it was opened.
     closed,
-    /// A key for the layer beneath: Ctrl-C (after `closed`), or a quick key
-    /// pressed in the list (the explorer stays open).
     handoff: keys.Event,
 };
 
-/// The names in effects slice the explorer's memory: valid until the next
-/// call into it.
 pub const Effects = effects.Effects(Effect, 8);
-
-// ---- Key tables --------------------------------------------------------
 
 pub const Action = enum {
     down,
@@ -97,27 +50,20 @@ pub const Action = enum {
     page_up,
     first,
     last,
-    /// Load mode's Enter: load the selected state.
     load,
-    /// Save mode's Enter in the list: save over the selected state.
     overwrite,
-    /// Save mode's `n`: the name prompt.
     name_prompt,
     filter,
     delete,
     help,
-    /// The leader: close.
     close,
-    /// Esc: back out one layer.
     back,
     type,
     backspace,
     clear,
     complete,
     complete_back,
-    /// Enter in a prompt: keep the filter, or save under the name.
     accept,
-    /// Ctrl-C: close, and hand it on.
     ctrl_c,
 };
 
@@ -126,23 +72,19 @@ pub const Binding = Keys.Binding;
 pub const HelpSection = Keys.HelpSection;
 pub const actionFor = Keys.actionFor;
 
-/// Keys every layer takes, ahead of its own table.
 pub const common_keys = [_]Binding{
     .{ .keys = &.{.{ .ctrl = 'c' }}, .label = "close, and quit (twice, or Enter at the prompt)", .action = .ctrl_c },
 };
 
-/// Load mode's list keys, ahead of `list_keys`.
 const load_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .enter }}, .label = "load the state", .action = .load },
 };
 
-/// Save mode's list keys, ahead of `list_keys`.
 const save_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .enter }}, .label = "save over the state", .action = .overwrite },
     .{ .keys = &.{.{ .char = 'n' }}, .label = "save under a new name", .action = .name_prompt },
 };
 
-/// The list's keys, in both modes.
 pub const list_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "up", .action = .up },
@@ -157,7 +99,6 @@ pub const list_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "clear the filter / close", .action = .back },
 };
 
-/// The arrows and page keys, which pass through the prompts.
 const passthrough_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .down }}, .label = "down", .action = .down },
     .{ .keys = &.{.{ .named = .up }}, .label = "up", .action = .up },
@@ -165,7 +106,6 @@ const passthrough_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .page_up }}, .label = "page up", .action = .page_up },
 };
 
-/// The filter prompt's keys (`/`).
 const filter_keys = [_]Binding{
     .{ .keys = &.{.printable}, .label = "type (Space separates terms)", .action = .type },
     .{ .keys = &.{.{ .named = .backspace }}, .label = "delete a character", .action = .backspace },
@@ -174,7 +114,6 @@ const filter_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "clear the filter", .action = .back },
 } ++ passthrough_keys;
 
-/// The save name prompt's keys.
 pub const prompt_keys = [_]Binding{
     .{ .keys = &.{.printable}, .label = "type the name", .action = .type },
     .{ .keys = &.{.{ .named = .backspace }}, .label = "delete a character", .action = .backspace },
@@ -185,7 +124,6 @@ pub const prompt_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "to the list", .action = .back },
 } ++ passthrough_keys;
 
-/// The help box: it scrolls.
 pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "scroll down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "scroll up", .action = .up },
@@ -196,7 +134,6 @@ pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
 };
 
-/// The help box's contents, per mode.
 const load_help = [_]HelpSection{
     .{ .title = "Named states", .bindings = &(load_keys ++ list_keys ++ common_keys) },
     .{ .title = "Filter (/)", .bindings = &filter_keys },
@@ -217,14 +154,10 @@ pub fn helpSections(x: *const Explorer) []const HelpSection {
     };
 }
 
-// ---- State -------------------------------------------------------------
-
-/// Where keys go with no overlay open.
 pub const Context = enum { list, filter, name };
 
 pub const Confirm = struct {
     kind: enum { overwrite, delete },
-    /// Into `entries`; null: the typed name (`name`).
     entry: ?usize,
 };
 
@@ -237,27 +170,17 @@ gpa: Allocator,
 config: Config,
 is_open: bool = false,
 mode: common.StateDir = .load,
-/// Set by `open`.
 exists: Exists = undefined,
 context: Context = .list,
 overlay: ?Overlay = null,
-/// The listing, owned (`States.freeNamed`), newest first.
 entries: []Entry = &.{},
-/// Indexes into `entries` that the filter leaves.
 visible: std.ArrayList(usize) = .empty,
-/// The selection and scroll, over `visible`.
 cursor: ListCursor = .{},
-/// The filter, owned (empty: none).
 filter: std.ArrayList(u8) = .empty,
-/// The entry selected when the filter prompt opened, restored by its Esc.
 filter_prev: ?usize = null,
-/// The save name, owned.
 name: std.ArrayList(u8) = .empty,
-/// Tab's prefix while cycling through matches; any edit ends the cycle.
 cycle: ?std.ArrayList(u8) = null,
-/// The help box's first line shown; the view clamps it.
 help_scroll: usize = 0,
-/// A message for the prompt line, until the next key.
 msg: text.Message(256) = .{},
 
 pub fn init(gpa: Allocator, config: Config) Explorer {
@@ -272,10 +195,6 @@ pub fn deinit(x: *Explorer) void {
     x.endCycle();
 }
 
-// ---- The host's calls --------------------------------------------------
-
-/// Opens the explorer in `mode` over `listing` (owned from here on).
-/// `exists` answers whether a typed name would replace a file.
 pub fn open(x: *Explorer, mode: common.StateDir, listing: []Entry, exists: Exists, out: *Effects) Allocator.Error!void {
     x.dropEntries();
     x.entries = listing;
@@ -298,8 +217,6 @@ pub fn open(x: *Explorer, mode: common.StateDir, listing: []Entry, exists: Exist
     out.push(.redraw);
 }
 
-/// A fresh listing (owned from here on), after a delete: the selection
-/// keeps its entry if it is still there, else its row.
 pub fn setListing(x: *Explorer, listing: []Entry, out: *Effects) Allocator.Error!void {
     var keep_buf: [names.max_bytes]u8 = undefined;
     var keep: ?[]const u8 = null;
@@ -321,23 +238,18 @@ pub fn setListing(x: *Explorer, listing: []Entry, out: *Effects) Allocator.Error
     out.push(.redraw);
 }
 
-/// A message on the prompt line until the next key (a failed delete).
 pub fn setMessage(x: *Explorer, msg: []const u8, out: *Effects) void {
     x.msg.set("{s}", .{msg});
     out.push(.redraw);
 }
 
-/// Rows the list shows (page keys move by this).
 pub fn setListRows(x: *Explorer, rows: usize) void {
     x.cursor.setRows(rows, x.visible.items.len);
 }
 
-/// The help box shows `max + 1` positions: keeps the scroll in them.
 pub fn clampHelpScroll(x: *Explorer, max: usize) void {
     x.help_scroll = @min(x.help_scroll, max);
 }
-
-// ---- What the view shows -----------------------------------------------
 
 pub fn visibleCount(x: *const Explorer) usize {
     return x.visible.items.len;
@@ -352,7 +264,6 @@ pub fn selected(x: *const Explorer) ?Entry {
     return x.visibleEntry(x.cursor.sel);
 }
 
-/// The prompt line's text: the save name, or the filter while it is typed.
 pub fn promptText(x: *const Explorer) ?[]const u8 {
     return switch (x.context) {
         .list => null,
@@ -361,13 +272,11 @@ pub fn promptText(x: *const Explorer) ?[]const u8 {
     };
 }
 
-/// The filter once its prompt has closed and kept it.
 pub fn keptFilter(x: *const Explorer) ?[]const u8 {
     if (x.context == .filter or x.filter.items.len == 0) return null;
     return x.filter.items;
 }
 
-/// The message until the next key: a refusal, "no matches".
 pub fn message(x: *const Explorer) ?[]const u8 {
     return if (x.msg.len > 0) x.msg.message() else null;
 }
@@ -376,7 +285,6 @@ fn confirmName(x: *const Explorer, c: Confirm) []const u8 {
     return if (c.entry) |i| x.entries[i].name else x.name.items;
 }
 
-/// The confirmation's question (`common.confirm_hint` follows it).
 pub fn writeConfirm(x: *const Explorer, w: *Writer) Writer.Error!void {
     const c = x.overlay.?.confirm;
     const n = x.confirmName(c);
@@ -386,14 +294,11 @@ pub fn writeConfirm(x: *const Explorer, w: *Writer) Writer.Error!void {
     }
 }
 
-/// Under `empty_text` in load mode: how to make a named state.
 pub fn writeEmptyHint(x: *const Explorer, w: *Writer) Writer.Error!void {
     try w.writeAll("Save one with ");
     try leader.format(x.config.leader, w);
     try w.writeAll(" s e, then type a name");
 }
-
-// ---- Input -------------------------------------------------------------
 
 pub fn handle(x: *Explorer, input: keys.Input, out: *Effects) Allocator.Error!void {
     if (!x.is_open) return;
@@ -417,8 +322,6 @@ pub fn handle(x: *Explorer, input: keys.Input, out: *Effects) Allocator.Error!vo
     if (e.kind == .press) x.msg.clear();
     defer if (had_msg and x.msg.len == 0) out.push(.redraw);
 
-    // The leader, ahead of every table; in a prompt a printable leader is
-    // typed instead.
     const lead = x.config.leader;
     const typing = x.overlay == null and x.context != .list;
     if (leader.matches(lead, e) and !(typing and leader.printable(lead))) {
@@ -445,7 +348,6 @@ pub fn handle(x: *Explorer, input: keys.Input, out: *Effects) Allocator.Error!vo
         .filter => actionFor(&filter_keys, e) orelse return,
         .name => actionFor(&prompt_keys, e) orelse return,
     };
-    // A held key repeats moving and editing, never opening a layer.
     if (e.kind == .repeat and !repeats(a)) return;
     try x.run(a, e, out);
 }
@@ -503,12 +405,10 @@ fn run(x: *Explorer, a: Action, e: keys.Event, out: *Effects) Allocator.Error!vo
             .name => x.saveTyped(out),
             .list => unreachable,
         },
-        .ctrl_c => unreachable, // `common_keys`
+        .ctrl_c => unreachable,
     }
 }
 
-/// Esc with no overlay: the filter prompt (clearing the filter), the name
-/// prompt (to the list), a kept filter, then closing.
 fn back(x: *Explorer, out: *Effects) Allocator.Error!void {
     switch (x.context) {
         .filter => {
@@ -585,7 +485,6 @@ fn helpKey(x: *Explorer, e: keys.Event, out: *Effects) void {
         .page_down => x.help_scroll +|= x.cursor.rows,
         .page_up => x.help_scroll -|= x.cursor.rows,
         .first => x.help_scroll = 0,
-        // The view clamps it to the last page.
         .last => x.help_scroll = std.math.maxInt(usize),
         .back => {
             x.overlay = null;
@@ -604,8 +503,6 @@ fn moveBy(x: *Explorer, delta: isize, out: *Effects) void {
 fn moveTo(x: *Explorer, i: usize, out: *Effects) void {
     if (x.cursor.moveTo(x.visible.items.len, i)) out.push(.redraw);
 }
-
-// ---- Prompts -----------------------------------------------------------
 
 fn typeChar(x: *Explorer, c: u21, out: *Effects) Allocator.Error!void {
     var buf: [4]u8 = undefined;
@@ -644,9 +541,6 @@ fn edit(x: *Explorer, how: enum { backspace, clear }, out: *Effects) Allocator.E
     out.push(.redraw);
 }
 
-/// Enter in the name prompt: refuses a bad name with the reason, asks
-/// before replacing a file (the filesystem decides which names are one),
-/// else saves and closes.
 fn saveTyped(x: *Explorer, out: *Effects) void {
     const n = x.name.items;
     out.push(.redraw);
@@ -657,11 +551,6 @@ fn saveTyped(x: *Explorer, out: *Effects) void {
     x.close(out);
 }
 
-/// Tab (`forward`) or Shift-Tab (`back`) in the name prompt: the typed
-/// text (or, while cycling, the text Tab started from) completes to the
-/// next shown name starting with it, case-insensitively: from the
-/// selected entry on when starting, after it when cycling. The name is
-/// selected.
 fn complete(x: *Explorer, dir: enum { forward, back }, out: *Effects) Allocator.Error!void {
     const n = x.visible.items.len;
     const starting = x.cycle == null;
@@ -673,7 +562,6 @@ fn complete(x: *Explorer, dir: enum { forward, back }, out: *Effects) Allocator.
     const prefix = x.cycle.?.items;
     var found: ?usize = null;
     for (0..n) |k| {
-        // At most `n` away, so one `n` added keeps it from going negative.
         const step = (if (starting) k else k + 1) % n;
         const i = switch (dir) {
             .forward => (x.cursor.sel + step) % n,
@@ -700,16 +588,12 @@ fn endCycle(x: *Explorer) void {
     x.cycle = null;
 }
 
-/// After a filter edit: refilter, keeping the selected entry if it still
-/// shows, else the first.
 fn applyFilter(x: *Explorer, out: *Effects) Allocator.Error!void {
     const keep = x.selectedIndex();
     try x.refilter();
     x.cursor.keep(x.visible.items, keep);
     out.push(.redraw);
 }
-
-// ---- Internals ---------------------------------------------------------
 
 fn dropEntries(x: *Explorer) void {
     if (x.entries.len > 0) States.freeNamed(x.gpa, x.entries);
@@ -734,17 +618,13 @@ fn refilter(x: *Explorer) Allocator.Error!void {
     x.cursor.clamp(x.visible.items.len);
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 
 const Harness = struct {
     x: Explorer,
     out: Effects = .{},
-    /// The fake filesystem folds case (as macOS's and Windows' do).
     folds: bool = false,
 
-    /// Heap-allocated: `Exists` points at it.
     fn create(config: Config) !*Harness {
         const h = try testing.allocator.create(Harness);
         h.* = .{ .x = .init(testing.allocator, config) };
@@ -756,7 +636,6 @@ const Harness = struct {
         testing.allocator.destroy(h);
     }
 
-    /// The files are the listing's entries.
     fn exists(ctx: *anyopaque, name: []const u8) bool {
         const h: *Harness = @ptrCast(@alignCast(ctx));
         for (h.x.entries) |e| {
@@ -855,11 +734,11 @@ test "load mode: opens in the list; the list keys move; Enter loads and closes" 
     try testing.expectEqualStrings("alpha", h.selName());
     _ = try h.named(.down);
     try testing.expectEqualStrings("Boss 1", h.selName());
-    try testing.expectEqual(@as(usize, 1), h.x.cursor.scroll); // kept on screen
+    try testing.expectEqual(@as(usize, 1), h.x.cursor.scroll);
     _ = try h.char('k');
     _ = try h.named(.up);
     try testing.expectEqualStrings("boss 2", h.selName());
-    try testing.expectEqual(@as(usize, 0), (try h.named(.up)).len); // at the top: nothing changes
+    try testing.expectEqual(@as(usize, 0), (try h.named(.up)).len);
     _ = try h.char('G');
     try testing.expectEqualStrings("bonus", h.selName());
     _ = try h.char('g');
@@ -878,7 +757,6 @@ test "load mode: opens in the list; the list keys move; Enter loads and closes" 
     _ = try h.char('j');
     try expectEffects(&.{ .{ .load = "alpha" }, .closed }, try h.named(.enter));
     try testing.expect(!h.x.is_open);
-    // Closed: keys do nothing.
     try testing.expectEqual(@as(usize, 0), (try h.char('j')).len);
 }
 
@@ -916,14 +794,12 @@ test "save mode: opens in the name prompt; Enter saves a new name and closes" {
     _ = try h.named(.backspace);
     try testing.expectEqualStrings("Zelda — dungeon ", h.x.promptText().?);
     _ = try h.char('4');
-    // The arrows move the selection from the prompt.
     _ = try h.named(.down);
     try testing.expectEqualStrings("alpha", h.selName());
     try testing.expectEqual(Context.name, h.x.context);
     try expectEffects(&.{ .redraw, .{ .save = "Zelda — dungeon 4" }, .closed }, try h.named(.enter));
     try testing.expect(!h.x.is_open);
 
-    // Opening again starts afresh.
     try h.open(.save, &four);
     try testing.expectEqualStrings("", h.x.promptText().?);
     _ = try h.char('x');
@@ -938,20 +814,16 @@ test "save mode: an existing name asks first; the filesystem decides which names
     try h.typeText("alpha");
     try testing.expect(!hasEffect(try h.named(.enter), .save));
     try testing.expectEqualStrings("Overwrite 'alpha'?", try h.confirmText());
-    // Any key but Enter cancels, back to the prompt with the name kept.
     try testing.expect(!hasEffect(try h.char('y'), .save));
     try testing.expectEqual(@as(?Overlay, null), h.x.overlay);
     try testing.expectEqualStrings("alpha", h.x.promptText().?);
     _ = try h.named(.enter);
     try expectEffects(&.{ .redraw, .{ .save = "alpha" }, .closed }, try h.named(.enter));
 
-    // Case-sensitive: "ALPHA" is another state.
     try h.open(.save, &four);
     try h.typeText("ALPHA");
     try expectEffects(&.{ .redraw, .{ .save = "ALPHA" }, .closed }, try h.named(.enter));
 
-    // Case-insensitive: "ALPHA" is alpha's file, and the question says so
-    // in the name typed.
     h.folds = true;
     try h.open(.save, &four);
     try h.typeText("ALPHA");
@@ -968,14 +840,14 @@ test "save mode: names are refused at typing time with the reason, and checked a
     try testing.expectEqualStrings("", h.x.promptText().?);
     try testing.expectEqualStrings(names.Problem.leading_dot.message(), h.msg());
     _ = try h.char('a');
-    try testing.expectEqualStrings("", h.msg()); // the next key clears it
+    try testing.expectEqualStrings("", h.msg());
     for ("/\\:*?\"<>|") |c| {
         _ = try h.char(c);
         try testing.expectEqualStrings("a", h.x.promptText().?);
         try testing.expectEqualStrings(names.refusedChar(c).?, h.msg());
     }
-    _ = try h.char('.'); // not leading: fine while typing…
-    try testing.expect(!hasEffect(try h.named(.enter), .save)); // …refused at Enter
+    _ = try h.char('.');
+    try testing.expect(!hasEffect(try h.named(.enter), .save));
     try testing.expectEqualStrings(names.Problem.trailing_space_or_dot.message(), h.msg());
     try testing.expect(h.x.is_open);
 
@@ -995,33 +867,30 @@ test "Tab completes from the selected entry on, cycles, and Shift-Tab goes back"
     try h.open(.save, &four);
     try h.typeText("bo");
     _ = try h.named(.tab);
-    try testing.expectEqualStrings("boss 2", h.x.promptText().?); // the selected entry matches
+    try testing.expectEqualStrings("boss 2", h.x.promptText().?);
     _ = try h.named(.tab);
-    try testing.expectEqualStrings("Boss 1", h.x.promptText().?); // case-insensitive
+    try testing.expectEqualStrings("Boss 1", h.x.promptText().?);
     try testing.expectEqualStrings("Boss 1", h.selName());
     _ = try h.named(.tab);
     try testing.expectEqualStrings("bonus", h.x.promptText().?);
     _ = try h.named(.tab);
-    try testing.expectEqualStrings("boss 2", h.x.promptText().?); // wraps
+    try testing.expectEqualStrings("boss 2", h.x.promptText().?);
     const shift_tab: keys.Event = .{ .key = .{ .named = .tab }, .mods = .{ .shift = true } };
     _ = try h.press(shift_tab);
     try testing.expectEqualStrings("bonus", h.x.promptText().?);
 
-    // An edit ends the cycle: Tab completes what is typed now.
     _ = try h.named(.backspace);
     try testing.expectEqualStrings("bonu", h.x.promptText().?);
     _ = try h.named(.tab);
     try testing.expectEqualStrings("bonus", h.x.promptText().?);
     _ = try h.named(.tab);
-    try testing.expectEqualStrings("bonus", h.x.promptText().?); // the only match
+    try testing.expectEqualStrings("bonus", h.x.promptText().?);
 
-    // Starting at the selection: from "alpha" on, "bo" finds "Boss 1".
     try h.open(.save, &four);
     _ = try h.named(.down);
     try h.typeText("bo");
     _ = try h.named(.tab);
     try testing.expectEqualStrings("Boss 1", h.x.promptText().?);
-    // Shift-Tab first: at or before the selection.
     try h.open(.save, &four);
     _ = try h.named(.down);
     try h.typeText("bo");
@@ -1033,7 +902,6 @@ test "Tab completes from the selected entry on, cycles, and Shift-Tab goes back"
     _ = try h.named(.tab);
     try testing.expectEqualStrings("zz", h.x.promptText().?);
     try testing.expectEqualStrings(no_matches_text, h.msg());
-    // An empty prompt cycles through every name.
     _ = try h.ctrl('u');
     _ = try h.named(.tab);
     try testing.expectEqualStrings("boss 2", h.x.promptText().?);
@@ -1062,12 +930,10 @@ test "save mode: Esc leaves the prompt for the list; Enter there overwrites, n g
     _ = try h.named(.escape);
     _ = try h.char('n');
     try testing.expectEqual(Context.name, h.x.context);
-    try testing.expectEqualStrings("new", h.x.promptText().?); // the name stays
-    // `n` in load mode does nothing.
+    try testing.expectEqualStrings("new", h.x.promptText().?);
     try h.open(.load, &four);
     _ = try h.char('n');
     try testing.expectEqual(Context.list, h.x.context);
-    // Esc in the list closes.
     try expectEffects(&.{.closed}, try h.named(.escape));
 }
 
@@ -1075,19 +941,18 @@ test "the filter: incremental, Enter keeps it, Esc clears it" {
     const h = try Harness.create(.{});
     defer h.destroy();
     try h.open(.load, &four);
-    _ = try h.char('j'); // alpha
+    _ = try h.char('j');
     _ = try h.char('/');
     try testing.expectEqual(Context.filter, h.x.context);
     try h.typeText("BO");
     try testing.expectEqual(@as(usize, 3), h.x.visibleCount());
-    try testing.expectEqualStrings("boss 2", h.selName()); // alpha is gone: the first
+    try testing.expectEqualStrings("boss 2", h.selName());
     _ = try h.char(' ');
-    _ = try h.char('1'); // terms
+    _ = try h.char('1');
     try testing.expectEqual(@as(usize, 1), h.x.visibleCount());
     try testing.expectEqualStrings("Boss 1", h.selName());
     _ = try h.named(.backspace);
     try testing.expectEqual(@as(usize, 3), h.x.visibleCount());
-    // `j` is text here; the arrows still move.
     _ = try h.char('j');
     try testing.expectEqualStrings("BO j", h.x.promptText().?);
     try testing.expectEqual(@as(usize, 0), h.x.visibleCount());
@@ -1096,13 +961,11 @@ test "the filter: incremental, Enter keeps it, Esc clears it" {
     _ = try h.named(.down);
     try testing.expectEqualStrings("Boss 1", h.selName());
 
-    // Esc in the prompt clears it and restores the selection.
     _ = try h.named(.escape);
     try testing.expectEqual(Context.list, h.x.context);
     try testing.expectEqual(@as(usize, 4), h.x.visibleCount());
     try testing.expectEqualStrings("alpha", h.selName());
 
-    // Enter keeps it; Esc in the list clears it, then closes.
     _ = try h.char('/');
     try h.typeText("bo");
     _ = try h.named(.down);
@@ -1113,7 +976,7 @@ test "the filter: incremental, Enter keeps it, Esc clears it" {
     try testing.expect(!hasEffect(try h.named(.escape), .closed));
     try testing.expectEqual(@as(?[]const u8, null), h.x.keptFilter());
     try testing.expectEqual(@as(usize, 4), h.x.visibleCount());
-    try testing.expectEqualStrings("Boss 1", h.selName()); // kept
+    try testing.expectEqualStrings("Boss 1", h.selName());
     try testing.expect(hasEffect(try h.named(.escape), .closed));
 }
 
@@ -1140,22 +1003,21 @@ test "delete asks first, then the host's new listing keeps the selection" {
     _ = try h.char('j');
     _ = try h.char('d');
     try testing.expectEqualStrings("Delete 'alpha'?", try h.confirmText());
-    try testing.expect(!hasEffect(try h.char('d'), .delete)); // cancelled
+    try testing.expect(!hasEffect(try h.char('d'), .delete));
     _ = try h.char('d');
     try expectEffects(&.{ .redraw, .{ .delete = "alpha" } }, try h.named(.enter));
     try testing.expect(h.x.is_open);
     try h.setListing(&.{ "boss 2", "Boss 1", "bonus" });
-    try testing.expectEqualStrings("Boss 1", h.selName()); // alpha's row
+    try testing.expectEqualStrings("Boss 1", h.selName());
 
     _ = try h.char('G');
     try h.setListing(&.{ "new", "boss 2", "Boss 1", "bonus" });
-    try testing.expectEqualStrings("bonus", h.selName()); // the same entry
+    try testing.expectEqualStrings("bonus", h.selName());
     try h.setListing(&.{"new"});
     try testing.expectEqualStrings("new", h.selName());
     try h.setListing(&.{});
     try testing.expectEqual(@as(?Entry, null), h.x.selected());
 
-    // A failed delete: the host's message shows until the next key.
     h.out.clear();
     h.x.setMessage("could not delete 'x': AccessDenied", &h.out);
     try testing.expectEqualStrings("could not delete 'x': AccessDenied", h.msg());
@@ -1210,7 +1072,6 @@ test "the leader closes from every layer but the prompts, where a printable one 
     try testing.expectEqualStrings(" ", h.x.promptText().?);
     try testing.expect(h.x.is_open);
 
-    // A leader that isn't printable closes from the prompts too.
     const g = try Harness.create(.{ .leader = .{ .ctrl = 'g' } });
     defer g.destroy();
     try g.open(.save, &four);
@@ -1218,7 +1079,6 @@ test "the leader closes from every layer but the prompts, where a printable one 
     try g.open(.load, &four);
     _ = try g.char('/');
     try expectEffects(&.{.closed}, try g.ctrl('g'));
-    // …and Space is just a key in the list.
     try g.open(.load, &four);
     try testing.expectEqual(@as(usize, 0), (try g.char(' ')).len);
 }
@@ -1228,10 +1088,10 @@ test "Ctrl-C closes from every layer and is handed off" {
     defer h.destroy();
     const cc: keys.Event = .{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true } };
     const setups = [_][]const keys.Event{
-        &.{}, // the list
-        &.{keys.Event.char('?')}, // help
-        &.{keys.Event.char('d')}, // a confirmation
-        &.{keys.Event.char('/')}, // the filter
+        &.{},
+        &.{keys.Event.char('?')},
+        &.{keys.Event.char('d')},
+        &.{keys.Event.char('/')},
     };
     for (setups) |s| {
         try h.open(.load, &four);
@@ -1239,7 +1099,7 @@ test "Ctrl-C closes from every layer and is handed off" {
         try expectEffects(&.{ .closed, .{ .handoff = cc } }, try h.press(cc));
         try testing.expect(!h.x.is_open);
     }
-    try h.open(.save, &four); // the name prompt
+    try h.open(.save, &four);
     try expectEffects(&.{ .closed, .{ .handoff = cc } }, try h.press(cc));
 }
 
@@ -1256,7 +1116,6 @@ test "the quick keys are handed off in the list only; the explorer stays open" {
     rep.kind = .repeat;
     try testing.expectEqual(@as(usize, 0), (try h.press(rep)).len);
 
-    // Not in a prompt or an overlay.
     _ = try h.char('/');
     try testing.expect(!hasEffect(try h.press(f5), .handoff));
     _ = try h.named(.enter);
@@ -1273,7 +1132,6 @@ test "help: opens, scrolls, closes; its sections cover every key table" {
     try h.open(.load, &four);
     _ = try h.char('?');
     try testing.expectEqual(Overlay.help, h.x.overlay.?);
-    // Help's keys, not the list's: `d` does nothing.
     try testing.expectEqual(@as(usize, 0), (try h.char('d')).len);
     _ = try h.char('j');
     _ = try h.named(.page_down);
@@ -1288,17 +1146,15 @@ test "help: opens, scrolls, closes; its sections cover every key table" {
     try testing.expect(h.x.is_open);
     try testing.expect(h.x.helpSections().ptr == &load_help);
 
-    // In save mode, `?` is typed in the prompt; it opens help from the list.
     try h.open(.save, &four);
     _ = try h.char('?');
     try testing.expectEqual(@as(?Overlay, null), h.x.overlay);
-    try testing.expectEqualStrings("", h.x.promptText().?); // `?` is refused in names
+    try testing.expectEqualStrings("", h.x.promptText().?);
     _ = try h.named(.escape);
     _ = try h.char('?');
     try testing.expectEqual(Overlay.help, h.x.overlay.?);
     try testing.expect(h.x.helpSections().ptr == &save_help);
 
-    // Every binding of every table is in its mode's help.
     for ([_]struct { []const HelpSection, []const []const Binding }{
         .{ &load_help, &.{ &load_keys, &list_keys, &common_keys, &filter_keys, &help_keys } },
         .{ &save_help, &.{ &save_keys, &list_keys, &common_keys, &filter_keys, &prompt_keys, &help_keys } },

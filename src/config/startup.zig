@@ -1,14 +1,3 @@
-//! Builds the one `Config` a run uses: built-in defaults, then `config.lua`
-//! (for the commands that read it), then the config keys set on the command
-//! line. Runs before logging starts and before the terminal is touched, so
-//! a problem is printed to stderr on a normal screen; `logStartup` records
-//! the outcome once logging is up.
-//!
-//! `run` (headless, for scripts) and `saves` read the file but keep only
-//! the keys every command uses (`log.level`, `cores.buildbot_url`) and
-//! `saves.dir` (to find a state by name), so a user's config can't change a
-//! scripted run's behavior.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -30,26 +19,15 @@ const map = @import("../controls/map.zig");
 const log = std.log.scoped(.config);
 
 pub const Startup = struct {
-    /// Call `deinit`.
     cfg: Config,
     file: File,
-    /// What config code printed (`print`, `io.write`).
     output: []const u8 = "",
-    /// Warnings to show: unknown keys in the file, `controls.lua`'s, and the
-    /// game bindings in `controls.lua` that a reserved key shadows.
     warnings: []const []const u8 = &.{},
-    /// `controls.lua` beside the config in use, where the controls screen
-    /// saves (whether or not it exists yet); null when nothing would load
-    /// it (`--no-config`, no home directory, a command that doesn't play).
     controls_path: ?[]const u8 = null,
 
     pub const File = union(enum) {
-        /// The file that was run.
         read: []const u8,
-        /// No file was run (the built-in config may have: `missing`);
-        /// built-in defaults apply.
         defaults: load.Loaded.Why,
-        /// The command reads no config.
         not_read,
     };
 
@@ -60,20 +38,15 @@ pub const Startup = struct {
 
 pub const Failure = struct {
     kind: Kind,
-    /// The config file, for `.file` and `.invalid`.
     path: []const u8 = "",
-    /// Lua's `file:line: message` or why the file couldn't be read (one);
-    /// each validation error; or each bad flag value.
     messages: []const []const u8,
 
     pub const Kind = enum { file, invalid, flags };
 
-    /// The message for stderr. Exit 2 after it.
     pub fn write(f: Failure, w: *Writer) Writer.Error!void {
         switch (f.kind) {
             .file => {
                 const m = f.messages[0];
-                // A read error already names the file.
                 if (std.mem.startsWith(u8, m, f.path))
                     try w.print("temui: config: {s}\n", .{m})
                 else
@@ -103,23 +76,17 @@ pub const Options = struct {
     budget: Io.Duration = .fromSeconds(1),
 };
 
-/// Resolves the config for `opts.command`. Messages, paths and the file's
-/// output are allocated in `arena`; the `Config` owns its own values.
 pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Options, o: Options) Allocator.Error!Result {
     var cfg: Config = try .init(gpa);
     errdefer cfg.deinit();
     const schema_opts: schema.Options = .{ .home = dirs.homeDir(o.os, o.env), .os = o.os };
     var s: Startup = .{ .cfg = undefined, .file = .not_read };
-    // Help and version win over everything, bad flags included; the good
-    // ones still apply (`--verbose --version` logs at debug).
     if (opts.command == .help or opts.command == .version) {
         for (opts.sets()) |st| _ = try schema.applyText(&cfg, arena, st.key, st.text, st.flag, schema_opts);
         s.cfg = cfg;
         return .{ .ok = s };
     }
 
-    // The file named in a validation failure: the config, or with only the
-    // built-in config, controls.lua.
     var invalid_path: ?[]const u8 = null;
     if (opts.readsConfig()) {
         const loaded = try load.load(io, arena, .{
@@ -139,7 +106,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
                 s.output = l.output;
                 s.controls_path = l.controls_path;
                 var validate_opts = schema_opts;
-                validate_opts.cross_check = false; // after the flags, below
+                validate_opts.cross_check = false;
                 const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), validate_opts);
                 if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = invalid_path orelse l.path, .messages = report.errors });
                 s.warnings = report.warnings;
@@ -155,7 +122,6 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
     if (errors.items.len > 0) return fail(&cfg, .{ .kind = .flags, .messages = errors.items });
     const clashes = try schema.crossCheck(&cfg, arena);
     if (clashes.len > 0) {
-        // From the file alone, or with a flag's help.
         var from_flag = false;
         for (std.enums.values(keyname.Reserved.Which)) |w| {
             if (cfg.source[schema.reservedIndex(w)] == .flag) from_flag = true;
@@ -165,15 +131,12 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
         else
             .{ .kind = .invalid, .path = invalid_path.?, .messages = clashes });
     }
-    // After the flags (and `run`'s reset), which decide what is reserved.
     const shadowed = try schema.shadowedInControlsLua(&cfg, arena);
     if (shadowed.len > 0) s.warnings = try std.mem.concat(arena, []const u8, &.{ s.warnings, shadowed });
     s.cfg = cfg;
     return .{ .ok = s };
 }
 
-/// The commands that play games read `controls.lua` (`run` only to
-/// validate it: it keeps nothing of the config's controls).
 fn playsGames(c: cli.Command) bool {
     return c == .play or c == .browse or c == .run;
 }
@@ -183,8 +146,6 @@ fn fail(cfg: *Config, f: Failure) Result {
     return .{ .err = f };
 }
 
-/// Copies what the config sets (flags included) into the `play`, browser
-/// and `run` options, the controls screen's store included.
 pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     const cfg = &s.cfg;
     opts.video_renderer = cfg.video.renderer;
@@ -208,14 +169,10 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
     b.open_last = cfg.roms.open_last;
-    // `main` puts the data directory in when it is null.
     opts.run.saves_dir = cfg.saves.dir;
     opts.saves.dir = cfg.saves.dir;
 }
 
-/// The status-line notice `play` and the browser show once at startup: the
-/// file's unknown keys, then the bindings the leader shadows, each logged
-/// as a warning. Empty if there are none.
 pub fn startupNotice(arena: Allocator, s: *const Startup) Allocator.Error![]const u8 {
     var w: Writer.Allocating = .init(arena);
     const all = s.cfg.mappings();
@@ -231,14 +188,11 @@ fn noticeText(warnings: []const []const u8, lead: leader.Key, mappings: *const m
             try w.writeAll(x);
         }
     }
-    // Only built-in bindings can be left: one the config wrote on the
-    // leader is an error.
     const found = conflicts.find(lead, mappings);
     if (found.len == 0) return;
     for (found.slice()) |c| {
         var buf: [256]u8 = undefined;
         var cw: Writer = .fixed(&buf);
-        // A longer conflict is only cut short in the log line.
         conflicts.formatConflict(c, &cw) catch {};
         log.warn("input.leader {f} shadows {s}", .{ leader.fmt(lead), cw.buffered() });
     }
@@ -246,8 +200,6 @@ fn noticeText(warnings: []const []const u8, lead: leader.Key, mappings: *const m
     try conflicts.formatConflicts(lead, found.slice(), w);
 }
 
-/// Logs where the config came from, what it printed, its warnings and every
-/// key's resolved value with its source.
 pub fn logStartup(s: *const Startup) void {
     switch (s.file) {
         .read => |p| log.info("file: {s}", .{p}),
@@ -264,7 +216,6 @@ pub fn logStartup(s: *const Startup) void {
     for (schema.keys, 0..) |k, i| {
         var buf: [2048]u8 = undefined;
         var w: Writer = .fixed(&buf);
-        // Fills the buffer, then fails: the value is cut there.
         const cut = if (schema.show(&s.cfg, i, &w)) false else |_| true;
         const src = if (systemOf(i)) |sys| @tagName(s.cfg.controls_from.get(sys)) else @tagName(s.cfg.source[i]);
         log.info("{s} = {s}{s} ({s})", .{ k.path, w.buffered(), if (cut) " ... (cut)" else "", src });
@@ -272,13 +223,11 @@ pub fn logStartup(s: *const Startup) void {
     logControls(s);
 }
 
-/// The system of `controls.<sys>`, by its index in `schema.keys`.
 fn systemOf(i: usize) ?map.System {
     for (std.enums.values(map.System)) |sys| if (schema.controlsIndex(sys) == i) return sys;
     return null;
 }
 
-/// Where remaps are saved, and the saves that won't take effect.
 fn logControls(s: *const Startup) void {
     const p = s.controls_path orelse {
         if (s.file != .not_read) log.info("controls: remaps are not saved (no config is read)", .{});
@@ -292,8 +241,6 @@ fn logControls(s: *const Startup) void {
     for (std.enums.values(map.System)) |sys| if (s.cfg.overridesControlsLua(sys))
         log.warn("controls.{t}: config.lua overrides controls.lua: its remaps there don't apply", .{sys});
 }
-
-// ---- Tests --------------------------------------------------------------------
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
@@ -312,7 +259,6 @@ const Fixture = struct {
     fn run(f: *Fixture, args: []const [:0]const u8) !Result {
         const parsed = cli.parse(args);
         if (parsed == .err) return error.TestUnexpectedResult;
-        // `resolve` keeps no pointer into the options past the call.
         return resolve(testing.io, testing.allocator, f.d.a(), &parsed.ok, .{ .env = f.d.env() });
     }
 
@@ -350,7 +296,6 @@ test "flags beat the file, which beats the defaults" {
     try testing.expectEqual(Config.Source.flag, r.cfg.source[schema.find("emulation.speed").?]);
     try testing.expectEqual(Config.Source.config, r.cfg.source[schema.find("audio.step").?]);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("video.renderer").?]);
-    // An alias is the same key.
     var a = (try f.run(&.{ "play", "g", "--speed", "max" })).ok;
     defer a.deinit();
     try testing.expectEqualStrings("\"max\"", try schema.showForTest(&a.cfg, "emulation.speed"));
@@ -374,7 +319,6 @@ test "--no-config and --config" {
 test "run keeps only the keys every command uses, and saves.dir" {
     var f: Fixture = try .init();
     defer f.deinit();
-    // saves.dir must be absolute on this OS: Windows wants a drive, and stores it normalized.
     const windows = builtin.os.tag == .windows;
     const dir_in = if (windows) "C:/s" else "/s";
     const dir_out = if (windows) "C:\\s" else "/s";
@@ -382,7 +326,6 @@ test "run keeps only the keys every command uses, and saves.dir" {
     var r = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer r.deinit();
     try testing.expectEqualStrings("1", try schema.showForTest(&r.cfg, "emulation.speed"));
-    // `saves.dir` too, to find `--state` by name; not the other saves keys.
     try testing.expectEqualStrings(if (windows) "\"C:\\\\s\"" else "\"/s\"", try schema.showForTest(&r.cfg, "saves.dir"));
     try testing.expectEqualStrings("true", try schema.showForTest(&r.cfg, "saves.resume"));
     var opts = cli.parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }).ok;
@@ -390,7 +333,6 @@ test "run keeps only the keys every command uses, and saves.dir" {
     try testing.expectEqualStrings(dir_out, opts.run.saves_dir.?);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("emulation.speed").?]);
     try testing.expectEqualStrings("\"warn\"", try schema.showForTest(&r.cfg, "log.level"));
-    // `core` reads the whole file.
     var c = (try f.run(&.{ "core", "list" })).ok;
     defer c.deinit();
     try testing.expectEqualStrings("2", try schema.showForTest(&c.cfg, "emulation.speed"));
@@ -455,11 +397,9 @@ test "the leader and mode key clash: in the file, or through a flag" {
     try f.d.write("temui/config.lua", "return { input = { leader = 'ctrl-]' } }");
     const r = try f.run(&.{ "play", "g" });
     try testing.expectEqual(Failure.Kind.invalid, r.err.kind);
-    // A flag can undo a clash in the file.
     var fixed = (try f.run(&.{ "play", "g", "--input.mode_key", "ctrl-g" })).ok;
     defer fixed.deinit();
     try testing.expectEqualStrings("\"ctrl-]\"", try schema.showForTest(&fixed.cfg, "input.leader"));
-    // `run` keeps neither key, so their clash doesn't stop it.
     var run = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer run.deinit();
 }
@@ -547,7 +487,6 @@ test "applyTo: the status line's layouts and icons, from config and the icons fl
         try testing.expectEqual(Config.Icons.nerdfont, sl.icons);
         try testing.expectEqualSlices(Comp, &.{.mode}, sl.game.left);
         try testing.expectEqualSlices(Comp, &.{.audio}, sl.game.right);
-        // A list the config leaves out keeps its default.
         try testing.expectEqualSlices(Comp, statusline.default_layout.center, sl.game.center);
         try testing.expectEqualSlices(Comp, statusline.browser_layout.left, sl.browser.left);
         try testing.expectEqualSlices(Comp, &.{}, sl.browser.center);
@@ -582,7 +521,6 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
     var f: Fixture = try .init();
     defer f.deinit();
     const a = f.d.a();
-    // The conflict is logged as a warning, which the test runner prints.
     const lv = logs.quiet();
     defer logs.restore(lv);
 
@@ -598,7 +536,6 @@ test "startupNotice: unknown keys, then what the leader shadows; empty when neit
         "config.lua: input.leadr: unknown key, ignored (did you mean input.leader?); Leader q shadows: quit / close (menu); quit temui (quit menu); quit (browser menu)",
         try startupNotice(a, &both),
     );
-    // A default binding the leader shadows is a notice; a remapped one no longer is.
     try f.d.write("temui/config.lua", "return { input = { leader = 'g' }, controls = require 'controls' }");
     var shadow = (try f.run(&.{ "play", "g" })).ok;
     defer shadow.deinit();
@@ -618,7 +555,6 @@ fn gbA(cfg: *const Config) ?@import("../term/keys.zig").Key {
 test "controls.lua: picked up without a config.lua; --no-config ignores it; core doesn't read it" {
     var f: Fixture = try .init();
     defer f.deinit();
-    // No file yet: defaults, and where a remap would go.
     var none = (try f.run(&.{ "play", "g" })).ok;
     defer none.deinit();
     try testing.expect(none.file.defaults == .missing);
@@ -648,7 +584,6 @@ test "controls.lua: picked up without a config.lua; --no-config ignores it; core
     try f.d.write("temui/controls.lua", "error('broken')");
     var c = (try f.run(&.{ "core", "list" })).ok;
     defer c.deinit();
-    // `run` reads it (and fails on it), but keeps nothing of the controls.
     try testing.expectEqual(Failure.Kind.file, (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).err.kind);
     try f.d.write("temui/controls.lua", gb_m);
     var run = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
@@ -680,10 +615,8 @@ test "controls.lua: an invalid value is reported once, against controls.lua, req
         try testing.expectEqual(Failure.Kind.invalid, r.err.kind);
         try testing.expectEqual(1, r.err.messages.len);
         try testing.expectEqualStrings(want_err, r.err.messages[0]);
-        // With only the built-in config, the error names controls.lua.
         try testing.expectEqual(config == null, std.mem.endsWith(u8, r.err.path, "controls.lua"));
     }
-    // Warnings once, too.
     try f.d.write("temui/controls.lua", "return { gbc = {} }");
     var w = (try f.run(&.{ "play", "g" })).ok;
     defer w.deinit();
@@ -700,7 +633,6 @@ test "controls.lua: not required, and overridden by the config" {
     defer not_req.deinit();
     try testing.expect(!not_req.cfg.requires_controls);
     try testing.expect(gbA(&not_req.cfg).?.eql(.{ .char = 'l' }));
-    // Not "overrides": nothing requires it at all.
     try testing.expect(!not_req.cfg.overridesControlsLua(.gb));
     try testing.expect(not_req.cfg.inControlsLua(.gb));
 
@@ -724,18 +656,14 @@ test "controls.lua: reserved keys, after the flags, are warnings; the config's a
     var f: Fixture = try .init();
     defer f.deinit();
     try f.d.write("temui/controls.lua", gb_m);
-    // A flag makes its binding the leader: a warning naming the flag.
     var r = (try f.run(&.{ "play", "g", "--input.leader", "m" })).ok;
     defer r.deinit();
     try testing.expectEqual(1, r.warnings.len);
     try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader (--input.leader), so it does nothing", r.warnings[0]);
-    // A leader set in the config: still a warning, required or not.
     try f.d.write("temui/config.lua", "return { input = { leader = 'm' }, controls = require 'controls' }");
     var c = (try f.run(&.{ "play", "g" })).ok;
     defer c.deinit();
     try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"m\" is the leader, so it does nothing", c.warnings[0]);
-    // `run` keeps the default leader: Space bound in controls.lua while the
-    // config's leader is another key doesn't stop it.
     try f.d.write("temui/config.lua", "return { input = { leader = ',' }, controls = require 'controls' }");
     try f.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'space' } } } }");
     var play = (try f.run(&.{ "play", "g" })).ok;
@@ -744,12 +672,10 @@ test "controls.lua: reserved keys, after the flags, are warnings; the config's a
     var run_ = (try f.run(&.{ "run", "--headless", "--rom", "g", "--frames", "1" })).ok;
     defer run_.deinit();
     try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"space\" is the leader, so it does nothing", run_.warnings[0]);
-    // A config binding of its own is named as the config's, and an error.
     try f.d.write("temui/config.lua", "return { input = { leader = 'm' }, controls = { snes = { { keys = { b = 'm' } } } } }");
     try f.d.write("temui/controls.lua", "return {}");
     const own = try f.run(&.{ "play", "g" });
     try testing.expectEqualStrings("controls.snes[1].keys.b: \"m\" is the leader", own.err.messages[0]);
-    // The quick keys, from the config or a flag.
     try f.d.write("temui/config.lua", "return { input = { quick_save = 'f5' }, controls = require 'controls' }");
     try f.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'f5', b = 'f9' } } } }");
     var q = (try f.run(&.{ "play", "g", "--input.quick_load", "f9" })).ok;
@@ -757,7 +683,6 @@ test "controls.lua: reserved keys, after the flags, are warnings; the config's a
     try testing.expectEqual(2, q.warnings.len);
     try testing.expectEqualStrings("controls.lua: gb[1].keys.a: \"f5\" is the quick-save key, so it does nothing", q.warnings[0]);
     try testing.expectEqualStrings("controls.lua: gb[1].keys.b: \"f9\" is the quick-load key (--input.quick_load), so it does nothing", q.warnings[1]);
-    // A clash of the quick keys through a flag is a flag error.
     const clash = try f.run(&.{ "play", "g", "--input.quick_load", "f5" });
     try testing.expectEqual(Failure.Kind.flags, clash.err.kind);
     try testing.expectEqualStrings("input.quick_load: the same key as input.quick_save (f5); they must differ", clash.err.messages[0]);

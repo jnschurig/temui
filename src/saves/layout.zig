@@ -1,15 +1,3 @@
-//! Where a ROM's saves and states live under the save directory (D11):
-//!
-//!     saves/<system>/<rom>.srm                    SRAM (+ .srm.bak)
-//!     states/<system>/<rom>/slotN.state           N = 1–9 (+ .bak)
-//!     states/<system>/<rom>/quick.state           (+ .bak)
-//!     states/<system>/<rom>/resume.state          (+ .bak)
-//!     states/<system>/<rom>/named/<name>.state    (+ .bak)
-//!
-//! Paths here are relative to the save directory and use `/`, which every
-//! OS's `Io.Dir` calls accept. `Root` opens the save directory and creates
-//! and opens directories under it.
-
 const std = @import("std");
 const Io = std.Io;
 const catalog = @import("../cores/catalog.zig");
@@ -21,9 +9,6 @@ const names = @import("names.zig");
 
 const log = std.log.scoped(.saves);
 
-/// The system directory a ROM's saves go under: the catalog's systems, and
-/// `other` for a ROM temui can't place (a core path with an unknown
-/// extension, the test core).
 pub const System = enum {
     snes,
     nes,
@@ -40,33 +25,24 @@ pub const System = enum {
         };
     }
 
-    /// The system for `rom` (`catalog.placeRom`), or null.
     pub fn place(rom: []const u8, core_arg: []const u8) ?System {
         return if (catalog.placeRom(rom, core_arg)) |c| fromCatalog(c) else null;
     }
 
-    /// `place`, or `other`.
     pub fn forRom(rom: []const u8, core_arg: []const u8) System {
         return place(rom, core_arg) orelse .other;
     }
 };
 
-/// The longest ROM stem saves are kept for: `<rom>.srm.bak` and the
-/// temporary name of `<rom>.srm` stay within `atomic.max_name` and the
-/// usual 255-byte file name limit.
 const max_stem = 180;
 
-/// Room for any relative path made here.
 pub const max_path = 512;
 pub const PathBuf = [max_path]u8;
 
-/// A save state's place among a ROM's states.
 pub const Which = union(enum) {
-    /// 1–9.
     slot: u8,
     quick,
     @"resume",
-    /// Checked by `names.validate`.
     named: []const u8,
 
     pub fn eql(a: Which, b: Which) bool {
@@ -78,7 +54,6 @@ pub const Which = union(enum) {
         };
     }
 
-    /// For notices and logs: `slot 3`, `quick`, `resume`, `'boss'`.
     pub fn format(w: Which, out: *Io.Writer) Io.Writer.Error!void {
         switch (w) {
             .slot => |n| try out.print("slot {d}", .{n}),
@@ -89,7 +64,6 @@ pub const Which = union(enum) {
     }
 };
 
-/// One ROM's place in the layout.
 pub const Rom = struct {
     system: System,
     stem_buf: [max_stem]u8 = undefined,
@@ -97,7 +71,6 @@ pub const Rom = struct {
 
     pub const Error = error{ EmptyName, NameTooLong };
 
-    /// `rom_path`'s file name without its extension.
     pub fn init(rom_path: []const u8, system: System) Error!Rom {
         const s = Io.Dir.path.stem(rom_path);
         if (s.len == 0) return error.EmptyName;
@@ -111,38 +84,30 @@ pub const Rom = struct {
         return r.stem_buf[0..r.stem_len];
     }
 
-    /// `saves/<system>`: SRAM, and the core's own files (`GET_SAVE_DIRECTORY`).
     pub fn sramDir(r: *const Rom, buf: *PathBuf) []const u8 {
         return std.mem.print(buf, "saves/{t}", .{r.system}) catch unreachable;
     }
 
-    /// `<rom>.srm`.
     pub fn sramName(r: *const Rom, buf: *PathBuf) []const u8 {
         return std.mem.print(buf, "{s}.srm", .{r.stem()}) catch unreachable;
     }
 
-    /// `<rom>.srm.bak`.
     pub fn sramBakName(r: *const Rom, buf: *PathBuf) []const u8 {
         return std.mem.print(buf, "{s}.srm.bak", .{r.stem()}) catch unreachable;
     }
 
-    /// `states/<system>/<rom>`, or its `named` directory for a named state.
     pub fn stateDir(r: *const Rom, buf: *PathBuf, which: Which) []const u8 {
         const tail: []const u8 = if (which == .named) "/named" else "";
         return std.mem.print(buf, "states/{t}/{s}{s}", .{ r.system, r.stem(), tail }) catch unreachable;
     }
 
-    /// `states/<system>/<rom>/named`.
     pub fn namedDir(r: *const Rom, buf: *PathBuf) []const u8 {
         return r.stateDir(buf, .{ .named = "" });
     }
 };
 
-/// The suffix of every state file.
 pub const state_ext = ".state";
 
-/// A state's file name: `slot3.state`, `quick.state`, `resume.state`,
-/// `<name>.state`.
 pub fn stateName(buf: *PathBuf, which: Which) []const u8 {
     return switch (which) {
         .slot => |n| std.mem.print(buf, "slot{d}" ++ state_ext, .{n}),
@@ -152,21 +117,14 @@ pub fn stateName(buf: *PathBuf, which: Which) []const u8 {
     } catch unreachable;
 }
 
-/// `dir/name` in `buf`.
 pub fn join(buf: *PathBuf, dir: []const u8, name: []const u8) []const u8 {
     return std.mem.print(buf, "{s}/{s}", .{ dir, name }) catch unreachable;
 }
 
-/// Which state to save or load (`--state`'s value, and the control
-/// protocol's): a state file, or one of the ROM's states.
 pub const StateArg = union(enum) {
-    /// Absolute, or `~` followed by a separator (or alone): expanded and
-    /// checked again by the caller, which knows the home directory.
     path: []const u8,
-    /// `1`–`9`, `quick`, `resume`, or a named state.
     which: Which,
 
-    /// For logs: as `Which`, or the path.
     pub fn format(a: StateArg, out: *Io.Writer) Io.Writer.Error!void {
         switch (a) {
             .path => |p| try out.writeAll(p),
@@ -175,14 +133,10 @@ pub const StateArg = union(enum) {
     }
 
     pub const Error = error{
-        /// Neither absolute nor a name: holds a separator, or ends in
-        /// `.state` (a file in the working directory, most likely).
         RelativePath,
-        /// Otherwise not a usable state name (`names.validate`).
         BadName,
     };
 
-    /// `text` as `--state` reads it, on `os`.
     pub fn parse(text: []const u8, os: std.Target.Os.Tag) Error!StateArg {
         const win = os == .windows;
         const isSep = struct {
@@ -203,20 +157,14 @@ pub const StateArg = union(enum) {
     }
 };
 
-/// The file a state name means for `rom`, under the save directory
-/// `save_dir` (absolute). Allocated with `gpa`.
 pub fn statePath(gpa: std.mem.Allocator, save_dir: []const u8, rom: *const Rom, which: Which) error{OutOfMemory}![]u8 {
     var db: PathBuf = undefined;
     var nb: PathBuf = undefined;
     const p = try Io.Dir.path.join(gpa, &.{ save_dir, rom.stateDir(&db, which), stateName(&nb, which) });
-    // The layout's names hold `/` everywhere; users and scripts see this one.
     if (@import("builtin").os.tag == .windows) std.mem.replaceScalar(u8, p, '/', '\\');
     return p;
 }
 
-/// The save directory: `configured` (`saves.dir`, absolute) if set, else
-/// the per-user data directory, allocated with `gpa`. Null when neither
-/// exists (no home directory), logged.
 pub fn saveDir(gpa: std.mem.Allocator, configured: ?[]const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?[]const u8 {
     if (configured) |c| return try gpa.dupe(u8, c);
     return dirs.dataDir(gpa, @import("builtin").os.tag, dirs.envFromProcess(env)) catch |err| switch (err) {
@@ -229,19 +177,14 @@ pub fn saveDir(gpa: std.mem.Allocator, configured: ?[]const u8, env: *const std.
 }
 
 pub const PersistError = error{
-    /// Neither a directory (no separator in it) nor a usable name.
     BadPersistName,
-    /// A directory that isn't absolute once `~` expands.
     RelativePersistDir,
-    /// A name, and no save directory to put it under.
     NoSaveDir,
     OutOfMemory,
 };
 
-/// The environment variable that stands in for `--persist`.
 pub const persist_env = "TEMUI_PERSIST";
 
-/// What is wrong with the value, for the user; null for OutOfMemory.
 pub fn persistFailedText(err: PersistError) ?[]const u8 {
     return switch (err) {
         error.BadPersistName => std.fmt.comptimePrint("a name is at most {d} of a-z, 0-9, _ and -; a directory needs a separator in it", .{registry.max_name}),
@@ -251,11 +194,6 @@ pub fn persistFailedText(err: PersistError) ?[]const u8 {
     };
 }
 
-/// The directory a headless run saves to, allocated with `gpa`: `--persist`
-/// (`flag`), else `TEMUI_PERSIST` (`env_value`; empty counts as unset), or
-/// null when neither is given and the run saves nothing. A value with a
-/// separator is a directory; else it is a name (`registry.validName`),
-/// which means `runs/<name>` under `save_dir` (`saveDir`).
 pub fn persistDir(
     gpa: std.mem.Allocator,
     flag: ?[]const u8,
@@ -281,13 +219,10 @@ pub fn persistDir(
     return try fs_path.join(gpa, save_dir orelse return error.NoSaveDir, sub, os);
 }
 
-/// The save directory, open. Directories under it are created on demand,
-/// and each one opened is swept of temporary files left by a killed run.
 pub const Root = struct {
     io: Io,
     dir: Io.Dir,
 
-    /// Creates `path` (absolute) if missing and opens it.
     pub fn open(io: Io, path: []const u8) !Root {
         const dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
         return .{ .io = io, .dir = dir };
@@ -297,17 +232,12 @@ pub const Root = struct {
         r.dir.close(r.io);
     }
 
-    /// Creates `sub` (relative) if missing, opens it for iteration, and
-    /// sweeps its stale temporary files (best effort, logged).
     pub fn openDir(r: *const Root, sub: []const u8) !Io.Dir {
         const d = try r.dir.createDirPathOpen(r.io, sub, .{ .open_options = .{ .iterate = true } });
         r.sweep(d, sub);
         return d;
     }
 
-    /// Sweeps `sub`'s stale temporary files if it exists, without creating
-    /// it (best effort, logged): for directories written through the
-    /// `Writer`, which doesn't sweep.
     pub fn sweepExisting(r: *const Root, sub: []const u8) void {
         var d = (r.openExisting(sub) catch |err| {
             log.warn("could not open {s} to sweep it: {t}", .{ sub, err });
@@ -324,8 +254,6 @@ pub const Root = struct {
         };
     }
 
-    /// Opens `sub` if it exists (no creating, no sweep), for reading.
-    /// Null when it doesn't.
     pub fn openExisting(r: *const Root, sub: []const u8) !?Io.Dir {
         return r.dir.openDir(r.io, sub, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -333,8 +261,6 @@ pub const Root = struct {
         };
     }
 };
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -346,7 +272,6 @@ test "the system comes from --core, then the extension, else other" {
     try testing.expectEqual(System.gb, System.forRom("/r/Game.gb", ""));
     try testing.expectEqual(System.nes, System.forRom("/r/Game.bin", "nes"));
     try testing.expectEqual(System.nes, System.forRom("/r/Game.bin", "fceumm"));
-    // A core shared by GB and GBC keeps the extension's choice.
     try testing.expectEqual(System.gbc, System.forRom("/r/Game.gbc", "gambatte"));
     try testing.expectEqual(System.gb, System.forRom("/r/Game.bin", "gambatte"));
     try testing.expectEqual(System.snes, System.forRom("/r/Game.gb", "snes"));
@@ -402,7 +327,6 @@ test "--state's value: a path, a slot, quick, or a name; a relative path is refu
     }
     try testing.expect((try ok("quick", .linux)).which.eql(.quick));
     try testing.expect((try ok("boss fight", .linux)).which.eql(.{ .named = "boss fight" }));
-    // Not a slot: a name.
     try testing.expect((try ok("10", .linux)).which.eql(.{ .named = "10" }));
     try testing.expect((try ok("0", .linux)).which.eql(.{ .named = "0" }));
     try testing.expect((try ok("resume", .linux)).which.eql(.@"resume"));
@@ -492,7 +416,6 @@ test "Root creates directories and sweeps stale temporaries" {
     defer d.close(testing.io);
     var t = try atomic.createTemp(testing.io, d, "slot1.state");
     try t.close();
-    // Age it past the sweep limit, then open again.
     const old = Io.Timestamp.now(testing.io, .real).subDuration(.fromSeconds(2 * 60 * 60));
     {
         const f = try d.openFile(testing.io, t.name(), .{ .mode = .read_write });
@@ -527,6 +450,5 @@ test "sweepExisting sweeps stale temporaries and creates nothing" {
     }
     root.sweepExisting("states/snes/Game");
     try testing.expectError(error.FileNotFound, d.statFile(testing.io, stale.name(), .{}));
-    // A temporary under the age limit may be a write in progress: kept.
     _ = try d.statFile(testing.io, fresh.name(), .{});
 }

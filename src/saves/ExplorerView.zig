@@ -1,23 +1,3 @@
-//! Draws the named-state explorer (D15, roadmap 25) as the controls screen
-//! draws itself: a bordered panel over the paused game's dimmed still
-//! frame, or the whole window when the panel doesn't fit, every row
-//! written in full on each change.
-//!
-//!   `─ Save state ──────────────────────────────── /boss ─`
-//!   ` boss 2                                   12-10 14:02 `
-//!   ` Boss 1                                   12-09 21:40 `
-//!   ` bonus                                     unreadable `
-//!   `Name: bo█                                             `  (the prompt, while open)
-//!   ` STATES  Enter: save  Tab: complete  …   Zelda · paused`
-//!
-//! The title rule names the mode and a kept filter. The prompt row is the
-//! last of the body while a prompt (the name, or the `/` filter) is open;
-//! its refusal shows beside it. Confirmations and help are boxes over the
-//! list; a box with no room puts its text on the status line. Names go
-//! through `text.writeEscaped` (they come from the filesystem). Pure
-//! output: it writes bytes for the caller to send in one write; the only
-//! state it touches is the explorer's page size and help scroll.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
@@ -36,18 +16,13 @@ const name_prefix = "Name: ";
 const name_hint = "Enter: save  Tab: complete  Esc: list";
 const filter_hint = "Enter: keep  Esc: clear";
 
-/// `12-10 14:02`.
 const time_cols = @typeInfo(localtime.Buf).array.len;
 
 frame: panel.Frame,
-/// The game's name, for the status line (`Zelda · paused`). Not owned.
 game: []const u8 = "",
-/// `Modes`' notice (a quick save's result), for the status line. Not
-/// owned.
 notice: ?[]const u8 = null,
 help_buf: [panel.help_buf_len]u8 = undefined,
 help_lines: [panel.max_help_lines][]const u8 = undefined,
-/// The confirmation's question, kept for the status line if no box fits.
 box_buf: [512]u8 = undefined,
 box_lines: [2][]const u8 = undefined,
 
@@ -62,14 +37,11 @@ fn title(mode: common.StateDir) []const u8 {
     };
 }
 
-/// The list's height: the body minus an open prompt's row.
 pub fn listRows(v: *const View, x: *const Explorer) u32 {
     const prompt: u32 = if (x.promptText() != null) 1 else 0;
     return v.frame.geom().bodyRows() -| prompt;
 }
 
-/// Writes the whole window (or panel and status line) for `x`. Sets `x`'s
-/// page size to the list first, so the selection stays on screen.
 pub fn draw(v: *View, w: *Writer, x: *Explorer) Writer.Error!void {
     if (try v.frame.drawTooSmall(w)) return;
     const g = v.frame.geom();
@@ -82,7 +54,6 @@ pub fn draw(v: *View, w: *Writer, x: *Explorer) Writer.Error!void {
         try l.end();
     }
     if (x.promptText()) |input| if (g.bodyRows() > 0) {
-        // `Name: boss█  <refusal>` or `/query█`.
         const prefix = if (x.context == .name) name_prefix else "/";
         const msg = if (x.context == .name) x.message() else null;
         try panel.drawPrompt(w, g, g.firstRow() + g.bodyRows() - 1, prefix, input, msg);
@@ -92,15 +63,12 @@ pub fn draw(v: *View, w: *Writer, x: *Explorer) Writer.Error!void {
     try v.drawStatus(w, x, overflow);
 }
 
-/// `─ Save state ──── /boss ─`: the title, and a kept filter near the
-/// right end; the panel's top border, corners and all, over a game.
 fn drawHeader(w: *Writer, frame: panel.Frame, x: *const Explorer) Writer.Error!void {
     var l = try frame.beginHeader(w);
     try l.plain("─ ");
     try l.plain(title(x.mode));
     try l.plain(" ");
     if (x.keptFilter()) |f| {
-        // ` /query ─`: the filter, a space each side and a closing `─`.
         const q = @min(1 + text.escapedWidth(f, .{}), l.cols / 3);
         if (q >= 2) {
             try l.padTo(l.cols -| (q + 3));
@@ -112,7 +80,6 @@ fn drawHeader(w: *Writer, frame: panel.Frame, x: *const Explorer) Writer.Error!v
     try frame.endHeader(&l);
 }
 
-/// List row `r`: an entry, or the empty list's text.
 fn listRow(l: *Line, x: *const Explorer, r: usize) Writer.Error!void {
     if (x.visibleCount() == 0) {
         if (x.entries.len > 0) {
@@ -130,7 +97,7 @@ fn listRow(l: *Line, x: *const Explorer, r: usize) Writer.Error!void {
             1 => if (x.mode == .load) {
                 var buf: [96]u8 = undefined;
                 var bw: Writer = .fixed(&buf);
-                x.writeEmptyHint(&bw) catch {}; // cut short, still shown
+                x.writeEmptyHint(&bw) catch {};
                 try l.plain(" ");
                 try l.plain(bw.buffered());
             },
@@ -143,8 +110,6 @@ fn listRow(l: *Line, x: *const Explorer, r: usize) Writer.Error!void {
     try entryRow(l, x.visibleEntry(i), i == x.cursor.sel);
 }
 
-/// ` boss      12-10 14:02`, the time right-aligned when there is room,
-/// in reverse video to the edge when selected.
 fn entryRow(l: *Line, e: Explorer.Entry, selected: bool) Writer.Error!void {
     if (selected) try l.w.writeAll(sgr.reverse);
     try l.plain(" ");
@@ -164,10 +129,6 @@ fn entryRow(l: *Line, e: Explorer.Entry, selected: bool) Writer.Error!void {
     }
 }
 
-// ---- Boxes and the status line -----------------------------------------
-
-/// Draws the open overlay. Returns the text of a box with no room, for the
-/// status line.
 fn drawOverlay(v: *View, w: *Writer, x: *Explorer) Writer.Error![]const []const u8 {
     const o = x.overlay orelse return &.{};
     const area = v.frame.boxArea();
@@ -178,7 +139,7 @@ fn drawOverlay(v: *View, w: *Writer, x: *Explorer) Writer.Error![]const []const 
         },
         .confirm => {
             var bw: Writer = .fixed(&v.box_buf);
-            x.writeConfirm(&bw) catch {}; // cut short, still shown
+            x.writeConfirm(&bw) catch {};
             v.box_lines = .{ bw.buffered(), common.confirm_hint };
             const r = boxes.layout(&v.box_lines, .center, area) orelse return &v.box_lines;
             try boxes.draw(w, r, &v.box_lines, v.frame.basic_color);
@@ -188,8 +149,6 @@ fn drawOverlay(v: *View, w: *Writer, x: *Explorer) Writer.Error![]const []const 
 }
 
 fn drawStatus(v: *View, w: *Writer, x: *const Explorer, overflow: []const []const u8) Writer.Error!void {
-    // A box with no room, then the list's message, a notice, and the
-    // open prompt's keys (the name prompt's refusal is on its own row).
     var one: [1][]const u8 = undefined;
     const message: []const []const u8 = if (overflow.len > 0) overflow else blk: {
         one[0] = if (x.context == .list and x.message() != null)
@@ -211,8 +170,6 @@ fn drawStatus(v: *View, w: *Writer, x: *const Explorer, overflow: []const []cons
     }, v.game);
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
 const TestScreen = @import("../testing/TestScreen.zig");
@@ -225,7 +182,6 @@ const Harness = struct {
     bytes: std.Io.Writer.Allocating,
     line_buf: [1024]u8 = undefined,
 
-    /// Heap-allocated: `Exists` points at it.
     fn create(cols: u32, rows: u32) !*Harness {
         const h = try testing.allocator.create(Harness);
         h.* = .{
@@ -247,8 +203,6 @@ const Harness = struct {
         return false;
     }
 
-    /// Entries with times 60 s apart, newest first; a null time is
-    /// unreadable.
     fn open(h: *Harness, mode: common.StateDir, ns: []const []const u8, unreadable_last: bool) !void {
         const list = try testing.allocator.alloc(Explorer.Entry, ns.len);
         for (list, ns, 0..) |*e, n, i| e.* = .{
@@ -318,7 +272,6 @@ test "load mode: the title rule, rows of name and time, the selection, the statu
     try testing.expectEqualStrings("─ Load state " ++ comptime rep("─", 27), h.line(1));
     var want: [64]u8 = undefined;
     try testing.expectEqualStrings(try std.mem.print(&want, " boss{s}{s}", .{ comptime rep(" ", 23), timeOf(0) }), h.trimmed(2));
-    // Names are escaped; an unreadable time says so, dimmed.
     try testing.expectEqualStrings(try std.mem.print(&want, " alpha\\e{s}{s}", .{ comptime rep(" ", 20), timeOf(1) }), h.trimmed(3));
     try testing.expectEqualStrings(" bonus" ++ comptime rep(" ", 23) ++ unreadable_text, h.trimmed(4));
     try testing.expect(h.term.at(4, 30).dim and !h.term.at(4, 2).dim);
@@ -332,7 +285,7 @@ test "load mode: the title rule, rows of name and time, the selection, the statu
 }
 
 test "the list scrolls to keep the selection in view; a kept filter is in the title" {
-    var h = try Harness.create(64, 5); // 3 list rows
+    var h = try Harness.create(64, 5);
     defer h.destroy();
     try h.open(.load, &.{ "a1", "a2", "b3", "a4", "a5" }, false);
     try h.render();
@@ -342,11 +295,9 @@ test "the list scrolls to keep the selection in view; a kept filter is in the ti
     try testing.expect(std.mem.startsWith(u8, h.line(2), " b3"));
     try testing.expect(h.rowSelected(4, 1, 64));
 
-    // `/a` Enter: kept, shown in the title; 4 of 5.
     try h.char('/');
     try h.char('a');
     try h.render();
-    // While typed, the filter is the prompt row, under the list.
     try testing.expectEqualStrings("/a", h.trimmed(4));
     try testing.expect(h.lineHas(5, filter_hint));
     try h.named(.enter);
@@ -379,7 +330,6 @@ test "save mode: the name prompt with its cursor, a refusal beside it, and its k
     try testing.expect(h.lineHas(7, h.x.message().?));
     try testing.expect(!h.lineHas(8, h.x.message().?));
 
-    // Esc to the list: the prompt row goes back to the list.
     try h.named(.escape);
     try h.render();
     try testing.expectEqualStrings("", h.trimmed(7));
@@ -455,7 +405,6 @@ test "too small, a box with no room on the status line, and a panel over a game"
     try testing.expect(std.mem.endsWith(u8, h.line(p.row), "──┐" ++ hashes[0..10]));
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + 1), hashes[0..10] ++ "│ boss "));
     try testing.expect(h.rowSelected(p.row + 1, p.col + 1, p.col + p.cols - 2));
-    // The prompt is the panel's last row inside the border.
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 2), hashes[0..10] ++ "│" ++ name_prefix));
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
     try testing.expect(h.lineHas(24, "Zel\\eda · paused"));

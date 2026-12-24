@@ -1,22 +1,13 @@
-//! Save times as the slot menu and the named-state explorer show them,
-//! `12-10 14:02` (month-day hour:minute) in local time. POSIX asks libc
-//! (`localtime_r`); Windows, which temui runs without libc, asks kernel32.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const time = @import("../time.zig");
 
 pub const Buf = [11]u8;
 
-/// The last second of 9999 (UTC). A state's time comes from its file, so
-/// anything outside 1970–9999 is damage, shown as `unknown`.
 const max_unix_s = 253_402_300_799;
 
-/// What a time outside that range shows, in the same shape.
 const unknown = "??-?? ??:??";
 
-/// `unix_s` as `MM-DD HH:MM` in local time, or in UTC if the local time
-/// can't be found.
 pub fn format(buf: *Buf, unix_s: i64) []const u8 {
     if (unix_s < 0 or unix_s > max_unix_s) {
         @memcpy(buf, unknown);
@@ -38,10 +29,6 @@ const local = switch (builtin.os.tag) {
     else => localPosix,
 };
 
-// ---- POSIX ---------------------------------------------------------------
-
-/// `struct tm`'s leading fields, the same on glibc and Darwin; the rest
-/// (`tm_gmtoff`, `tm_zone`) are only room here.
 const Tm = extern struct {
     sec: c_int,
     min: c_int,
@@ -61,8 +48,7 @@ extern "c" fn tzset() void;
 const refreshTimeZone = tzset;
 
 fn localPosix(unix_s: i64) ?Parts {
-    if (@sizeOf(c_long) != 8) return null; // time_t is 64-bit only there
-    // Picks up a changed TZ; cheap, and called a few times per menu.
+    if (@sizeOf(c_long) != 8) return null;
     refreshTimeZone();
     var tm: Tm = undefined;
     _ = localtime_r(&unix_s, &tm) orelse return null;
@@ -73,8 +59,6 @@ fn localPosix(unix_s: i64) ?Parts {
         .minute = @intCast(tm.min),
     };
 }
-
-// ---- Windows -------------------------------------------------------------
 
 const FileTime = extern struct { low: u32, high: u32 };
 const SystemTime = extern struct {
@@ -93,7 +77,6 @@ const kernel32 = struct {
     extern "kernel32" fn SystemTimeToTzSpecificLocalTime(tz: ?*const anyopaque, utc: *const SystemTime, local: *SystemTime) callconv(.winapi) i32;
 };
 
-/// Seconds from 1601-01-01 (`FILETIME`'s epoch) to 1970-01-01.
 const filetime_epoch_s = 11_644_473_600;
 
 fn localWindows(unix_s: i64) ?Parts {
@@ -103,17 +86,13 @@ fn localWindows(unix_s: i64) ?Parts {
     var u: SystemTime = undefined;
     var l: SystemTime = undefined;
     if (kernel32.FileTimeToSystemTime(&ft, &u) == 0) return null;
-    // Null: the current time zone, with the DST rule for that date.
     if (kernel32.SystemTimeToTzSpecificLocalTime(null, &u, &l) == 0) return null;
     return .{ .month = @intCast(l.month), .day = @intCast(l.day), .hour = @intCast(l.hour), .minute = @intCast(l.minute) };
 }
 
-// ---- Tests -------------------------------------------------------------
-
 const testing = std.testing;
 
 test "UTC parts" {
-    // 2025-12-10 14:02:00 UTC.
     const p = utc(1_765_375_320);
     try testing.expectEqual(Parts{ .month = 12, .day = 10, .hour = 14, .minute = 2 }, p);
 }
@@ -122,7 +101,6 @@ test "a time outside 1970-9999 shows as unknown, never overflowing" {
     var buf: Buf = undefined;
     for ([_]i64{ -1, std.math.minInt(i64), max_unix_s + 1, std.math.maxInt(i64), 1 << 62 }) |t|
         try testing.expectEqualStrings(unknown, format(&buf, t));
-    // The edges themselves format.
     try testing.expectEqual(@as(usize, 11), format(&buf, 0).len);
     try testing.expect(!std.mem.eql(u8, unknown, format(&buf, max_unix_s)));
     try testing.expectEqual(Parts{ .month = 12, .day = 31, .hour = 23, .minute = 59 }, utc(max_unix_s));
@@ -130,7 +108,6 @@ test "a time outside 1970-9999 shows as unknown, never overflowing" {
 
 test "local time has the shape MM-DD HH:MM" {
     var buf: Buf = undefined;
-    // The zone is the host's, so only the shape and ranges are checked.
     const s = format(&buf, 1_765_375_320);
     try testing.expectEqual(@as(usize, 11), s.len);
     try testing.expectEqual(@as(u8, '-'), s[2]);
@@ -140,7 +117,6 @@ test "local time has the shape MM-DD HH:MM" {
     const day = try std.fmt.parseInt(u8, s[3..5], 10);
     try testing.expect(month == 12 and (day == 10 or day == 11 or day == 9));
     try testing.expect(try std.fmt.parseInt(u8, s[6..8], 10) < 24);
-    // Minutes only shift by whole or half hours (or 45).
     const minute = try std.fmt.parseInt(u8, s[9..11], 10);
     try testing.expect(minute == 2 or minute == 32 or minute == 47 or minute == 17);
 }

@@ -1,23 +1,14 @@
-//! Named save states' names (D11): what the explorer accepts as a name, and
-//! how names compare. A name becomes a file name (`<name>.state`), so it is
-//! kept to what every OS's file systems take.
-
 const std = @import("std");
 
-/// At most this many characters (code points)…
 pub const max_chars = 64;
-/// …and this many bytes of UTF-8, so `<name>.state.bak` and the temporary
-/// name of `<name>.state` stay under the usual 255-byte file name limit.
 pub const max_bytes = 160;
 
-/// Characters no name may hold, for Windows' sake (and `/` everywhere).
 const forbidden = "/\\:*?\"<>|";
 
 pub const Problem = enum {
     empty,
     too_long,
     not_utf8,
-    /// A control character, or one of `forbidden`.
     bad_char,
     leading_dot,
     trailing_space_or_dot,
@@ -34,7 +25,6 @@ pub const Problem = enum {
     }
 };
 
-/// Why `cp` can never be typed into a name, or null if it can.
 pub fn refusedChar(cp: u21) ?[]const u8 {
     if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp < 0xa0)) return "control characters can't be used";
     if (cp < 0x80 and std.mem.findScalar(u8, forbidden, @intCast(cp)) != null) {
@@ -43,7 +33,6 @@ pub fn refusedChar(cp: u21) ?[]const u8 {
     return null;
 }
 
-/// Null if `name` is a usable state name.
 pub fn validate(name: []const u8) ?Problem {
     if (name.len == 0) return .empty;
     if (name.len > max_bytes) return .too_long;
@@ -61,8 +50,6 @@ pub fn validate(name: []const u8) ?Problem {
     return null;
 }
 
-/// Whether one more character `cp` fits after `name` (typing-time length
-/// check): at most `max_chars` characters and `max_bytes` bytes.
 pub fn fits(name: []const u8, cp: u21) bool {
     const add = std.unicode.utf8CodepointSequenceLength(cp) catch return false;
     if (name.len + add > max_bytes) return false;
@@ -70,14 +57,9 @@ pub fn fits(name: []const u8, cp: u21) bool {
     return chars + 1 <= max_chars;
 }
 
-/// `prefix` starts `name`, case-insensitively (ASCII folding), for Tab
-/// completion. Whether two names are one file is the filesystem's call
-/// (`States.namedExists`).
 pub fn startsWithIgnoreCase(name: []const u8, prefix: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(name, prefix);
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -96,7 +78,6 @@ test "invalid names" {
     const cases = [_]struct { []const u8, Problem }{
         .{ "", .empty },
         .{ comptime rep("x", max_chars + 1), .too_long },
-        // 54 three-byte characters: 54 characters but 162 bytes.
         .{ comptime rep("ボ", 54), .too_long },
         .{ "a\xffb", .not_utf8 },
         .{ "a/b", .bad_char },
@@ -136,7 +117,6 @@ test "fits counts characters and bytes" {
     try testing.expect(fits("", 'a'));
     try testing.expect(!fits(comptime rep("x", max_chars), 'a'));
     try testing.expect(fits(comptime rep("x", max_chars - 1), 'a'));
-    // 53 three-byte characters (159 bytes): one more byte fits, three don't.
     try testing.expect(fits(comptime rep("ボ", 53), 'a'));
     try testing.expect(!fits(comptime rep("ボ", 53), 0x30DC));
 }

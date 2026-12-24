@@ -1,14 +1,3 @@
-//! The background writer (D11): every save file (SRAM, states, `.bak`
-//! copies) is written here, on one low-priority thread, so play never
-//! stutters on a disk write. The loop only copies bytes and hands them over
-//! (`submit`); the thread writes each atomically (`fs/atomic.zig`), fsync
-//! included, logs it with its size and duration, and reports back (`poll`)
-//! for the loop's notices. Jobs run in the order submitted.
-//!
-//! `drain` waits until every submitted job has finished, so a load never
-//! reads a file being replaced; `deinit` drains and joins. Without a thread
-//! (`start` not called, or it failed), `submit` writes at once.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -19,7 +8,6 @@ const log = std.log.scoped(.saves);
 
 const Writer = @This();
 
-/// What a job writes, handed back in its result.
 pub const Tag = packed struct(u32) {
     kind: Kind,
     seq: u24 = 0,
@@ -28,15 +16,10 @@ pub const Tag = packed struct(u32) {
 };
 
 const Job = struct {
-    /// The caller's, handed back in the result.
     tag: Tag,
-    /// Relative to the root, or absolute; created if missing. Owned.
     dir: []u8,
-    /// The final file name. Owned.
     name: []u8,
-    /// Owned.
     bytes: []u8,
-    /// Keep the file being replaced as `<name>.bak`.
     keep_bak: bool,
 
     fn deinit(j: Job, gpa: std.mem.Allocator) void {
@@ -52,10 +35,8 @@ pub const Result = struct {
     path_len: usize = 0,
     size: usize,
     duration_ns: u64,
-    /// Null on success.
     err: ?anyerror,
 
-    /// `dir/name`, for logs: cut if it is very long.
     pub fn path(r: *const Result) []const u8 {
         return r.path_buf[0..r.path_len];
     }
@@ -63,12 +44,9 @@ pub const Result = struct {
 
 gpa: std.mem.Allocator,
 io: Io,
-/// The save directory, borrowed: it must stay open until `deinit`.
 root: Io.Dir,
 shared: Shared = .{},
-/// Signalled when a job is queued or `stopping` is set.
 work: Io.Condition = .init,
-/// Broadcast when the queue empties.
 idle: Io.Condition = .init,
 thread: ?std.Thread = null,
 
@@ -87,9 +65,7 @@ const Shared = struct {
 };
 
 const Queue = struct {
-    /// Pending jobs, the head being written.
     jobs: std.ArrayList(Job) = .empty,
-    /// Finished jobs, oldest first.
     results: std.ArrayList(Result) = .empty,
     stopping: bool = false,
 };
@@ -98,15 +74,11 @@ pub fn init(gpa: std.mem.Allocator, io: Io, root: Io.Dir) Writer {
     return .{ .gpa = gpa, .io = io, .root = root };
 }
 
-/// Starts the thread. `w` must not move afterwards. On failure the writer
-/// still works, writing on the caller's thread.
 pub fn start(w: *Writer) !void {
     std.debug.assert(w.thread == null);
     w.thread = try std.Thread.spawn(.{}, run, .{w});
 }
 
-/// Queues a write of `bytes` to `dir/name`, taking ownership of all three
-/// (freed even on failure).
 pub fn submit(w: *Writer, tag: Tag, dir: []const u8, name: []const u8, bytes: []u8, keep_bak: bool) error{OutOfMemory}!void {
     errdefer w.gpa.free(bytes);
     const d = try w.gpa.dupe(u8, dir);
@@ -115,8 +87,6 @@ pub fn submit(w: *Writer, tag: Tag, dir: []const u8, name: []const u8, bytes: []
     errdefer w.gpa.free(n);
     const job: Job = .{ .tag = tag, .dir = d, .name = n, .bytes = bytes, .keep_bak = keep_bak };
     if (w.thread == null) {
-        // Room for the result first: once `job.deinit` runs, nothing here
-        // may fail (the errdefers above would free its buffers again).
         {
             const q = w.shared.lock(w.io);
             defer w.shared.unlock(w.io);
@@ -132,13 +102,11 @@ pub fn submit(w: *Writer, tag: Tag, dir: []const u8, name: []const u8, bytes: []
     const q = w.shared.lock(w.io);
     defer w.shared.unlock(w.io);
     try q.jobs.ensureUnusedCapacity(w.gpa, 1);
-    // Room for its result too, so the thread never fails to report one.
     try q.results.ensureUnusedCapacity(w.gpa, q.jobs.items.len + 1);
     q.jobs.appendAssumeCapacity(job);
     w.work.signal(w.io);
 }
 
-/// Takes the oldest finished job's result, if any.
 pub fn poll(w: *Writer) ?Result {
     const q = w.shared.lock(w.io);
     defer w.shared.unlock(w.io);
@@ -146,22 +114,18 @@ pub fn poll(w: *Writer) ?Result {
     return q.results.orderedRemove(0);
 }
 
-/// Whether jobs are queued or being written, or results wait for `poll`.
 pub fn pending(w: *Writer) bool {
     const q = w.shared.lock(w.io);
     defer w.shared.unlock(w.io);
     return q.jobs.items.len > 0 or q.results.items.len > 0;
 }
 
-/// Blocks until every submitted job has finished.
 pub fn drain(w: *Writer) void {
     const q = w.shared.lock(w.io);
     defer w.shared.unlock(w.io);
     while (q.jobs.items.len > 0) w.idle.waitUncancelable(w.io, &w.shared.mutex);
 }
 
-/// Finishes every pending job, stops the thread and frees everything,
-/// unpolled results included.
 pub fn deinit(w: *Writer) void {
     if (w.thread) |t| {
         w.shared.lock(w.io).stopping = true;
@@ -204,7 +168,6 @@ fn replaceHeadWithResult(w: *Writer, r: Result) void {
     if (q.jobs.items.len == 0) w.idle.broadcast(w.io);
 }
 
-/// Writes one job and logs it.
 fn perform(w: *Writer, job: Job) Result {
     const t0 = Io.Clock.awake.now(w.io);
     var r: Result = .{ .tag = job.tag, .size = job.bytes.len, .duration_ns = 0, .err = null };
@@ -226,15 +189,10 @@ fn elapsed(io: Io, t0: Io.Timestamp) u64 {
     return @intCast(@max(0, t0.durationTo(Io.Clock.awake.now(io)).nanoseconds));
 }
 
-// ---- Thread priority -----------------------------------------------------
-
 extern "kernel32" fn SetThreadPriority(thread: std.os.windows.HANDLE, priority: c_int) callconv(.winapi) std.os.windows.BOOL;
 extern "kernel32" fn GetCurrentThread() callconv(.winapi) std.os.windows.HANDLE;
 const THREAD_PRIORITY_BELOW_NORMAL = -1;
 
-/// Lowers the calling thread's priority: `nice` 10 on Linux, QoS utility on
-/// macOS (not background, which throttles disk I/O enough to slow
-/// quitting), below normal on Windows. Best effort.
 fn lowerPriority() void {
     switch (builtin.os.tag) {
         .linux => {
@@ -252,8 +210,6 @@ fn lowerPriority() void {
         else => {},
     }
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
@@ -304,10 +260,8 @@ test "jobs are written in order and reported" {
 test "a failing job reports its error and the next one still runs" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    // The failure's warning is expected.
     const lv = logs.quiet();
     defer logs.restore(lv);
-    // A file where a directory is needed.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "blocked", .data = "" });
     var w: Writer = .init(testing.allocator, testing.io, tmp.dir);
     try w.start();
@@ -369,7 +323,5 @@ fn submitWithoutThread(gpa: std.mem.Allocator, root: Io.Dir) !void {
 test "without a thread, running out of memory frees each buffer once" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Fails each allocation in turn, the result slot's included; a double
-    // free or a leak fails the test.
     try testing.checkAllAllocationFailures(testing.allocator, submitWithoutThread, .{tmp.dir});
 }

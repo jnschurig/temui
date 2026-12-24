@@ -1,15 +1,3 @@
-//! A game's SRAM on disk (D11): `saves/<system>/<rom>.srm`, raw bytes as
-//! RetroArch keeps them.
-//!
-//! `load` reads the file into the core's SRAM before the first frame. From
-//! then on `changed` compares SRAM with the last bytes written (or loaded),
-//! and `queueWrite` copies it and hands the copy to the background
-//! `Writer`; the loop never writes a file. The session's first write is
-//! preceded by one of the file as it was at load, as `<rom>.srm.bak`.
-//!
-//! The comparison base moves to a write's bytes only when the writer reports
-//! it done (`onResult`), so after a failure the next check writes again.
-
 const std = @import("std");
 const host = @import("../libretro/host.zig");
 const lr = @import("libretro");
@@ -20,34 +8,20 @@ const log = std.log.scoped(.saves);
 
 const Sram = @This();
 
-/// The largest `.srm` read: far above any real SRAM (128 KiB), so a larger
-/// file is not one.
 pub const max_file = 16 << 20;
 
 gpa: std.mem.Allocator,
-/// Borrowed: it must outlive the `Sram`.
 rom: *const layout.Rom,
-/// What is on disk: the SRAM as loaded, or as last written.
 saved: []u8,
-/// The latest write queued, until the writer reports it.
 pending: ?[]u8 = null,
 pending_seq: u24 = 0,
 seq: u24 = 0,
-/// The file as it was at load, written as `.srm.bak` before the session's
-/// first write. Null without a file, or once queued.
 original: ?[]u8 = null,
 
-/// The core's SRAM, or null if it has none.
 pub fn memory() ?[]u8 {
     return host.memory(lr.RETRO_MEMORY_SAVE_RAM);
 }
 
-/// Loads `rom`'s `.srm` from `root` into the core's SRAM (a loaded core
-/// must have one: `memory` not null). A missing file is no error. A file
-/// of another size is copied up to the smaller size, with a warning. On
-/// failure (a read error, or a file over `max_file`) nothing is loaded and
-/// the caller must not write SRAM this session: the file on disk may be a
-/// save it couldn't read. `rom` must outlive the result.
 pub fn load(gpa: std.mem.Allocator, root: *const layout.Root, rom: *const layout.Rom) !Sram {
     const mem = memory().?;
     var s: Sram = .{ .gpa = gpa, .rom = rom, .saved = undefined };
@@ -88,21 +62,17 @@ pub fn deinit(s: *Sram) void {
     s.* = undefined;
 }
 
-/// Whether SRAM differs from what was last written or queued.
 pub fn changed(s: *const Sram) bool {
     const mem = memory() orelse return false;
     return !std.mem.eql(u8, mem, s.pending orelse s.saved);
 }
 
-/// Queues a write of SRAM if it changed (the `.srm.bak` first, on the
-/// session's first write). Returns whether one was queued.
 pub fn writeIfChanged(s: *Sram, w: *Writer) error{OutOfMemory}!bool {
     if (!s.changed()) return false;
     try s.queueWrite(w);
     return true;
 }
 
-/// Copies SRAM and queues the copy's write.
 fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
     const mem = memory() orelse return;
     var db: layout.PathBuf = undefined;
@@ -122,10 +92,6 @@ fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
     s.pending_seq = s.seq;
 }
 
-/// Takes in a writer result for an SRAM write: the latest write's success
-/// makes its bytes the comparison base; its failure drops them, so the
-/// next check writes again. Results of earlier writes change nothing (a
-/// later one is pending).
 pub fn onResult(s: *Sram, r: *const Writer.Result) void {
     if (r.tag.kind != .sram or s.pending == null or r.tag.seq != s.pending_seq) return;
     const b = s.pending.?;
@@ -135,8 +101,6 @@ pub fn onResult(s: *Sram, r: *const Writer.Result) void {
         s.saved = b;
     } else s.gpa.free(b);
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
@@ -161,8 +125,6 @@ const Fixture = struct {
         f.tmp.cleanup();
     }
 
-    /// Waits for every write and feeds the results to `s`; returns how
-    /// many there were.
     fn settle(f: *Fixture, s: *Sram) !usize {
         f.w.drain();
         var n: usize = 0;
@@ -187,7 +149,6 @@ test "no file: nothing loaded, nothing written until SRAM changes" {
     try testing.expectEqual(0, try f.settle(&s));
     try host.runFrame();
     try testing.expect(try s.writeIfChanged(&f.w));
-    // Nothing was on disk: no .bak.
     try testing.expectEqual(1, try f.settle(&s));
     try testing.expect(!s.changed());
     const got = try f.read("saves/snes/Game.srm");
@@ -210,7 +171,6 @@ test "a file is loaded before the first frame, and kept as .srm.bak at the first
     var s = try load(testing.allocator, &f.root, &f.rom);
     defer s.deinit();
     try testing.expect(!s.changed());
-    // The test core's frame counter picks up from SRAM.
     try host.runFrame();
     try testing.expectEqual(@as(u32, 501), testcore.sramFrames(memory().?));
     try testing.expect(try s.writeIfChanged(&f.w));
@@ -232,7 +192,7 @@ test "a file of another size is loaded up to the smaller size" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const lv = logs.quiet(); // the warning is expected
+    const lv = logs.quiet();
     defer logs.restore(lv);
     var short: [4]u8 = undefined;
     testcore.setSramFrames(&short, 77);
@@ -252,7 +212,6 @@ test "an unreadable file is an error, so it is never overwritten" {
     defer f.deinit();
     const lv = logs.quiet();
     defer logs.restore(lv);
-    // A directory where the file should be.
     try f.tmp.dir.createDirPath(testing.io, "saves/snes/Game.srm");
     try testing.expect(std.meta.isError(load(testing.allocator, &f.root, &f.rom)));
 }
@@ -269,13 +228,10 @@ test "a failed write is retried at the next check; an earlier result changes not
     try s.queueWrite(&f.w);
     f.w.drain();
     var r = f.w.poll().?;
-    // As if it had failed.
     r.err = error.AccessDenied;
     s.onResult(&r);
     try testing.expect(s.changed());
     try testing.expect(try s.writeIfChanged(&f.w));
-    // Two writes in flight: the first one's result leaves the second
-    // pending.
     try host.runFrame();
     try s.queueWrite(&f.w);
     f.w.drain();

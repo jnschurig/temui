@@ -1,9 +1,3 @@
-//! `temui saves import <rom> [<srm>] [--force]` (D11): copies an SRAM file,
-//! by default the `.srm` beside the ROM, in as the ROM's save under the save
-//! directory. temui never reads a `.srm` beside a ROM on its own, so this is
-//! how a save made elsewhere comes in. Needs no terminal: a terminal only
-//! lets it ask before replacing a save.
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -18,13 +12,8 @@ const Sram = @import("Sram.zig");
 
 const log = std.log.scoped(.saves);
 
-/// The question asked before replacing a save: true replaces it. Null: no
-/// terminal to ask on, so an existing save is replaced only with `--force`.
 pub const Confirm = *const fn (io: Io, question: []const u8) bool;
 
-/// Runs the import: the exit status. `save_dir` is the save directory
-/// (`saves.dir`, else the data directory), null when there is none.
-/// Messages go to `err`, the result to `out`.
 pub fn run(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8, confirm: ?Confirm, out: *Writer, err: *Writer) !u8 {
     copy(io, arena, c, save_dir, confirm, out, err) catch |e| switch (e) {
         error.Reported => return 1,
@@ -57,7 +46,6 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
         return log_mod.report(.saves, err, "no save directory: saves.dir isn't set and there is no home directory", .{});
     var db: layout.PathBuf = undefined;
     const sram_dir = r.sramDir(&db);
-    // For messages: native separators (`sram_dir` uses `/`, which every OS opens).
     const target = try Io.Dir.path.join(arena, &.{ dir_path, "saves", @tagName(r.system), srm_name });
     var bb: layout.PathBuf = undefined;
     const bak = r.sramBakName(&bb);
@@ -90,12 +78,9 @@ fn copy(io: Io, arena: Allocator, c: *const cli.SavesCmd, save_dir: ?[]const u8,
     if (exists) try out.print("kept the previous save as {s}\n", .{bak});
 }
 
-/// An error in words.
 fn why(e: anyerror) []const u8 {
     return if (e == error.FileNotFound) "there is no such file" else fs_reason.of(e);
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
@@ -109,7 +94,6 @@ const Fixture = struct {
     log_level: std.log.Level,
 
     fn init() !Fixture {
-        // Refusals log warnings on purpose.
         var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .base = undefined, .out = .init(testing.allocator), .err = .init(testing.allocator), .log_level = logs.quiet() };
         f.base = try f.tmp.dir.realPathFileAlloc(testing.io, ".", f.arena.allocator());
         try f.tmp.dir.createDirPath(testing.io, "roms");
@@ -124,8 +108,6 @@ const Fixture = struct {
         f.tmp.cleanup();
     }
 
-    /// `<base>/<sub>`, with `sub`'s `/` as the native separator, as
-    /// messages show paths.
     fn path(f: *Fixture, sub: []const u8) ![]const u8 {
         const a = f.arena.allocator();
         const native = try a.dupe(u8, sub);
@@ -142,8 +124,6 @@ const Fixture = struct {
         return f.tmp.dir.readFileAlloc(testing.io, sub, f.arena.allocator(), .limited(1 << 20));
     }
 
-    /// `saves import` with these arguments, into `<base>/data` unless
-    /// `save_dir` says otherwise.
     fn cmd(f: *Fixture, args: []const [:0]const u8, save_dir: ?[]const u8, confirm: ?Confirm) !u8 {
         f.out.clearRetainingCapacity();
         f.err.clearRetainingCapacity();
@@ -188,7 +168,6 @@ test "import copies the .srm beside the ROM, with a warning naming the new place
     const target = try f.path("data/saves/snes/Game.srm");
     try f.expectErr(try f.arena.allocator().print("temui: warning: from now on temui reads and writes this game's save at\n  {s}\nnot {s}\n", .{ target, try f.path("roms/Game.srm") }));
     try testing.expect(std.mem.startsWith(u8, f.out.written(), "imported "));
-    // The source is left as it is.
     try testing.expectEqualStrings("sram-1", try f.read("roms/Game.srm"));
 }
 
@@ -209,13 +188,11 @@ test "an existing save is replaced with --force or a yes, and kept as .srm.bak" 
     try f.write("data/saves/nes/Game.srm", "old");
     const rom = try f.argZ("roms/Game.nes");
 
-    // No terminal and no --force: refused, nothing changed.
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", rom }, try f.dataDir(), null));
     try f.expectErr("a save already exists there; nothing copied (--force replaces it, keeping it as Game.srm.bak)");
     try testing.expectEqualStrings("old", try f.read("data/saves/nes/Game.srm"));
     try testing.expectEqualStrings("", f.out.written());
 
-    // Asked, and no.
     asked = null;
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", rom }, try f.dataDir(), no));
     try testing.expectEqualStrings("A save already exists there. Replace it? It is kept as Game.srm.bak first. [y/N] ", asked.?);
@@ -223,13 +200,11 @@ test "an existing save is replaced with --force or a yes, and kept as .srm.bak" 
     try testing.expectEqualStrings("old", try f.read("data/saves/nes/Game.srm"));
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "data/saves/nes/Game.srm.bak", .{}));
 
-    // Asked, and yes.
     try testing.expectEqual(0, try f.cmd(&.{ "saves", "import", rom }, try f.dataDir(), yes));
     try testing.expectEqualStrings("new", try f.read("data/saves/nes/Game.srm"));
     try testing.expectEqualStrings("old", try f.read("data/saves/nes/Game.srm.bak"));
     try testing.expect(std.mem.endsWith(u8, f.out.written(), "kept the previous save as Game.srm.bak\n"));
 
-    // --force asks nothing; the .bak now holds what it replaced.
     try f.write("roms/Game.srm", "newer");
     asked = null;
     try testing.expectEqual(0, try f.cmd(&.{ "saves", "import", rom, "--force" }, try f.dataDir(), yes));
@@ -247,7 +222,6 @@ test "import errors exit 1 with a message" {
     try f.write("not-a-dir", "file");
     const data = try f.dataDir();
 
-    // Missing SRAM: the default, and a named one.
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", try f.argZ("roms/Game.gb") }, data, null));
     try f.expectErr("no SRAM file at ");
     try f.expectErr("(name one: temui saves import <rom> <srm>)");
@@ -255,16 +229,13 @@ test "import errors exit 1 with a message" {
     try f.expectErr("no SRAM file at ");
     try testing.expect(std.mem.find(u8, f.err.written(), "name one") == null);
 
-    // Missing ROM.
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", try f.argZ("roms/Gone.gb") }, data, null));
     try f.expectErr("cannot read the ROM ");
     try f.expectErr(": there is no such file\n");
 
-    // Unknown system.
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", try f.argZ("roms/thing.rom") }, data, null));
     try f.expectErr("unknown system for ");
 
-    // Unusable save directory: none at all, or a file in the way.
     try f.write("roms/Game.srm", "sram");
     try testing.expectEqual(1, try f.cmd(&.{ "saves", "import", try f.argZ("roms/Game.gb") }, null, null));
     try f.expectErr("no save directory: saves.dir isn't set and there is no home directory\n");
@@ -272,6 +243,5 @@ test "import errors exit 1 with a message" {
     try f.expectErr("cannot use the save directory ");
     try f.expectErr(": not a directory\n");
     try testing.expectEqualStrings("", f.out.written());
-    // Nothing reached the data directory.
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "data", .{}));
 }
