@@ -1,17 +1,7 @@
-//! Game control mappings (item 11): per system, a list of controllers, each
-//! mapping RetroPad buttons to keys. Controller N is libretro port N-1.
-//!
-//! Pure data and edits, shared by the config loader, the controls screen and
-//! game mode. A key matches by its unshifted character, Shift ignored, and
-//! never with Ctrl, Alt or Super held, so chords such as Ctrl-] or Ctrl-C
-//! never leak into the game as `]` or `c`.
-
 const std = @import("std");
 const keys = @import("../term/keys.zig");
 const catalog = @import("../cores/catalog.zig");
 
-/// RetroPad buttons, numbered as `RETRO_DEVICE_ID_JOYPAD_*` (the index into
-/// `host.Buttons`).
 pub const Button = enum(u4) {
     b = 0,
     y = 1,
@@ -31,11 +21,8 @@ pub const Button = enum(u4) {
     r3 = 15,
 };
 
-/// The most controllers any system has (`retropad`), and so the most ports.
 pub const max_controllers = 8;
 
-/// The systems mappings are kept for. GB and GBC share `gb`; `retropad` is
-/// the full RetroPad, for ROMs temui can't place.
 pub const System = enum {
     snes,
     nes,
@@ -45,7 +32,6 @@ pub const System = enum {
     const eight = [_]Button{ .up, .down, .left, .right, .a, .b, .start, .select };
     const twelve = [_]Button{ .up, .down, .left, .right, .a, .b, .x, .y, .l, .r, .start, .select };
 
-    /// The buttons the system has, in display order.
     pub fn buttons(s: System) []const Button {
         return switch (s) {
             .nes, .gb => &eight,
@@ -57,7 +43,6 @@ pub const System = enum {
         return std.mem.findScalar(Button, s.buttons(), b) != null;
     }
 
-    /// Controllers without a config: the console's own count.
     pub fn defaultCount(s: System) u8 {
         return switch (s) {
             .snes, .nes => 2,
@@ -65,7 +50,6 @@ pub const System = enum {
         };
     }
 
-    /// SNES multitap, NES Four Score, SameBoy's link mode, all 8 ports.
     pub fn maxCount(s: System) u8 {
         return switch (s) {
             .snes => 5,
@@ -83,14 +67,10 @@ pub const System = enum {
         };
     }
 
-    /// The system a game is played as (`catalog.placeRom`), else `retropad`
-    /// (a core path with an unknown extension, the test core).
     pub fn forRom(rom: []const u8, core_arg: []const u8) System {
         return if (catalog.placeRom(rom, core_arg)) |c| fromCatalog(c) else .retropad;
     }
 
-    /// The built-in mapping: controller 1 as `layout` (the buttons the
-    /// system has), the rest of the default count unbound.
     pub fn defaults(s: System) Mapping {
         var m: Mapping = .{ .system = s, .len = s.defaultCount() };
         for (layout) |l| if (s.has(l[1])) m.controllers[0].keys.set(l[1], .{ .char = l[0] });
@@ -98,17 +78,12 @@ pub const System = enum {
     }
 };
 
-/// Controller 1's default keys, for every system (each takes the buttons it
-/// has). A/B/X/Y form a SNES diamond (X top, Y left, B bottom, A right);
-/// the arrows are left unbound.
 const layout = [_]struct { u21, Button }{
     .{ 'e', .up }, .{ 's', .left }, .{ 'd', .down },  .{ 'f', .right },
     .{ 'l', .a },  .{ 'k', .b },    .{ 'i', .x },     .{ 'j', .y },
     .{ 'a', .l },  .{ ';', .r },    .{ 'h', .start }, .{ 'g', .select },
 };
 
-/// One controller's bindings: at most one key per button. Gamepad inputs
-/// (15) get a sibling field.
 pub const Controller = struct {
     keys: std.EnumArray(Button, ?keys.Key) = .initFill(null),
 
@@ -122,14 +97,11 @@ pub const Controller = struct {
     }
 };
 
-/// A controller and one of its buttons.
 pub const Slot = struct {
-    /// 0-based: the libretro port.
     port: u8,
     button: Button,
 };
 
-/// A system's controllers, 1 to `system.maxCount()`.
 pub const Mapping = struct {
     system: System,
     len: u8,
@@ -139,14 +111,11 @@ pub const Mapping = struct {
         return m.controllers[0..m.len];
     }
 
-    /// The button `e` presses, if any. Ignores `e.kind`: the caller decides
-    /// what presses, repeats and releases mean.
     pub fn lookup(m: *const Mapping, e: keys.Event) ?Slot {
         if (e.mods.chord()) return null;
         return m.find(e.key);
     }
 
-    /// Where `k` is bound, if anywhere (a letter in either case).
     pub fn find(m: *const Mapping, k: keys.Key) ?Slot {
         const want = normalize(k);
         for (m.slice(), 0..) |*c, port| {
@@ -162,8 +131,6 @@ pub const Mapping = struct {
         return m.controllers[s.port].keys.get(s.button);
     }
 
-    /// Binds `k` to `s`, keeping one key to one button: when `k` was bound
-    /// elsewhere, that button is left unbound and returned.
     pub fn bind(m: *Mapping, s: Slot, k: keys.Key) ?Slot {
         std.debug.assert(s.port < m.len and m.system.has(s.button));
         const displaced = m.find(k);
@@ -179,7 +146,6 @@ pub const Mapping = struct {
     pub const AddError = error{AtMaximum};
     pub const RemoveError = error{AtMinimum};
 
-    /// Adds an unbound controller after the last.
     pub fn addController(m: *Mapping) AddError!void {
         if (m.len >= m.system.maxCount()) return error.AtMaximum;
         m.controllers[m.len] = .{};
@@ -199,27 +165,20 @@ pub const Mapping = struct {
     }
 };
 
-/// Every system's mapping: the resolved set game mode and the leader scan
-/// read.
 pub const Mappings = std.EnumArray(System, Mapping);
 
-/// Every system's built-in mapping.
 pub fn defaultMappings() Mappings {
     var all: Mappings = undefined;
     for (std.enums.values(System)) |s| all.set(s, s.defaults());
     return all;
 }
 
-/// Keys are compared with ASCII letters lowercased (Caps Lock, or a config
-/// that wrote `E`).
 pub fn normalize(k: keys.Key) keys.Key {
     return switch (k) {
         .char => |c| .{ .char = keys.lower(c) },
         .named => k,
     };
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -264,7 +223,6 @@ test "forRom: --core first, then the extension, else retropad" {
 }
 
 test "defaults: controller 1 is item 06's table; the rest unbound" {
-    // 06's hardcoded table, which every system's controller 1 keeps.
     const table = [_]struct { u21, Button }{
         .{ 'e', .up }, .{ 's', .left }, .{ 'd', .down },  .{ 'f', .right },
         .{ 'l', .a },  .{ 'k', .b },    .{ 'i', .x },     .{ 'j', .y },
@@ -277,7 +235,6 @@ test "defaults: controller 1 is item 06's table; the rest unbound" {
             if (s.has(t[1])) try testing.expect(got.?.eql(.{ .char = t[0] })) else try testing.expect(got == null);
         }
         for (m.slice()[1..]) |*c| try testing.expect(!c.bound());
-        // Never anything on a button the system lacks, nor on L2-R3.
         for (std.enums.values(Button)) |b| if (!s.has(b)) try testing.expect(m.controllers[0].keys.get(b) == null);
     }
 }
@@ -306,23 +263,18 @@ test "lookup: across controllers; shift and caps match, chords don't" {
     try testing.expectEqual(null, m.lookup(keys.Event.char(' ')));
     try testing.expectEqual(null, m.lookup(keys.Event.named(.down)));
 
-    // Controllers past the count don't answer, even with stale keys.
     m.controllers[2].keys.set(.a, .{ .char = 'z' });
     try testing.expectEqual(null, m.lookup(keys.Event.char('z')));
 }
 
 test "bind keeps one key to one button" {
     var m = System.snes.defaults();
-    // `k` is controller 1 B; binding it to controller 2 A moves it.
     try testing.expectEqual(Slot{ .port = 0, .button = .b }, m.bind(.{ .port = 1, .button = .a }, .{ .char = 'k' }).?);
     try testing.expect(m.get(.{ .port = 0, .button = .b }) == null);
     try testing.expect(m.get(.{ .port = 1, .button = .a }).?.eql(.{ .char = 'k' }));
-    // Within one controller, and case-insensitively.
     try testing.expectEqual(Slot{ .port = 0, .button = .up }, m.bind(.{ .port = 0, .button = .down }, .{ .char = 'E' }).?);
     try testing.expect(m.get(.{ .port = 0, .button = .down }).?.eql(.{ .char = 'e' }));
-    // Rebinding a button to its own key displaces nothing.
     try testing.expectEqual(null, m.bind(.{ .port = 0, .button = .down }, .{ .char = 'e' }));
-    // A free key replaces the button's old key, which becomes free.
     try testing.expectEqual(null, m.bind(.{ .port = 0, .button = .down }, .{ .char = 'q' }));
     try testing.expectEqual(null, m.find(.{ .char = 'e' }));
 
@@ -340,7 +292,6 @@ test "add and remove controllers within bounds" {
     _ = m.bind(.{ .port = 1, .button = .a }, .{ .char = 'm' });
     try m.removeLast();
     try testing.expectEqual(1, m.len);
-    // A removed controller comes back unbound.
     try m.addController();
     try testing.expect(!m.controllers[1].bound());
 

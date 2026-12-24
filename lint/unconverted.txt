@@ -18,13 +18,6 @@ scripts/stress-tests.sh
 scripts/test_runner.zig
 src/audio/ma_shim.c
 src/browse.zig
-src/browse/Browser.zig
-src/browse/Installer.zig
-src/browse/Listing.zig
-src/browse/pathinput.zig
-src/browse/Reader.zig
-src/browse/smoke_test.zig
-src/browse/View.zig
 src/cli.zig
 src/config/lua_shim.c
 src/control/client.zig
@@ -42,12 +35,6 @@ src/control/rundir.zig
 src/control/Server.zig
 src/control/sock.zig
 src/control/Sync.zig
-src/controls/file.zig
-src/controls/Host.zig
-src/controls/map.zig
-src/controls/Screen.zig
-src/controls/Store.zig
-src/controls/View.zig
 src/detect_cmd.zig
 src/lib.zig
 src/libretro/core_log.c

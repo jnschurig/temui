@@ -1,32 +1,3 @@
-//! The ROM browser's state machine: `keys.Input` in, `Effect`s out, in
-//! `Modes`' style. Pure: time is passed in, directories are read by the app
-//! (through the `Reader`) and handed back with `listingReady` or
-//! `readFailed`, and nothing here touches the terminal.
-//!
-//! It holds the current logical directory, what was read of it (a
-//! `Listing`, or why it can't be read), the entries the filter leaves
-//! visible, the selection and scroll, and at most one pending read. While a
-//! read is pending the previous listing stays: moving still works, Esc
-//! abandons the read, and keys that would start another read or a launch
-//! are ignored until it ends. A read the path prompt asks for (Tab, or
-//! Enter on a path) replaces a pending one instead.
-//!
-//! Layers, bottom to top (D15), each backed out of by Esc:
-//!   - the pending read, then a kept search filter;
-//!   - a prompt: search (`/`) or path (`:`), which takes every key but the
-//!     arrows, PgUp/PgDn and Ctrl-C;
-//!   - the leader menu (`input.leader`, Space by default): the leader is
-//!     checked ahead of every table, but a printable leader is typed in
-//!     the prompts;
-//!   - at most one box (help, a confirmation, install progress, an error),
-//!     which consumes every key.
-//! A transient notice and the Ctrl-C prompt let keys through. Ctrl-C reaches
-//! the quit confirmation from every layer.
-//!
-//! Keys are dispatched only through the tables (`common_keys`,
-//! `browse_keys`, `search_keys`, `path_keys`, `help_keys`), which the help
-//! overlay is generated from, so the help can't drift from the bindings.
-
 const std = @import("std");
 const time = @import("../time.zig");
 const builtin = @import("builtin");
@@ -50,9 +21,7 @@ const log = std.log.scoped(.browse);
 
 const Browser = @This();
 
-/// How long a read runs before the list area says it is reading.
 pub const reading_notice_ns: i96 = 250 * std.time.ns_per_ms;
-/// How long a notice shows.
 const notice_ns: i96 = 3 * std.time.ns_per_s;
 
 const busy_text = "Still reading another directory; try again in a moment";
@@ -67,88 +36,55 @@ pub const unsigned_note = "macOS builds are unsigned: trusted on first download.
 
 pub const Config = struct {
     os: Os = builtin.os.tag,
-    /// For `~` in the path prompt: `$HOME`, or `%USERPROFILE%` on Windows.
     home: ?[]const u8 = null,
-    /// Opens and closes the menu (`input.leader`).
     leader: leader.Key = .space,
-    /// `roms.dir`, absolute and logical: where `~` goes. Null: not set.
     roms_dir: ?[]const u8 = null,
 };
 
 const no_roms_dir_text = "No ROM directory: set roms.dir in config.lua, or pass --roms.dir <path>";
 
-/// Which entry to select once a read is done.
 pub const Select = union(enum) {
     first,
-    /// The entry with this name, else the first. Owned by the browser.
     name: []const u8,
 };
 
 pub const Effect = union(enum) {
-    /// Anything shown changed: redraw.
     redraw,
-    /// Read this directory (absolute, logical) and answer with
-    /// `listingReady` or `readFailed`, or `readBusy` if the reader can't
-    /// start. Valid until the read ends. Enter in the path prompt asks for
-    /// one too, to learn what the path is without a stat on the main loop.
     read_dir: []const u8,
-    /// As `read_dir`, with hidden entries (`include_hidden`): the path
-    /// prompt's Tab completion.
     complete: []const u8,
-    /// Abandon the current read (Esc while reading, or a read the path
-    /// prompt asks for in its place). Comes before the effect that replaces
-    /// it.
     abandon_read,
-    /// Launch this ROM (absolute, logical). Valid until the next call.
     launch: []const u8,
-    /// Return to the loaded game.
     resume_game,
-    /// Show the controls screen (leader `c`).
     open_controls,
-    /// The install confirmation was accepted: install, then launch.
     install,
-    /// The install confirmation was declined: drop the launch.
     install_declined,
-    /// Esc on the install progress box: set the installer's cancel flag.
     cancel_install,
-    /// Quit (confirmed).
     quit,
 };
 
 pub const Effects = effects.Effects(Effect, 16);
 
-// ---- Key tables --------------------------------------------------------
-
 pub const Action = enum {
-    // Moving.
     down,
     up,
     first,
     last,
     page_down,
     page_up,
-    // Navigating.
     enter_dir,
     open,
     parent,
     reread,
-    /// `~`: the ROM directory (`roms.dir`).
     roms_dir,
     back_to_game,
-    // Layers.
     search,
     path,
     help,
     menu,
-    /// Space `c`: the controls screen.
     controls,
-    /// Esc: back out one layer.
     back,
-    /// Space `q`: the quit prompt.
     quit,
-    /// Ctrl-C: the quit prompt's shortcut (twice).
     ctrl_c,
-    // Prompts.
     type,
     backspace,
     clear,
@@ -164,12 +100,10 @@ pub const HelpSection = Keys.HelpSection;
 const actionFor = Keys.actionFor;
 pub const bindingFor = Keys.bindingFor;
 
-/// Keys every context takes, ahead of its own table.
 const common_keys = [_]Binding{
     .{ .keys = &.{.{ .ctrl = 'c' }}, .label = "quit (twice, or Enter at the prompt)", .action = .ctrl_c },
 };
 
-/// The browser's keys with no prompt or box open.
 pub const browse_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "up", .action = .up },
@@ -190,7 +124,6 @@ pub const browse_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "clear the search / cancel a read / back to the game", .action = .back },
 };
 
-/// The arrows and page keys, which pass through the prompts.
 const passthrough_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .down }}, .label = "down", .action = .down },
     .{ .keys = &.{.{ .named = .up }}, .label = "up", .action = .up },
@@ -198,7 +131,6 @@ const passthrough_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .page_up }}, .label = "page up", .action = .page_up },
 };
 
-/// The search prompt's keys (`/`).
 pub const search_keys = [_]Binding{
     .{ .keys = &.{.printable}, .label = "type (Space separates terms)", .action = .type },
     .{ .keys = &.{.{ .named = .backspace }}, .label = "delete a character", .action = .backspace },
@@ -207,7 +139,6 @@ pub const search_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "clear the filter", .action = .back },
 } ++ passthrough_keys;
 
-/// The path prompt's keys (`:`).
 pub const path_keys = [_]Binding{
     .{ .keys = &.{.printable}, .label = "type", .action = .type },
     .{ .keys = &.{.{ .named = .backspace }}, .label = "delete a character", .action = .backspace },
@@ -219,7 +150,6 @@ pub const path_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "cancel", .action = .back },
 } ++ passthrough_keys;
 
-/// The help box's keys: it scrolls, since it is taller than most windows.
 const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "scroll down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "scroll up", .action = .up },
@@ -230,7 +160,6 @@ const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
 };
 
-/// The help overlay's contents, in order.
 pub const help_sections = [_]HelpSection{
     .{ .title = "Browse", .bindings = &(browse_keys ++ common_keys) },
     .{ .title = "Search (/)", .bindings = &search_keys },
@@ -269,38 +198,24 @@ fn menuFor(comptime loaded: bool) []const MenuItem {
     }
 }
 
-/// The leader menu, without and with a loaded game.
 const menu_items = menuFor(false)[0..].*;
 pub const menu_items_loaded = menuFor(true)[0..].*;
 
-// ---- State -------------------------------------------------------------
-
 pub const Content = union(enum) {
-    /// Nothing read yet.
     none,
     listing: Listing,
-    /// The directory couldn't be read.
     failed: anyerror,
 };
 
 const Pending = struct {
-    /// Owned.
     path: []u8,
     select: Select,
     since: i96,
-    /// Entries seen so far (`readProgress`).
     entries: u32 = 0,
-    /// The reading notice is due (250 ms in) and has been drawn.
     shown: bool = false,
-    /// A completion read (`complete`): the prompt text it completes (owned)
-    /// and the length of its last component.
     completion: ?struct { text: []u8, prefix_len: usize } = null,
-    /// Enter in the path prompt: `path` is what was entered. A directory
-    /// becomes current; `error.NotDir` means a file, launched if it is a
-    /// ROM; anything else is said in the prompt.
     path_enter: bool = false,
 
-    /// The path prompt asked for it: Esc cancels the read, not the prompt.
     fn forPrompt(p: Pending) bool {
         return p.completion != null or p.path_enter;
     }
@@ -311,11 +226,8 @@ const Notice = struct {
     until: i96,
 };
 
-/// The loaded game, if any.
 pub const Loaded = struct {
-    /// The ROM's logical path. Owned.
     path: []u8,
-    /// Its name, for the switch confirmation. Owned.
     name: []u8,
 };
 
@@ -326,14 +238,12 @@ pub const BoxKind = enum {
     install,
     installing,
     err,
-    /// The Ctrl-C prompt (transient: keys pass).
     ctrl_c,
 };
 
 const Box = union(BoxKind) {
     help,
     quit,
-    /// The ROM to launch. Owned.
     switch_game: []u8,
     install,
     installing: struct { received: u64 = 0, total: ?u64 = null },
@@ -343,9 +253,7 @@ const Box = union(BoxKind) {
 
 pub const BoxView = struct {
     kind: BoxKind,
-    /// The text. Empty for help, which `help_sections` describes.
     lines: []const []const u8,
-    /// Consumes every key.
     modal: bool,
 };
 
@@ -354,47 +262,35 @@ const max_box_lines = 6;
 pub const Context = enum { browse, search, path };
 
 const Search = struct {
-    /// The entry selected before the search, restored by Esc. Owned.
     prev: ?[]u8,
 };
 
 const PathPrompt = struct {
     text: std.ArrayList(u8) = .empty,
-    /// Several candidates from the last Tab.
     cycle: ?pathinput.Cycle = null,
-    /// "no matches", or why Enter or Tab failed. Owned.
     msg: ?[]u8 = null,
 };
 
 gpa: Allocator,
 config: Config,
-/// The current directory (logical, owned); null before the first read ends.
 dir: ?[]u8 = null,
 content: Content = .none,
-/// Indexes into the listing's entries that the filter leaves.
 visible: std.ArrayList(usize) = .empty,
-/// The selection and scroll, over `visible`.
 cursor: ListCursor = .{},
-/// The search filter, owned (empty: none).
 filter: std.ArrayList(u8) = .empty,
 pending: ?Pending = null,
 notice: ?Notice = null,
 notice_buf: [512]u8 = undefined,
 loaded: ?Loaded = null,
-/// The path of the last `launch` effect.
 launch_path: ?[]u8 = null,
 search: ?Search = null,
 path_prompt: ?PathPrompt = null,
 menu_open: bool = false,
 box: ?Box = null,
-/// The box's text: `box_lines` slice `box_buf` (owned) or static text.
 box_buf: ?[]u8 = null,
 box_lines: [max_box_lines][]const u8 = undefined,
 box_len: usize = 0,
-/// When the Ctrl-C prompt goes away, while it shows.
 ctrl_c_until: ?i96 = null,
-/// The help box's first line shown. The view clamps it to the help's
-/// length (`clampHelpScroll`), which depends on the window.
 help_scroll: usize = 0,
 
 pub fn init(gpa: Allocator, config: Config) Browser {
@@ -415,19 +311,11 @@ pub fn deinit(b: *Browser) void {
     b.* = undefined;
 }
 
-// ---- The app's calls ---------------------------------------------------
-
-/// Reads `dir` (absolute, logical) and selects `select` there: startup,
-/// and the return from a game. Ignored while a read is pending.
 pub fn open(b: *Browser, dir: []const u8, select: Select, now: i96, out: *Effects) Allocator.Error!void {
     if (b.pending != null) return;
     try b.requestRead(try b.gpa.dupe(u8, dir), select, now, out);
 }
 
-/// The pending read is done, and `listing` is now owned by the browser. A
-/// directory read replaces what was shown and applies the pending
-/// selection; a completion read completes the path prompt's text; the path
-/// prompt's Enter on a directory closes the prompt and goes there.
 pub fn listingReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Error!void {
     const p = b.pending.?;
     if (p.completion != null) return b.completionReady(listing, out);
@@ -455,10 +343,6 @@ pub fn listingReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Erro
     out.push(.redraw);
 }
 
-/// The pending read failed. A directory read makes the directory current,
-/// showing why it can't be read (`h` still goes up from it); a completion
-/// read says so in the path prompt; the path prompt's Enter launches a ROM
-/// file or says why it can't go there.
 pub fn readFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!void {
     const p = b.pending.?;
     if (p.path_enter) return b.pathEnterFailed(err, out);
@@ -479,16 +363,12 @@ pub fn readFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!voi
     out.push(.redraw);
 }
 
-/// The app gave up on the pending read (the startup fallback): it is
-/// dropped, and what was shown stays. The app abandons it in the `Reader`.
 pub fn dropRead(b: *Browser, out: *Effects) void {
     if (b.pending == null) return;
     b.dropPending();
     out.push(.redraw);
 }
 
-/// The reader couldn't start the pending read: it is dropped, and a notice
-/// says so.
 pub fn readBusy(b: *Browser, now: i96, out: *Effects) void {
     log.info("reader busy: not reading {f}", .{text.escaped(b.pending.?.path)});
     b.dropPending();
@@ -496,7 +376,6 @@ pub fn readBusy(b: *Browser, now: i96, out: *Effects) void {
     out.push(.redraw);
 }
 
-/// The pending read has seen `entries` entries so far.
 pub fn readProgress(b: *Browser, entries: u32, now: i96, out: *Effects) void {
     const p = &(b.pending orelse return);
     if (p.entries == entries) return;
@@ -505,10 +384,6 @@ pub fn readProgress(b: *Browser, entries: u32, now: i96, out: *Effects) void {
     if (p.shown) out.push(.redraw);
 }
 
-/// Enter in the path prompt on something that isn't a readable directory.
-/// A file (`error.NotDir`) is launched if its extension is a ROM's, as Enter
-/// in the list does; anything else keeps the prompt open and says why. A
-/// path whose parent is a file is `NotDir` too, and fails at launch.
 fn pathEnterFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!void {
     const p = b.pending.?;
     b.pending = null;
@@ -535,20 +410,16 @@ fn pathEnterFailed(b: *Browser, err: anyerror, out: *Effects) Allocator.Error!vo
     }
 }
 
-/// Shows `msg` as a notice for 3 s from `now` (cut to fit its buffer).
 pub fn setNotice(b: *Browser, msg: []const u8, now: i96) void {
     b.setNoticeFor(msg, now, notice_ns);
 }
 
-/// Shows `msg` as a notice for `duration` from `now`.
 pub fn setNoticeFor(b: *Browser, msg: []const u8, now: i96, duration: i96) void {
     const cut = text.utf8Cut(msg, b.notice_buf.len);
     @memcpy(b.notice_buf[0..cut.len], cut);
     b.notice = .{ .len = cut.len, .until = now + duration };
 }
 
-/// Asks before installing `core` for a launch: Enter emits `install`, any
-/// other key `install_declined`. `unsigned` adds the macOS note (D4).
 pub fn askInstall(b: *Browser, core: []const u8, unsigned: bool, out: *Effects) Allocator.Error!void {
     const first = try b.gpa.print("Install {s} from the libretro buildbot?", .{core});
     if (unsigned) {
@@ -556,15 +427,12 @@ pub fn askInstall(b: *Browser, core: []const u8, unsigned: bool, out: *Effects) 
     } else b.openBox(.install, &.{ first, install_hint }, first, out);
 }
 
-/// The install has started: a progress box until `installEnded`. Esc on it
-/// emits `cancel_install` and closes it at once.
 pub fn installStarted(b: *Browser, core: []const u8, out: *Effects) Allocator.Error!void {
     const first = try b.gpa.print("Installing {s}", .{core});
     b.openBox(.{ .installing = .{} }, &.{ first, "", installing_hint }, first, out);
     try b.formatProgress();
 }
 
-/// The install has downloaded `received` of `total` bytes.
 pub fn installProgress(b: *Browser, received: u64, total: ?u64, out: *Effects) Allocator.Error!void {
     const box = if (b.box) |*x| x else return;
     if (box.* != .installing) return;
@@ -575,14 +443,12 @@ pub fn installProgress(b: *Browser, received: u64, total: ?u64, out: *Effects) A
     out.push(.redraw);
 }
 
-/// The install has ended, either way: the progress box closes.
 pub fn installEnded(b: *Browser, out: *Effects) void {
     const box = b.box orelse return;
     if (box != .installing) return;
     b.closeBox(out);
 }
 
-/// An error box with `lines` (copied); any key closes it.
 pub fn showError(b: *Browser, lines: []const []const u8, out: *Effects) Allocator.Error!void {
     std.debug.assert(lines.len <= max_box_lines);
     const buf = try std.mem.concat(b.gpa, u8, lines);
@@ -595,12 +461,10 @@ pub fn showError(b: *Browser, lines: []const []const u8, out: *Effects) Allocato
     b.openBox(.err, slices[0..lines.len], buf, out);
 }
 
-/// The list area's height in rows.
 pub fn setListRows(b: *Browser, rows: usize) void {
     b.cursor.setRows(rows, b.visible.items.len);
 }
 
-/// A game is loaded from `rom` (logical path), named `name`.
 pub fn setLoaded(b: *Browser, rom: []const u8, name: []const u8) Allocator.Error!void {
     const p = try b.gpa.dupe(u8, rom);
     errdefer b.gpa.free(p);
@@ -615,8 +479,6 @@ pub fn clearLoaded(b: *Browser) void {
     b.gpa.free(l.name);
     b.loaded = null;
 }
-
-// ---- Input -------------------------------------------------------------
 
 pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator.Error!void {
     b.tick(now, out);
@@ -640,8 +502,6 @@ pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator
         if (e.kind == .press) try b.menuKey(e, now, out);
         return;
     }
-    // The leader, ahead of every table; in a prompt a printable leader is
-    // typed instead. Its repeats do nothing.
     const lead = b.config.leader;
     if (leader.matches(lead, e) and (b.context() == .browse or !leader.printable(lead))) {
         if (e.kind == .press) try b.run(.menu, e, now, out);
@@ -652,7 +512,6 @@ pub fn handle(b: *Browser, input: keys.Input, now: i96, out: *Effects) Allocator
         .search => actionFor(&search_keys, e),
         .path => actionFor(&path_keys, e),
     } orelse return;
-    // A held key repeats moving and editing, never opening a layer.
     if (e.kind == .repeat and !repeats(action)) return;
     try b.run(action, e, now, out);
 }
@@ -664,8 +523,6 @@ fn repeats(a: Action) bool {
     };
 }
 
-/// Expires the notice and the Ctrl-C prompt, and shows the reading notice
-/// once it is due.
 pub fn tick(b: *Browser, now: i96, out: *Effects) void {
     if (b.notice) |n| if (now >= n.until) {
         b.notice = null;
@@ -681,7 +538,6 @@ pub fn tick(b: *Browser, now: i96, out: *Effects) void {
     };
 }
 
-/// When `tick` next has work, if ever.
 pub fn nextDeadline(b: *const Browser) ?i96 {
     const notice = if (b.notice) |n| n.until else null;
     const reading_due = if (b.pending) |p| if (!p.shown) p.since + reading_notice_ns else null else null;
@@ -697,7 +553,6 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
         .page_down => b.moveBy(@intCast(b.cursor.rows), out),
         .page_up => b.moveBy(-@as(isize, @intCast(b.cursor.rows)), out),
         .enter_dir, .open, .parent, .reread, .roms_dir => {
-            // One read at a time; a launch waits for the read too.
             if (b.pending != null) return;
             switch (a) {
                 .enter_dir => try b.enterSelected(false, now, out),
@@ -748,9 +603,6 @@ fn run(b: *Browser, a: Action, e: keys.Event, now: i96, out: *Effects) Allocator
     }
 }
 
-/// Esc with no box or menu open: the prompt, then the kept filter, then
-/// the pending read, then back to the loaded game (as `i`). With nothing
-/// open and no game loaded it does nothing (D15).
 fn back(b: *Browser, out: *Effects) Allocator.Error!void {
     switch (b.context()) {
         .search => {
@@ -766,8 +618,6 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
         },
         .path => {
             if (b.pending) |p| if (p.forPrompt()) {
-                // A completion or Enter read belongs to the prompt: Esc
-                // cancels it first, and the prompt stays.
                 b.abandonPending(out);
                 return;
             };
@@ -794,9 +644,6 @@ fn back(b: *Browser, out: *Effects) Allocator.Error!void {
     }
 }
 
-/// The menu (opened in a prompt by a leader that isn't printable) asked
-/// for the other prompt: the search keeps its filter, as Enter does, and
-/// the path prompt goes with its read.
 fn leavePrompt(b: *Browser, out: *Effects) void {
     switch (b.context()) {
         .browse => {},
@@ -815,7 +662,6 @@ fn abandonPending(b: *Browser, out: *Effects) void {
     out.push(.redraw);
 }
 
-/// A read the path prompt asks for replaces a pending one.
 fn supersedePending(b: *Browser, out: *Effects) void {
     if (b.pending != null) b.abandonPending(out);
 }
@@ -831,8 +677,6 @@ fn ctrlC(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
         out.push(.quit);
         return;
     };
-    // Closes the menu and any box but the install's progress, which the
-    // prompt covers while it shows. A confirmation counts as declined.
     b.menu_open = false;
     if (b.box) |box| switch (box) {
         .installing, .ctrl_c => {},
@@ -851,7 +695,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
     const named: ?keys.Named = if (e.key == .named and !e.mods.chord()) e.key.named else null;
     const enter = named == .enter;
     switch (b.box.?) {
-        .help => unreachable, // `helpKey`
+        .help => unreachable,
         .quit => if (common.confirmsQuit(e)) {
             log.info("quit confirmed", .{});
             out.push(.quit);
@@ -886,7 +730,7 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
             out.push(.cancel_install);
         },
         .err => b.closeBox(out),
-        .ctrl_c => unreachable, // never in `box`
+        .ctrl_c => unreachable,
     }
 }
 
@@ -896,7 +740,6 @@ fn takeSwitchTarget(b: *Browser) []u8 {
     return target;
 }
 
-/// The help box: scrolling (held keys repeat) and closing.
 fn helpKey(b: *Browser, e: keys.Event, out: *Effects) void {
     const a = actionFor(&help_keys, e) orelse return;
     if (e.kind == .repeat and !repeats(a)) return;
@@ -908,7 +751,6 @@ fn helpKey(b: *Browser, e: keys.Event, out: *Effects) void {
         .page_down => b.help_scroll +|= page,
         .page_up => b.help_scroll -|= page,
         .first => b.help_scroll = 0,
-        // The view clamps it to the last page.
         .last => b.help_scroll = std.math.maxInt(usize),
         .back => return b.closeBox(out),
         else => unreachable,
@@ -916,8 +758,6 @@ fn helpKey(b: *Browser, e: keys.Event, out: *Effects) void {
     if (b.help_scroll != old) out.push(.redraw);
 }
 
-/// The help box shows `max + 1` positions (`0..max`): keeps the scroll in
-/// them. Called by the view, which knows how many lines fit.
 pub fn clampHelpScroll(b: *Browser, max: usize) void {
     b.help_scroll = @min(b.help_scroll, max);
 }
@@ -950,7 +790,6 @@ fn moveTo(b: *Browser, i: usize, out: *Effects) void {
     if (b.cursor.moveTo(b.visible.items.len, i)) out.push(.redraw);
 }
 
-/// `l` (dirs only) or Enter (`launch_roms`) on the selected entry.
 fn enterSelected(b: *Browser, launch_roms: bool, now: i96, out: *Effects) Allocator.Error!void {
     const e = b.selected() orelse return;
     const dir = b.dir.?;
@@ -961,8 +800,6 @@ fn enterSelected(b: *Browser, launch_roms: bool, now: i96, out: *Effects) Alloca
     try b.launchOrSwitch(try path.join(b.gpa, dir, e.name, b.config.os), e.stem(), out);
 }
 
-/// Launches `rom` (owned), or returns to it if it is the loaded game, or
-/// asks first if another game is loaded.
 fn launchOrSwitch(b: *Browser, rom: []u8, stem: []const u8, out: *Effects) Allocator.Error!void {
     if (b.loaded) |l| {
         if (std.mem.eql(u8, l.path, rom)) {
@@ -993,8 +830,6 @@ fn reread(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     try b.requestRead(again, select, now, out);
 }
 
-/// `~`: reads `roms.dir`; a missing one fails as any read does. Unset, a
-/// notice says how to set it.
 fn goRomsDir(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     const dir = b.config.roms_dir orelse {
         log.info("~: no roms.dir set", .{});
@@ -1006,7 +841,6 @@ fn goRomsDir(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     try b.requestRead(try b.gpa.dupe(u8, dir), .first, now, out);
 }
 
-/// Takes ownership of `dir` and of `select`'s name.
 fn requestRead(b: *Browser, dir: []u8, select: Select, now: i96, out: *Effects) Allocator.Error!void {
     std.debug.assert(b.pending == null);
     b.pending = .{ .path = dir, .select = select, .since = now };
@@ -1014,7 +848,6 @@ fn requestRead(b: *Browser, dir: []u8, select: Select, now: i96, out: *Effects) 
     out.push(.{ .read_dir = dir });
 }
 
-/// Takes ownership of `rom`.
 fn emitLaunch(b: *Browser, rom: []u8, out: *Effects) void {
     if (b.launch_path) |p| b.gpa.free(p);
     b.launch_path = rom;
@@ -1022,14 +855,11 @@ fn emitLaunch(b: *Browser, rom: []u8, out: *Effects) void {
     out.push(.{ .launch = rom });
 }
 
-/// Takes ownership of `rom`.
 fn openSwitchConfirm(b: *Browser, rom: []u8, other: []const u8, out: *Effects) Allocator.Error!void {
     errdefer b.gpa.free(rom);
     const buf = try b.gpa.print("Stop {s} and launch {s}? Unsaved progress is lost.", .{ b.loaded.?.name, other });
     b.openBox(.{ .switch_game = rom }, &.{ buf, common.confirm_hint }, buf, out);
 }
-
-// ---- Prompts -----------------------------------------------------------
 
 fn openSearch(b: *Browser, out: *Effects) Allocator.Error!void {
     const prev: ?[]u8 = if (b.selected()) |e| try b.gpa.dupe(u8, e.name) else null;
@@ -1077,7 +907,6 @@ fn editPrompt(b: *Browser, edit: Edit, out: *Effects) Allocator.Error!void {
     } else try b.applyFilter(out);
 }
 
-/// The path prompt's text changed by hand: the cycle and message go.
 fn promptEdited(b: *Browser, pp: *PathPrompt) void {
     if (pp.cycle) |*c| c.deinit(b.gpa);
     pp.cycle = null;
@@ -1085,8 +914,6 @@ fn promptEdited(b: *Browser, pp: *PathPrompt) void {
     pp.msg = null;
 }
 
-/// Enter in a prompt: search keeps the filter, the path prompt reads what
-/// was entered (see `Pending.path_enter`).
 fn accept(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     switch (b.context()) {
         .search => {
@@ -1108,9 +935,6 @@ fn accept(b: *Browser, now: i96, out: *Effects) Allocator.Error!void {
     }
 }
 
-/// Tab (`forward`) or Shift-Tab (`back`) in the path prompt: the next
-/// candidate while cycling, else a completion read of the directory the
-/// text names.
 fn complete(b: *Browser, dir: pathinput.Cycle.Direction, now: i96, out: *Effects) Allocator.Error!void {
     const pp = &b.path_prompt.?;
     if (pp.cycle) |*c| if (c.continues(pp.text.items)) {
@@ -1144,7 +968,6 @@ fn completionReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Error
     const req = b.pending.?.completion.?;
     defer b.dropPending();
     const pp = if (b.path_prompt) |*x| x else return;
-    // Typed over meanwhile: the result is stale.
     if (!std.mem.eql(u8, pp.text.items, req.text)) return;
 
     var c = try pathinput.complete(b.gpa, req.text, req.text[req.text.len - req.prefix_len ..], &l, b.config.os);
@@ -1162,8 +985,6 @@ fn completionReady(b: *Browser, listing: Listing, out: *Effects) Allocator.Error
     pp.cycle = .init(c);
 }
 
-/// The directory a relative path in the prompt is resolved against: the
-/// current one, or the one being read before the first read ends.
 fn baseDir(b: *const Browser) ?[]const u8 {
     if (b.dir) |d| return d;
     if (b.pending) |p| if (!p.forPrompt()) return p.path;
@@ -1182,8 +1003,6 @@ fn setPromptMsg(b: *Browser, comptime fmt: []const u8, args: anytype) Allocator.
     pp.msg = m;
 }
 
-/// After a search edit: refilter, keeping the selected entry if it still
-/// matches, else selecting the first match.
 fn applyFilter(b: *Browser, out: *Effects) Allocator.Error!void {
     const keep = b.selectedIndex();
     try b.refilter();
@@ -1191,16 +1010,12 @@ fn applyFilter(b: *Browser, out: *Effects) Allocator.Error!void {
     out.push(.redraw);
 }
 
-// ---- Queries -----------------------------------------------------------
-
-/// Which keys apply: the open prompt's, else the browser's.
 pub fn context(b: *const Browser) Context {
     if (b.path_prompt != null) return .path;
     if (b.search != null) return .search;
     return .browse;
 }
 
-/// The selected entry, if any is visible.
 fn selected(b: *const Browser) ?Listing.Entry {
     const l = switch (b.content) {
         .listing => |*l| l,
@@ -1210,7 +1025,6 @@ fn selected(b: *const Browser) ?Listing.Entry {
     return l.entries[b.visible.items[b.cursor.sel]];
 }
 
-/// The directory's entry count (the status line's total).
 pub fn entryCount(b: *const Browser) usize {
     return switch (b.content) {
         .listing => |l| l.entries.len,
@@ -1218,8 +1032,6 @@ pub fn entryCount(b: *const Browser) usize {
     };
 }
 
-/// The entry count for the reading notice, once `tick` has found it due
-/// (250 ms into the read).
 pub fn readingNotice(b: *const Browser) ?u32 {
     const p = b.pending orelse return null;
     return if (p.shown) p.entries else null;
@@ -1230,31 +1042,25 @@ pub fn noticeText(b: *const Browser) ?[]const u8 {
     return b.notice_buf[0..n.len];
 }
 
-/// The leader menu's items while it is open.
 pub fn menu(b: *const Browser) []const MenuItem {
     return if (b.loaded != null) &menu_items_loaded else &menu_items;
 }
 
-/// The box to draw: the Ctrl-C prompt while it shows, else the open box.
 pub fn boxView(b: *const Browser) ?BoxView {
     if (b.ctrl_c_until != null) return .{ .kind = .ctrl_c, .lines = &common.ctrl_c_text, .modal = false };
     const box = b.box orelse return null;
     return .{ .kind = box, .lines = b.box_lines[0..b.box_len], .modal = true };
 }
 
-/// The directory the header shows: the current one, or the one being read
-/// before the first read ends.
 pub fn headerDir(b: *const Browser) ?[]const u8 {
     return b.baseDir();
 }
 
-/// The search filter once the search prompt has closed and kept it.
 pub fn keptFilter(b: *const Browser) ?[]const u8 {
     if (b.search != null or b.filter.items.len == 0) return null;
     return b.filter.items;
 }
 
-/// The entries the filter leaves, in order.
 pub fn visibleCount(b: *const Browser) usize {
     return b.visible.items.len;
 }
@@ -1263,7 +1069,6 @@ pub fn visibleEntry(b: *const Browser, i: usize) Listing.Entry {
     return b.content.listing.entries[b.visible.items[i]];
 }
 
-/// The selection's index into the visible entries, and the first one shown.
 pub fn selection(b: *const Browser) ListCursor {
     return b.cursor;
 }
@@ -1273,7 +1078,6 @@ pub fn loadedName(b: *const Browser) ?[]const u8 {
     return l.name;
 }
 
-/// The path prompt's text, or the search query while searching.
 pub fn promptText(b: *const Browser) ?[]const u8 {
     return switch (b.context()) {
         .path => b.path_prompt.?.text.items,
@@ -1282,23 +1086,17 @@ pub fn promptText(b: *const Browser) ?[]const u8 {
     };
 }
 
-/// The path prompt's message: "no matches", or why Tab or Enter failed.
 pub fn promptMessage(b: *const Browser) ?[]const u8 {
     const pp = b.path_prompt orelse return null;
     return pp.msg;
 }
 
-/// The completion candidates the list area shows, and the one picked by
-/// cycling, if any.
 pub fn candidates(b: *const Browser) ?struct { items: []const pathinput.Candidate, current: ?usize } {
     const pp = b.path_prompt orelse return null;
     const c = pp.cycle orelse return null;
     return .{ .items = c.completion.candidates, .current = c.index };
 }
 
-// ---- Internals ---------------------------------------------------------
-
-/// The listing index of the selected entry.
 fn selectedIndex(b: *const Browser) ?usize {
     if (b.content != .listing or b.visible.items.len == 0) return null;
     return b.visible.items[b.cursor.sel];
@@ -1308,14 +1106,12 @@ fn isCurrentDir(b: *const Browser, p: []const u8) bool {
     return if (b.dir) |d| std.mem.eql(u8, d, p) else false;
 }
 
-/// Takes ownership of `p`. A different directory clears the filter.
 fn setDir(b: *Browser, p: []u8, same: bool) void {
     if (b.dir) |d| b.gpa.free(d);
     b.dir = p;
     if (!same) {
         b.filter.clearRetainingCapacity();
         b.cursor.scroll = 0;
-        // Nothing from before the search is left to restore.
         if (b.search) |*s| if (s.prev) |prev| {
             b.gpa.free(prev);
             s.prev = null;
@@ -1334,7 +1130,6 @@ fn refilter(b: *Browser) Allocator.Error!void {
     }
 }
 
-/// The listing index of the entry named `name`.
 fn entryIndexOf(b: *const Browser, name: []const u8) ?usize {
     return switch (b.content) {
         .listing => |*l| l.find(name),
@@ -1351,8 +1146,6 @@ fn visibleIndexOf(b: *const Browser, name: []const u8) ?usize {
     return null;
 }
 
-/// Opens `box` with `lines` (copied into `box_lines`; they slice `buf`,
-/// which the box takes ownership of, or static text). Closes the menu.
 fn openBox(b: *Browser, box: Box, lines: []const []const u8, buf: ?[]u8, out: *Effects) void {
     std.debug.assert(lines.len <= max_box_lines);
     b.dropBox();
@@ -1370,15 +1163,13 @@ fn closeBox(b: *Browser, out: *Effects) void {
     out.push(.redraw);
 }
 
-/// Rewrites the progress box's second line.
 fn formatProgress(b: *Browser) Allocator.Error!void {
     const p = b.box.?.installing;
     var tmp: [64]u8 = undefined;
     const progress = (if (p.total) |t|
         std.mem.print(&tmp, "{d} KiB of {d} KiB", .{ p.received / 1024, t / 1024 })
     else
-        std.mem.print(&tmp, "{d} KiB", .{p.received / 1024})) catch unreachable; // u64s fit
-    // The first line slices the old buffer: copy it before freeing.
+        std.mem.print(&tmp, "{d} KiB", .{p.received / 1024})) catch unreachable;
     const first = b.box_lines[0];
     const buf = try std.mem.concat(b.gpa, u8, &.{ first, progress });
     b.gpa.free(b.box_buf.?);
@@ -1434,25 +1225,19 @@ fn freeSelect(b: *Browser, s: Select) void {
     }
 }
 
-/// The ROM's name without its directory or extension.
 fn romStem(rom: []const u8, os: Os) []const u8 {
     const name = if (path.parent(rom, os)) |p| p.child_name else rom;
     return name[0 .. name.len - std.Io.Dir.path.extension(name).len];
 }
 
-// ---- Tests -------------------------------------------------------------
-
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 const ms = std.time.ns_per_ms;
 
-/// A listing of `names`, in the order given: a trailing `/` makes a
-/// directory (the `/` is dropped), anything else a ROM.
 const Harness = struct {
     b: Browser,
     out: Effects = .{},
     t: i96 = 0,
-    /// The last `read_dir` asked for, owned by the harness.
     asked: ?[]u8 = null,
 
     fn init() Harness {
@@ -1492,7 +1277,6 @@ const Harness = struct {
         return h.key(.named(n), @divTrunc(h.t, ms));
     }
 
-    /// Opens `dir` with `names` in it, as at startup.
     fn start(h: *Harness, dir: []const u8, names: []const []const u8) !void {
         h.out.clear();
         try h.b.open(dir, .first, h.t, &h.out);
@@ -1500,7 +1284,6 @@ const Harness = struct {
         try h.ready(names);
     }
 
-    /// Answers the pending read with `names`.
     fn ready(h: *Harness, names: []const []const u8) !void {
         h.out.clear();
         try h.b.listingReady(try Listing.fakeForTest(names), &h.out);
@@ -1537,7 +1320,6 @@ test "moving: bounds, first and last, paging, and scroll" {
     try h.start("/roms", &ten);
     try h.expectSelected("d0");
 
-    // Bounds: up at the top does nothing.
     try testing.expect(!has(try h.char('k'), .redraw));
     try testing.expect(has(try h.char('j'), .redraw));
     try h.expectSelected("d1");
@@ -1546,10 +1328,9 @@ test "moving: bounds, first and last, paging, and scroll" {
     _ = try h.named(.up);
     try h.expectSelected("d1");
 
-    // G and g are told apart by the produced character.
     _ = try h.key(.typed('G'), 0);
     try h.expectSelected("h.gb");
-    try testing.expectEqual(@as(usize, 5), h.b.cursor.scroll); // the last 5 rows show
+    try testing.expectEqual(@as(usize, 5), h.b.cursor.scroll);
     try testing.expect(!has(try h.char('j'), .redraw));
     _ = try h.char('g');
     try h.expectSelected("d0");
@@ -1559,7 +1340,6 @@ test "moving: bounds, first and last, paging, and scroll" {
     _ = try h.named(.home);
     try h.expectSelected("d0");
 
-    // A page is the list's height (5), clamped at the ends.
     _ = try h.named(.page_down);
     try h.expectSelected("d.gb");
     try testing.expectEqual(@as(usize, 1), h.b.cursor.scroll);
@@ -1571,13 +1351,11 @@ test "moving: bounds, first and last, paging, and scroll" {
     _ = try h.named(.page_up);
     try h.expectSelected("d0");
 
-    // Repeats move; releases don't.
     _ = try h.key(.{ .key = .{ .char = 'j' }, .kind = .repeat }, 0);
     try h.expectSelected("d1");
     _ = try h.key(.{ .key = .{ .char = 'j' }, .kind = .release }, 0);
     try h.expectSelected("d1");
 
-    // A smaller list keeps the selection on screen.
     _ = try h.named(.end);
     h.b.setListRows(2);
     try testing.expectEqual(@as(usize, 8), h.b.cursor.scroll);
@@ -1601,7 +1379,6 @@ test "l and Enter go into a directory and select its first entry" {
     _ = try h.char('j');
     try testing.expect(has(try h.char('l'), .read_dir));
     try h.expectAsked("/roms/snes");
-    // Still showing /roms until the read is done.
     try testing.expectEqualStrings("/roms", h.b.dir.?);
     try h.ready(&.{ "a.sfc", "b.sfc" });
     try testing.expectEqualStrings("/roms/snes", h.b.dir.?);
@@ -1645,7 +1422,6 @@ test "h selects the directory left, and does nothing at the root" {
     try testing.expectEqual(@as(usize, 0), (try h.char('h')).len);
     try testing.expectEqual(@as(usize, 0), (try h.named(.left)).len);
 
-    // The child may be gone by then: the first entry is selected.
     try h.start("/roms/snes", &.{"a.sfc"});
     _ = try h.char('h');
     try h.ready(&.{ "gb/", "nes/" });
@@ -1688,7 +1464,6 @@ test "Enter on the loaded ROM resumes it; on another it asks first" {
     try testing.expectEqualStrings("Stop Mario and launch Tetris? Unsaved progress is lost.", lines[0]);
     try testing.expectEqualStrings(common.confirm_hint, lines[1]);
 
-    // Any other key cancels, and is consumed.
     try testing.expect(!has(try h.char('j'), .launch));
     try testing.expect(h.b.boxView() == null);
     try h.expectSelected("Tetris.gb");
@@ -1707,10 +1482,8 @@ test "R re-reads, keeping the selection by name" {
     try h.expectAsked("/roms");
     try h.ready(&.{ "0.gb", "a.gb", "b.gb", "c.gb" });
     try h.expectSelected("b.gb");
-    // `r` alone isn't R.
     try testing.expectEqual(@as(usize, 0), (try h.char('r')).len);
 
-    // The selected entry gone: the selection stays where it was.
     _ = try h.char('R');
     try h.ready(&.{ "0.gb", "a.gb", "c.gb" });
     try h.expectSelected("c.gb");
@@ -1722,7 +1495,6 @@ test "~ goes to roms.dir, from the keys and the menu; unset, a notice says how t
     try h.start("/roms/gb", &.{"a.gb"});
     const tilde = shifted('`', '~');
 
-    // Unset: no read, a notice.
     const none = try h.key(tilde, 0);
     try testing.expect(!has(none, .read_dir));
     try testing.expectEqualStrings(no_roms_dir_text, h.b.noticeText().?);
@@ -1734,7 +1506,6 @@ test "~ goes to roms.dir, from the keys and the menu; unset, a notice says how t
     try testing.expectEqualStrings("/home/u/roms", h.b.dir.?);
     try h.expectSelected("gb");
 
-    // From the menu.
     _ = try h.char('l');
     try h.ready(&.{"a.gb"});
     _ = try h.char(' ');
@@ -1742,7 +1513,6 @@ test "~ goes to roms.dir, from the keys and the menu; unset, a notice says how t
     try testing.expect(!h.b.menu_open);
     try h.expectAsked("/home/u/roms");
 
-    // Missing: shown as unreadable, as any failed read.
     h.out.clear();
     const lv = logs.quiet();
     try h.b.readFailed(error.FileNotFound, &h.out);
@@ -1750,7 +1520,6 @@ test "~ goes to roms.dir, from the keys and the menu; unset, a notice says how t
     try testing.expectEqualStrings("/home/u/roms", h.b.dir.?);
     try testing.expectEqual(@as(anyerror, error.FileNotFound), h.b.content.failed);
 
-    // Typed in the prompts.
     _ = try h.char(':');
     _ = try h.key(tilde, 30);
     try testing.expectEqualStrings("~", h.b.path_prompt.?.text.items);
@@ -1792,7 +1561,6 @@ test "reading: the notice after 250 ms, Esc abandons and keeps the listing" {
     try testing.expect(has(h.out.slice(), .redraw));
     try testing.expectEqual(@as(?u32, 42), h.b.readingNotice());
 
-    // Moving works meanwhile; another read or a launch waits.
     _ = try h.key(.char('j'), 1400);
     try h.expectSelected("a.gb");
     try testing.expectEqual(@as(usize, 0), (try h.key(.named(.enter), 1400)).len);
@@ -1806,13 +1574,10 @@ test "reading: the notice after 250 ms, Esc abandons and keeps the listing" {
     try testing.expectEqual(@as(?u32, null), h.b.readingNotice());
     try testing.expectEqualStrings("/roms", h.b.dir.?);
     try h.expectSelected("a.gb");
-    // With nothing pending and no game loaded, Esc does nothing.
     try testing.expectEqual(@as(usize, 0), (try h.key(.named(.escape), 1600)).len);
-    // With a game loaded it goes back to it, as `i` does.
     try h.b.setLoaded("/roms/a.gb", "a");
     try testing.expect(has(try h.key(.named(.escape), 1650), .resume_game));
     h.b.clearLoaded();
-    // And reads work again.
     _ = try h.key(.char('k'), 1700);
     try testing.expect(has(try h.key(.char('l'), 1700), .read_dir));
 }
@@ -1861,15 +1626,11 @@ test "a truncated listing shows a notice" {
     try testing.expectEqualStrings(truncated_text, h.b.noticeText().?);
 }
 
-// ---- Prompts, overlays, key tables and help ----------------------------
-
 fn typeStr(h: *Harness, s: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(s)).iterator();
     while (it.nextCodepoint()) |c| _ = try h.char(c);
 }
 
-/// A key typed with Shift: `?` and `:` on a US layout (a letter is
-/// `Event.typed`).
 fn shifted(base: u21, c: u21) keys.Event {
     return .{ .key = .{ .char = base }, .shifted = c, .mods = .{ .shift = true } };
 }
@@ -1907,11 +1668,9 @@ test "search: every edit refilters; the selection keeps its entry or takes the f
 
     try testing.expect(has(try h.char('/'), .redraw));
     try testing.expectEqual(Context.search, h.b.context());
-    // `m` matches the selected entry: it stays.
     _ = try h.char('m');
     try expectVisible(&h, &.{ "Mario Kart.sfc", "Super Mario.sfc" });
     try h.expectSelected("Super Mario.sfc");
-    // j, k, ? and Space are typed; terms are ANDed, case-insensitively.
     try typeStr(&h, "ario k");
     try testing.expectEqualStrings("mario k", h.b.promptText().?);
     try expectVisible(&h, &.{"Mario Kart.sfc"});
@@ -1920,26 +1679,21 @@ test "search: every edit refilters; the selection keeps its entry or takes the f
     try testing.expectEqualStrings("mario k?", h.b.promptText().?);
     try testing.expectEqual(@as(usize, 0), h.b.visible.items.len);
     try testing.expectEqual(@as(?Listing.Entry, null), h.b.selected());
-    // Backspace deletes a character; Ctrl-U clears.
     _ = try h.named(.backspace);
     try expectVisible(&h, &.{"Mario Kart.sfc"});
     _ = try h.key(ctrl('u'), 0);
     try testing.expectEqualStrings("", h.b.promptText().?);
     try testing.expectEqual(@as(usize, 5), h.b.visible.items.len);
     try h.expectSelected("Mario Kart.sfc");
-    // Backspace on nothing does nothing.
     try testing.expectEqual(@as(usize, 0), (try h.named(.backspace)).len);
 
-    // The arrows still move.
     _ = try h.named(.down);
     try h.expectSelected("Super Mario.sfc");
-    // A multi-byte character is one Backspace.
     try typeStr(&h, "é");
     try testing.expectEqualStrings("é", h.b.promptText().?);
     _ = try h.named(.backspace);
     try testing.expectEqualStrings("", h.b.promptText().?);
 
-    // Held keys repeat typing and Backspace; a held Enter doesn't close it.
     _ = try h.key(.{ .key = .{ .char = 'x' }, .kind = .repeat }, 0);
     _ = try h.key(.{ .key = .{ .char = 'x' }, .kind = .repeat }, 0);
     try testing.expectEqualStrings("xx", h.b.promptText().?);
@@ -1956,7 +1710,6 @@ test "search: Enter keeps the filter, Esc in the prompt restores the selection" 
     _ = try h.char('G');
     try h.expectSelected("Zelda.sfc");
 
-    // Esc in the prompt: the filter goes, and so does the selection made.
     _ = try h.char('/');
     try typeStr(&h, "tet");
     try h.expectSelected("Tetris.gb");
@@ -1965,22 +1718,18 @@ test "search: Enter keeps the filter, Esc in the prompt restores the selection" 
     try testing.expectEqualStrings("", h.b.filter.items);
     try h.expectSelected("Zelda.sfc");
 
-    // Enter keeps it; the query is still there for the header.
     _ = try h.char('/');
     try typeStr(&h, "sfc");
     _ = try h.named(.enter);
     try testing.expectEqual(Context.browse, h.b.context());
     try testing.expectEqualStrings("sfc", h.b.filter.items);
     try expectVisible(&h, &.{ "Mario Kart.sfc", "Super Mario.sfc", "Zelda.sfc" });
-    // Browse keys work again on the filtered list.
     _ = try h.char('g');
     try h.expectSelected("Mario Kart.sfc");
-    // `/` again edits the kept query.
     _ = try h.char('/');
     try testing.expectEqualStrings("sfc", h.b.promptText().?);
     _ = try h.named(.enter);
 
-    // Esc on a kept filter clears it and keeps the selected entry.
     _ = try h.char('j');
     try h.expectSelected("Super Mario.sfc");
     _ = try h.named(.escape);
@@ -2011,14 +1760,13 @@ test "path prompt: editing, and only the arrows and page keys pass through" {
     try testing.expectEqual(Context.path, h.b.context());
     try typeStr(&h, "/a b/jk?h l/");
     try testing.expectEqualStrings("/a b/jk?h l/", h.b.promptText().?);
-    try h.expectSelected("d0"); // j and k were typed
+    try h.expectSelected("d0");
     _ = try h.key(ctrl('w'), 0);
     try testing.expectEqualStrings("/a b/", h.b.promptText().?);
     _ = try h.named(.backspace);
     try testing.expectEqualStrings("/a b", h.b.promptText().?);
     _ = try h.key(ctrl('u'), 0);
     try testing.expectEqualStrings("", h.b.promptText().?);
-    // Home, G and Ctrl-D don't move; the arrows and PgDn do.
     try testing.expectEqual(@as(usize, 0), (try h.named(.home)).len);
     try testing.expectEqual(@as(usize, 0), (try h.key(ctrl('d'), 0)).len);
     _ = try h.named(.down);
@@ -2027,7 +1775,6 @@ test "path prompt: editing, and only the arrows and page keys pass through" {
     try h.expectSelected("e.gb");
     _ = try h.named(.up);
     try h.expectSelected("d.gb");
-    // Esc closes it, changing nothing.
     _ = try h.named(.escape);
     try testing.expectEqual(Context.browse, h.b.context());
     try testing.expectEqualStrings("/roms", h.b.dir.?);
@@ -2042,7 +1789,6 @@ test "path prompt: Tab completes through a read; several candidates cycle" {
     try typeStr(&h, "snes/Ma");
     const fx = try h.named(.tab);
     try testing.expectEqualStrings("/roms/snes", completeAsked(fx).?);
-    // The read is a completion read: it changes nothing in the list.
     try h.ready(&.{ "Mario Kart.sfc", "Mario World.sfc", "Metroid.sfc" });
     try testing.expectEqualStrings("/roms", h.b.dir.?);
     try testing.expectEqualStrings("snes/Mario ", h.b.promptText().?);
@@ -2050,7 +1796,6 @@ test "path prompt: Tab completes through a read; several candidates cycle" {
     try testing.expectEqual(@as(usize, 2), c.items.len);
     try testing.expectEqual(@as(?usize, null), c.current);
 
-    // Tab cycles forward, Shift-Tab back, both wrap.
     try testing.expectEqual(@as(?[]const u8, null), completeAsked(try h.named(.tab)));
     try testing.expectEqualStrings("snes/Mario Kart.sfc", h.b.promptText().?);
     _ = try h.named(.tab);
@@ -2061,14 +1806,12 @@ test "path prompt: Tab completes through a read; several candidates cycle" {
     try testing.expectEqualStrings("snes/Mario World.sfc", h.b.promptText().?);
     try testing.expectEqual(@as(?usize, 1), h.b.candidates().?.current);
 
-    // An edit ends the cycle; the next Tab reads again.
     _ = try h.named(.backspace);
     try testing.expect(h.b.candidates() == null);
     try testing.expect(completeAsked(try h.named(.tab)) != null);
     try h.ready(&.{ "Mario Kart.sfc", "Mario World.sfc" });
     try testing.expectEqualStrings("snes/Mario World.sfc", h.b.promptText().?);
 
-    // A unique directory completes with a separator; `~/` is home.
     _ = try h.key(ctrl('u'), 0);
     try typeStr(&h, "~/r");
     try testing.expectEqualStrings("/home/u", completeAsked(try h.named(.tab)).?);
@@ -2076,13 +1819,11 @@ test "path prompt: Tab completes through a read; several candidates cycle" {
     try testing.expectEqualStrings("~/roms/", h.b.promptText().?);
     try testing.expect(h.b.candidates() == null);
 
-    // No match: the text stays and the prompt says so.
     try typeStr(&h, "zz");
     _ = try h.named(.tab);
     try h.ready(&.{"a.gb"});
     try testing.expectEqualStrings("~/roms/zz", h.b.promptText().?);
     try testing.expectEqualStrings(no_matches_text, h.b.promptMessage().?);
-    // Typing clears the message.
     _ = try h.char('z');
     try testing.expect(h.b.promptMessage() == null);
 }
@@ -2102,15 +1843,12 @@ test "path prompt: a completion read that fails, is stale, or is cancelled with 
     try testing.expectEqualStrings("/roms", h.b.dir.?);
     try testing.expect(h.b.content == .listing);
 
-    // Typed over while reading: the result is dropped.
     _ = try h.named(.tab);
     _ = try h.char('y');
     try h.ready(&.{"x1.gb"});
     try testing.expectEqualStrings("/locked/xy", h.b.promptText().?);
     try testing.expect(h.b.pending == null);
 
-    // The reading notice shows, and Esc cancels the read but keeps the
-    // prompt; a second Esc closes it.
     _ = try h.key(.named(.tab), 1000);
     h.out.clear();
     h.b.tick(1250 * ms, &h.out);
@@ -2127,8 +1865,6 @@ test "path prompt: Enter goes to a directory or launches a ROM; anything else st
     defer h.deinit();
     try h.start("/roms", &ten);
 
-    // A directory, relative to the current one: read through the reader,
-    // with the prompt open until it is.
     _ = try h.char(':');
     try typeStr(&h, "snes/../gb");
     _ = try h.named(.enter);
@@ -2139,7 +1875,6 @@ test "path prompt: Enter goes to a directory or launches a ROM; anything else st
     try testing.expectEqualStrings("/roms/gb", h.b.dir.?);
     try h.expectSelected("t.gb");
 
-    // Not a ROM, missing, or unreadable: a message, and the prompt stays.
     _ = try h.char(':');
     try typeStr(&h, "/etc/passwd");
     _ = try h.named(.enter);
@@ -2159,7 +1894,6 @@ test "path prompt: Enter goes to a directory or launches a ROM; anything else st
     try testing.expectEqualStrings("cannot open /etc/passwd: permission denied", h.b.promptMessage().?);
     try testing.expectEqual(@as(?u32, null), h.b.readingNotice());
 
-    // A ROM file launches.
     _ = try h.key(ctrl('u'), 0);
     try typeStr(&h, "/x/Tetris.gb");
     _ = try h.named(.enter);
@@ -2168,7 +1902,6 @@ test "path prompt: Enter goes to a directory or launches a ROM; anything else st
     try testing.expectEqualStrings("/x/Tetris.gb", launched(h.out.slice()).?);
     try testing.expectEqual(Context.browse, h.b.context());
 
-    // With another game loaded, it asks first, naming the ROM.
     try h.b.setLoaded("/roms/Mario.sfc", "Mario");
     _ = try h.char(':');
     try typeStr(&h, "/x/Tetris.gb");
@@ -2237,7 +1970,7 @@ test "Esc backs out one layer: box, menu, prompt, filter, then the read" {
     _ = try h.named(.escape);
     try testing.expectEqual(Context.browse, h.b.context());
     try testing.expect(h.b.pending != null);
-    try testing.expect(!has(try h.named(.escape), .abandon_read)); // the filter
+    try testing.expect(!has(try h.named(.escape), .abandon_read));
     try testing.expectEqualStrings("", h.b.filter.items);
     try testing.expect(has(try h.named(.escape), .abandon_read));
     try testing.expectEqual(@as(usize, 0), (try h.named(.escape)).len);
@@ -2255,7 +1988,7 @@ test "quit: Space q asks; Enter or q quits, any other key cancels" {
     try testing.expectEqualStrings(common.quit_prompt_text[0], v.lines[0]);
     try testing.expect(!has(try h.char('j'), .quit));
     try testing.expect(h.b.boxView() == null);
-    try h.expectSelected("d0"); // consumed
+    try h.expectSelected("d0");
     _ = try h.char(' ');
     _ = try h.char('q');
     try testing.expect(has(try h.named(.enter), .quit));
@@ -2275,7 +2008,6 @@ test "Ctrl-C reaches the quit confirmation from every layer" {
     defer h.deinit();
     try h.start("/roms", &ten);
 
-    // A transient prompt; keys keep working; a second Ctrl-C within 3 s quits.
     _ = try h.key(ctrl('c'), 0);
     const v = h.b.boxView().?;
     try testing.expectEqual(BoxKind.ctrl_c, v.kind);
@@ -2284,7 +2016,6 @@ test "Ctrl-C reaches the quit confirmation from every layer" {
     try h.expectSelected("d1");
     try testing.expect(has(try h.key(ctrl('c'), 2000), .quit));
 
-    // Past the window it starts over.
     h.out.clear();
     h.b.tick(3000 * ms, &h.out);
     try testing.expect(h.b.boxView() == null);
@@ -2293,14 +2024,12 @@ test "Ctrl-C reaches the quit confirmation from every layer" {
     h.out.clear();
     h.b.tick(6100 * ms, &h.out);
 
-    // From the search prompt: it stays open.
     _ = try h.key(.char('/'), 7000);
     _ = try h.key(ctrl('c'), 7000);
     try testing.expectEqual(Context.search, h.b.context());
     try testing.expect(has(try h.key(ctrl('c'), 7100), .quit));
     _ = try h.key(.named(.escape), 7100);
 
-    // From the menu and help: they close.
     _ = try h.key(.char(' '), 20_000);
     _ = try h.key(ctrl('c'), 20_000);
     try testing.expect(!h.b.menu_open);
@@ -2311,7 +2040,6 @@ test "Ctrl-C reaches the quit confirmation from every layer" {
     h.b.tick(40_000 * ms, &h.out);
     try testing.expect(h.b.boxView() == null);
 
-    // At the quit prompt: quits at once.
     _ = try h.key(.char(' '), 50_000);
     _ = try h.key(.char('q'), 50_000);
     try testing.expect(has(try h.key(ctrl('c'), 50_000), .quit));
@@ -2341,7 +2069,6 @@ test "confirmations: install, progress, errors" {
     defer h.deinit();
     try h.start("/roms", &ten);
 
-    // Install: Enter installs, any other key declines; macOS adds a note.
     h.out.clear();
     try h.b.askInstall("snes9x", true, &h.out);
     var v = h.b.boxView().?;
@@ -2358,7 +2085,6 @@ test "confirmations: install, progress, errors" {
     try testing.expect(has(try h.named(.enter), .install));
     try testing.expect(h.b.boxView() == null);
 
-    // Progress: updates redraw, other keys are consumed, Esc cancels.
     h.out.clear();
     try h.b.installStarted("gambatte", &h.out);
     v = h.b.boxView().?;
@@ -2376,14 +2102,12 @@ test "confirmations: install, progress, errors" {
     try testing.expectEqual(@as(usize, 0), (try h.named(.enter)).len);
     try testing.expect(has(try h.named(.escape), .cancel_install));
     try testing.expect(h.b.boxView() == null);
-    // Ended: the box closes.
     h.out.clear();
     try h.b.installStarted("gambatte", &h.out);
     h.out.clear();
     h.b.installEnded(&h.out);
     try testing.expect(h.b.boxView() == null);
 
-    // An error box: lines copied, any key closes it.
     var line = "cannot load x.gb: bad ROM".*;
     h.out.clear();
     try h.b.showError(&.{ "Launch failed", &line }, &h.out);
@@ -2405,9 +2129,9 @@ test "help: ? opens it, ? Esc or Enter close it, and ? is typed in prompts" {
         const v = h.b.boxView().?;
         try testing.expectEqual(BoxKind.help, v.kind);
         try testing.expectEqual(@as(usize, 0), v.lines.len);
-        try testing.expectEqual(@as(usize, 0), (try h.char('x')).len); // consumed
+        try testing.expectEqual(@as(usize, 0), (try h.char('x')).len);
         try testing.expectEqual(@as(usize, 0), (try h.char(' ')).len);
-        try testing.expectEqual(@as(usize, 0), (try h.char('k')).len); // at the top
+        try testing.expectEqual(@as(usize, 0), (try h.char('k')).len);
         _ = try h.key(close, 0);
         try testing.expect(h.b.boxView() == null);
     }
@@ -2443,7 +2167,6 @@ test "help scrolls: j/k by a line, pages, g/G; reopening starts at the top" {
     try testing.expectEqual(@as(usize, 30), h.b.help_scroll);
     _ = try h.char('k');
     try testing.expectEqual(@as(usize, 29), h.b.help_scroll);
-    // Held keys repeat the scroll.
     _ = try h.key(.{ .key = .{ .char = 'j' }, .kind = .repeat }, 0);
     try testing.expectEqual(@as(usize, 30), h.b.help_scroll);
     _ = try h.char('g');
@@ -2452,7 +2175,6 @@ test "help scrolls: j/k by a line, pages, g/G; reopening starts at the top" {
     _ = try h.named(.escape);
     _ = try h.key(shifted('/', '?'), 0);
     try testing.expectEqual(@as(usize, 0), h.b.help_scroll);
-    // The list underneath didn't move.
     _ = try h.named(.enter);
     try h.expectSelected("d0");
 }
@@ -2464,19 +2186,16 @@ test "the menu: browser actions, back to game when loaded, and q" {
     _ = try h.char(' ');
     try testing.expectEqual(@as(usize, menu_items.len), h.b.menu().len);
     for (h.b.menu()) |item| try testing.expect(item.action != .back_to_game);
-    // An unbound key leaves it open; Space closes it.
     _ = try h.char('x');
     try testing.expect(h.b.menu_open);
     _ = try h.char(' ');
     try testing.expect(!h.b.menu_open);
-    // An item runs and closes it.
     _ = try h.char(' ');
     _ = try h.char('/');
     try testing.expect(!h.b.menu_open);
     try testing.expectEqual(Context.search, h.b.context());
     _ = try h.named(.escape);
 
-    // `i` only with a game loaded, directly or from the menu.
     try testing.expectEqual(@as(usize, 0), (try h.char('i')).len);
     try h.b.setLoaded("/roms/a.gb", "a");
     try testing.expect(has(try h.char('i'), .resume_game));
@@ -2484,7 +2203,6 @@ test "the menu: browser actions, back to game when loaded, and q" {
     try testing.expectEqual(@as(usize, menu_items_loaded.len), h.b.menu().len);
     try testing.expect(has(try h.char('i'), .resume_game));
 
-    // `c`: the controls screen, from the menu only, with or without a game.
     try testing.expectEqual(@as(usize, 0), (try h.char('c')).len);
     for ([_][]const MenuItem{ &menu_items, &menu_items_loaded }) |items| {
         try testing.expect(for (items) |item| {
@@ -2496,7 +2214,6 @@ test "the menu: browser actions, back to game when loaded, and q" {
     try testing.expect(!h.b.menu_open);
 }
 
-/// An event that `spec` matches.
 fn eventFor(spec: KeySpec) keys.Event {
     return switch (spec) {
         .char => |c| .typed(c),
@@ -2520,8 +2237,6 @@ test "key tables: each entry dispatches to its action, and help lists it" {
         const help = buf.written();
         for (table) |b| {
             for (b.keys) |k| {
-                // Not shadowed by an earlier entry. The leader is
-                // dispatched ahead of the tables.
                 if (k == .leader)
                     try testing.expectEqual(Action.menu, b.action)
                 else
@@ -2571,7 +2286,6 @@ test "key tables: a key no table has does nothing in any context" {
         if (ctx.open) |o| _ = try h.char(o);
         for (universe.items) |e| {
             if (actionFor(&common_keys, e) != null or actionFor(ctx.table, e) != null) continue;
-            // The leader goes ahead of the tables (Space, typed in a prompt).
             if (ctx.open == null and leader.matches(h.b.config.leader, e)) continue;
             const fx = try h.key(e, 0);
             if (fx.len != 0) {
@@ -2593,12 +2307,10 @@ test "leader: a configured leader opens and closes the menu; Space does nothing;
     try testing.expect(!h.b.menu_open);
     _ = try h.char(',');
     try testing.expect(h.b.menu_open);
-    // A repeat of the leader neither closes it nor reaches anything.
     try testing.expectEqual(@as(usize, 0), (try h.key(.{ .key = .{ .char = ',' }, .kind = .repeat }, 0)).len);
     _ = try h.char(',');
     try testing.expect(!h.b.menu_open);
 
-    // In the search prompt it is text, as Space is.
     _ = try h.char('/');
     _ = try h.char(',');
     _ = try h.char(' ');
@@ -2619,13 +2331,11 @@ test "leader: a chord or function key opens the menu from a prompt too; its prom
         _ = try h.key(press, 0);
         try testing.expect(h.b.menu_open);
         try testing.expectEqual(Context.search, h.b.context());
-        // `/` again: already searching, the prompt stays as it was.
         _ = try h.char('/');
         try testing.expect(!h.b.menu_open);
         try testing.expectEqualStrings("b", h.b.filter.items);
         try testing.expectEqual(Context.search, h.b.context());
 
-        // `:` keeps the filter (as Enter does) and opens the path prompt.
         _ = try h.key(press, 0);
         _ = try h.char(':');
         try testing.expectEqual(Context.path, h.b.context());
@@ -2633,7 +2343,6 @@ test "leader: a chord or function key opens the menu from a prompt too; its prom
         try testing.expect(h.b.search == null);
         _ = try h.char('x');
 
-        // `/` from the path prompt drops it for a new search.
         _ = try h.key(press, 0);
         try testing.expect(h.b.menu_open);
         _ = try h.key(press, 0);

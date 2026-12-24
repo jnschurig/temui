@@ -1,19 +1,11 @@
-//! `controls.lua` (item 11): the module temui writes the controls screen's
-//! remaps to, beside the config in use. It returns a table of the same
-//! shape as the config's `controls` section, and `config.lua` takes it with
-//! `controls = require "controls"`. temui writes it whole each time, so
-//! comments other than its header are lost (the header says so).
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const map = @import("map.zig");
 const keyname = @import("../config/keyname.zig");
 const lua = @import("../config/lua.zig");
 
-/// The file's name, beside `config.lua`.
 pub const name = "controls.lua";
 
-/// Every save starts with this (`config init`'s template too).
 pub const header =
     \\-- controls.lua: game controls remapped in temui's controls screen.
     \\--
@@ -27,11 +19,8 @@ pub const header =
     \\
 ;
 
-/// Per system, the mapping the file saves, or null: not in the file.
 pub const Saved = std.EnumArray(map.System, ?map.Mapping);
 
-/// The whole file: the header and `return { … }` with every saved system,
-/// one controller per line.
 pub fn write(w: *Writer, saved: *const Saved) Writer.Error!void {
     try w.writeAll(header);
     try w.writeByte('\n');
@@ -45,9 +34,6 @@ pub fn write(w: *Writer, saved: *const Saved) Writer.Error!void {
     try w.writeAll("}\n");
 }
 
-/// `config init`'s file: the header, how the table is shaped, the reserved
-/// keys (with the leader and mode key `config.lua` starts with), and every
-/// system's defaults commented out, in a table that is empty as written.
 pub fn template(w: *Writer, leader: keyname.Key, mode_key: keyname.Key) Writer.Error!void {
     try w.writeAll(header);
     try w.writeAll(
@@ -83,8 +69,6 @@ pub fn template(w: *Writer, leader: keyname.Key, mode_key: keyname.Key) Writer.E
     try w.writeAll("}\n");
 }
 
-/// `  snes = {` … `  },`, one controller per line; `comment` goes after the
-/// indent of each line (`"-- "` comments the system out).
 fn writeSystem(w: *Writer, comment: []const u8, s: map.System, m: *const map.Mapping) Writer.Error!void {
     try w.print("  {s}{t} = {{\n", .{ comment, s });
     for (m.slice()) |*c| {
@@ -101,7 +85,6 @@ fn writeSystem(w: *Writer, comment: []const u8, s: map.System, m: *const map.Map
     try w.print("  {s}}},\n", .{comment});
 }
 
-/// A key as a Lua string of its game key name (`"k"`, `"space"`, `"\\"`).
 fn writeKey(w: *Writer, k: @import("../term/keys.zig").Key) Writer.Error!void {
     var buf: [16]u8 = undefined;
     var bw: Writer = .fixed(&buf);
@@ -109,15 +92,10 @@ fn writeKey(w: *Writer, k: @import("../term/keys.zig").Key) Writer.Error!void {
     try lua.writeString(w, bw.buffered());
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const Config = @import("../config/Config.zig");
 const schema = @import("../config/schema.zig");
 
-/// Runs `source` as controls.lua and validates it alone: what startup would
-/// read back. Fails the test on any error (warnings, such as a US-shifted
-/// symbol's, are allowed).
 pub fn readBack(arena: std.mem.Allocator, source: []const u8) !Config.OwnControls {
     const res = try lua.run(testing.io, arena, .{ .source = source, .name = name });
     const v = switch (res.outcome) {
@@ -165,7 +143,6 @@ test "template: valid as written (empty), and the built-in defaults uncommented"
     const as_is = try readBack(a, t);
     for (as_is.values) |m| try testing.expectEqual(null, m);
 
-    // Uncomment the system lines (after `return {`): every default, exactly.
     var un: std.ArrayList(u8) = .empty;
     const body = t[std.mem.find(u8, t, "\nreturn {\n").?..];
     try un.appendSlice(a, t[0 .. t.len - body.len]);

@@ -1,8 +1,3 @@
-//! End-to-end smoke tests for bare `temui`, the ROM browser (POSIX), on a
-//! pseudo-terminal as `play`'s are (`play/smoke_test.zig`). Each runs in a
-//! seeded tmp tree with its own state directory. Nothing answers detection,
-//! so game input is disabled and keys arrive in legacy form.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
@@ -12,22 +7,15 @@ const pty = @import("../testing/pty.zig");
 const Instances = @import("../testing/Instances.zig");
 
 const Step = pty.Step;
-/// Logged when a directory read ends.
 const read_done = "info(app): read ";
 const expectContains = pty.expectContains;
 
-/// A tmp tree:
-///   roms/alpha/        roms/beta/inner.sfc
-///   roms/mario.nes     roms/zelda.sfc     roms/readme.txt
-/// plus `home/`, `state/` and `config/` for the child's `HOME`,
-/// `XDG_STATE_HOME` and `XDG_CONFIG_HOME` (unused: runs pass `--no-config`).
 const Tree = struct {
     tmp: testing.TmpDir,
     root: [:0]u8,
     roms: [:0]u8,
     log_path: [:0]u8,
     env: [5][:0]u8,
-    /// The runtime directory of the child, for `ctl`.
     in: Instances,
 
     fn init(gpa: std.mem.Allocator) !Tree {
@@ -38,7 +26,6 @@ const Tree = struct {
         try tmp.dir.createDirPath(io, "roms/beta");
         try tmp.dir.createDirPath(io, "home");
         try tmp.dir.createDirPath(io, "state");
-        // Any bytes load in the test core, but not none.
         for ([_][]const u8{ "roms/beta/inner.sfc", "roms/mario.nes", "roms/zelda.sfc", "roms/readme.txt" }) |f|
             try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "temui smoke test rom\n" });
         const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -70,7 +57,6 @@ const Tree = struct {
         t.in.deinit();
     }
 
-    /// The child's state directory, created. Close it.
     fn stateDir(t: *Tree, gpa: std.mem.Allocator) !std.Io.Dir {
         const home = try gpa.print("{s}/home", .{t.root});
         defer gpa.free(home);
@@ -82,7 +68,6 @@ const Tree = struct {
         return std.Io.Dir.cwd().openDir(testing.io, sd, .{});
     }
 
-    /// Whether `sub` exists under the child's data directory (its saves).
     fn savesHas(t: *Tree, gpa: std.mem.Allocator, sub: []const u8) !bool {
         const home = try gpa.print("{s}/home", .{t.root});
         defer gpa.free(home);
@@ -97,28 +82,23 @@ const Tree = struct {
         return true;
     }
 
-    /// Writes a state file, where the child will look for it.
     fn saveState(t: *Tree, gpa: std.mem.Allocator, st: state.State) !void {
         var d = try t.stateDir(gpa);
         defer d.close(testing.io);
         try state.write(testing.io, gpa, d, st);
     }
 
-    /// The child's state (free with `state.freeState`).
     fn loadState(t: *Tree, gpa: std.mem.Allocator) !state.State {
         var d = try t.stateDir(gpa);
         defer d.close(testing.io);
         return state.load(testing.io, gpa, d);
     }
 
-    /// Runs bare `temui` in `roms/`.
     fn run(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !pty.Run {
         return t.runWith(gpa, &.{}, script);
     }
 
-    /// As `run`, with `extra` arguments (two at most) first.
     fn runWith(t: *Tree, gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !pty.Run {
-        // `--no-audio`: deterministic pacing, and silent test runs.
         const base = [_][:0]const u8{ "--renderer", "ascii", "--no-audio", "--no-config", "--verbose", "--log-file", t.log_path };
         var args: [base.len + 2][:0]const u8 = undefined;
         @memcpy(args[0..extra.len], extra);
@@ -127,9 +107,7 @@ const Tree = struct {
         return pty.runTemui(gpa, .{ .args = args[0 .. extra.len + base.len], .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
-    /// As `run`, launching every ROM with the test core (`--core <path>`).
     fn runWithCore(t: *Tree, gpa: std.mem.Allocator, script: []const Step) !pty.Run {
-        // Absolute: the child runs in `roms/`.
         const rel = @import("test_options").test_core_path;
         const real = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, rel, gpa);
         defer gpa.free(real);
@@ -145,23 +123,18 @@ test "browser: lists dirs first, enters and leaves, filters, completes a path, q
     var t: Tree = try .init(gpa);
     defer t.deinit(gpa);
 
-    // Entries: alpha/ beta/ mario zelda. `j` selects beta; `l` enters it;
-    // `h` returns with beta selected, so `l` enters beta again.
     var r = try t.run(gpa, &.{
         .{ .bytes = "j", .log = read_done },
         .{ .bytes = "l", .log = "debug(app): input: \"j\"" },
         .{ .bytes = "h", .log = read_done },
         .{ .bytes = "l", .log = read_done },
         .{ .bytes = "h", .log = read_done },
-        // Search: a kept filter, then Esc clears it.
         .{ .bytes = "/zel", .log = read_done },
         .{ .bytes = "\r", .log = "debug(browse): search opened" },
         .{ .bytes = "\x1b", .log = "debug(browse): search kept" },
-        // The path prompt: `al` Tab completes to `alpha/`, Enter goes there.
         .{ .bytes = ":al", .log = "debug(browse): filter cleared" },
         .{ .bytes = "\t", .log = "debug(browse): path prompt opened" },
         .{ .bytes = "\r", .log = read_done },
-        // Space q Enter.
         .{ .bytes = " ", .log = "info(browse): path prompt: directory " },
         .{ .bytes = "q", .log = "info(browse): menu opened" },
         .{ .bytes = "\r", .log = "info(browse): box: quit" },
@@ -209,7 +182,6 @@ test "browser: a saved directory that is gone opens the working directory with a
     try expectContains(r.log_text, try std.mem.print(&buf, "info(app): starting in the saved directory {s}\n", .{gone}));
     try expectContains(r.log_text, try std.mem.print(&buf, "warning(app): cannot read the saved directory {s}: no such directory; opening the working directory", .{gone}));
     try expectContains(r.log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
-    // The notice, on the status line.
     try pty.expectBetween(r.out.items, 0, r.out.items.len, "Cannot read ");
 }
 
@@ -221,7 +193,6 @@ test "browser: roms.dir is the start directory without a saved one, and ~ goes b
     const beta = try gpa.printSentinel("{s}/beta", .{t.roms}, 0);
     defer gpa.free(beta);
 
-    // Starts in beta; `h` goes up to roms, `~` back to beta.
     var r = try t.runWith(gpa, &.{ "--roms.dir", beta }, &.{
         .{ .bytes = "h", .log = read_done },
         .{ .bytes = "~", .log = read_done },
@@ -236,7 +207,6 @@ test "browser: roms.dir is the start directory without a saved one, and ~ goes b
     try pty.expectCount(r.log_text, try std.mem.print(&buf, "info(app): read {s}: 1 entries", .{beta}), 2);
     try expectContains(r.log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms}));
 
-    // Missing: the working directory, with a notice naming roms.dir.
     const gone = try gpa.printSentinel("{s}/gone", .{t.root}, 0);
     defer gpa.free(gone);
     var m = try t.runWith(gpa, &.{ "--roms.dir", gone }, &.{
@@ -257,25 +227,16 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     var t: Tree = try .init(gpa);
     defer t.deinit(gpa);
 
-    // Entries: alpha/ beta/ mario zelda. Nothing answers detection, so game
-    // input is disabled: the game starts in TUI mode, where `e` and `i`
-    // are direct keys.
     var r = try t.runWithCore(gpa, &.{
-        // Launch mario.
         .{ .bytes = "jj", .log = read_done },
         .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
-        // Back to the browser, then the game again.
         .{ .bytes = "e", .log = "info(input): new game: tui mode" },
         .{ .bytes = "i", .log = read_done },
         .{ .bytes = "e", .log = "info(app): back to the game, running" },
-        // mario is selected again: `k` to beta, `l` into it, Enter on
-        // inner.sfc asks to switch, Enter confirms.
         .{ .bytes = "k", .log = read_done },
         .{ .bytes = "l", .log = "debug(app): input: \"k\"" },
         .{ .bytes = "\r", .log = read_done },
         .{ .bytes = "\r", .log = "info(browse): box: switch_game" },
-        // Space r Enter resets; Space q q quits (the game resumes next
-        // time).
         .{ .bytes = " ", .log = "info(input): new game: tui mode" },
         .{ .bytes = "r", .log = "info(input): menu opened" },
         .{ .bytes = "\r", .log = "info(input): box: reset_prompt" },
@@ -295,7 +256,6 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
 
     try expectContains(log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{mario}));
     try expectContains(log_text, "info(app): to the browser: game paused\n");
-    // The return re-reads the ROM's directory.
     if (std.mem.count(u8, log_text, try std.mem.print(&buf, "info(app): read {s}: 4 entries", .{t.roms})) < 3) {
         std.debug.print("expected the start and two returns to read roms:\n{s}\n", .{log_text});
         return error.TestUnexpectedResult;
@@ -304,8 +264,6 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try expectContains(log_text, "info(browse): switch confirmed");
     try expectContains(log_text, try std.mem.print(&buf, "info(app): stopping {s}\n", .{mario}));
     try expectContains(log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{inner}));
-    // Switching wrote the first game's resume state and SRAM (the system
-    // is the extension's: the test core is no catalog core).
     try expectContains(log_text, "info(play): saves: in ");
     try expectContains(log_text, " as nes/mario\n");
     const switched = std.mem.find(u8, log_text, try std.mem.print(&buf, "info(app): launched {s} with ", .{inner})).?;
@@ -315,7 +273,6 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
     try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
     try testing.expect(try t.savesHas(gpa, "states/snes/inner/resume.state"));
-    // The test core, loaded twice in one process.
     try pty.expectCount(log_text, "info(libretro): loaded ", 2);
     try expectContains(log_text, "info(input): reset confirmed");
     try expectContains(log_text, "info(input): quit (the game resumes next time)");
@@ -328,7 +285,6 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try testing.expectEqualStrings(beta, saved.dir orelse return error.NothingSaved);
     try testing.expectEqualStrings(inner, (saved.last_rom orelse return error.NothingSaved).path);
 
-    // The next run starts in the directory of the last launch.
     var again = try t.run(gpa, &.{
         .{ .bytes = " ", .log = read_done },
         .{ .bytes = "q", .log = "info(browse): menu opened" },
@@ -340,7 +296,6 @@ test "browser: launches, returns with e, resumes with i, switches games, resets;
     try expectContains(again.log_text, try std.mem.print(&buf, "info(app): read {s}: 1 entries", .{beta}));
 }
 
-/// A step's act: `f` on the tree's runtime directory.
 fn act(t: *const Tree, comptime f: fn (in: *const Instances) anyerror!void) pty.Act {
     return .{ .ctx = &t.in, .func = struct {
         fn call(ctx: *const anyopaque) anyerror!void {
@@ -373,14 +328,11 @@ test "browser: a game is an instance while it is loaded; kill unloads it and lea
     var r = try t.runWithCore(gpa, &.{
         .{ .bytes = "jj", .log = read_done },
         .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
-        // The game is on screen: back to the browser, on its ROM.
         .{ .bytes = "", .log = "info(input): new game: tui mode", .act = act(&t, killShown) },
         .{ .bytes = "", .log = read_done, .act = act(&t, noGame) },
-        // The browser is over it.
         .{ .bytes = "\r" },
         .{ .bytes = "e", .log = "info(input): new game: tui mode" },
         .{ .bytes = "", .log = read_done, .act = act(&t, killCovered) },
-        // The controls screen is over it, which then closes to the browser.
         .{ .bytes = "\r", .log = gone },
         .{ .bytes = " ", .log = "info(input): new game: tui mode" },
         .{ .bytes = "c", .log = "info(input): menu opened" },
@@ -410,8 +362,6 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     defer gpa.free(mario);
     try t.saveState(gpa, .{ .last_rom = .{ .path = mario, .core = core } });
 
-    // No `--core`: the saved one. Game input is disabled, so the game
-    // starts in TUI mode; Space q q quits (the game resumes next time).
     var r = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
         .{ .bytes = " ", .log = "info(input): new game: tui mode" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
@@ -428,9 +378,6 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try testing.expectEqualStrings(t.roms, saved.dir orelse return error.NothingSaved);
     try testing.expectEqualStrings(core, (saved.last_rom orelse return error.NothingSaved).core);
 
-    // Again: the game resumes where that run quit. Space q r closes it,
-    // writing the resume state, back to the browser with mario.nes
-    // selected and nothing loaded; then the browser's quit.
     var again = try t.runWith(gpa, &.{ "--roms.open_last", "true" }, &.{
         .{ .bytes = " ", .log = "info(saves): load resume: loaded states/nes/mario/resume.state (" },
         .{ .bytes = "q", .log = "info(input): menu opened" },
@@ -443,13 +390,10 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try again.expectExit(0);
     try expectContains(again.log_text, "info(input): close the game (it resumes next time)");
     const closing = std.mem.find(u8, again.log_text, try std.mem.print(&buf, "info(app): closing {s}\n", .{mario})) orelse return error.NotClosed;
-    // From the close on, one stop and one resume write: nothing was loaded
-    // at the browser's quit.
     const after = again.log_text[closing..];
     try pty.expectCount(after, "info(app): stopping ", 1);
     try pty.expectCount(after, "info(saves): wrote states/nes/mario/resume.state (", 1);
 
-    // A ROM that is gone: the browser in its directory, with a notice.
     const gone = try gpa.print("{s}/beta/gone.sfc", .{t.roms});
     defer gpa.free(gone);
     try t.saveState(gpa, .{ .last_rom = .{ .path = gone, .core = core } });
@@ -462,7 +406,6 @@ test "browser: roms.open_last launches the last ROM played; a missing one opens 
     try m.expectExit(0);
     try expectContains(m.log_text, try std.mem.print(&buf, "warning(app): roms.open_last: the last ROM {s} is missing; opening its directory", .{gone}));
     try expectContains(m.log_text, try std.mem.print(&buf, "info(app): read {s}/beta: 1 entries", .{t.roms}));
-    // The log is appended to: only the first two runs launched.
     try pty.expectCount(m.log_text, "info(app): launched ", 2);
     try pty.expectBetween(m.out.items, 0, m.out.items.len, "Last ROM gone.sfc is missing");
 }
@@ -473,8 +416,6 @@ test "browser: its own leader menu has no save or load items; quitting from it s
     var t: Tree = try .init(gpa);
     defer t.deinit(gpa);
 
-    // Launch mario, back to the browser with `e`; Space s l do nothing
-    // there, so q still finds the quit item.
     var r = try t.runWithCore(gpa, &.{
         .{ .bytes = "jj", .log = read_done },
         .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
@@ -499,8 +440,6 @@ test "browser: a launch that fails shows why and loads nothing" {
     var t: Tree = try .init(gpa);
     defer t.deinit(gpa);
 
-    // No core given and none installed (an empty home): mario asks to
-    // install fceumm; any other key declines.
     var r = try t.run(gpa, &.{
         .{ .bytes = "jj", .log = read_done },
         .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },

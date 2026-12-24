@@ -1,15 +1,3 @@
-//! Installs a missing core off the main loop (install on launch), so the
-//! TUI keeps redrawing and answering keys during a download. The main loop
-//! alone calls an `Installer`; the install runs `temui core install`'s code
-//! (`commands.installForLaunch`) on one `std.Thread` and hands its result
-//! back through an atomic flag, which `poll` checks.
-//!
-//! Unlike a directory read, an install is always joined: `cancel` makes it
-//! give up at its next check (every 100 ms during a download, and between
-//! stages), and a stuck connect ends with fetch's connect timeout. Its
-//! temporary files are deleted on the way out, so a cancelled install
-//! leaves nothing behind.
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -26,14 +14,10 @@ const log = std.log.scoped(.cores);
 
 const Installer = @This();
 
-/// What every install shares; the caller keeps it alive.
 pub const Config = struct {
     io: Io,
-    /// Thread-safe: the install thread allocates from it.
     gpa: Allocator,
-    /// Created if missing.
     cores_path: []const u8,
-    /// `source.fetch.cancel` is the Installer's own.
     source: Context.Source,
 };
 
@@ -51,9 +35,7 @@ const Job = struct {
     cancel: std.atomic.Value(bool) = .init(false),
     counters: Fetcher.Counters = .{},
     finished: std.atomic.Value(bool) = .init(false),
-    /// Set before `finished`; read after it.
     result: Result = .failed,
-    /// `temui: ` lines from `cores/commands`.
     err: Writer.Allocating,
 
     fn run(job: *Job) void {
@@ -66,8 +48,6 @@ const Job = struct {
         const dir = Io.Dir.cwd().createDirPathOpen(io, job.cfg.cores_path, .{ .open_options = .{ .iterate = true } }) catch |err| {
             var why: resolve.Reason = .{};
             resolve.cannotOpenCores(&why, job.cfg.cores_path, err);
-            // Only OOM: `poll` then says "the install failed", and
-            // `cannotOpenCores` logged the cause.
             job.err.writer.print("temui: {s}\n", .{why.message()}) catch {};
             return .failed;
         };
@@ -91,8 +71,6 @@ const Job = struct {
             error.Canceled => return .canceled,
             error.Reported => return .failed,
             error.OutOfMemory, error.WriteFailed => {
-                // Only OOM: `poll` then says "the install failed", and the
-                // cause is logged on the next line.
                 job.err.writer.print("temui: {s}: {t}\n", .{ job.core, err }) catch {};
                 log.warn("install {s}: {t}", .{ job.core, err });
                 return .failed;
@@ -115,15 +93,10 @@ pub fn init(cfg: Config) Installer {
 
 pub const Start = union(enum) {
     started,
-    /// No install is possible here (windows-aarch64): show this instead.
     refused: []const u8,
-    /// A cancelled install is still winding down: try again once `poll`
-    /// says it ended. One that has ended but wasn't polled yet doesn't
-    /// count: `start` reaps it.
     busy,
 };
 
-/// Starts installing `core` for `system`.
 pub fn start(i: *Installer, core: []const u8, system: ?catalog.System) (Allocator.Error || std.Thread.SpawnError)!Start {
     if (i.cfg.source.platform.buildbotDir() == null) {
         log.info("install {s}: {s}", .{ core, commands.windows_aarch64_msg });
@@ -131,7 +104,6 @@ pub fn start(i: *Installer, core: []const u8, system: ?catalog.System) (Allocato
     }
     if (i.job) |job| {
         if (!job.finished.load(.acquire)) return .busy;
-        // Ended between the main loop's polls: discard its result.
         _ = i.poll();
     }
     const gpa = i.cfg.gpa;
@@ -151,20 +123,14 @@ pub const Poll = union(enum) {
     idle,
     running: struct {
         received: u64,
-        /// Null while unknown.
         total: ?u64,
         canceled: bool,
     },
-    /// Installed and pinned.
     done,
-    /// `cores/commands`' reason, without the `temui: ` prefix. Valid until the next
-    /// `start`.
     failed: []const u8,
     canceled,
 };
 
-/// Checks on the install, and once it ended joins its thread and returns
-/// the result (once).
 pub fn poll(i: *Installer) Poll {
     const job = i.job orelse return .idle;
     if (!job.finished.load(.acquire)) {
@@ -185,7 +151,6 @@ pub fn poll(i: *Installer) Poll {
     };
 }
 
-/// Copies the last `temui: ` line of `lines`, without the prefix.
 fn keepMessage(i: *Installer, lines: []const u8) []const u8 {
     const prefix = "temui: ";
     var last: []const u8 = "the install failed";
@@ -199,22 +164,16 @@ fn keepMessage(i: *Installer, lines: []const u8) []const u8 {
     return i.msg_buf[0..cut.len];
 }
 
-/// Asks the install to give up. `poll` says `canceled` once it has (or
-/// `done`, if it was already committing).
 pub fn cancel(i: *Installer) void {
     if (i.job) |job| job.cancel.store(true, .release);
 }
 
-/// Waits for the install to end and discards its result. Bounded by
-/// fetch's timeouts; call `cancel` first to make it quick.
 pub fn join(i: *Installer) void {
     const job = i.job orelse return;
     job.thread.join();
     i.job = null;
     job.destroy();
 }
-
-// ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
 const tmp_mod = @import("../testing/tmp.zig");
@@ -226,26 +185,20 @@ const Store = @import("../cores/store.zig").Store;
 const test_wait = @import("../testing/wait.zig");
 const Deadline = test_wait.Deadline;
 
-/// A signed platform whose libraries the host can load: dlopen ignores the
-/// extension, and Windows needs `.dll`.
 const test_platform: catalog.Platform = if (builtin.os.tag == .windows) .windows_x86_64 else .linux_x86_64;
 const test_core = "temui_test";
 
-/// The build time the served `.sig` carries (2026-11-27).
 const build_time: u64 = 1795737600;
 
 const Harness = struct {
     tmp: testing.TmpDir,
     cores_path: [:0]u8,
     keys: [1]sig.Key,
-    /// The test core as `temui_test` on a loopback buildbot.
     served: ServedCore,
-    /// The served zip's bytes.
     zip: []const u8,
     installer: Installer = undefined,
     log_level: std.log.Level = undefined,
 
-    /// `h` must not move after `init`.
     fn init(h: *Harness, platform: catalog.Platform) !void {
         const gpa = testing.allocator;
         h.log_level = logs.quiet();
@@ -277,7 +230,6 @@ const Harness = struct {
         logs.restore(h.log_level);
     }
 
-    /// Polls until the install ends.
     fn wait(h: *Harness) !Poll {
         const d: Deadline = .start(testing.io, "the install to end");
         while (true) switch (h.installer.poll()) {
@@ -345,7 +297,6 @@ test "counters advance, and cancel mid-download leaves no files" {
     const after = h.zip.len / 2;
     h.zipRoute().response = .{ .stall = .{ .body = h.zip, .after = after } };
     _ = try h.installer.start(test_core, null);
-    // Wait for the first half to show in the counters.
     const d: Deadline = .start(testing.io, "the first half of the download");
     while (true) {
         const p = h.installer.poll();
