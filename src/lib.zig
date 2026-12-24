@@ -26,6 +26,7 @@ pub const control = struct {
 pub const memory = struct {
     pub const Memory = @import("memory/Memory.zig");
     pub const memmap = @import("libretro/memmap.zig");
+    pub const layouts = @import("memory/layouts.zig");
     pub const fixtures = @import("libretro/memmap_fixtures.zig");
 };
 

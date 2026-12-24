@@ -6,6 +6,7 @@ const scene = @import("scene.zig");
 const live = @import("live.zig");
 const wake = @import("wake.zig");
 const control = @import("control.zig");
+const memory = @import("memory.zig");
 
 const caps = temui.term.caps;
 const Renderer = temui.render.Renderer;
@@ -28,6 +29,7 @@ const usage_text =
     \\       temui-bench live [options]
     \\       temui-bench wake [options]
     \\       temui-bench control [options]
+    \\       temui-bench memory [options]
     \\
     \\common:
     \\  --source <s>        scroll (default), sprites or testcore
@@ -57,11 +59,14 @@ const usage_text =
     \\  --rounds <n>        times each case is run (default 5)
     \\  --duration <s>      seconds per side-by-side and idle measurement (default 3)
     \\
+    \\memory:
+    \\  --rounds <n>        times each read is measured (default 5)
+    \\
     \\Ctrl-C or q stops a live run; a second Ctrl-C exits at once.
     \\
 ;
 
-const Mode = enum { encode, live, wake, control };
+const Mode = enum { encode, live, wake, control, memory };
 
 const Options = struct {
     mode: Mode,
@@ -92,7 +97,7 @@ fn parseDims(s: []const u8) ?[2]u32 {
 }
 
 fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, err: []const u8, help } {
-    if (args.len == 0) return .{ .err = "missing mode (encode, live, wake or control)" };
+    if (args.len == 0) return .{ .err = "missing mode (encode, live, wake, control or memory)" };
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .help;
     var o: Options = .{ .mode = std.meta.stringToEnum(Mode, args[0]) orelse
         return .{ .err = std.mem.print(err_buf, "unknown mode '{s}'", .{args[0]}) catch "unknown mode" } };
@@ -218,6 +223,15 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (opts.mode == .memory) {
+        const file: ?Io.File = if (opts.out) |path| try Io.Dir.cwd().createFile(io, path, .{}) else null;
+        defer if (file) |f| f.close(io);
+        var buf: [1024]u8 = undefined;
+        var fw: ?Io.File.Writer = if (file) |f| f.writer(io, &buf) else null;
+        try memory.run(gpa, io, opts.rounds, 50 * std.time.ns_per_ms, stdout, if (fw) |*w| &w.interface else null);
+        return 0;
+    }
+
     var loop = switch (opts.source) {
         .testcore => scene.Loop.initTestCore(gpa, io, .{
             .core_path = bench_options.test_core_path,
@@ -278,7 +292,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ok => if (res.pass) 0 else 1,
             };
         },
-        .wake, .control => unreachable,
+        .wake, .control, .memory => unreachable,
     }
 }
 
@@ -417,6 +431,7 @@ test {
     _ = live;
     _ = wake;
     _ = control;
+    _ = memory;
 }
 
 const testing = std.testing;
