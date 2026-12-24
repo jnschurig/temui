@@ -1,10 +1,7 @@
-//! Binary PPM (P6, maxval 255) encoding of packed RGB888 images.
-
 const std = @import("std");
 
 const header_fmt = "P6\n{d} {d}\n255\n";
 
-/// The header `write` puts before the pixels of a `width`×`height` image.
 pub fn header(comptime width: usize, comptime height: usize) []const u8 {
     return std.fmt.comptimePrint(header_fmt, .{ width, height });
 }

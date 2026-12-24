@@ -1,8 +1,3 @@
-//! The `temui` executable: parses the arguments, builds the config
-//! (`config/startup.zig`), starts logging (to a file, D13) and dispatches
-//! to the command: bare `temui` (the browser), `play`, `run`, `ls`, `ctl`,
-//! `detect`, `core`, `config` or `saves`. Its exit status is the command's.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -32,13 +27,10 @@ const fs_path = @import("fs/path.zig");
 const fs_reason = @import("fs/reason.zig");
 
 pub const std_options: std.Options = .{
-    // Compile debug logging in; `log` filters by level at runtime.
     .log_level = .debug,
     .logFn = log.logFn,
 };
 
-/// Restores the terminal (if a session is active) before the default panic
-/// output, so the message lands on a usable screen.
 pub const panic = std.debug.FullPanic(panicRestoring);
 
 fn panicRestoring(msg: []const u8, first_trace_addr: ?usize) noreturn {
@@ -76,12 +68,9 @@ pub fn main(init: std.process.Init) !u8 {
         },
     };
 
-    // The run that this starts reads the config and keeps the log.
     if (opts.command == .run and opts.run.detach and !opts.run.detached_child)
         return detach.launch(init.gpa, io, args[1..], stdout, stderr);
 
-    // Before logging and the terminal: a config error lands on a normal
-    // screen and stops the run.
     var started = switch (try startup.resolve(io, init.gpa, init.arena.allocator(), &opts, .{ .env = env })) {
         .ok => |s| s,
         .err => |f| {
@@ -93,15 +82,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer started.deinit();
     const cfg = &started.cfg;
 
-    // After a graceful termination (`play` and the browser), the last thing
-    // done, after the summary and with the log closed (deferred below, so
-    // run before this): the signal is raised again, so the exit status still
-    // names it. On every return path, errors included: after SIGHUP the
-    // summary's write to the gone terminal fails.
     defer session.reraiseTermination();
 
-    // Scripts call these by the thousand: a log file each would push the logs
-    // of games out of the directory, so they keep one only when asked.
     const logs = switch (opts.command) {
         .ls, .ctl => opts.log_file != null or opts.set_len > 0,
         else => true,
@@ -134,19 +116,16 @@ pub fn main(init: std.process.Init) !u8 {
 
     const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
     const code: u8 = switch (opts.command) {
-        // `parse` never returns `.none`.
         .none, .help => blk: {
             try printUsage(stdout, log_dir, cores_dir, config_path);
             break :blk 0;
         },
         .browse => blk: {
-            // Not in a terminal (a pipe, a script): show usage instead.
             if (!(try std.Io.File.stdin().isTty(io) and try std.Io.File.stdout().isTty(io))) {
                 try printUsage(stdout, log_dir, cores_dir, config_path);
                 break :blk 0;
             }
             var diag: host.Diagnostic = .{};
-            // Returns with the terminal restored, on success and on error.
             browse.run(init.gpa, io, init.environ_map, &opts, cores_dir, &diag) catch |err| {
                 if (err == error.Interrupted) return 130;
                 return commandFailed(stderr, "browser", &diag, err);
@@ -159,7 +138,6 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .detect => blk: {
             const arena = init.arena.allocator();
-            // Windows sends no queries, so it never polls stdin.
             const code = if (comptime builtin.os.tag == .windows)
                 try detect_cmd.run(arena, io, init.environ_map, opts.renderer, opts.json, stdout)
             else
@@ -184,7 +162,6 @@ pub fn main(init: std.process.Init) !u8 {
             var diag: host.Diagnostic = .{};
             var summary_buf: [256]u8 = undefined;
             var summary: std.Io.Writer = .fixed(&summary_buf);
-            // Returns with the terminal restored, on success and on error.
             play.run(init.gpa, io, init.environ_map, &opts, &summary, &diag) catch |err| {
                 if (err == error.Interrupted) return 130;
                 return commandFailed(stderr, "play", &diag, err);
@@ -223,7 +200,6 @@ pub fn main(init: std.process.Init) !u8 {
             var diag: host.Diagnostic = .{};
             var child: detach.Child = .{ .stdout = &stdout_fw, .stderr = &stderr_fw };
             run.run(init.gpa, io, &opts.run, env, if (opts.run.detached_child) &child else null, stdout, stderr, &diag) catch |err| {
-                // What the run printed first, then why it stopped.
                 try stdout.flush();
                 return commandFailed(stderr, "run", &diag, err);
             };
@@ -235,8 +211,6 @@ pub fn main(init: std.process.Init) !u8 {
     return code;
 }
 
-/// A command that failed: logs "<what> failed: <why>", prints `temui: <why>`
-/// and returns the exit status. The reason is `diag`'s, else the error's name.
 fn commandFailed(stderr: *std.Io.Writer, what: []const u8, diag: *const host.Diagnostic, err: anyerror) std.Io.Writer.Error!u8 {
     const msg = if (diag.len > 0) diag.message() else @errorName(err);
     std.log.err("{s} failed: {s}", .{ what, msg });
@@ -245,9 +219,6 @@ fn commandFailed(stderr: *std.Io.Writer, what: []const u8, diag: *const host.Dia
     return 1;
 }
 
-/// `askOnTerminal` when someone can answer it (stdin and stderr are
-/// terminals), else null: `config init` and `saves import` then don't ask
-/// before replacing a file.
 fn confirmer(io: std.Io) !?*const fn (std.Io, []const u8) bool {
     const tty = try std.Io.File.stdin().isTty(io) and try std.Io.File.stderr().isTty(io);
     return if (tty) askOnTerminal else null;
@@ -262,8 +233,6 @@ fn printUsage(stdout: *std.Io.Writer, log_dir: ?[]const u8, cores_dir: ?[]const 
     );
 }
 
-/// `config init`'s and `saves import`'s question: written to stderr, answered on stdin; `y`
-/// (or `yes`, any case) is yes, anything else (EOF too) no.
 fn askOnTerminal(io: std.Io, question: []const u8) bool {
     var ew: std.Io.File.Writer = .initStreaming(.stderr(), io, &.{});
     ew.interface.writeAll(question) catch return false;
@@ -274,9 +243,6 @@ fn askOnTerminal(io: std.Io, question: []const u8) bool {
     return std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes");
 }
 
-/// `--core` (or the ROM's extension) as a library path, or null after
-/// printing why not. Runs before the terminal session starts, so the
-/// message lands on a normal screen.
 fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const u8, rom: []const u8, stderr: *std.Io.Writer) !?[]const u8 {
     var why: core_resolve.Reason = .{};
     const cores = core_resolve.openCoresFor(init.io, cores_dir, core_arg, &why) catch |err| switch (err) {
@@ -290,7 +256,6 @@ fn resolveCore(init: std.process.Init, cores_dir: ?[]const u8, core_arg: []const
     };
 }
 
-/// No core: prints why.
 fn noCore(stderr: *std.Io.Writer, why: *const core_resolve.Reason) std.Io.Writer.Error!?[]const u8 {
     try stderr.print("temui: {s}\n", .{why.message()});
     try stderr.flush();
@@ -298,18 +263,10 @@ fn noCore(stderr: *std.Io.Writer, why: *const core_resolve.Reason) std.Io.Writer
 }
 
 const StateFile = union(enum) {
-    /// Absolute, and it exists.
     file: []const u8,
-    /// Why not was printed: exit with this.
     exit: u8,
 };
 
-/// `--state`'s file for `rom`, or the exit status after printing why there
-/// is none: 2 for a path that is still relative once `~` expands, 1 for a
-/// missing file. Runs before the terminal and the core: a failed check
-/// needs the core, so `play` and `run` report that themselves.
-/// `core_arg` is `--core` as given, which places the ROM's system as
-/// for its saves.
 fn resolveState(init: std.process.Init, env: dirs.Env, arg: layout.StateArg, rom: []const u8, core_arg: []const u8, saves_dir: ?[]const u8, stderr: *std.Io.Writer) !StateFile {
     const arena = init.arena.allocator();
     const os = builtin.os.tag;
@@ -356,7 +313,6 @@ fn resolveState(init: std.process.Init, env: dirs.Env, arg: layout.StateArg, rom
     return .{ .file = file };
 }
 
-/// `temui core ...`: the exit status.
 fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u8, buildbot_url: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     const arena = init.arena.allocator();
     const path = cores_dir orelse {
@@ -367,8 +323,6 @@ fn coreCommand(init: std.process.Init, c: *const cli.Core, cores_dir: ?[]const u
     var it = c.names();
     while (it.next()) |n| try names.append(arena, n);
 
-    // Install and update create the cores dir; list and remove treat a
-    // missing one as nothing installed.
     const create = c.sub == .install or c.sub == .update;
     var ctx = CoreContext.fromProcess(init.gpa, init.io, init.environ_map, path, buildbot_url, create, stdout, stderr) catch |err| switch (err) {
         error.InvalidBaseUrl => {

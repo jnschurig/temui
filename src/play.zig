@@ -1,26 +1,3 @@
-//! `temui play <rom> --core <path>`: run a game in the terminal.
-//!
-//! One thread, one loop (D8, `Loop.run`), over one `Game` (`play/Game.zig`)
-//! through the `Session` it shares with the browser (`play/Session.zig`).
-//!
-//! Leader `c` opens the controls screen (`controls/Host.zig`) over the
-//! paused game: until it closes, keys go to it and it does the drawing, and
-//! the game doesn't tick.
-//!
-//! The named-state explorer (leader `s` `e`, `l` `e`) is hosted by `Game`
-//! itself: keys, ticks and resizes reach it through `Game` as usual.
-//!
-//! Startup order: the terminal (`play/Terminal.zig`: detection, renderer
-//! choice, the session with stdio contained), and only then the core, so
-//! anything it prints while loading is contained. Teardown runs in reverse:
-//! viewer cleared, core unloaded (cores print in `retro_deinit` too), C
-//! stdio flushed and drained into the log, session restored. The summary is
-//! returned for the caller to print afterwards.
-//!
-//! The ROM and core are remembered as the last ROM played, and the audio
-//! level is restored at start (`audio.volume = "last"`) and saved a second
-//! after a change and on exit (`state.zig`).
-
 const std = @import("std");
 const time = @import("time.zig");
 const builtin = @import("builtin");
@@ -42,10 +19,6 @@ const log = std.log.scoped(.play);
 const is_windows = builtin.os.tag == .windows;
 const ns_per_s = std.time.ns_per_s;
 
-/// Runs `play` until the user quits, `--duration` ends or input closes.
-/// On success the exit summary is written to `summary` (print it once this
-/// returns: the terminal is restored by then). On failure `diag` says why,
-/// when known. `error.Interrupted`: Ctrl-C during detection.
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -62,8 +35,6 @@ pub fn run(
     try term.enter(arena_state.allocator(), io, env, .{ .renderer = opts.video_renderer, .renderer_flag = opts.renderer_flag, .icons = opts.status_line.icons, .keyboard = p.keyboard, .what = "play" }, diag);
     defer term.leave();
 
-    // `state.json`: the start volume for `audio.volume = "last"`, and where
-    // the last ROM and volume changes are remembered.
     var store: state.Store = .open(gpa, io, env);
     defer {
         store.flush();
@@ -89,8 +60,6 @@ pub fn run(
     cfg.options = p.options();
     cfg.paused = p.paused;
     cfg.state = if (p.state_file) |f| .{ .path = f, .arg = p.state.? } else null;
-    // In place: the game and the controls host must not move, and `s`
-    // doesn't.
     var s: Session = .{ .modes = undefined, .store = &store, .term = &term, .diag = diag };
     const game = try s.startGame(gpa, io, cfg, diag);
     defer s.stopGame();
@@ -115,15 +84,10 @@ pub fn run(
     var l: Loop = .{ .s = &s, .end_ns = end_ns, .over = s.over(name, p.system) };
 
     l.run() catch |err| {
-        // Once the terminal is gone a draw fails, maybe before its SIGHUP
-        // comes: still a graceful end, so the saves are written.
         if (!session.endRequested()) return err;
         log.info("{t}: the terminal is gone, or a termination signal came; ending gracefully", .{err});
     };
 
-    // A graceful end (quit, `--duration`, input closed, a termination
-    // signal): `stop` then writes SRAM and waits for both. An error return
-    // skips it.
     game.writeResume();
 
     const now = clock.now();
@@ -135,7 +99,6 @@ pub fn run(
     while (lines.next()) |line| log.info("summary: {s}", .{line});
 }
 
-/// Remembers `rom` and `core` (made absolute) as the last ROM played.
 fn remember(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, store: *state.Store, rom: []const u8, core: []const u8) !void {
     const cwd = try working.logicalWorkingDir(gpa, io, env);
     defer gpa.free(cwd);
@@ -146,31 +109,19 @@ fn remember(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     store.launched(null, abs_rom, abs_core);
 }
 
-/// `play`'s loop over its one game: the session plus `--duration`.
 const Loop = struct {
     s: *Session,
-    /// `--duration`'s end, on the game's clock.
     end_ns: ?i96,
-    /// The game, for the controls screen to open over.
     over: ControlsHost.Over,
 
-    /// Runs until the user quits, `--duration` ends, input closes or a
-    /// termination signal comes. Each iteration runs the frames the engine
-    /// has due, drains the core's contained stdio into the log, lets the
-    /// viewer present, then waits for the earliest deadline, a key, a
-    /// resize or a termination.
     fn run(l: *Loop) !void {
         const s = l.s;
         const game = s.loadedGame().?;
         while (true) {
-            // Checked first: once a termination signal came, nothing more
-            // is drawn.
             if (Session.terminated(log)) return;
             const now = game.clock().now();
             if (l.end_ns) |e| if (now >= e) return log.info("--duration reached", .{});
 
-            // The controls screen is drawn over the paused game, which doesn't
-            // tick until it closes.
             var deadline: ?i96 = null;
             if (s.controls.isOpen()) {
                 try s.drawControls(game);
@@ -194,8 +145,6 @@ const Loop = struct {
         }
     }
 
-    /// One key: to the controls screen while it is open, else the game.
-    /// Returns true to quit.
     pub fn key(l: *Loop, in: keys.Input, t: i96) !bool {
         const s = l.s;
         if (!s.controls.isOpen()) return l.finish(s.gameKey(in, t), t);
@@ -204,13 +153,9 @@ const Loop = struct {
         return l.finish(try s.backToGame(o.handoff, t), t);
     }
 
-    /// Acts on what applying `Modes`' effects asked for. Returns true to
-    /// quit.
     fn finish(l: *Loop, o_in: Game.Outcome, t: i96) bool {
         const s = l.s;
         const o = s.outcome(o_in, t);
-        // `play` has no browser: `Config.browser` is false, so `e` and the
-        // quit menu's `r` are unbound.
         std.debug.assert(!o.open_browser and !o.close_game);
         if (o.quit) return true;
         if (o.open_controls) s.openControls(s.gameOrigin(), l.over, t);

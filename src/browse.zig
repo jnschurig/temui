@@ -1,34 +1,3 @@
-//! Bare `temui`: the ROM browser and at most one game over one terminal
-//! session (roadmap 08, D15).
-//!
-//! One thread, one loop (D8), as in `play`: the terminal side is shared
-//! (`play/Terminal.zig`), and the loop alone touches the terminal and the
-//! browser's state. Directories are read on the `Reader`'s threads, which
-//! hand results back through `poll`; while a read is pending the loop
-//! wakes every 100 ms to poll it.
-//!
-//! Startup opens the directory a ROM was last launched from (`state.json`),
-//! else `roms.dir`, else the working directory. A first choice that can't
-//! be read, or isn't read within 3 s, is dropped for the working
-//! directory, under the same 3 s rule (`Startup`). With `roms.open_last`,
-//! the last ROM played is launched at once, as if picked, while its
-//! directory is read behind it; if the ROM or its core is missing, the
-//! browser opens there with a notice instead.
-//!
-//! Leader `c` opens the controls screen (`controls/Host.zig`) from the
-//! browser or over the game, as a panel over a loaded game or the whole
-//! window; until it closes, keys go to it and it does the drawing. Closing
-//! it returns to where it was opened.
-//!
-//! Each launch is remembered (the directory, the ROM and its core), and so
-//! is the audio level: it carries over to the next game in this process,
-//! and is saved a second after a change and on exit (`state.zig`).
-//!
-//! Quitting never waits for a stuck read: while one is still running, `run`
-//! restores the terminal, closes the log and exits the process instead of
-//! returning, so `main` never tears down the `io` a reader thread may still
-//! be inside.
-
 const std = @import("std");
 const time = @import("time.zig");
 const builtin = @import("builtin");
@@ -69,15 +38,9 @@ const os = builtin.os.tag;
 const is_windows = os == .windows;
 const ns_per_ms = std.time.ns_per_ms;
 
-/// How long the startup read of a directory may take before it is dropped.
 const startup_timeout_ns: i96 = 3 * std.time.ns_per_s;
-/// How often a pending read or a running install is polled.
 const poll_ns: i96 = 100 * ns_per_ms;
 
-/// Runs the browser until the user quits. On failure `diag` says why, with
-/// the terminal restored. `error.Interrupted`: Ctrl-C during detection.
-/// `cores_path` is where installed cores live, null without a home
-/// directory; it must outlive the call.
 pub fn run(
     gpa: Allocator,
     io: Io,
@@ -102,7 +65,6 @@ pub fn run(
     defer gpa.free(cwd);
     const roms_dir: ?[]u8 = if (b.roms_dir) |d| try path.join(gpa, cwd, d, os) else null;
     defer if (roms_dir) |d| gpa.free(d);
-    // Copies: a launch replaces what the store holds.
     const last: ?OpenLast = if (b.open_last) try openLast(arena, io, store.state.last_rom, b.core.len > 0) else null;
     const saved: ?[]u8 = if (store.state.dir) |d| try arena.dupe(u8, d) else null;
     const first: ?StartDir = if (last) |l| .{ .path = l.dir, .what = .last_rom } else if (saved) |s| .{ .path = s, .what = .saved } else if (roms_dir) |r| .{ .path = r, .what = .roms_dir } else null;
@@ -115,7 +77,6 @@ pub fn run(
         .opts = b,
         .game_layout = opts.status_line.game,
         .sess = .{ .modes = .init(.{ .path = term.path, .keys = b.tuning.keys, .browser = true }), .store = &store, .term = &term, .diag = diag },
-        // Reads outlive `gpa` when stuck: they use their own allocator.
         .reader = .init(io, std.heap.smp_allocator),
         .browser = .init(gpa, .{ .home = dirs.homeDir(os, dirs.envFromProcess(env)), .leader = b.tuning.keys.leader, .roms_dir = roms_dir }),
         .view = undefined,
@@ -138,10 +99,8 @@ pub fn run(
         .icons = term.icons,
     };
     a.view = .init(frame);
-    // In place: the host must not move, and `a` doesn't.
     a.sess.controls.init(gpa, io, opts.controls, b.tuning.keys, frame);
     defer a.sess.controls.deinit();
-    // Before the terminal is left: cores print in `retro_deinit` too.
     defer a.shutdown();
 
     const now = a.now();
@@ -171,14 +130,9 @@ pub fn run(
 
     if (a.loop()) |_| {} else |e| {
         if (session.endRequested()) {
-            // Once the terminal is gone a draw fails, maybe before its
-            // SIGHUP comes: still a graceful end, so the saves are written
-            // below.
             log.info("{t}: the terminal is gone, or a termination signal came; ending gracefully", .{e});
         } else {
-            // An error: no resume state (`shutdown` still writes SRAM).
             if (!a.reader.pending()) return e;
-            // As below: a stuck read keeps `main` from tearing down `io`.
             const msg = if (diag.len > 0) diag.message() else @errorName(e);
             log.err("browser failed: {s}; a directory read is still running: exiting without waiting for it", .{msg});
             a.shutdown();
@@ -190,26 +144,20 @@ pub fn run(
         }
     }
 
-    // A graceful end (quit, input closed, a termination signal): the resume
-    // state, before `shutdown` unloads the game.
     if (a.game()) |g| g.writeResume();
 
     if (a.reader.pending()) {
-        // A thread may be inside a call that never returns (a hard NFS
-        // mount): don't let `main` tear down what it uses.
         log.info("a directory read is still running; exiting without waiting for it", .{});
         a.shutdown();
         term.leave();
         term_up = false;
         log_mod.deinit();
-        // The exit status still names a termination signal.
         session.reraiseTermination();
         std.process.exit(0);
     }
     a.reader.deinit();
 }
 
-/// Startup's first choice, ahead of the working directory.
 const StartDir = struct {
     path: []const u8,
     what: enum { last_rom, saved, roms_dir },
@@ -223,19 +171,14 @@ const StartDir = struct {
     }
 };
 
-/// `roms.open_last` at startup: what to launch, or why not.
 const OpenLast = struct {
-    /// The ROM's directory: the browser starts there.
     dir: []const u8,
     rom: []const u8,
     core: []const u8,
-    /// Both are there: launch it. Else `notice` says why not.
     launch: bool,
     notice: []const u8 = "",
 };
 
-/// What `roms.open_last` does with the remembered ROM, if any (copied into
-/// `arena`). Its core is checked only without `--core`, which wins.
 fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Allocator.Error!?OpenLast {
     const lr = saved orelse {
         log.info("roms.open_last: no ROM played yet", .{});
@@ -254,7 +197,6 @@ fn openLast(arena: Allocator, io: Io, saved: ?state.LastRom, core_flag: bool) Al
     return l;
 }
 
-/// Why the file `p` can't be loaded, or null if it is there.
 fn missing(arena: Allocator, io: Io, p: []const u8) Allocator.Error!?[]const u8 {
     const st = Io.Dir.cwd().statFile(io, p, .{}) catch |err| return switch (err) {
         error.FileNotFound => "is missing",
@@ -269,32 +211,19 @@ fn joinNotices(arena: Allocator, a: []const u8, b: []const u8) Allocator.Error![
     return std.mem.concat(arena, u8, &.{ b, "; ", a });
 }
 
-/// The loaded game, if any (D5: at most one).
 const Loaded = struct {
-    /// The ROM's logical path. Owned.
     rom: []u8,
-    /// The library it was loaded with. Owned.
     core: []u8,
-    /// Its name, for `Modes`' prompts. Owned.
     stem: []u8,
-    /// Its controls.
     system: map.System,
-    /// The game is on screen; else the browser is, over it.
     shown: bool = true,
-    /// The game was running when the browser was opened over it: going
-    /// back resumes it.
     was_running: bool = false,
 };
 
-/// A launch waiting for its core's install: the confirmation, then the
-/// install itself.
 const PendingLaunch = struct {
-    /// Owned.
     rom: []u8,
-    /// Points into `--core` or static memory.
     core: []const u8,
     system: ?catalog.System,
-    /// Its install has started: the job's result is this launch's.
     installing: bool = false,
 };
 
@@ -303,46 +232,26 @@ const App = struct {
     io: Io,
     env: *const std.process.Environ.Map,
     opts: *const cli.Browse,
-    /// `status_line.game`, for launched games.
     game_layout: statusline.Layout,
-    /// The game half: the loaded game, `Modes` and the controls screen,
-    /// with the store, terminal and diagnostic. A launch points `Modes` at
-    /// its game's mapping. The controls host is initialized in place by
-    /// `run`.
     sess: Session,
     reader: Reader,
     browser: Browser,
     view: View,
-    /// The frame being drawn, sent in one write.
     out: Io.Writer.Allocating,
     fx: Browser.Effects = .{},
-    /// Something the browser shows changed: draw before the next wait.
     dirty: bool = false,
-    /// The game behind the browser must be drawn again (the browser was
-    /// just opened over it, or the window changed size).
     backdrop_stale: bool = false,
     quit: bool = false,
-    /// The level the last game ended at, for the next launch in this
-    /// process; null until the volume or mute changes.
     audio_level: ?state.Audio = null,
-    /// Null without a home directory.
     cores_path: ?[]const u8,
-    /// Where saves go (`layout.saveDir`); null: nowhere, saving is off.
     save_dir: ?[]const u8,
-    /// Created by the first install.
     installer: ?Installer = null,
     pending_launch: ?PendingLaunch = null,
-    /// `sess.game` is started.
     loaded: ?Loaded = null,
-    /// The last ROM's directory (`roms.open_last`), else the saved
-    /// directory, else `roms.dir`, if any.
     first: ?StartDir,
-    /// The working directory (logical).
     cwd: []const u8,
     startup: Startup,
-    /// When the current read started, for its log line.
     read_since: i96 = 0,
-    /// Why the first choice's read failed, for the fallback's notice.
     startup_err: anyerror = error.Unexpected,
 
     fn now(a: *const App) i96 {
@@ -360,8 +269,6 @@ const App = struct {
     fn loop(a: *App) !void {
         const sess = &a.sess;
         while (true) {
-            // Checked first: once a termination signal came, nothing more
-            // is drawn.
             if (Session.terminated(log)) return;
             const now_ns = a.now();
             sess.store.tick(now_ns);
@@ -374,8 +281,6 @@ const App = struct {
 
             var deadline: ?i96 = null;
             if (sess.controls.isOpen()) {
-                // Over the paused game or the browser, neither of which
-                // ticks until it closes.
                 try sess.drawControls(a.game());
             } else if (a.gameShown()) {
                 deadline = try sess.tickGame(now_ns);
@@ -407,7 +312,6 @@ const App = struct {
                 if (a.gameShown()) {
                     if (try a.gameOutcome(sess.applyEffects(t), t)) return;
                 } else {
-                    // The game, if any, is paused already.
                     sess.mfx.clear();
                     a.view.frame.flag = sess.modes.view().flag;
                     a.dirty = true;
@@ -419,13 +323,10 @@ const App = struct {
         }
     }
 
-    /// The loaded game, if any.
     fn game(a: *App) ?*Game {
         return a.sess.loadedGame();
     }
 
-    /// One key to the controls screen while it is open, else the game or
-    /// the browser, whichever is shown. Returns true to quit.
     pub fn key(a: *App, in: keys.Input, t: i96) !bool {
         if (a.sess.controls.isOpen()) return a.controlsKey(in, t);
         if (a.gameShown()) return a.gameOutcome(a.sess.gameKey(in, t), t);
@@ -434,7 +335,6 @@ const App = struct {
         return a.quit;
     }
 
-    /// Acts on what the game's effects asked for. Returns true to quit.
     fn gameOutcome(a: *App, o_in: Game.Outcome, t: i96) !bool {
         const o = a.sess.outcome(o_in, t);
         if (o.audio_changed) if (a.game().?.audioLevel()) |l| {
@@ -453,20 +353,17 @@ const App = struct {
         return false;
     }
 
-    /// Leader `c`: the controls screen, over the loaded game if any.
     fn openControls(a: *App, origin: ControlsHost.Origin, t: i96) void {
         const over: ?ControlsHost.Over = if (a.loaded) |l| a.sess.over(l.stem, l.system) else null;
         a.sess.openControls(origin, over, t);
     }
 
-    /// One key to the open controls screen. Returns true to quit.
     fn controlsKey(a: *App, in: keys.Input, t: i96) !bool {
         const o = a.sess.controlsKey(in, t);
         const origin = o.closed orelse return false;
         if (origin != .browser) return a.gameOutcome(try a.sess.backToGame(o.handoff, t), t);
         a.dirty = true;
         a.backdrop_stale = true;
-        // Ctrl-C: the quit prompt, as from the browser.
         if (o.handoff) |e| {
             try a.browser.handle(.{ .key = e }, t, &a.fx);
             try a.applyEffects(t);
@@ -475,7 +372,6 @@ const App = struct {
     }
 
     fn applyEffects(a: *App, t: i96) !void {
-        // Answering an effect can push more (a redraw, a read).
         while (a.fx.len > 0) {
             const batch = a.fx;
             a.fx.clear();
@@ -487,8 +383,6 @@ const App = struct {
                 .abandon_read => {
                     a.reader.abandon();
                     if (a.startup.active()) {
-                        // The path prompt replacing it (its read comes later in
-                        // the batch, after a redraw): the user took over.
                         const replaced = for (s[i + 1 ..]) |later| {
                             if (later == .read_dir or later == .complete) break true;
                         } else false;
@@ -509,12 +403,6 @@ const App = struct {
         }
     }
 
-    // ---- Games -------------------------------------------------------------
-
-    /// Launches `rom_in` (logical), stopping the loaded game (the switch was
-    /// confirmed) once its core is found. A core that isn't installed is
-    /// offered for install, and the launch goes on once it is; until then
-    /// the loaded game stays.
     fn launch(a: *App, rom_in: []const u8) !void {
         const rom = try a.gpa.dupe(u8, rom_in);
         var owned = true;
@@ -546,8 +434,6 @@ const App = struct {
         }
     }
 
-    /// Stops the loaded game, if any, and starts `rom` with `core` (both
-    /// owned).
     fn switchTo(a: *App, rom: []u8, core: []u8, installed: bool) !void {
         const stopped = a.loaded != null;
         if (stopped) {
@@ -557,15 +443,12 @@ const App = struct {
         try a.startGame(rom, core, installed, stopped);
     }
 
-    /// The library for `rom`: `--core` as a path, else from the cores dir.
     fn resolveCore(a: *App, rom: []const u8, why: *resolve.Reason) !resolve.Outcome {
         const cores = try resolve.openCoresFor(a.io, a.cores_path, a.opts.core, why);
         defer resolve.closeCores(cores);
         return resolve.resolveOutcome(a.gpa, cores, a.opts.core, rom, why);
     }
 
-    /// Loads `rom` (owned) with `core` (owned) and shows it. On failure an
-    /// error box says why and nothing is loaded.
     fn startGame(a: *App, rom: []u8, core: []u8, installed: bool, stopped: bool) !void {
         var keep = false;
         defer if (!keep) {
@@ -601,17 +484,14 @@ const App = struct {
         log.info("controls: {t}", .{system});
         try a.browser.setLoaded(rom, stem);
         a.sess.modes.prepareLaunch(stem, a.sess.controls.mapping(system), started.quitResumes());
-        // Clears the browser off the screen.
         try started.resumeView(a.sess.term.window(), a.sess.diag);
 
         const dir = if (path.parent(rom, os)) |p| p.dir else null;
-        // `--core` may be relative.
         const abs_core = try path.join(a.gpa, a.cwd, core, os);
         defer a.gpa.free(abs_core);
         a.sess.store.launched(dir, rom, abs_core);
     }
 
-    /// Unloads the game. The browser is on screen, or about to be.
     fn stopGame(a: *App) void {
         const l = a.loaded orelse return;
         log.info("stopping {f}", .{text.escaped(l.rom)});
@@ -626,8 +506,6 @@ const App = struct {
         a.dirty = true;
     }
 
-    /// `e` in the game: pause it, release its buttons, and show the browser
-    /// in the ROM's directory with the ROM selected.
     fn openBrowser(a: *App, t: i96) !void {
         const l = &(a.loaded orelse return);
         const engine = &a.game().?.engine;
@@ -652,10 +530,6 @@ const App = struct {
         };
     }
 
-    /// Leader `q` `r`, or a client's `kill`: write the resume state, unload
-    /// the game, and show the browser in the ROM's directory with the ROM
-    /// selected. A browser that is over the game already (a `kill` only)
-    /// stays where it is, and an open controls screen stays open.
     fn closeGame(a: *App, t: i96) !void {
         const l = a.loaded orelse return;
         log.info("closing {f}", .{text.escaped(l.rom)});
@@ -668,7 +542,6 @@ const App = struct {
             a.backdrop_stale = true;
             return a.stopGame();
         }
-        // `stopGame` frees the ROM's path.
         const p = path.parent(l.rom, os);
         const dir = if (p) |x| try a.gpa.dupe(u8, x.dir) else null;
         defer if (dir) |d| a.gpa.free(d);
@@ -682,11 +555,9 @@ const App = struct {
             a.reader.abandon();
             a.browser.dropRead(&a.fx);
         }
-        // The browser owns `name` from here.
         if (dir) |d| try a.browser.open(d, .{ .name = name.? }, t, &a.fx);
     }
 
-    /// Back to the loaded game, running again if it was.
     fn resumeGame(a: *App, t: i96) !void {
         const l = &(a.loaded orelse return);
         if (l.shown) return;
@@ -697,7 +568,6 @@ const App = struct {
         log.info("back to the game{s}", .{if (l.was_running) ", running" else ", paused"});
     }
 
-    /// Says why `rom` (owned by the caller) can't be launched.
     fn launchFailed(a: *App, rom: []const u8, reason: []const u8, stopped: bool) !void {
         log.err("cannot launch {f}: {f}", .{ text.escaped(rom), text.escaped(reason) });
         var first: text.Message(256) = .{};
@@ -713,9 +583,6 @@ const App = struct {
         a.pending_launch = null;
     }
 
-    // ---- Installing --------------------------------------------------------
-
-    /// The install confirmation was accepted.
     fn startInstall(a: *App) !void {
         const pl = a.pending_launch orelse return;
         var why: text.Message(256) = .{};
@@ -747,8 +614,6 @@ const App = struct {
         }
     }
 
-    /// The installer, created on first use, else null with the reason to
-    /// show in `why` (`launchFailed` logs it).
     fn getInstaller(a: *App, why: *text.Message(256)) ?*Installer {
         if (a.installer) |*i| return i;
         const cores_path = a.cores_path orelse {
@@ -763,8 +628,6 @@ const App = struct {
         return &a.installer.?;
     }
 
-    /// Esc on the progress box: the launch is dropped now, and the job's
-    /// result, whenever it ends, is discarded.
     fn cancelInstall(a: *App, t: i96) void {
         if (a.installer) |*inst| inst.cancel();
         const pl = a.pending_launch orelse return;
@@ -774,7 +637,6 @@ const App = struct {
         a.dirty = true;
     }
 
-    /// The launch the running install is for, if it is still wanted.
     fn installingLaunch(a: *App) ?PendingLaunch {
         const pl = a.pending_launch orelse return null;
         return if (pl.installing) pl else null;
@@ -811,14 +673,10 @@ const App = struct {
                 log.err("install of {s} failed: {s}", .{ pl.core, msg });
                 try a.launchFailed(pl.rom, msg, false);
             },
-            // Esc already dropped the launch; nothing else cancels.
             .canceled => log.info("a cancelled install ended", .{}),
         }
     }
 
-    /// Ends what may still run, before the terminal is left: a running
-    /// install is cancelled and joined (bounded by fetch's timeouts), and the
-    /// game unloaded. Idempotent.
     fn shutdown(a: *App) void {
         if (a.installer) |*inst| {
             if (inst.job != null) log.info("quitting: cancelling the install", .{});
@@ -829,8 +687,6 @@ const App = struct {
         a.stopGame();
         a.sess.store.flush();
     }
-
-    // ---- Reading -----------------------------------------------------------
 
     fn startRead(a: *App, p: []const u8, opts: Listing.Options, t: i96) !void {
         const started = a.reader.start(p, opts) catch |err| switch (err) {
@@ -857,14 +713,12 @@ const App = struct {
                     text.escaped(dir),                             listing.entries.len,
                     if (listing.truncated) " (truncated)" else "", @divTrunc(t - a.read_since, ns_per_ms),
                 });
-                // A finished read is always accepted.
                 if (a.startup.active()) _ = try a.startupEvent(.done, t);
                 try a.browser.listingReady(listing, &a.fx);
             },
             .failed => |err| {
                 if (a.startup.active()) {
                     a.startup_err = err;
-                    // Falling back drops this read for the next one.
                     if (!try a.startupEvent(.failed, t)) return;
                 }
                 try a.browser.readFailed(err, &a.fx);
@@ -872,8 +726,6 @@ const App = struct {
         }
     }
 
-    /// Applies the startup policy to `ev`. Returns true when the read's
-    /// outcome goes to the browser as usual (`accept`).
     fn startupEvent(a: *App, ev: Startup.Event, t: i96) !bool {
         switch (a.startup.step(ev, t)) {
             .accept => return true,
@@ -881,7 +733,6 @@ const App = struct {
             .fallback => |why| {
                 const f = a.first.?;
                 const dir = f.path;
-                // The notice names roms.dir, not the saved directory.
                 const what: []const u8 = if (f.what == .roms_dir) "roms.dir " else "";
                 var msg: text.Message(256) = .{};
                 switch (why) {
@@ -915,8 +766,6 @@ const App = struct {
     }
 
     fn draw(a: *App) !void {
-        // Over a loaded game the browser is a panel, with the game dimmed
-        // around it; in a window too small for one, the whole window.
         Game.showPanel(a.game(), &a.view.frame, a.sess.term.window(), &a.backdrop_stale) catch |e| {
             a.sess.diag.set("drawing failed: {t}", .{e});
             return e;
@@ -931,42 +780,27 @@ const App = struct {
     }
 };
 
-/// The startup policy (pure): read the first choice (`StartDir`: the last
-/// ROM's directory, else the saved directory, else `roms.dir`), else the
-/// working directory, each within `startup_timeout_ns`.
 const Startup = struct {
     stage: Stage,
-    /// When the current stage's read is given up.
     deadline: i96,
 
     pub const Stage = enum { first, cwd, done };
 
     pub const Event = enum {
-        /// The read is done.
         done,
-        /// The read failed.
         failed,
-        /// The user abandoned the read (Esc).
         abandoned,
-        /// The path prompt replaced the read: the user took over.
         took_over,
-        /// Time passed.
         tick,
     };
 
     pub const Why = enum { failed, slow, abandoned };
 
     pub const Action = union(enum) {
-        /// Nothing to do yet.
         wait,
-        /// Hand the read's outcome to the browser as usual; startup is over.
         accept,
-        /// Startup is over; nothing to do.
         stop,
-        /// Drop the first choice's read and read the working directory.
         fallback: Why,
-        /// The working directory took too long: abandon its read and show
-        /// it as unreadable. Startup is over.
         give_up,
     };
 
@@ -1013,8 +847,6 @@ const Startup = struct {
     }
 };
 
-// ---- Tests -------------------------------------------------------------
-
 const testing = std.testing;
 const logs = @import("testing/logs.zig");
 const s_ns = std.time.ns_per_s;
@@ -1030,7 +862,6 @@ test "startup: a missing saved directory falls back to the working directory" {
     var s: Startup = .init(true, 0);
     try testing.expectEqual(Startup.Action{ .fallback = .failed }, s.step(.failed, s_ns));
     try testing.expectEqual(Startup.Stage.cwd, s.stage);
-    // The working directory gets its own 3 s.
     try testing.expectEqual(Startup.Action.wait, s.step(.tick, 3 * s_ns));
     try testing.expectEqual(Startup.Action.accept, s.step(.done, 3 * s_ns));
     try testing.expect(!s.active());
@@ -1045,12 +876,10 @@ test "startup: a slow saved directory is dropped after 3 s, then the working dir
 }
 
 test "startup: the working directory failing too shows it can't be read" {
-    // Failing: the browser shows the failure as usual.
     var s: Startup = .init(true, 0);
     _ = s.step(.failed, 0);
     try testing.expectEqual(Startup.Action.accept, s.step(.failed, s_ns));
     try testing.expect(!s.active());
-    // Slow: given up after its 3 s.
     s = .init(false, 0);
     try testing.expectEqual(Startup.Stage.cwd, s.stage);
     try testing.expectEqual(Startup.Action.wait, s.step(.tick, startup_timeout_ns - 1));
@@ -1070,7 +899,7 @@ test "startup: Esc falls back from the saved directory; the path prompt takes ov
 
 test "openLast: nothing played; the ROM or its core missing; --core skips the core check" {
     if (is_windows) return error.SkipZigTest;
-    const lv = logs.quiet(); // the warnings are expected
+    const lv = logs.quiet();
     defer logs.restore(lv);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1099,7 +928,6 @@ test "openLast: nothing played; the ROM or its core missing; --core skips the co
     const no_core = (try openLast(arena, testing.io, .{ .path = rom, .core = gone }, false)).?;
     try testing.expect(!no_core.launch);
     try testing.expectEqualStrings("Last ROM game.sfc: its core gone.sfc is missing; showing its directory", no_core.notice);
-    // `--core` wins over the saved core, so a missing one doesn't matter.
     try testing.expect((try openLast(arena, testing.io, .{ .path = rom, .core = gone }, true)).?.launch);
 
     const dir = (try openLast(arena, testing.io, .{ .path = root, .core = core }, false)).?;

@@ -1,13 +1,3 @@
-//! File logging (D13). Never writes to stdout or stderr: stdout carries the
-//! terminal graphics. `main` reports setup failures itself.
-//!
-//! Managed mode (default) writes one file per process into the log directory,
-//! rolls to `.1.log`, `.2.log`, ... at `roll_bytes`, and prunes the directory
-//! at startup and on each roll. Explicit mode (`--log-file`) appends to one
-//! path with no rolling or pruning. Every file is held with a non-blocking
-//! exclusive lock while open, which is what keeps other processes' pruners
-//! away from it.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -16,12 +6,8 @@ const time = @import("time.zig");
 
 const default_roll_bytes: u64 = 5 * 1000 * 1000;
 
-/// The failure was printed and logged: the caller has nothing to add.
 pub const Reported = error{Reported};
 
-/// Prints `temui: <message>` to `w` (a command's stderr, or a buffer the
-/// caller shows), logs the message at warn under `scope`, and returns
-/// `error.Reported`.
 pub fn report(comptime scope: @EnumLiteral(), w: *Io.Writer, comptime fmt: []const u8, args: anytype) (Reported || Io.Writer.Error) {
     try w.print("temui: " ++ fmt ++ "\n", args);
     std.log.scoped(scope).warn(fmt, args);
@@ -32,9 +18,7 @@ const Logger = struct {
     io: Io,
     gpa: std.mem.Allocator,
     mutex: Io.Mutex = .init,
-    /// Messages less severe than this are dropped.
     level: std.log.Level,
-    /// null once logging has stopped (closed, or a write failed).
     file: ?Io.File = null,
     writer: Io.File.Writer = undefined,
     buf: [4096]u8 = undefined,
@@ -52,16 +36,12 @@ const Logger = struct {
         limits: log_files.Limits = .{},
     };
 
-    /// Creates and locks the first file in `m.dir` (which must be opened with
-    /// `.iterate = true` and outlive the logger), then prunes the directory.
-    /// `m.name.seq` is bumped past any existing file with the same name.
     pub fn openManaged(self: *Logger, gpa: std.mem.Allocator, io: Io, level: std.log.Level, m: Managed) !void {
         self.* = .{ .io = io, .gpa = gpa, .level = level, .mode = .{ .managed = m } };
         try self.createNext();
         self.prune();
     }
 
-    /// Opens (creating if needed) `sub_path` relative to `dir` and appends to it.
     pub fn openExplicit(self: *Logger, io: Io, level: std.log.Level, dir: Io.Dir, sub_path: []const u8) !void {
         self.* = .{ .io = io, .gpa = undefined, .level = level, .mode = .explicit };
         const file = try dir.createFile(io, sub_path, .{
@@ -104,26 +84,19 @@ const Logger = struct {
         self.maybeRoll();
     }
 
-    // Everything below runs with the mutex held (or before the logger is shared).
-
     fn attach(self: *Logger, file: Io.File, offset: u64) void {
         self.file = file;
-        // Positional, starting at the current end, so explicit mode appends.
         self.writer = .init(file, self.io, &self.buf);
         self.writer.pos = offset;
     }
 
     fn closeFile(self: *Logger) void {
         const file = self.file orelse return;
-        // Logging is stopping: there is nowhere left to report a failure.
         self.writer.interface.flush() catch {};
         file.close(self.io);
         self.file = null;
     }
 
-    /// Writes one line and flushes it, so a crash loses at most the line
-    /// being written. A write failure stops logging: there is nowhere left
-    /// to report it.
     fn writeLine(
         self: *Logger,
         now: Io.Timestamp,
@@ -145,12 +118,10 @@ const Logger = struct {
         if (self.writer.logicalPos() < m.roll_bytes) return;
         self.closeFile();
         m.name.seq += 1;
-        self.createNext() catch return; // logging stops; nowhere to report it
+        self.createNext() catch return;
         self.prune();
     }
 
-    /// Creates the file for `mode.managed.name`, bumping `seq` past names
-    /// that already exist (e.g. a reused pid within the same second).
     fn createNext(self: *Logger) !void {
         const m = &self.mode.managed;
         var attempts: u32 = 0;
@@ -173,8 +144,6 @@ const Logger = struct {
         }
     }
 
-    /// Prunes the managed directory and records the outcome in the log.
-    /// Uses `writeLine` directly: `log` would deadlock on the mutex.
     fn prune(self: *Logger) void {
         const m = &self.mode.managed;
         const now = Io.Clock.real.now(self.io);
@@ -188,7 +157,6 @@ const Logger = struct {
     }
 };
 
-/// `2026-11-23T22:45:46.123Z info(scope): message\n`
 fn formatLine(
     w: *Io.Writer,
     now: Io.Timestamp,
@@ -203,7 +171,6 @@ fn formatLine(
     try w.writeByte('\n');
 }
 
-/// ISO 8601 UTC with milliseconds. Times before the epoch clamp to it.
 fn writeTimestamp(w: *Io.Writer, now: Io.Timestamp) Io.Writer.Error!void {
     const ns: u96 = if (now.nanoseconds < 0) 0 else @intCast(now.nanoseconds);
     const t = time.utcParts(@intCast(ns / std.time.ns_per_s));
@@ -213,22 +180,16 @@ fn writeTimestamp(w: *Io.Writer, now: Io.Timestamp) Io.Writer.Error!void {
     });
 }
 
-// Process-wide logger, installed by `main` via `std_options.logFn`.
-
 var global: Logger = undefined;
 var global_active: bool = false;
 var global_dir: ?Io.Dir = null;
 
 pub const Options = struct {
     level: std.log.Level = .info,
-    /// `--log-file`: append to this path instead of the managed directory.
     log_file: ?[]const u8 = null,
-    /// The managed directory; null when it couldn't be determined.
     log_dir: ?[]const u8 = null,
 };
 
-/// Starts process-wide logging. On error logging stays disabled; the caller
-/// reports it (once, on stderr).
 pub fn init(gpa: std.mem.Allocator, io: Io, opts: Options) !void {
     const level = opts.level;
     if (opts.log_file) |path| {
@@ -248,7 +209,6 @@ pub fn init(gpa: std.mem.Allocator, io: Io, opts: Options) !void {
     global_active = true;
 }
 
-/// Flushes and closes the log file.
 pub fn deinit() void {
     if (!global_active) return;
     global_active = false;
@@ -257,12 +217,10 @@ pub fn deinit() void {
     global_dir = null;
 }
 
-/// Whether logging is on (`init` succeeded and `deinit` hasn't run).
 pub fn isActive() bool {
     return global_active;
 }
 
-/// `std_options.logFn`. Drops messages until `init` succeeds.
 pub fn logFn(
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),
@@ -273,7 +231,6 @@ pub fn logFn(
     global.log(level, scope, format, args);
 }
 
-/// This process's id.
 pub fn pid() u32 {
     return switch (builtin.os.tag) {
         .windows => std.os.windows.GetCurrentProcessId(),
@@ -286,7 +243,6 @@ const testing = std.testing;
 test "formatLine" {
     var buf: [128]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    // 2026-11-23T22:45:46.123Z
     const now: Io.Timestamp = .{ .nanoseconds = 1795473946 * std.time.ns_per_s + 123_456_789 };
     try formatLine(&w, now, .info, .cli, "hello {s}", .{"world"});
     try testing.expectEqualStrings("2026-11-23T22:45:46.123Z info(cli): hello world\n", w.buffered());
@@ -296,7 +252,6 @@ test "formatLine" {
     try testing.expectEqualStrings("1970-01-01T00:00:00.000Z debug(default): x\n", w.buffered());
 }
 
-/// The parsed names of all log files in `dir`, oldest first.
 fn listLogs(dir: Io.Dir, out: []log_files.Name) ![]log_files.Name {
     var n: usize = 0;
     var it = dir.iterate();
@@ -325,13 +280,11 @@ test "managed mode rolls at the cap and prunes" {
     });
     defer l.close();
 
-    // Each line is ~60 bytes, so every second line rolls.
     for (0..8) |i| l.log(.info, .t, "line {d} padding padding", .{i});
     l.log(.debug, .t, "dropped: below the level", .{});
 
     var names: [16]log_files.Name = undefined;
     const got = try listLogs(tmp.dir, &names);
-    // seq 0..4 were written; pruning kept the newest 3.
     try testing.expectEqual(3, got.len);
     for (got, 2..) |n, seq| {
         try testing.expectEqual(42, n.pid);

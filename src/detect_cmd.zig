@@ -1,7 +1,3 @@
-//! `temui detect`: query the terminal (raw mode only while the queries run),
-//! then print the capabilities and what `auto` (or `--renderer`) would pick,
-//! as text or JSON. Exits 0 even when the terminal answers nothing.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const caps = @import("term/caps.zig");
@@ -11,9 +7,7 @@ const Capabilities = caps.Capabilities;
 const Transport = caps.Transport;
 const log = std.log.scoped(.term);
 
-/// Returns the exit code: 0, or 130 if Ctrl-C interrupted the queries.
 pub fn run(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, override: ?caps.Backend, json: bool, out: *std.Io.Writer) !u8 {
-    // Windows sends no queries, so it can't be interrupted.
     const cs = if (comptime builtin.os.tag == .windows)
         try detect.run(arena, io, env, .{})
     else
@@ -33,17 +27,14 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     return 0;
 }
 
-/// Everything `detect` prints, in a shape `std.json` can serialise.
 const Report = struct {
     terminal: ?[]const u8,
     term: ?[]const u8,
     term_program: ?[]const u8,
     colorterm: ?[]const u8,
     is_tty: bool,
-    /// The terminal answered DA1 (it talks back at all).
     responded: bool,
     kitty_graphics: bool,
-    /// Transports whose probe answered OK, in probe order.
     kitty_transports_ok: caps.Order,
     kitty_keyboard_flags: ?u32,
     truecolor: bool,
@@ -53,11 +44,8 @@ const Report = struct {
     window: ?caps.WinSize,
     renderer: struct {
         backend: caps.Backend,
-        /// Set by `--renderer` rather than auto-selected.
         forced: bool,
-        /// Kitty only: transports in the order they'll be tried.
         transports: caps.Order,
-        /// Kitty only: placement z-index under `play`'s overlay.
         kitty_z: ?i32,
         ascii_color: caps.AsciiColor,
     },
@@ -143,8 +131,6 @@ fn writeText(w: *std.Io.Writer, r: Report) !void {
         .halfblock => {},
     }
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const replies = @import("term/replies.zig");
