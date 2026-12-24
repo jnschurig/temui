@@ -36,6 +36,11 @@ pub const PortInput = struct {
     buttons: host.Buttons,
 };
 
+pub const Hook = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque, frame_number: u64) void,
+};
+
 const fallback_fps = 60;
 
 const max_silent_frames = 8;
@@ -50,6 +55,7 @@ on_schedule: bool = true,
 input: InputQueue.Ports = @splat(@splat(false)),
 socket_input: InputQueue.Ports = @splat(@splat(false)),
 queue: ?*InputQueue = null,
+after_frame: ?Hook = null,
 audio: ?*Output = null,
 audio_paced: bool = false,
 refilling: bool = false,
@@ -168,6 +174,7 @@ fn runOne(e: *Engine) error{OutOfMemory}![]const i16 {
     if (e.queue) |q| q.take(e.frame_number + 1, &e.socket_input);
     const samples = try e.runCore();
     e.frame_number += 1;
+    if (e.after_frame) |h| h.run(h.ctx, e.frame_number);
     return samples;
 }
 
@@ -583,6 +590,84 @@ test "audio-paced, the frame limit holds too" {
     try s.run(s.fc.t + 2 * ns_per_s);
     try testing.expectEqual(30, s.e.frame_number);
     try testing.expect(s.e.limitReached());
+}
+
+const HookLog = struct {
+    calls: u64 = 0,
+    in_step: bool = true,
+    core_offset: u32 = 0,
+
+    fn hook(l: *HookLog) Hook {
+        return .{ .ctx = l, .run = note };
+    }
+
+    fn note(ctx: *anyopaque, n: u64) void {
+        const l: *HookLog = @ptrCast(@alignCast(ctx));
+        l.calls += 1;
+        if (n != l.calls or coreFrames() != n + l.core_offset) l.in_step = false;
+    }
+
+    fn expectFrames(l: *const HookLog, n: u64) !void {
+        try testing.expectEqual(n, l.calls);
+        try testing.expect(l.in_step);
+    }
+};
+
+test "the after-frame hook runs once per frame, before the next: 1x, unthrottled and by step" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var l: HookLog = .{ .core_offset = coreFrames() };
+    var e: Engine = .init(fc.clock(), .{});
+    e.after_frame = l.hook();
+    while (fc.t < ns_per_s) {
+        _ = try e.tick(fc.t, no_budget);
+        fc.t = e.nextDeadline(fc.t).?;
+    }
+    try l.expectFrames(60);
+
+    e.apply(.{ .set_speed = .max }, fc.t);
+    fc.per_read = ms;
+    try testing.expectEqual(16, try e.tick(fc.t, 16 * ms));
+    try l.expectFrames(76);
+
+    fc.per_read = 0;
+    e.apply(.pause, fc.t);
+    _ = try e.tick(fc.t, no_budget);
+    try l.expectFrames(76);
+    e.apply(.{ .step_n = 5 }, fc.t);
+    try testing.expectEqual(5, try e.tick(fc.t, no_budget));
+    try l.expectFrames(81);
+    try testing.expectEqual(81, e.frame_number);
+}
+
+test "the after-frame hook runs on the audio-paced path" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var s: Sim = .{};
+    try s.init(.{});
+    defer s.deinit();
+    var l: HookLog = .{ .core_offset = coreFrames() };
+    s.e.after_frame = l.hook();
+    try s.run(s.fc.t + ns_per_s);
+    try testing.expect(s.e.audio_paced);
+    try testing.expect(s.e.frame_number >= 60);
+    try l.expectFrames(s.e.frame_number);
+}
+
+test "preview doesn't run the after-frame hook" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var fc: FakeClock = .{};
+    var l: HookLog = .{ .core_offset = coreFrames() };
+    var e: Engine = .init(fc.clock(), .{ .paused = true });
+    e.after_frame = l.hook();
+    _ = try stepOnce(&e);
+    try e.preview();
+    try l.expectFrames(1);
+    l.core_offset += 1;
+    _ = try stepOnce(&e);
+    try l.expectFrames(2);
 }
 
 const ms = std.time.ns_per_ms;
