@@ -52,7 +52,7 @@ exhaustive.
 - **Isolated workarounds:** `src/libretro/zig_unwinder_0_17_1.zig` stops
   compiling on any other Zig version.
 - **Tests** for rules that would crash, hang or lose saves if broken: 1,146
-  tests before, 1,189 after, not counting the lint package's.
+  tests before, 1,191 after, not counting the lint package's.
 
 ## What was lost
 
@@ -75,7 +75,7 @@ changing code in these areas, read the old comments:
 | A frame of full-range noise overflowed the zlib buffer and ended the game | Fixed |
 | A config could hang temui: finalizers, slow patterns, blocking calls, an endless `xpcall` handler. It is now reported as stuck after 10 s and temui exits | Fixed |
 | `-Dcpu` features leaked into the baseline cross build | Fixed |
-| `config init` can't put the old file back if writing the new one fails partway, for example on a full disk. The message names the `.bak`, so nothing is lost | Open |
+| `config init` couldn't put the old file back if writing the new one failed partway, for example on a full disk; it stayed under its `.bak` name | Fixed |
 | The test `claims at once from many threads` failed once with `RegistryBusy` on an overloaded machine | Open |
 
 Five problems in tests and test scripts were fixed too, among them a test for

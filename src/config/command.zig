@@ -170,11 +170,19 @@ fn replaceKeepingBackup(io: Io, arena: Allocator, file: []const u8, data: []cons
 }
 
 fn writeNew(io: Io, file: []const u8, data: []const u8, err: *Writer) !bool {
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = data, .flags = .{ .exclusive = true } }) catch |e| {
+    createWhole(io, file, data) catch |e| {
         try err.print("temui: cannot write {s}: {t}\n", .{ file, e });
         return false;
     };
     return true;
+}
+
+fn createWhole(io: Io, file: []const u8, data: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    const created = try cwd.createFile(io, file, .{ .exclusive = true });
+    errdefer cwd.deleteFile(io, file) catch {};
+    defer created.close(io);
+    try created.writeStreamingAll(io, data);
 }
 
 fn backup(io: Io, arena: Allocator, file: []const u8) ![]const u8 {
@@ -486,6 +494,42 @@ test "config init: a file that can't be written is put back from its backup" {
     try testing.expectEqualStrings(try t.d.a().print("temui: cannot write {s}: NoSpaceLeft\n", .{p}), t.err.written());
     try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/config.lua"));
     try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua.bak"));
+}
+
+fn runOutOfSpace(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+    const room = 3;
+    var partial = operation;
+    switch (partial) {
+        .file_write_streaming => |*write| {
+            if (write.data[0].len <= room) return .{ .file_write_streaming = error.NoSpaceLeft };
+            write.data = &.{write.data[0][0..room]};
+            return testing.io.vtable.operate(userdata, partial);
+        },
+        else => return testing.io.vtable.operate(userdata, operation),
+    }
+}
+
+test "config init: a file that is only partly written is replaced by its backup" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const p = try t.d.configPath();
+    try t.d.write("temui/config.lua", "-- mine\nreturn {}");
+    var vtable = testing.io.vtable.*;
+    vtable.operate = runOutOfSpace;
+    const filling_disk: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    try testing.expectEqual(null, try replaceKeepingBackup(filling_disk, t.d.a(), p, "new file", &t.err.writer));
+    try testing.expectEqualStrings(try t.d.a().print("temui: cannot write {s}: NoSpaceLeft\n", .{p}), t.err.written());
+    try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/config.lua"));
+    try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua.bak"));
+}
+
+test "config init: a file that another program just made is left alone" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const p = try t.d.configPath();
+    try t.d.write("temui/config.lua", "-- theirs");
+    try testing.expectEqual(false, try writeNew(testing.io, p, "new file", &t.err.writer));
+    try testing.expectEqualStrings("-- theirs", try t.d.read("temui/config.lua"));
 }
 
 test "config init writes where --config says" {
