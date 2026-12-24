@@ -65,17 +65,34 @@ gpa: std.mem.Allocator,
 io: Io,
 /// The save directory, borrowed: it must stay open until `deinit`.
 root: Io.Dir,
-mutex: Io.Mutex = .init,
+shared: Shared = .{},
 /// Signalled when a job is queued or `stopping` is set.
 work: Io.Condition = .init,
 /// Broadcast when the queue empties.
 idle: Io.Condition = .init,
-/// Pending jobs, the head being written. Guarded by `mutex`.
-jobs: std.ArrayList(Job) = .empty,
-/// Finished jobs, oldest first. Guarded by `mutex`.
-results: std.ArrayList(Result) = .empty,
-stopping: bool = false,
 thread: ?std.Thread = null,
+
+const Shared = struct {
+    mutex: Io.Mutex = .init,
+    only_through_lock: Queue = .{},
+
+    fn lock(s: *Shared, io: Io) *Queue {
+        s.mutex.lockUncancelable(io);
+        return &s.only_through_lock;
+    }
+
+    fn unlock(s: *Shared, io: Io) void {
+        s.mutex.unlock(io);
+    }
+};
+
+const Queue = struct {
+    /// Pending jobs, the head being written.
+    jobs: std.ArrayList(Job) = .empty,
+    /// Finished jobs, oldest first.
+    results: std.ArrayList(Result) = .empty,
+    stopping: bool = false,
+};
 
 pub fn init(gpa: std.mem.Allocator, io: Io, root: Io.Dir) Writer {
     return .{ .gpa = gpa, .io = io, .root = root };
@@ -101,80 +118,90 @@ pub fn submit(w: *Writer, tag: Tag, dir: []const u8, name: []const u8, bytes: []
         // Room for the result first: once `job.deinit` runs, nothing here
         // may fail (the errdefers above would free its buffers again).
         {
-            w.mutex.lockUncancelable(w.io);
-            defer w.mutex.unlock(w.io);
-            try w.results.ensureUnusedCapacity(w.gpa, 1);
+            const q = w.shared.lock(w.io);
+            defer w.shared.unlock(w.io);
+            try q.results.ensureUnusedCapacity(w.gpa, 1);
         }
         const r = w.perform(job);
         job.deinit(w.gpa);
-        w.mutex.lockUncancelable(w.io);
-        defer w.mutex.unlock(w.io);
-        w.results.appendAssumeCapacity(r);
+        const q = w.shared.lock(w.io);
+        defer w.shared.unlock(w.io);
+        q.results.appendAssumeCapacity(r);
         return;
     }
-    w.mutex.lockUncancelable(w.io);
-    defer w.mutex.unlock(w.io);
-    try w.jobs.ensureUnusedCapacity(w.gpa, 1);
+    const q = w.shared.lock(w.io);
+    defer w.shared.unlock(w.io);
+    try q.jobs.ensureUnusedCapacity(w.gpa, 1);
     // Room for its result too, so the thread never fails to report one.
-    try w.results.ensureUnusedCapacity(w.gpa, w.jobs.items.len + 1);
-    w.jobs.appendAssumeCapacity(job);
+    try q.results.ensureUnusedCapacity(w.gpa, q.jobs.items.len + 1);
+    q.jobs.appendAssumeCapacity(job);
     w.work.signal(w.io);
 }
 
 /// Takes the oldest finished job's result, if any.
 pub fn poll(w: *Writer) ?Result {
-    w.mutex.lockUncancelable(w.io);
-    defer w.mutex.unlock(w.io);
-    if (w.results.items.len == 0) return null;
-    return w.results.orderedRemove(0);
+    const q = w.shared.lock(w.io);
+    defer w.shared.unlock(w.io);
+    if (q.results.items.len == 0) return null;
+    return q.results.orderedRemove(0);
 }
 
 /// Whether jobs are queued or being written, or results wait for `poll`.
 pub fn pending(w: *Writer) bool {
-    w.mutex.lockUncancelable(w.io);
-    defer w.mutex.unlock(w.io);
-    return w.jobs.items.len > 0 or w.results.items.len > 0;
+    const q = w.shared.lock(w.io);
+    defer w.shared.unlock(w.io);
+    return q.jobs.items.len > 0 or q.results.items.len > 0;
 }
 
 /// Blocks until every submitted job has finished.
 pub fn drain(w: *Writer) void {
-    w.mutex.lockUncancelable(w.io);
-    defer w.mutex.unlock(w.io);
-    while (w.jobs.items.len > 0) w.idle.waitUncancelable(w.io, &w.mutex);
+    const q = w.shared.lock(w.io);
+    defer w.shared.unlock(w.io);
+    while (q.jobs.items.len > 0) w.idle.waitUncancelable(w.io, &w.shared.mutex);
 }
 
 /// Finishes every pending job, stops the thread and frees everything,
 /// unpolled results included.
 pub fn deinit(w: *Writer) void {
     if (w.thread) |t| {
-        w.mutex.lockUncancelable(w.io);
-        w.stopping = true;
+        w.shared.lock(w.io).stopping = true;
         w.work.signal(w.io);
-        w.mutex.unlock(w.io);
+        w.shared.unlock(w.io);
         t.join();
         w.thread = null;
     }
-    for (w.jobs.items) |j| j.deinit(w.gpa);
-    w.jobs.deinit(w.gpa);
-    w.results.deinit(w.gpa);
+    const q = w.shared.lock(w.io);
+    defer w.shared.unlock(w.io);
+    for (q.jobs.items) |j| j.deinit(w.gpa);
+    q.jobs.deinit(w.gpa);
+    q.results.deinit(w.gpa);
 }
 
 fn run(w: *Writer) void {
     lowerPriority();
-    w.mutex.lockUncancelable(w.io);
-    defer w.mutex.unlock(w.io);
-    while (true) {
-        while (w.jobs.items.len == 0 and !w.stopping) w.work.waitUncancelable(w.io, &w.mutex);
-        if (w.jobs.items.len == 0) return; // stopping, and drained
-        const job = w.jobs.items[0];
-        w.mutex.unlock(w.io);
+    while (w.waitForHead()) |job| {
         const r = w.perform(job);
         job.deinit(w.gpa);
-        w.mutex.lockUncancelable(w.io);
-        _ = w.jobs.orderedRemove(0);
-        w.results.appendAssumeCapacity(r);
-        if (w.jobs.items.len == 0) w.idle.broadcast(w.io);
+        w.replaceHeadWithResult(r);
     }
+}
+
+fn waitForHead(w: *Writer) ?Job {
+    const q = w.shared.lock(w.io);
+    defer w.shared.unlock(w.io);
+    while (q.jobs.items.len == 0) {
+        if (q.stopping) return null;
+        w.work.waitUncancelable(w.io, &w.shared.mutex);
+    }
+    return q.jobs.items[0];
+}
+
+fn replaceHeadWithResult(w: *Writer, r: Result) void {
+    const q = w.shared.lock(w.io);
+    defer w.shared.unlock(w.io);
+    _ = q.jobs.orderedRemove(0);
+    q.results.appendAssumeCapacity(r);
+    if (q.jobs.items.len == 0) w.idle.broadcast(w.io);
 }
 
 /// Writes one job and logs it.

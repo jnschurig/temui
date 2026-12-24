@@ -12,6 +12,7 @@
 //! script names by path, and all a read-only run can save.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const host = @import("../libretro/host.zig");
 const layout = @import("layout.zig");
@@ -863,4 +864,38 @@ test "namedExists asks the filesystem, so its case rules decide" {
     // "BOSS" is the same file exactly when the filesystem folds case.
     const folds = if (f.tmp.dir.statFile(testing.io, "states/other/Game/named/BOSS.state", .{})) |_| true else |_| false;
     try testing.expectEqual(folds, f.s.namedExists("BOSS"));
+}
+
+test "namedExists: a name that can't be checked counts as existing" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    try f.tmp.dir.createDirPath(testing.io, "states/other/Game");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "states/other/Game/named", .data = "" });
+    try testing.expect(f.s.namedExists("boss"));
+
+    if (builtin.os.tag == .windows) return;
+    try f.tmp.dir.deleteFile(testing.io, "states/other/Game/named");
+    try f.tmp.dir.createDirPath(testing.io, "states/other/Game/named");
+    try f.tmp.dir.symLink(testing.io, "loop.state", "states/other/Game/named/loop.state", .{});
+    try testing.expect(f.s.namedExists("loop"));
+}
+
+test "a load waits for the writes queued before it" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    for (0..4) |_| {
+        const slow = try testing.allocator.alloc(u8, 8 << 20);
+        @memset(slow, 'z');
+        try f.w.submit(.{ .kind = .sram }, "slow", "a", slow, false);
+    }
+    const at = counter();
+    try f.s.save(.quick, null);
+    try f.run(1);
+    var l = try f.s.load(.quick);
+    defer l.deinit();
+    try testing.expectEqual(at, counter());
 }

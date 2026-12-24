@@ -166,21 +166,34 @@ fn init(io: Io, arena: Allocator, lopts: load.Options, force: bool, confirm: ?*c
         const was = for (existing.items) |x| {
             if (std.mem.eql(u8, x, f)) break true;
         } else false;
-        const bak: ?[]const u8 = if (was) backup(io, arena, f) catch |e| {
-            try err.print("temui: cannot back up {s}: {t}\n", .{ f, e });
-            return 1;
-        } else null;
-        cwd.writeFile(io, .{ .sub_path = f, .data = data, .flags = .{ .exclusive = true } }) catch |e| {
-            try err.print("temui: cannot write {s}: {t}\n", .{ f, e });
-            if (bak) |b| cwd.renamePreserve(b, cwd, f, io) catch |re| {
-                try err.print("temui: cannot put {s} back from {s}: {t}\n", .{ f, b, re });
-            };
-            return 1;
-        };
-        if (bak) |b| try out.print("backed up {s} to {s}\n", .{ f, b });
+        if (was) {
+            const bak = try replaceKeepingBackup(io, arena, f, data, err) orelse return 1;
+            try out.print("backed up {s} to {s}\n", .{ f, bak });
+        } else if (!try writeNew(io, f, data, err)) return 1;
         try out.print("wrote {s}\n", .{f});
     }
     return 0;
+}
+
+fn replaceKeepingBackup(io: Io, arena: Allocator, file: []const u8, data: []const u8, err: *Writer) !?[]const u8 {
+    const bak = backup(io, arena, file) catch |e| {
+        try err.print("temui: cannot back up {s}: {t}\n", .{ file, e });
+        return null;
+    };
+    if (try writeNew(io, file, data, err)) return bak;
+    const cwd = Io.Dir.cwd();
+    cwd.renamePreserve(bak, cwd, file, io) catch |e| {
+        try err.print("temui: cannot put {s} back from {s}: {t}\n", .{ file, bak, e });
+    };
+    return null;
+}
+
+fn writeNew(io: Io, file: []const u8, data: []const u8, err: *Writer) !bool {
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = data, .flags = .{ .exclusive = true } }) catch |e| {
+        try err.print("temui: cannot write {s}: {t}\n", .{ file, e });
+        return false;
+    };
+    return true;
 }
 
 /// Renames `path` to the first free `path.bak`, `path.1.bak`, `path.2.bak`…
@@ -496,6 +509,24 @@ test "config check: output, warnings and errors; a file argument" {
     const missing = try t.d.sub("nope.lua");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check", missing }));
     try testing.expect(std.mem.endsWith(u8, t.out.written(), ": failed\n"));
+}
+
+fn refuseToCreate(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+    return error.NoSpaceLeft;
+}
+
+test "config init: a file that can't be written is put back from its backup" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const p = try t.d.configPath();
+    try t.d.write("temui/config.lua", "-- mine\nreturn {}");
+    var vtable = testing.io.vtable.*;
+    vtable.dirCreateFile = refuseToCreate;
+    const full_disk: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    try testing.expectEqual(null, try replaceKeepingBackup(full_disk, t.d.a(), p, "new", &t.err.writer));
+    try testing.expectEqualStrings(try t.d.a().print("temui: cannot write {s}: NoSpaceLeft\n", .{p}), t.err.written());
+    try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/config.lua"));
+    try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua.bak"));
 }
 
 test "config init writes where --config says" {

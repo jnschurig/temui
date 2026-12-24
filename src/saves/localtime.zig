@@ -58,11 +58,12 @@ const Tm = extern struct {
 
 extern "c" fn localtime_r(t: *const i64, out: *Tm) ?*Tm;
 extern "c" fn tzset() void;
+const refreshTimeZone = tzset;
 
 fn localPosix(unix_s: i64) ?Parts {
     if (@sizeOf(c_long) != 8) return null; // time_t is 64-bit only there
     // Picks up a changed TZ; cheap, and called a few times per menu.
-    tzset();
+    refreshTimeZone();
     var tm: Tm = undefined;
     _ = localtime_r(&unix_s, &tm) orelse return null;
     return .{
