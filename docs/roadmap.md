@@ -36,7 +36,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 15 | [Gamepad](roadmap/15-gamepad.md) | next | 11 | ☐ |
 | 16 | [Release pipeline](roadmap/16-release-pipeline.md) | next | 01 | ☐ |
 | 17 | [Sixel renderer](roadmap/17-sixel-renderer.md) | later | 04 | ☐ |
-| 18 | [Python client](roadmap/18-python-client.md) | later | 12 | ☐ |
+| 18 | [Python client](roadmap/18-python-client.md) | later | 12, 29 | ☐ |
 | 19 | [libtemui embed](roadmap/19-libtemui-embed.md) | later | 12 | ☐ |
 | 20 | [Packaging](roadmap/20-packaging.md) | later | 16 | ☐ |
 | 21 | [More systems](roadmap/21-more-systems.md) | later | 03, 07, 11 | ☐ |

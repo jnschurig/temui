@@ -42,7 +42,7 @@ zig build cross -Doptimize=ReleaseSafe    # all six targets: zig-out/<os>-<arch>
 zig build cross-linux cross-windows -Doptimize=ReleaseSafe   # the four that build on any host
 zig build lint                            # every linter; comments are banned, except a lone URL
 zig build bench                           # benchmarks: zig-out/bin/temui-bench
-zig build bench-control                   # what the control server costs (about a minute)
+zig build bench-control                   # what the control server costs (about two minutes)
 zig build bench-memory                    # what reads by bus address cost (seconds)
 ```
 

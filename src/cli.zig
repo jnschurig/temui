@@ -855,6 +855,10 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\                          Bytes at an offset in a space (system_ram 0x10 00ff), in
         \\                          the ROM file (rom, read-only), or at an address of the
         \\                          console's CPU (bus 0x7E0000)
+        \\  watch-ram <space> <address> <length> [<space> <address> <length> ...]
+        \\                          Print the bytes at these places after every frame, one line
+        \\                          each, until the instance ends or Ctrl-C
+        \\      --on-change         Only when a byte differs from the last line
         \\  grab-frame --out <file> Write the last frame as a PPM image
         \\      --inline            Get it over the socket, not through shared memory
         \\  kill                    End it, saving as it does on a normal exit

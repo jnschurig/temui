@@ -197,6 +197,8 @@ pub fn runWith(in: *const Instances, args: []const []const u8, stdin: ?[]const u
 pub fn spawnPiped(in: *const Instances, args: []const []const u8, stdin: std.process.SpawnOptions.StdIo) !std.process.Child {
     var c: Command = try .init(in, args);
     defer c.deinit();
+    const restore = withoutInheritedSigintIgnore();
+    defer restore.undo();
     return std.process.spawn(testing.io, .{
         .argv = c.argv.items,
         .environ_map = &c.environ,

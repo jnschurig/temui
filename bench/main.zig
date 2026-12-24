@@ -57,7 +57,7 @@ const usage_text =
     \\control:
     \\  --frames <n>        frames per throughput run (default 20000)
     \\  --rounds <n>        times each case is run (default 5)
-    \\  --duration <s>      seconds per side-by-side and idle measurement (default 3)
+    \\  --duration <s>      seconds per side-by-side, idle and watched measurement (default 3)
     \\
     \\memory:
     \\  --rounds <n>        times each read is measured (default 5)

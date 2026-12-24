@@ -481,6 +481,7 @@ test {
     _ = @import("control/frame_shm.zig");
     _ = @import("control/Server.zig");
     _ = @import("control/Watch.zig");
+    _ = @import("control/Interrupt.zig");
     _ = @import("control/Instance.zig");
     _ = @import("control/client.zig");
     _ = @import("control/Sync.zig");

@@ -11,7 +11,7 @@ Lua scripts that run alongside a game: watch and change its memory, inject input
 - D8: emulation is paced per frame; a script must not stall it.
 
 ## In scope
-- Per-frame and event hooks (frame start/end, ROM loaded, reset, mode change).
+- Per-frame and event hooks (frame start/end, ROM loaded, reset, mode change). The frame-end hook uses the point that `watch_ram` samples from ([29](./29-memory-bus-addressing.md)): `Engine.after_frame`, once after every emulated frame at any speed. It holds one hook today, so the two have to share it.
 - Reading and writing memory through `src/memory/Memory.zig` ([29](./29-memory-bus-addressing.md)): every space the protocol has, `bus` and `rom` included. A read or write allocates nothing, so a script can make hundreds per frame.
 - Input injection.
 - Overlays and text drawing on top of the frame.
@@ -40,7 +40,7 @@ libretro has no callback for a memory access or an executed address. Scripts can
 ## Depends on
 - [10](./10-config.md): the vendored Lua.
 - [12](./12-control-protocol-and-registry.md): the command vocabulary.
-- [29](./29-memory-bus-addressing.md): the memory module.
+- [29](./29-memory-bus-addressing.md): the memory module and the after-frame hook.
 
 ## Open questions for the cycle's interview
 - The config's C shim suits one call in and a tree out. Scripting needs many Zig functions callable from Lua: call the Lua API directly from Zig (every call inside a protected call, no cleanup held across one), or use a binding such as ziglua?

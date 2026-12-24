@@ -11,6 +11,7 @@ Python programs, especially RL agents, can drive temui instances, with an option
 
 ## In scope
 - A pure-Python package (no compiled extension) wrapping spawn, step, input, frame grab, RAM read/write, and save/load state.
+- Memory by bus address, several places at once with `batch_ram`, and every frame's values with `watch_ram` ([29](./29-memory-bus-addressing.md)), as an iterator that reports skipped frames. An agent that must not miss a frame steps instead.
 - Frames as NumPy arrays via shared memory.
 - Instances the client spawned are killed with `force`, so a person watching one can't block the script.
 - An optional Gymnasium environment wrapper.
@@ -26,6 +27,7 @@ Python programs, especially RL agents, can drive temui instances, with an option
 
 ## Depends on
 - [12](./12-control-protocol-and-registry.md) — control protocol.
+- [29](./29-memory-bus-addressing.md) — `bus`, `batch_ram` and `watch_ram`.
 
 ## Open questions for the cycle's interview
 - Package name and where it lives (this repo or a separate one)?

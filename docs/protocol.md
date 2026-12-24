@@ -2,7 +2,7 @@
 
 Every running game (`temui play`, `temui run --headless`, and the browser while a game is loaded) is an *instance*: it listens on a Unix domain socket, on Windows too, and takes commands as lines of JSON. Scripts can pause it, step it, press buttons at exact frames, save and load states, read and write memory, and fetch frames. Decisions D5 and D6 in [decisions.md](decisions.md) say why it works this way.
 
-`temui ctl` has a subcommand for every command here, and `temui ctl <instance> raw` sends lines as they are, for when nothing else can open the socket.
+`temui ctl` has subcommands for most of the commands here, such as `watch-ram` for [`watch_ram`](#watch_ram), and `temui ctl <instance> raw` sends lines as they are, for when nothing else can open the socket.
 
 - [Finding an instance](#finding-an-instance)
 - [Framing](#framing)

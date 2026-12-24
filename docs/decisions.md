@@ -176,6 +176,8 @@ Frame pixels travel over shared memory when the client is local. Inputs sent ove
   - `rom`, the ROM file as loaded, read-only, for tools that identify a game or look up its tables.
   - `batch_ram` compares, reads and writes several places between the same two frames, so a client that decides and then writes can't be overtaken by a frame.
 
+  - `watch_ram` sends chosen places, in any space, after every frame, so that a tool sees each frame's values without asking for them. The game never waits for a watcher: beyond 1 MiB of waiting events, further ones are dropped, and the next event says how many. A client that must not miss any uses `step`. It samples from a hook in `Engine` that runs once after every emulated frame and knows nothing of the protocol, for Lua (27) to use too.
+
   All spaces are served by one module, `src/memory/Memory.zig`, which knows nothing of the protocol, so that Lua (27) can use it too. The translation is written from `libretro.h`; nothing is vendored.
 - **`kill`** is refused while another client watches, unless it says `force`. Scripts that own an instance send `force`, so a person watching can't block them.
 - **A covered game** (under the browser, the controls screen or the state explorer) still answers, but refuses `step` and `resume`.
@@ -188,7 +190,7 @@ Frame pixels travel over shared memory when the client is local. Inputs sent ove
 | One 60 fps viewer costs at most 5 % | 0.14 %, within the noise |
 | A paused instance uses under 0.1 % CPU | 0.0000 % |
 
-Reads by `bus` address cost 4 to 10 ns each, plus the copy ([results](bench/29-memory.md)).
+Reads by `bus` address cost 4 to 10 ns each, plus the copy. A `watch_ram` of 16 small places at 60 fps costs 0.02 % of a CPU core, against a target of 1 % ([results](bench/29-memory.md)).
 
 Eight unthrottled instances together ran at 96 % of eight times one alone. An unthrottled run looks at its sockets at most once per ms, and without `poll`: on macOS even a zero-timeout `poll` gives up the CPU for about 10 µs, which cost 2.25 %.
 
