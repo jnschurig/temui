@@ -1,13 +1,3 @@
-//! The stats line (D13), logged during play and at exit: one line, e.g.
-//! `emu 60.0 · pres 60.0 · 1× · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s ·
-//! audio 64 ms · 0 underruns · 0 overruns · lag 2`.
-//! `enc` is the time spent encoding frames and `wr` the time spent writing
-//! them, both per second of wall time; `audio` is the buffered audio, shown
-//! when the game has an output. This only builds the string.
-//!
-//! The status line uses the two halves: `writeDetailed` (everything but
-//! emulated fps and speed) and `writeBasic` (`60.0 fps · 1×`, `paused`).
-
 const std = @import("std");
 const Pacer = @import("Pacer.zig");
 const Stats = @import("Stats.zig");
@@ -16,27 +6,21 @@ pub const State = struct {
     rates: Stats.Rates,
     speed: Pacer.Speed,
     paused: bool,
-    /// Schedule re-bases so far; the lag part shows only when > 0.
     rebases: u64,
-    /// Null when the game has no audio output.
     audio: ?Audio = null,
 };
 
 pub const Audio = struct {
-    /// Buffered audio that will still play.
     fill_ms: u32,
     underruns: u64,
     overruns: u64,
 };
 
-/// Large enough for any line `format` builds before truncation.
 pub const max_len = 256;
 
-/// Builds the line in `buf` and returns it, cut to at most `max_cols`
-/// cells. Every character in it is one cell wide.
 pub fn format(buf: *[max_len]u8, st: State, max_cols: usize) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    write(&w, st) catch unreachable; // max_len fits the longest line
+    write(&w, st) catch unreachable;
     return truncate(w.buffered(), max_cols);
 }
 
@@ -51,14 +35,11 @@ fn write(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     try writeRest(w, st);
 }
 
-/// `pres 60.0 · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · audio 64 ms ·
-/// 0 underruns · 0 overruns · lag 2`, at most `max_len` bytes.
 pub fn writeDetailed(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     try w.print("pres {d:.1}" ++ sep, .{clampRate(st.rates.presented_fps)});
     try writeRest(w, st);
 }
 
-/// `60.0 fps · 1×`, `240.0 fps · max`, or `paused`.
 pub fn writeBasic(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     if (st.paused) return w.writeAll("paused");
     try w.print("{d:.1} fps" ++ sep, .{clampRate(st.rates.emulated_fps)});
@@ -77,14 +58,12 @@ fn writeRest(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     if (st.rebases > 0) try w.print(sep ++ "lag {d}", .{st.rebases});
 }
 
-/// `0.4 ms/s`, `9.9 ms/s`, `12 ms/s`: one decimal below 10.
 fn writeMs(w: *std.Io.Writer, ns_per_s: f64) !void {
     const v = ns_per_s / std.time.ns_per_ms;
     if (v < 9.95) try w.print("{d:.1}", .{v}) else try w.print("{d:.0}", .{clampRate(v)});
     try w.writeAll(" ms/s");
 }
 
-/// Keeps absurd values from widening the line past `max_len`.
 fn clampRate(v: f64) f64 {
     return @min(v, 9_999_999);
 }
@@ -94,7 +73,6 @@ fn writeSpeed(w: *std.Io.Writer, speed: Pacer.Speed, paused: bool) !void {
     switch (speed) {
         .max => try w.writeAll("max"),
         .x => |x| {
-            // Up to two decimals, trailing zeros dropped: 1×, 0.25×, 1.5×.
             var tmp: [32]u8 = undefined;
             var s: []const u8 = std.mem.print(&tmp, "{d:.2}", .{clampRate(x)}) catch unreachable;
             s = std.mem.trimEnd(u8, s, "0");
@@ -104,18 +82,15 @@ fn writeSpeed(w: *std.Io.Writer, speed: Pacer.Speed, paused: bool) !void {
     }
 }
 
-/// Decimal units: 512 B/s, 2.1 kB/s, 2.1 MB/s, 1.3 GB/s.
 fn writeBytes(w: *std.Io.Writer, v: f64) !void {
     const units = [_][]const u8{ "B/s", "kB/s", "MB/s", "GB/s" };
     var x = v;
     var u: usize = 0;
-    // Move up a unit when rounding would print 1000 (or 1000.0).
     while (x >= @as(f64, if (u == 0) 999.5 else 999.95) and u < units.len - 1) : (u += 1) x /= 1000;
     if (u == 0) return w.print("{d:.0} {s}", .{ x, units[u] });
     try w.print("{d:.1} {s}", .{ clampRate(x), units[u] });
 }
 
-/// The longest prefix of `s` that is at most `cols` code points (cells).
 fn truncate(s: []const u8, cols: usize) []const u8 {
     var i: usize = 0;
     var n: usize = 0;
@@ -124,8 +99,6 @@ fn truncate(s: []const u8, cols: usize) []const u8 {
     }
     return s[0..i];
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 

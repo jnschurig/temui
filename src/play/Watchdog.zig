@@ -1,18 +1,3 @@
-//! The play loop's watchdog thread (item 06, D15): quits on two Ctrl-C
-//! presses when the loop is stuck, e.g. a core spinning in `retro_run` or a
-//! terminal write blocked because the terminal stopped reading.
-//!
-//! The loop marks itself in its event wait (`Events.Handback`, from
-//! `handback`). Time inside the wait never counts. Once the loop has been
-//! outside it for `stale_ns`, and only then, the thread reads terminal
-//! input itself, under the lock the loop takes to enter its wait, so the
-//! two never read at once. Everything it reads goes into a handback buffer
-//! the loop drains before its own next read, so no key is lost or split if
-//! the loop recovers. On the second Ctrl-C of one stuck stretch it restores
-//! the terminal (best effort), says so on stderr and exits with 130 at once:
-//! no summary, no atexit handlers, no C stdio flush and no core unload, since
-//! the stuck core may hold any of their locks.
-
 const std = @import("std");
 const time = @import("../time.zig");
 const builtin = @import("builtin");
@@ -29,33 +14,23 @@ const win = std.os.windows;
 const Watchdog = @This();
 
 const Raw = Events.Raw;
-/// Raw input held for the loop: 512 bytes (POSIX) or 64 console records.
 const handback_len = if (is_windows) 64 else 512;
 
-/// What the thread does on the second Ctrl-C. Production: `quitNow`, which
-/// doesn't return. Tests record the call instead.
 pub const Exit = struct {
     ctx: ?*anyopaque = null,
     exitFn: *const fn (ctx: ?*anyopaque) void = quitNow,
 };
 
 pub const Options = struct {
-    /// Terminal input (`session.inFd()`).
     in: Events.Fd,
-    /// How long the loop must be outside its wait to count as stuck.
     stale_ns: i64 = std.time.ns_per_s,
-    /// How often the thread checks, and how long one input read waits.
     tick_ms: u32 = 100,
     exit: Exit = .{},
-    /// Production: `time.awake(io)`. Tests drive their own, with `step` in
-    /// place of the thread.
     clock: time.Clock,
 };
 
 io: Io,
 opts: Options,
-/// When the loop left its wait, on `opts.clock`; 0 while in it (and
-/// before `start`).
 busy_since_ns: std.atomic.Value(i64) = .init(0),
 stop_flag: std.atomic.Value(bool) = .init(false),
 shared: Shared = .{},
@@ -85,23 +60,16 @@ pub fn init(io: Io, opts: Options) Watchdog {
     return .{ .io = io, .opts = opts };
 }
 
-/// Arms the watchdog: the loop counts as busy from now (it is running, not
-/// waiting) and the thread starts. Call once the loop has started, so
-/// detection and core loading never count.
 pub fn start(self: *Watchdog) !void {
     std.debug.assert(self.thread == null);
     self.arm();
     self.thread = try std.Thread.spawn(.{}, run, .{self});
 }
 
-/// Counts the loop as busy from now. `start` does this; tests that call
-/// `step` themselves call it instead.
 pub fn arm(self: *Watchdog) void {
     self.busy_since_ns.store(self.now(), .release);
 }
 
-/// Stops and joins the thread (within about two ticks). Call before the
-/// session is restored.
 pub fn stop(self: *Watchdog) void {
     const t = self.thread orelse return;
     self.stop_flag.store(true, .release);
@@ -109,14 +77,10 @@ pub fn stop(self: *Watchdog) void {
     self.thread = null;
 }
 
-/// The hook `Events.wait` calls around its blocking call.
 pub fn handback(self: *Watchdog) Events.Handback {
     return .{ .ctx = self, .enterFn = enterWait, .leaveFn = leaveWait };
 }
 
-/// Marks the loop as in its wait and moves the held input into `out`. A
-/// watchdog read in progress finishes first (the lock), so its bytes are
-/// included. The Ctrl-C count starts over: the loop recovered.
 fn enterWait(ctx: *anyopaque, out: []Raw) usize {
     const self: *Watchdog = @ptrCast(@alignCast(ctx));
     const input = self.shared.lock(self.io);
@@ -130,22 +94,17 @@ fn enterWait(ctx: *anyopaque, out: []Raw) usize {
     return n;
 }
 
-/// Marks the loop as busy again. No lock: the watchdog re-checks under the
-/// lock, and a fresh timestamp can't make it stale.
 fn leaveWait(ctx: *anyopaque) void {
     const self: *Watchdog = @ptrCast(@alignCast(ctx));
     self.busy_since_ns.store(self.now(), .release);
 }
 
-/// Whether a loop that left its wait at `busy_since_ns` (0: in the wait)
-/// counts as stuck at `now_ns`.
 fn isStale(busy_since_ns: i64, now_ns: i64, stale_ns: i64) bool {
     return busy_since_ns != 0 and now_ns - busy_since_ns >= stale_ns;
 }
 
 fn now(self: *const Watchdog) i64 {
     const t: i64 = @intCast(self.opts.clock.now());
-    // Never 0, which means "in the wait".
     return @max(1, t);
 }
 
@@ -157,7 +116,6 @@ fn run(self: *Watchdog) void {
     const tick: Io.Duration = .fromMilliseconds(self.opts.tick_ms);
     while (!self.stop_flag.load(.acquire)) switch (self.step()) {
         .idle => self.io.sleep(tick, .awake) catch return,
-        // While stuck, the read's own timeout paces the loop.
         .checked => {},
         .quit => {
             self.opts.exit.exitFn(self.opts.exit.ctx);
@@ -167,39 +125,28 @@ fn run(self: *Watchdog) void {
 }
 
 pub const Step = enum {
-    /// The loop isn't stuck; nothing was read.
     idle,
-    /// The loop is stuck; input was read (or the read timed out).
     checked,
-    /// The second Ctrl-C of this stuck stretch.
     quit,
 };
 
-/// One check, as the thread makes it each tick.
 pub fn step(self: *Watchdog) Step {
     if (!self.stale()) return .idle;
     return if (self.checkOnce()) .quit else .checked;
 }
 
-/// One locked read while the loop is stuck. Returns true on the second
-/// Ctrl-C.
 fn checkOnce(self: *Watchdog) bool {
     const input = self.shared.lock(self.io);
     defer self.shared.unlock(self.io);
-    // The loop may have entered its wait while we took the lock.
     if (!self.stale()) return false;
     var scratch: [handback_len]Raw = undefined;
     const got = self.readInput(&scratch);
-    // A full buffer still gets scanned, but the overflow is dropped.
     const keep = @min(got.len, input.held.len - input.held_len);
     @memcpy(input.held[input.held_len..][0..keep], got[0..keep]);
     input.held_len += keep;
-    // Fed even when nothing was read, so a paste with no end marker times
-    // out here too.
     return input.scanner.feed(got, self.now()) >= 2;
 }
 
-/// Waits up to a tick for input and reads what is there.
 fn readInput(self: *Watchdog, buf: []Raw) []Raw {
     if (is_windows) {
         if (WaitForSingleObject(self.opts.in, self.opts.tick_ms) != WAIT_OBJECT_0) return buf[0..0];
@@ -213,10 +160,6 @@ fn readInput(self: *Watchdog, buf: []Raw) []Raw {
     var fds = [_]c.pollfd{.{ .fd = self.opts.in, .events = c.POLL.IN, .revents = 0 }};
     if (c.poll(&fds, 1, @intCast(self.opts.tick_ms)) != 1) return buf[0..0];
     if (fds[0].revents & c.POLL.IN == 0) {
-        // Hang-up or error with nothing to read: the loop sees it too.
-        // Don't spin on it. The sleep fails only on cancelation, which
-        // this thread never gets: `stop` sets `stop_flag`, which `run`
-        // checks once this returns.
         self.io.sleep(.fromMilliseconds(self.opts.tick_ms), .awake) catch {};
         return buf[0..0];
     }
@@ -224,15 +167,11 @@ fn readInput(self: *Watchdog, buf: []Raw) []Raw {
     return if (r > 0) buf[0..@intCast(r)] else buf[0..0];
 }
 
-/// Restores the terminal (best effort), tells stderr and exits with 130,
-/// skipping every exit-time hook. Doesn't return.
 fn quitNow(_: ?*anyopaque) void {
     session.restoreBestEffort();
     const msg = "temui: not responding; quit\n";
     if (is_windows) {
         if (GetStdHandle(STD_ERROR_HANDLE)) |h| _ = WriteFile(h, msg, msg.len, null, null);
-        // Not `ExitProcess`, which runs DLL detach code (the stuck core's
-        // too) and can deadlock.
         _ = TerminateProcess(GetCurrentProcess(), 130);
         unreachable;
     }
@@ -240,25 +179,16 @@ fn quitNow(_: ?*anyopaque) void {
     c._exit(130);
 }
 
-/// Counts Ctrl-C presses in raw input, across reads. POSIX: `0x03`, and the
-/// kitty forms `CSI 99;5u` / `CSI 99;5:1u` (via the kitty decoder, so lock
-/// modifiers and the base-layout key are handled as in the loop); repeats
-/// and releases don't count. Windows: a key-down `KEY_EVENT` for VK `C`
-/// with Ctrl. A pasted 0x03 doesn't count (the decoder discards pastes,
-/// and ends one that has gone quiet without its end marker).
 const CtrlCScanner = struct {
     decoder: key_decoder.Decoder = .init(.kitty),
     count: usize = 0,
 
-    /// Returns the presses seen so far, including this call's. `now_ns`
-    /// is the time of the read; `raw` may be empty.
     pub fn feed(s: *CtrlCScanner, raw: []const Raw, now_ns: i96) usize {
         if (is_windows) {
             for (raw) |r| if (isCtrlCRecord(r)) {
                 s.count += 1;
             };
         } else {
-            // A lone ESC that goes stale is never Ctrl-C: ignored.
             _ = s.decoder.expire(now_ns);
             var it = s.decoder.feed(raw, now_ns);
             while (it.next()) |in| switch (in) {
@@ -289,8 +219,6 @@ extern "kernel32" fn WriteFile(h: win.HANDLE, buf: [*]const u8, len: win.DWORD, 
 extern "kernel32" fn TerminateProcess(h: win.HANDLE, code: win.UINT) callconv(.winapi) win.BOOL;
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) win.HANDLE;
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 const test_wait = @import("../testing/wait.zig");
@@ -308,28 +236,22 @@ test "CtrlCScanner: legacy and kitty forms, split, mixed, release-only" {
     var s: CtrlCScanner = .{};
     try testing.expectEqual(@as(usize, 0), s.feed("abc", 0));
     try testing.expectEqual(@as(usize, 1), s.feed("x\x03y", 0));
-    // Kitty press, split across reads.
     try testing.expectEqual(@as(usize, 1), s.feed("\x1b[9", 0));
     try testing.expectEqual(@as(usize, 2), s.feed("9;5u", 0));
-    // Explicit press event, with Caps Lock on.
     try testing.expectEqual(@as(usize, 3), s.feed("\x1b[99;69:1u", 0));
 
     var r: CtrlCScanner = .{};
-    // Repeat and release don't count, nor Ctrl-Shift-... other keys.
     try testing.expectEqual(@as(usize, 0), r.feed("\x1b[99;5:2u\x1b[99;5:3u\x1b[100;5u\x1b[99;1u", 0));
-    // Super+Ctrl+C isn't Ctrl-C.
     try testing.expectEqual(@as(usize, 0), r.feed("\x1b[99;13u", 0));
 }
 
 test "CtrlCScanner: a pasted Ctrl-C doesn't count; a paste with no end marker times out" {
     if (is_windows) return error.SkipZigTest;
-    const lv = logs.quiet(); // the paste timeout's warning
+    const lv = logs.quiet();
     defer logs.restore(lv);
     var s: CtrlCScanner = .{};
     try testing.expectEqual(@as(usize, 0), s.feed("\x1b[200~\x03\x03\x1b[201~", 0));
     try testing.expectEqual(@as(usize, 1), s.feed("\x03", 10 * ms));
-    // A stray start marker: Ctrl-Cs in it are swallowed until the paste
-    // goes quiet for 500 ms, read timeouts included.
     s = .{};
     try testing.expectEqual(@as(usize, 0), s.feed("\x1b[200~\x03", 0));
     try testing.expectEqual(@as(usize, 0), s.feed("", 400 * ms));
@@ -360,8 +282,6 @@ const FakeClock = time.FakeClock;
 
 const ms = std.time.ns_per_ms;
 
-/// A watchdog on a pipe's read end, on a fake clock, stepped by the test.
-/// `tick_ms = 0`: a read never blocks.
 fn stepped(p: [2]c.fd_t, clock: *FakeClock) Watchdog {
     return .init(testing.io, .{ .in = p[0], .stale_ns = 50 * ms, .tick_ms = 0, .clock = clock.clock() });
 }
@@ -379,7 +299,6 @@ test "a stuck loop: reads start at the threshold, two Ctrl-Cs quit, other bytes 
     defer _ = c.close(p[1]);
     var clock: FakeClock = .{ .t = 1000 * ms };
     var wd = stepped(p, &clock);
-    // Busy from here on: no `enterWait`.
     wd.arm();
     _ = c.write(p[1], "x\x03", 2);
     clock.t += 50 * ms - 1;
@@ -403,12 +322,10 @@ test "a responsive loop: the watchdog never reads" {
     var wd = stepped(p, &clock);
     wd.arm();
     var out: [handback_len]Raw = undefined;
-    // In the wait (as `Events.wait` would be), well past the threshold.
     try testing.expectEqual(@as(usize, 0), enterWait(&wd, &out));
     _ = c.write(p[1], "\x03\x03", 2);
     clock.t += 10 * std.time.ns_per_s;
     try testing.expectEqual(Step.idle, wd.step());
-    // The bytes are still on the pipe, for the loop.
     var buf: [4]u8 = undefined;
     try testing.expectEqual(@as(isize, 2), c.read(p[0], &buf, buf.len));
 }
@@ -489,17 +406,13 @@ test "a loop that recovers gets the bytes through Events.wait, and the count sta
     defer ev.deinit();
     wd.arm();
 
-    // Stuck: the watchdog reads one Ctrl-C and a key.
     _ = c.write(p[1], "\x03k", 2);
     clock.t += 50 * ms;
     try testing.expectEqual(Step.checked, wd.step());
-    // Recovered: the loop's wait returns them without blocking.
     const w = try ev.wait(null);
     try testing.expectEqualStrings("\x03k", w.input);
-    // Busy again, but not yet stuck.
     clock.t += 50 * ms - 1;
     try testing.expectEqual(Step.idle, wd.step());
-    // Stuck again: one more Ctrl-C is a first one, not a second.
     clock.t += 1;
     _ = c.write(p[1], "\x03", 1);
     try testing.expectEqual(Step.checked, wd.step());

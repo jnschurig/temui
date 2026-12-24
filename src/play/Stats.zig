@@ -1,15 +1,3 @@
-//! Play-loop counters (D13): per-second rates over a sliding window, and
-//! whole-run totals for the exit summary. Times are passed in, so it is
-//! tested without a real clock.
-//!
-//! The window is ten 100 ms buckets (plus the one filling) in a ring, so
-//! recording and reading cost the same however many frames run (unthrottled
-//! runs thousands a second).
-//! Rates cover the ten complete buckets before the current one: exactly the
-//! last whole second, up to 100 ms old. The partial bucket is left out on
-//! purpose: callers sample right after a frame runs, and a window ending at
-//! a frame would always count one frame too many (60.8 fps at a steady 60).
-
 const std = @import("std");
 
 const Stats = @This();
@@ -18,16 +6,10 @@ const bucket_ns: i96 = 100 * std.time.ns_per_ms;
 const buckets = 10;
 
 pub const Counts = struct {
-    /// Frames the core ran.
     emulated: u64 = 0,
-    /// Frames drawn to the terminal.
     presented: u64 = 0,
-    /// Bytes written to the terminal (frames, overlay, clears).
     bytes: u64 = 0,
-    /// Time spent encoding frames for the terminal (the renderer's present,
-    /// not the write).
     encode_ns: u64 = 0,
-    /// Time spent in terminal writes.
     write_ns: u64 = 0,
 
     fn add(a: *Counts, b: Counts) void {
@@ -39,32 +21,25 @@ pub const Counts = struct {
     }
 };
 
-/// Per-second rates over the window.
 pub const Rates = struct {
     emulated_fps: f64 = 0,
     presented_fps: f64 = 0,
     bytes_per_s: f64 = 0,
-    /// Nanoseconds of frame encoding per second of wall time.
     encode_ns_per_s: f64 = 0,
-    /// Nanoseconds of terminal writes per second of wall time.
     write_ns_per_s: f64 = 0,
 };
 
 const Bucket = struct {
-    /// `floor(t / bucket_ns)` of the times counted here.
     index: i96,
     counts: Counts = .{},
 };
 
 start_ns: i96,
-/// The window's buckets plus the current, partial one.
 ring: [buckets + 1]Bucket,
 totals: Counts = .{},
-/// Times the schedule was re-based because emulation fell behind.
 rebases: u64 = 0,
 
 pub fn init(now_ns: i96) Stats {
-    // Every slot starts stale (an index no current time maps to).
     const stale: Bucket = .{ .index = std.math.minInt(i96) };
     return .{ .start_ns = now_ns, .ring = @splat(stale) };
 }
@@ -93,12 +68,10 @@ pub fn presented(s: *Stats, now_ns: i96) void {
     s.record(now_ns, .{ .presented = 1 });
 }
 
-/// One write to the terminal: `bytes` long, taking `ns`.
 pub fn wrote(s: *Stats, now_ns: i96, bytes: u64, ns: u64) void {
     s.record(now_ns, .{ .bytes = bytes, .write_ns = ns });
 }
 
-/// One frame encoded for the terminal, taking `ns`.
 pub fn encoded(s: *Stats, now_ns: i96, ns: u64) void {
     s.record(now_ns, .{ .encode_ns = ns });
 }
@@ -107,8 +80,6 @@ pub fn rebased(s: *Stats) void {
     s.rebases += 1;
 }
 
-/// Rates over the complete buckets before the one `now_ns` falls in (the
-/// first second of a run: since the start).
 pub fn rates(s: *const Stats, now_ns: i96) Rates {
     const cur = indexOf(now_ns);
     const first = cur - buckets;
@@ -128,7 +99,6 @@ pub fn rates(s: *const Stats, now_ns: i96) Rates {
     };
 }
 
-/// The exit line: `N frames in S s: emu X fps, presented Y fps`.
 pub fn summary(s: *const Stats, w: *std.Io.Writer, now_ns: i96) std.Io.Writer.Error!void {
     const secs: f64 = @as(f64, @floatFromInt(@max(now_ns - s.start_ns, 0))) / std.time.ns_per_s;
     const emu: f64 = if (secs > 0) @as(f64, @floatFromInt(s.totals.emulated)) / secs else 0;
@@ -137,8 +107,6 @@ pub fn summary(s: *const Stats, w: *std.Io.Writer, now_ns: i96) std.Io.Writer.Er
         s.totals.emulated, secs, emu, pres,
     });
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const ms = std.time.ns_per_ms;
@@ -159,7 +127,6 @@ test "steady 60 fps reads as 60 once the window is full" {
         s.wrote(t, 1000, 50_000);
         t += @divTrunc(ns_per_s, 60);
     }
-    // Every bucket in the window is at 60 fps.
     const r = s.rates(t0 + 3 * ns_per_s);
     try testing.expectApproxEqAbs(60, r.emulated_fps, 1.5);
     try testing.expectApproxEqAbs(60, r.presented_fps, 1.5);
@@ -173,13 +140,12 @@ test "rates early in a run divide by the time elapsed, not a full second" {
     var s: Stats = .init(0);
     s.emulated(0, 10);
     s.emulated(150 * ms, 20);
-    s.emulated(220 * ms, 99); // in the partial bucket: not yet counted
+    s.emulated(220 * ms, 99);
     const r = s.rates(250 * ms);
-    try expectApprox(150, r.emulated_fps); // 30 frames in the complete 0.2 s
+    try expectApprox(150, r.emulated_fps);
 }
 
 test "a window ending on a frame doesn't count it twice" {
-    // Frames at exactly 60 Hz, sampled right after each one: always 60.
     var s: Stats = .init(0);
     var k: i96 = 0;
     while (k < 600) : (k += 1) {
@@ -192,16 +158,12 @@ test "a window ending on a frame doesn't count it twice" {
 test "the window forgets old buckets" {
     var s: Stats = .init(0);
     s.emulated(50 * ms, 100);
-    // At 1.15 s the window is 0.1..1.1 s: the bucket at 0..100 ms is out.
     try expectApprox(0, s.rates(1150 * ms).emulated_fps);
-    // At 1.05 s it is the last one in: 100 frames over the second 0..1 s.
     try expectApprox(100, s.rates(1050 * ms).emulated_fps);
-    // At 0.95 s: 100 frames over the complete 0.9 s.
     try testing.expectApproxEqAbs(100.0 / 0.9, s.rates(950 * ms).emulated_fps, 1e-6);
-    // A slot reused for a later bucket starts from zero.
     s.emulated(1050 * ms, 7);
     const r = s.rates(1100 * ms);
-    try expectApprox(7, r.emulated_fps); // window 0.1..1.1 s
+    try expectApprox(7, r.emulated_fps);
     try testing.expectEqual(107, s.totals.emulated);
 }
 

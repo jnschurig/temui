@@ -1,11 +1,6 @@
-//! Drains the stdio containment pipe (`session.stdioPipe`) into the log,
-//! one `core: stdio: <line>` entry per line, so a core's `printf` is kept
-//! for diagnosis without reaching the screen (D13). POSIX only.
-
 const std = @import("std");
 const c = std.c;
 
-/// Longest line kept whole; longer ones are split into pieces this long.
 const max_line = 512;
 
 pub const Drain = struct {
@@ -13,9 +8,6 @@ pub const Drain = struct {
     buf: [max_line]u8 = undefined,
     len: usize = 0,
 
-    /// Reads everything available (the fd is non-blocking) and hands each
-    /// complete line to `sink.line`. A partial line is kept for the next
-    /// call. Stops at EOF, EAGAIN or an error.
     pub fn drain(self: *Drain, sink: anytype) void {
         var chunk: [4096]u8 = undefined;
         while (true) {
@@ -26,8 +18,6 @@ pub const Drain = struct {
         }
     }
 
-    /// `drain`, then emits a trailing partial line. Call at exit, after
-    /// `session.flushContained`.
     pub fn finish(self: *Drain, sink: anytype) void {
         self.drain(sink);
         if (self.len > 0) self.emit(sink);
@@ -52,14 +42,11 @@ pub const Drain = struct {
     }
 };
 
-/// The production sink: one info entry per line, scope `core`.
 pub const LogSink = struct {
     pub fn line(_: LogSink, text: []const u8) void {
         std.log.scoped(.core).info("stdio: {s}", .{text});
     }
 };
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const builtin = @import("builtin");
@@ -110,7 +97,7 @@ test "drain reads a non-blocking pipe; finish flushes the partial line" {
     var d: Drain = .{ .fd = p[0] };
     var sink: Collect = .{};
     defer sink.deinit();
-    d.drain(&sink); // empty: returns at once (EAGAIN)
+    d.drain(&sink);
     try testing.expectEqual(@as(usize, 0), sink.lines.items.len);
 
     _ = c.write(p[1], "hello\nwor", 9);
