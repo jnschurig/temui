@@ -263,6 +263,21 @@ test "a config that doesn't require controls; no path saves nothing" {
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(testing.io, "controls.lua", .{}));
 }
 
+test "a save keeps what controls.lua holds even when the config doesn't require it" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.write("config.lua", "return {}");
+    try f.write("controls.lua", "return { nes = { { keys = { a = 'm' } } } }");
+    var s = try f.loadStore();
+    try testing.expect(!s.required);
+    const nes = s.get(.nes).saved.?;
+    s.set(.gb, map.System.gb.defaults());
+    try s.save(testing.io, testing.allocator);
+    const back = try file.readBack(f.arena.allocator(), try f.read("controls.lua"));
+    try testing.expect(back.get(.nes).?.eql(&nes));
+    try testing.expect(back.get(.gb) != null);
+}
+
 test "save creates the config directory" {
     var f: Fixture = try .init();
     defer f.deinit();

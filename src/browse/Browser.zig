@@ -859,9 +859,8 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
             log.info("quit cancelled", .{});
             b.closeBox(out);
         },
-        .switch_game => |target| {
-            // `target` is ours now; `closeBox` frees the empty rest.
-            b.box.?.switch_game = target[0..0];
+        .switch_game => {
+            const target = b.takeSwitchTarget();
             b.closeBox(out);
             if (!enter) {
                 log.info("switch cancelled", .{});
@@ -889,6 +888,12 @@ fn boxKey(b: *Browser, e: keys.Event, out: *Effects) Allocator.Error!void {
         .err => b.closeBox(out),
         .ctrl_c => unreachable, // never in `box`
     }
+}
+
+fn takeSwitchTarget(b: *Browser) []u8 {
+    const target = b.box.?.switch_game;
+    b.box.?.switch_game = &.{};
+    return target;
 }
 
 /// The help box: scrolling (held keys repeat) and closing.
@@ -1792,6 +1797,9 @@ test "reading: the notice after 250 ms, Esc abandons and keeps the listing" {
     try h.expectSelected("a.gb");
     try testing.expectEqual(@as(usize, 0), (try h.key(.named(.enter), 1400)).len);
     try testing.expectEqual(@as(usize, 0), (try h.key(.char('h'), 1400)).len);
+    h.out.clear();
+    try h.b.open("/other", .first, 1400 * ms, &h.out);
+    try testing.expectEqual(@as(usize, 0), h.out.len);
 
     const esc = try h.key(.named(.escape), 1500);
     try testing.expect(has(esc, .abandon_read));

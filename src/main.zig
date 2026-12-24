@@ -399,6 +399,7 @@ test {
     _ = cli;
     _ = dirs;
     _ = log;
+    _ = @import("Pinned.zig");
     _ = @import("log_files.zig");
     _ = @import("testing/wait.zig");
     _ = @import("testing/tmp.zig");

@@ -37,7 +37,7 @@ pub const ReadFn = *const fn (
 
 io: Io,
 /// Thread-safe, and outlives every read thread.
-gpa: Allocator,
+thread_safe_gpa: Allocator,
 readFn: ReadFn = Listing.read,
 current: ?*Job = null,
 abandoned: ?*Job = null,
@@ -93,8 +93,8 @@ const Job = struct {
     }
 };
 
-pub fn init(io: Io, gpa: Allocator) Reader {
-    return .{ .io = io, .gpa = gpa };
+pub fn init(io: Io, thread_safe_gpa: Allocator) Reader {
+    return .{ .io = io, .thread_safe_gpa = thread_safe_gpa };
 }
 
 pub const Start = enum {
@@ -123,11 +123,11 @@ pub fn start(r: *Reader, path: []const u8, opts: Listing.Options) (Allocator.Err
 }
 
 fn spawn(r: *Reader, path: []const u8, opts: Listing.Options) !*Job {
-    const job = try r.gpa.create(Job);
-    errdefer r.gpa.destroy(job);
-    const owned = try r.gpa.dupe(u8, path);
-    errdefer r.gpa.free(owned);
-    job.* = .{ .gpa = r.gpa, .io = r.io, .readFn = r.readFn, .path = owned, .opts = opts };
+    const job = try r.thread_safe_gpa.create(Job);
+    errdefer r.thread_safe_gpa.destroy(job);
+    const owned = try r.thread_safe_gpa.dupe(u8, path);
+    errdefer r.thread_safe_gpa.free(owned);
+    job.* = .{ .gpa = r.thread_safe_gpa, .io = r.io, .readFn = r.readFn, .path = owned, .opts = opts };
     const t = try std.Thread.spawn(.{}, Job.run, .{job});
     t.detach();
     return job;

@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const time = @import("../time.zig");
+const Pinned = @import("../Pinned.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const keys = @import("../term/keys.zig");
@@ -57,6 +58,7 @@ pub const Outcome = struct {
     handoff: ?keys.Event = null,
 };
 
+pinned: Pinned = .{},
 gpa: Allocator,
 io: Io,
 store: Store,
@@ -87,6 +89,7 @@ pub fn init(h: *Host, gpa: Allocator, io: Io, store: Store, screen_cfg: Screen.C
         .out = .init(gpa),
     };
     h.screen = .init(screen_cfg, &h.store);
+    h.pinned.pin();
 }
 
 pub fn deinit(h: *Host) void {
@@ -100,6 +103,7 @@ pub fn isOpen(h: *const Host) bool {
 /// What games of `sys` play with: point `Modes` here, so a remap applies
 /// at once.
 pub fn mapping(h: *const Host, sys: map.System) *const map.Mapping {
+    h.pinned.assertNotMoved();
     return h.store.mapping(sys);
 }
 
@@ -112,6 +116,7 @@ pub fn mappings(h: *const Host) map.Mappings {
 /// the game's system unless opened from the browser (then at the system
 /// list). A running game is paused, and every port let go of.
 pub fn open(h: *Host, origin: Origin, over: ?Over, t: i96) Outcome {
+    h.pinned.assertNotMoved();
     h.origin = origin;
     h.engine = if (over) |o| o.engine else null;
     h.was_running = false;
@@ -131,6 +136,7 @@ pub fn open(h: *Host, origin: Origin, over: ?Over, t: i96) Outcome {
 
 /// One input to the open screen.
 pub fn handle(h: *Host, in: keys.Input, t: i96) Outcome {
+    h.pinned.assertNotMoved();
     std.debug.assert(h.isOpen());
     h.fx.clear();
     h.screen.handle(in, &h.fx);
@@ -156,6 +162,7 @@ pub fn gameGone(h: *Host) void {
 /// Draws the screen: a panel over `game`'s dimmed still frame, or the
 /// whole window (no game, or a window too small for a panel).
 pub fn draw(h: *Host, game: ?*Game, ws: ?caps.WinSize) !void {
+    h.pinned.assertNotMoved();
     try Game.showPanel(game, &h.view.frame, ws, &h.backdrop_stale);
     h.out.clearRetainingCapacity();
     try h.view.draw(&h.out.writer, &h.screen);
@@ -346,6 +353,21 @@ test "opening lets go of every port; Ctrl-C closes, resumes and is handed on" {
     try testing.expectEqual(Origin.game_mode, o.closed.?);
     try testing.expect(o.handoff.?.isCtrlC());
     try testing.expect(!f.engine.paused());
+}
+
+test "a game unloaded under the screen is left alone; closing goes back to the browser" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var f = try Fixture.create();
+    defer f.destroy();
+    f.startEngine();
+    _ = f.h.open(.game_mode, f.over(), 0);
+    try testing.expect(f.h.was_running);
+    f.h.gameGone();
+    try testing.expectEqual(null, f.named(.escape).closed);
+    try testing.expectEqual(Origin.browser, f.named(.escape).closed.?);
+    try testing.expect(f.engine.paused());
+    try testing.expectEqualStrings("", f.h.view.game);
 }
 
 test "a failed save keeps the change and shows a box" {
