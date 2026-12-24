@@ -18,6 +18,7 @@ const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
 const startup = @import("config/startup.zig");
+const config_lua = @import("config/lua.zig");
 const config_load = @import("config/load.zig");
 const config_command = @import("config/command.zig");
 const layout = @import("saves/layout.zig");
@@ -39,6 +40,17 @@ fn panicRestoring(msg: []const u8, first_trace_addr: ?usize) noreturn {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    const code = try runCommand(init);
+    if (config_lua.hasStuckThread()) exitWithoutCleanup(code);
+    return code;
+}
+
+fn exitWithoutCleanup(code: u8) noreturn {
+    if (builtin.os.tag == .windows) std.process.exit(code);
+    std.c._exit(code);
+}
+
+fn runCommand(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
@@ -105,7 +117,7 @@ pub fn main(init: std.process.Init) !u8 {
         builtin.os.tag,
         builtin.abi,
         @import("audio/ma.zig").version(),
-        @import("config/lua.zig").version(),
+        config_lua.version(),
         std.json.fmt(args[1..], .{}),
     });
     startup.logStartup(&started);
@@ -363,6 +375,7 @@ test {
     _ = @import("libretro/core_log.zig");
     _ = @import("audio/ma.zig");
     _ = @import("config/lua.zig");
+    _ = @import("config/stuck_test.zig");
     _ = @import("config/load.zig");
     _ = @import("config/keyname.zig");
     _ = @import("config/Config.zig");

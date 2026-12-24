@@ -40,6 +40,19 @@ pub const Value = union(enum) {
         };
     }
 
+    fn dupe(v: Value, arena: Allocator) Allocator.Error!Value {
+        return switch (v) {
+            .nil, .boolean, .integer, .float => v,
+            .string => |s| .{ .string = try arena.dupe(u8, s) },
+            .other => |s| .{ .other = try arena.dupe(u8, s) },
+            .table => |from| {
+                const to = try arena.alloc(Entry, from.len);
+                for (to, from) |*t, e| t.* = .{ .key = try e.key.dupe(arena), .value = try e.value.dupe(arena) };
+                return .{ .table = to };
+            },
+        };
+    }
+
     pub fn get(v: Value, name: []const u8) ?Value {
         if (v != .table) return null;
         for (v.table) |e| {
@@ -113,7 +126,23 @@ pub const Options = struct {
     module_dir: ?[]const u8 = null,
     empty_modules: []const []const u8 = &.{},
     budget: Io.Duration = .fromSeconds(1),
+    give_up_after: Io.Duration = .fromSeconds(10),
+
+    fn dupe(o: Options, arena: Allocator) Allocator.Error!Options {
+        var copy = o;
+        copy.source = try arena.dupe(u8, o.source);
+        copy.name = try arena.dupe(u8, o.name);
+        if (o.module_dir) |d| copy.module_dir = try arena.dupe(u8, d);
+        copy.empty_modules = try dupeAll(arena, o.empty_modules);
+        return copy;
+    }
 };
+
+fn dupeAll(arena: Allocator, strings: []const []const u8) Allocator.Error![]const []const u8 {
+    const copy = try arena.alloc([]const u8, strings.len);
+    for (copy, strings) |*to, s| to.* = try arena.dupe(u8, s);
+    return copy;
+}
 
 pub const Result = struct {
     output: []const u8,
@@ -122,11 +151,79 @@ pub const Result = struct {
         value: Value,
         failed: []const u8,
     },
+
+    fn dupe(r: Result, arena: Allocator) Allocator.Error!Result {
+        return .{
+            .output = try arena.dupe(u8, r.output),
+            .required = try dupeAll(arena, r.required),
+            .outcome = switch (r.outcome) {
+                .value => |v| .{ .value = try v.dupe(arena) },
+                .failed => |m| .{ .failed = try arena.dupe(u8, m) },
+            },
+        };
+    }
 };
 
 pub const max_module_bytes = 1024 * 1024;
 
+var stuck_threads: std.atomic.Value(u32) = .init(0);
+
+pub fn hasStuckThread() bool {
+    return stuck_threads.load(.acquire) > 0;
+}
+
+const Worker = struct {
+    io: Io,
+    arena: std.heap.ArenaAllocator,
+    opts: Options,
+    result: error{OutOfMemory}!Result,
+    done: Io.Event,
+
+    fn create(io: Io, opts: Options) Allocator.Error!*Worker {
+        const w = try std.heap.page_allocator.create(Worker);
+        errdefer std.heap.page_allocator.destroy(w);
+        w.* = .{ .io = io, .arena = .init(std.heap.page_allocator), .opts = undefined, .result = undefined, .done = .unset };
+        errdefer w.arena.deinit();
+        w.opts = try opts.dupe(w.arena.allocator());
+        return w;
+    }
+
+    fn destroy(w: *Worker) void {
+        w.arena.deinit();
+        std.heap.page_allocator.destroy(w);
+    }
+
+    fn work(w: *Worker) void {
+        w.result = runHere(w.io, w.arena.allocator(), w.opts);
+        w.done.set(w.io);
+    }
+
+    fn finishedInTime(w: *Worker) bool {
+        w.done.waitTimeout(w.io, .{ .duration = .{ .raw = w.opts.give_up_after, .clock = .awake } }) catch {};
+        return w.done.isSet();
+    }
+};
+
 pub fn run(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
+    const w: *Worker = try .create(io, opts);
+    const thread = std.Thread.spawn(.{}, Worker.work, .{w}) catch |err| {
+        w.destroy();
+        return .{ .output = "", .outcome = .{ .failed = try arena.print("{s}: cannot start a thread to run it: {t}", .{ opts.name, err }) } };
+    };
+    if (!w.finishedInTime()) {
+        thread.detach();
+        _ = stuck_threads.fetchAdd(1, .release);
+        return .{ .output = "", .outcome = .{ .failed = try arena.print(
+            "{s}: stuck: still running after {d} s (waiting for a command or a file, or a very long loop?)",
+            .{ opts.name, opts.give_up_after.toSeconds() },
+        ) } };
+    }
+    thread.join();
+    defer w.destroy();
+    return (try w.result).dupe(arena);
+}
+
+fn runHere(io: Io, arena: Allocator, opts: Options) error{OutOfMemory}!Result {
     var r: Run = .{
         .io = io,
         .arena = arena,
