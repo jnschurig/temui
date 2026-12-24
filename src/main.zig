@@ -392,6 +392,8 @@ test {
     _ = @import("libretro/env.zig");
     _ = @import("libretro/memmap.zig");
     _ = @import("libretro/host.zig");
+    _ = @import("memory/layouts.zig");
+    _ = @import("memory/Memory.zig");
     _ = @import("libretro/symbols.zig");
     _ = @import("libretro/DynLib.zig");
     _ = @import("ppm.zig");

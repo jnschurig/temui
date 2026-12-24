@@ -560,6 +560,11 @@ fn testConfig(options: []const env.Override) Config {
     };
 }
 
+pub fn sendTestMap(descriptors: []const memmap.Descriptor) !void {
+    var sent: c.struct_retro_memory_map = .{ .descriptors = descriptors.ptr, .num_descriptors = @intCast(descriptors.len) };
+    try testing.expect(environment(c.RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &sent));
+}
+
 pub fn loadTestCore(options: []const env.Override) !void {
     var diag: Diagnostic = .{};
     load(testing.allocator, testing.io, testConfig(options), &diag) catch |err| {
