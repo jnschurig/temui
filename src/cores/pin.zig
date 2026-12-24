@@ -1,16 +1,10 @@
-//! The pin record: what was installed for one core, and the SHA-256 every
-//! later load is checked against (D4). Stored as `{core}.json` beside the
-//! library.
-
 const std = @import("std");
 const catalog = @import("catalog.zig");
 
 const current_version = 1;
 
 pub const Verification = union(enum) {
-    /// Verified against the built-in key with this id (16 hex characters).
     signed: []const u8,
-    /// Pinned by hash only: macOS, or `--allow-unsigned`.
     unsigned,
 };
 
@@ -18,19 +12,13 @@ pub const Pin = struct {
     version: u32 = current_version,
     core: []const u8,
     source_url: []const u8,
-    /// Seconds since the Unix epoch, UTC.
     downloaded_at: u64,
-    /// Upstream build time in epoch seconds: from the `.sig` when signed,
-    /// else the zip's `Last-Modified`, else absent.
     build_time: ?u64 = null,
-    /// SHA-256 of the extracted library, 64 lowercase hex characters.
     sha256: []const u8,
     verification: Verification,
     library_name: []const u8,
     library_version: []const u8,
 
-    /// The pinned hash as bytes. Only valid on a record that passed `parse`
-    /// (or was built with `hexHash`).
     pub fn hash(p: Pin) [32]u8 {
         var out: [32]u8 = undefined;
         _ = std.fmt.hexToBytes(&out, p.sha256) catch unreachable;
@@ -42,14 +30,10 @@ pub fn hexHash(h: [32]u8) [64]u8 {
     return std.fmt.bytesToHex(h, .lower);
 }
 
-/// Caller owns the result.
 pub fn stringify(gpa: std.mem.Allocator, p: Pin) error{OutOfMemory}![]u8 {
     return std.json.Stringify.valueAlloc(gpa, p, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
 }
 
-/// Parses a record. Anything temui can't use — bad JSON, unknown fields, a
-/// version other than 1, a malformed hash or key id, a core name that isn't
-/// valid — is `BrokenRecord`. Call `deinit` on the result.
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, BrokenRecord }!std.json.Parsed(Pin) {
     const parsed = std.json.parseFromSlice(Pin, gpa, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -75,8 +59,6 @@ fn isHex(s: []const u8, len: usize) bool {
     };
     return true;
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 

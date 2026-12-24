@@ -1,11 +1,5 @@
-//! A filesystem error in words, for messages: "cannot read <path>:
-//! permission denied". `FileNotFound` reads best in the caller's own
-//! sentence ("there is no such file", "no such directory"), so callers say
-//! that one themselves; the table words it only as a fallback.
-
 const std = @import("std");
 
-/// `err` in words, or its name when the table has none.
 pub fn of(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => "does not exist",

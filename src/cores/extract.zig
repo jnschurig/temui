@@ -1,8 +1,3 @@
-//! Pulls one named entry out of a buildbot zip. Only the entry whose name is
-//! exactly `want_name` is read, and its bytes go to a writer the caller
-//! chose: archive paths are never used for output, so a hostile zip can't
-//! write anywhere (no zip-slip). The size cap counts bytes as they stream.
-
 const std = @import("std");
 const Io = std.Io;
 const Writer = Io.Writer;
@@ -16,13 +11,8 @@ pub const Result = struct {
     size: u64,
 };
 
-/// Longest entry name compared; longer names can't match anything temui asks for.
 const max_name = 512;
 
-/// Streams the entry named exactly `want_name` to `out`, returning its
-/// SHA-256 and size. `EntryMissing` if there is none, `DuplicateEntry` if
-/// there are two, `TooLarge` past `max_bytes`, `ChecksumMismatch` if the
-/// data doesn't match the entry's CRC-32. `out` is flushed.
 pub fn extractEntry(zip_reader: *Io.File.Reader, want_name: []const u8, out: *Writer, max_bytes: u64) !Result {
     const entry = try findEntry(zip_reader, want_name);
 
@@ -48,8 +38,6 @@ fn findEntry(zip_reader: *Io.File.Reader, want_name: []const u8) !zip.Iterator.E
     var name_buf: [max_name]u8 = undefined;
     while (try it.next()) |e| {
         if (e.filename_len != want_name.len or e.filename_len > max_name) continue;
-        // Read the name directly: `Entry.getFilename` rejects names like
-        // `../x`, and a decoy entry must not stop us finding the real one.
         const name = name_buf[0..e.filename_len];
         try zip_reader.seekTo(e.header_zip_offset + @sizeOf(zip.CentralDirectoryFileHeader));
         try zip_reader.interface.readSliceAll(name);
@@ -60,7 +48,6 @@ fn findEntry(zip_reader: *Io.File.Reader, want_name: []const u8) !zip.Iterator.E
     return found orelse error.EntryMissing;
 }
 
-/// Updates SHA-256 and CRC-32 with everything written, and forwards it.
 const Tee = struct {
     inner: *Writer,
     sha: Sha256 = .init(.{}),
@@ -90,8 +77,6 @@ const Tee = struct {
         return n + data[data.len - 1].len * splat;
     }
 };
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const zip_writer = @import("../testing/zip_writer.zig");
@@ -142,6 +127,7 @@ test "exact name match among decoys" {
     defer tmp.cleanup();
     try writeZip(tmp.dir, "a.zip", &.{
         .{ .name = "../snes9x_libretro.so", .data = "evil1" },
+        .{ .name = "../s9x_libretro.so", .data = "evil4" },
         .{ .name = "x/snes9x_libretro.so", .data = "evil2", .method = .deflate },
         .{ .name = "snes9x_libretro.so", .data = "real", .method = .deflate },
         .{ .name = "snes9x_libretro.sox", .data = "evil3" },
@@ -176,7 +162,7 @@ test "a zip bomb stops at the cap" {
     @memset(data, 0);
     try writeZip(tmp.dir, "a.zip", &.{.{ .name = "snes9x_libretro.so", .data = data, .method = .deflate }});
     const st = try tmp.dir.statFile(testing.io, "a.zip", .{});
-    try testing.expect(st.size < 16 * 1024); // highly compressible
+    try testing.expect(st.size < 16 * 1024);
     var out: Writer.Allocating = .init(gpa);
     defer out.deinit();
     try testing.expectError(error.TooLarge, extractFrom(tmp.dir, "a.zip", "snes9x_libretro.so", &out.writer, 64 * 1024));
@@ -189,7 +175,6 @@ test "a corrupted entry fails its checksum" {
     defer tmp.cleanup();
     const bytes = try zip_writer.build(gpa, &.{.{ .name = "a_libretro.so", .data = "hello world" }});
     defer gpa.free(bytes);
-    // Stored data follows the 30-byte local header and the name.
     bytes[30 + "a_libretro.so".len] ^= 0x20;
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zip", .data = bytes });
     var out: Writer.Allocating = .init(gpa);

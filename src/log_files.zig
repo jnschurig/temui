@@ -1,13 +1,3 @@
-//! Log file names and retention.
-//!
-//! Names are `temui-<YYYYMMDDTHHMMSSZ>-<pid>[.<seq>].log` (seq 0 has no
-//! suffix). Retention orders files by the parsed (start, pid, seq), never by
-//! raw name or mtime, and only deletes files whose lock it can take without
-//! blocking, so files owned by live processes survive.
-//!
-//! This module does not log: the logger calls `prune` while holding its own
-//! lock, so `prune` reports what it did through its return value instead.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -15,15 +5,12 @@ const epoch = std.time.epoch;
 const time = @import("time.zig");
 
 pub const Name = struct {
-    /// Process start time, whole seconds since the Unix epoch (UTC).
     start: u64,
     pid: u32,
     seq: u32 = 0,
 
-    /// Upper bound on a formatted name's length.
     pub const max_len = "temui-".len + "YYYYMMDDTHHMMSSZ".len + "-".len + 10 + ".".len + 10 + ".log".len;
 
-    /// Writes the file name into `buf` and returns it.
     pub fn format(n: Name, buf: *[max_len]u8) []const u8 {
         const t = time.utcParts(n.start);
         var w: Io.Writer = .fixed(buf);
@@ -35,15 +22,12 @@ pub const Name = struct {
         return w.buffered();
     }
 
-    /// Parses a file name produced by `format`. Anything else, including
-    /// non-canonical spellings (leading zeros, `.0`, invalid dates), is null.
     pub fn parse(filename: []const u8) ?Name {
         const prefix = "temui-";
         const suffix = ".log";
         if (filename.len > max_len) return null;
         if (!std.mem.startsWith(u8, filename, prefix) or !std.mem.endsWith(u8, filename, suffix)) return null;
         const mid = filename[prefix.len .. filename.len - suffix.len];
-        // YYYYMMDDTHHMMSSZ-
         if (mid.len < 17 or mid[8] != 'T' or mid[15] != 'Z' or mid[16] != '-') return null;
         const year = digits(mid[0..4]) orelse return null;
         const month = digits(mid[4..6]) orelse return null;
@@ -66,13 +50,11 @@ pub const Name = struct {
             .pid = @intCast(pid),
             .seq = @intCast(seq),
         };
-        // Round-trip to reject non-canonical forms (Feb 30, "007", ".0", ...).
         var buf: [max_len]u8 = undefined;
         if (!std.mem.eql(u8, n.format(&buf), filename)) return null;
         return n;
     }
 
-    /// Older first: by start time, then pid, then sequence number.
     pub fn lessThan(a: Name, b: Name) bool {
         if (a.start != b.start) return a.start < b.start;
         if (a.pid != b.pid) return a.pid < b.pid;
@@ -80,7 +62,6 @@ pub const Name = struct {
     }
 };
 
-/// Parses 1–10 ASCII digits.
 fn digits(s: []const u8) ?u64 {
     if (s.len == 0 or s.len > 10) return null;
     var v: u64 = 0;
@@ -91,8 +72,7 @@ fn digits(s: []const u8) ?u64 {
     return v;
 }
 
-/// Days since 1970-01-01 for a proleptic Gregorian date (year >= 1970).
-/// Howard Hinnant's `days_from_civil`.
+// https://howardhinnant.github.io/date_algorithms.html#days_from_civil
 fn daysFromCivil(year: u64, month: u64, day: u64) u64 {
     const y = if (month <= 2) year - 1 else year;
     const era = y / 400;
@@ -110,15 +90,9 @@ pub const Limits = struct {
 
 pub const PruneResult = struct {
     deleted: u32 = 0,
-    /// Files that should have been deleted but were gone, locked, or could
-    /// not be opened or deleted.
     skipped: u32 = 0,
 };
 
-/// Deletes the oldest log files in `dir` until at most `limits.max_files`
-/// remain and their total size is at most `limits.max_bytes`. `dir` must be
-/// opened with `.iterate = true`. Files whose names don't parse are ignored.
-/// Per-file failures are counted in `skipped`, not returned.
 pub fn prune(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, limits: Limits) !PruneResult {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -133,19 +107,17 @@ pub fn prune(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, limits: Limits) !Prune
         const name = Name.parse(e.name) orelse continue;
         const st = dir.statFile(io, e.name, .{}) catch |err| switch (err) {
             error.Canceled => return err,
-            else => continue, // gone or unreadable: nothing to account for
+            else => continue,
         };
         try entries.append(arena, .{ .name = name, .file_name = try arena.dupe(u8, e.name), .size = st.size });
     }
 
-    // Newest first.
     std.mem.sortUnstable(Entry, entries.items, {}, struct {
         fn newer(_: void, a: Entry, b: Entry) bool {
             return Name.lessThan(b.name, a.name);
         }
     }.newer);
 
-    // Keep the newest run that fits both limits; everything older goes.
     var keep: usize = 0;
     var kept_bytes: u64 = 0;
     while (keep < entries.items.len and keep < limits.max_files) : (keep += 1) {
@@ -161,14 +133,11 @@ pub fn prune(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, limits: Limits) !Prune
     return result;
 }
 
-/// Deletes `name` only if its exclusive lock can be taken without blocking.
-/// Returns false (skipped) if it is locked, gone, or can't be deleted.
 fn deleteIfUnlocked(io: Io, dir: Io.Dir, name: []const u8) Io.Cancelable!bool {
     const file = dir.openFile(io, name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };
-    // Windows can't delete an open file; elsewhere delete while holding the lock.
     if (builtin.os.tag == .windows) file.close(io);
     defer if (builtin.os.tag != .windows) file.close(io);
     dir.deleteFile(io, name) catch |err| switch (err) {
@@ -185,7 +154,6 @@ fn expectFormat(want: []const u8, n: Name) !void {
     try testing.expectEqualStrings(want, n.format(&buf));
 }
 
-// 2026-11-23T22:45:46Z
 const t0: u64 = 1795473946;
 
 test "format" {
@@ -205,7 +173,7 @@ test "parse round-trips" {
         .{ .start = t0, .pid = 12345, .seq = 10 },
         .{ .start = 0, .pid = 1 },
         .{ .start = 1709251199, .pid = std.math.maxInt(u32), .seq = std.math.maxInt(u32) },
-        .{ .start = 4102444800, .pid = 7, .seq = 2 }, // 2100-01-01, not a leap year
+        .{ .start = 4102444800, .pid = 7, .seq = 2 },
     };
     for (cases) |n| {
         var buf: [Name.max_len]u8 = undefined;
@@ -223,17 +191,17 @@ test "parse rejects other names" {
         "xtemui-20261123T224546Z-12345.log",
         "temui-20261123T224546Z-.log",
         "temui-20261123T224546Z-12345..log",
-        "temui-20261123T224546Z-12345.0.log", // seq 0 has no suffix
-        "temui-20261123T224546Z-012345.log", // leading zero
+        "temui-20261123T224546Z-12345.0.log",
+        "temui-20261123T224546Z-012345.log",
         "temui-20261123T224546Z-12345.01.log",
-        "temui-20261123T224546Z-4294967296.log", // pid overflows u32
+        "temui-20261123T224546Z-4294967296.log",
         "temui-20261123T224546-12345.log",
         "temui-20261123224546Z-12345.log",
-        "temui-20261323T224546Z-12345.log", // month 13
-        "temui-20260230T224546Z-12345.log", // Feb 30
-        "temui-20250229T000000Z-1.log", // not a leap year
-        "temui-20261123T244546Z-12345.log", // hour 24
-        "temui-19691231T235959Z-1.log", // before the epoch
+        "temui-20261323T224546Z-12345.log",
+        "temui-20260230T224546Z-12345.log",
+        "temui-20250229T000000Z-1.log",
+        "temui-20261123T244546Z-12345.log",
+        "temui-19691231T235959Z-1.log",
         "temui-2026112xT224546Z-12345.log",
         "temui-20261123T224546Z-12a45.log",
         "temui-20261123T224546Z-12345.1.2.log",
@@ -255,12 +223,11 @@ test "ordering by start, then pid, then seq" {
     try testing.expect(Name.lessThan(a, a2));
     try testing.expect(Name.lessThan(a2, a10));
     try testing.expect(!Name.lessThan(a10, a2));
-    try testing.expect(Name.lessThan(b, a)); // same start: lower pid first
-    try testing.expect(Name.lessThan(a10, later)); // start dominates pid and seq
+    try testing.expect(Name.lessThan(b, a));
+    try testing.expect(Name.lessThan(a10, later));
     try testing.expect(!Name.lessThan(a, a));
 }
 
-/// Creates `name` in `dir` with `size` bytes.
 fn makeFile(dir: Io.Dir, name: []const u8, size: u64) !void {
     const f = try dir.createFile(testing.io, name, .{});
     defer f.close(testing.io);
@@ -272,8 +239,6 @@ fn exists(dir: Io.Dir, name: []const u8) bool {
     return true;
 }
 
-/// The name of file `seq` of one process: 0 is the base name, then .1,
-/// .2, ...
 fn seqName(buf: *[Name.max_len]u8, seq: u32) []const u8 {
     return (Name{ .start = t0, .pid = 42, .seq = seq }).format(buf);
 }
@@ -286,7 +251,6 @@ test "prune keeps the newest max_files" {
 
     const r = try prune(testing.allocator, testing.io, tmp.dir, .{ .max_files = 3, .max_bytes = 1000 });
     try testing.expectEqual(PruneResult{ .deleted = 9 }, r);
-    // .9, .10, .11 survive: numeric, not lexical, order.
     for (0..12) |i| {
         try testing.expectEqual(i >= 9, exists(tmp.dir, seqName(&buf, @intCast(i))));
     }
@@ -295,10 +259,10 @@ test "prune keeps the newest max_files" {
 test "prune enforces the byte limit" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try makeFile(tmp.dir, "temui-20261123T224546Z-1.log", 40); // oldest
+    try makeFile(tmp.dir, "temui-20261123T224546Z-1.log", 40);
     try makeFile(tmp.dir, "temui-20261123T224546Z-2.log", 10);
     try makeFile(tmp.dir, "temui-20261123T224547Z-1.log", 50);
-    try makeFile(tmp.dir, "temui-20261123T224548Z-1.log", 30); // newest
+    try makeFile(tmp.dir, "temui-20261123T224548Z-1.log", 30);
 
     const r = try prune(testing.allocator, testing.io, tmp.dir, .{ .max_files = 20, .max_bytes = 85 });
     try testing.expectEqual(PruneResult{ .deleted = 2 }, r);
@@ -313,7 +277,7 @@ test "prune leaves non-matching files alone" {
     defer tmp.cleanup();
     const others = [_][]const u8{ "notes.txt", "temui.log", "temui-20261123T224546Z-1.0.log", "temui-20200101T000000Z-1.log.gz" };
     for (others) |o| try makeFile(tmp.dir, o, 1000);
-    try tmp.dir.createDirPath(testing.io, "temui-20200101T000000Z-9.log"); // a directory with a log-like name
+    try tmp.dir.createDirPath(testing.io, "temui-20200101T000000Z-9.log");
     try makeFile(tmp.dir, "temui-20261123T224546Z-1.log", 1);
     try makeFile(tmp.dir, "temui-20261123T224546Z-2.log", 1);
 

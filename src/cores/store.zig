@@ -1,9 +1,3 @@
-//! The cores directory: one `{core}_libretro.{ext}` library and one
-//! `{core}.json` pin record per installed core. Every write goes through
-//! `fs/atomic.zig` (an exclusive temporary file renamed into place), so an
-//! interrupted install never leaves something that looks installed but
-//! isn't whole.
-
 const std = @import("std");
 const Io = std.Io;
 const atomic = @import("../fs/atomic.zig");
@@ -12,26 +6,20 @@ const pin_mod = @import("pin.zig");
 const Pin = pin_mod.Pin;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// A temporary file in the cores directory (see `atomic.Temp`).
 pub const Temp = atomic.Temp;
 pub const default_temp_max_age = atomic.default_temp_max_age;
 const inUse = atomic.inUse;
 
 comptime {
-    // The longest name the store writes: a library's downloaded zip.
     std.debug.assert(catalog.max_core_name + "_libretro.dylib.zip".len <= atomic.max_name);
 }
 
-/// Pin records are small; anything bigger is not ours.
 const max_pin_bytes = 64 * 1024;
 
 pub const Status = enum {
     ok,
-    /// The library's hash doesn't match the pin.
     modified,
-    /// A record without a library.
     missing,
-    /// A record temui can't parse.
     broken,
 
     pub fn label(s: Status) []const u8 {
@@ -44,10 +32,8 @@ pub const Status = enum {
     }
 };
 
-/// A pin record and the library's state against it.
 pub const Check = struct {
     status: Status,
-    /// Null when the record is broken.
     pin: ?std.json.Parsed(Pin),
 
     pub fn deinit(c: Check) void {
@@ -57,10 +43,7 @@ pub const Check = struct {
 
 pub const Store = struct {
     io: Io,
-    /// The cores directory, opened with `.iterate = true` for `list` and
-    /// `sweepTemps`.
     dir: Io.Dir,
-    /// Its path, for `pathOf` (libraries are loaded by path).
     path: []const u8,
     platform: catalog.Platform,
 
@@ -73,26 +56,19 @@ pub const Store = struct {
         return std.mem.print(buf, "{s}.json", .{core}) catch unreachable;
     }
 
-    /// The full path of a file in the cores directory. Caller owns it.
     pub fn pathOf(s: Store, gpa: std.mem.Allocator, name: []const u8) ![]u8 {
         return Io.Dir.path.join(gpa, &.{ s.path, name });
     }
 
-    /// The full path of a core's library. Caller owns it.
     pub fn libPath(s: Store, gpa: std.mem.Allocator, core: []const u8) ![]u8 {
         var buf: catalog.LibNameBuf = undefined;
         return s.pathOf(gpa, s.libName(&buf, core));
     }
 
-    // ---- Writing ----------------------------------------------------------
-
-    /// Creates a temporary file for `final_name`, which `Temp.commit` renames
-    /// into place.
     pub fn createTemp(s: Store, final_name: []const u8) !Temp {
         return atomic.createTemp(s.io, s.dir, final_name);
     }
 
-    /// Writes `bytes` to `name` atomically.
     pub fn writeAtomic(s: Store, name: []const u8, bytes: []const u8) !void {
         return atomic.writeAtomic(s.io, s.dir, name, bytes, .{});
     }
@@ -104,8 +80,6 @@ pub const Store = struct {
         try s.writeAtomic(pinName(&buf, p.core), json);
     }
 
-    // ---- Reading ----------------------------------------------------------
-
     pub fn hashFile(s: Store, name: []const u8) ![32]u8 {
         const file = try s.dir.openFile(s.io, name, .{});
         defer file.close(s.io);
@@ -115,15 +89,12 @@ pub const Store = struct {
         var hashing: Io.Writer.Hashing(Sha256) = .init(&hbuf);
         _ = r.interface.streamRemaining(&hashing.writer) catch |err| switch (err) {
             error.ReadFailed => return r.err.?,
-            error.WriteFailed => unreachable, // hashing never fails
+            error.WriteFailed => unreachable,
         };
         hashing.writer.flush() catch unreachable;
         return hashing.hasher.finalResult();
     }
 
-    /// The pin record for `core`. `NotInstalled` if there is none,
-    /// `BrokenRecord` if it can't be used (including a record whose core
-    /// name disagrees with its file name). Call `deinit` on the result.
     pub fn readPin(s: Store, gpa: std.mem.Allocator, core: []const u8) !std.json.Parsed(Pin) {
         var buf: PinNameBuf = undefined;
         const bytes = s.dir.readFileAlloc(s.io, pinName(&buf, core), gpa, .limited(max_pin_bytes)) catch |err| switch (err) {
@@ -140,9 +111,6 @@ pub const Store = struct {
         return parsed;
     }
 
-    /// Reads `core`'s record, then hashes its library against it.
-    /// `NotInstalled` if there is no record; a missing or broken record is
-    /// known before the library is read. Call `deinit` on the result.
     pub fn check(s: Store, gpa: std.mem.Allocator, core: []const u8) !Check {
         const p = s.readPin(gpa, core) catch |err| switch (err) {
             error.BrokenRecord => return .{ .status = .broken, .pin = null },
@@ -165,8 +133,6 @@ pub const Store = struct {
         return c.status;
     }
 
-    /// The cores that have a record, sorted. Temporary files and names that
-    /// aren't valid core names are ignored. Free with `freeList`.
     pub fn list(s: Store, gpa: std.mem.Allocator) ![][]u8 {
         var names: std.ArrayList([]u8) = .empty;
         errdefer freeList(gpa, names.items);
@@ -189,11 +155,6 @@ pub const Store = struct {
         gpa.free(names);
     }
 
-    // ---- Removing ---------------------------------------------------------
-
-    /// Deletes `core`'s library and record. `NotInstalled` if it has no
-    /// record. The library goes first, so a library that can't be deleted
-    /// (`InUse`) keeps its record.
     pub fn remove(s: Store, core: []const u8) !void {
         var pbuf: PinNameBuf = undefined;
         const pin_name = pinName(&pbuf, core);
@@ -209,10 +170,6 @@ pub const Store = struct {
         try s.dir.deleteFile(s.io, pin_name);
     }
 
-    /// Deletes temporary files (`.{name}.{token}.tmp{ext}`) older than
-    /// `max_age`, left by a killed run. The age limit keeps a concurrent
-    /// install's files safe. Best effort: a file that can't be deleted is
-    /// logged and left. Returns how many were deleted.
     pub fn sweepTemps(s: Store, now: Io.Timestamp, max_age: Io.Duration) !u32 {
         return atomic.sweepTemps(s.io, s.dir, now, max_age);
     }
@@ -224,12 +181,8 @@ fn lessThan(_: void, a: []u8, b: []u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-// ---- Tests -------------------------------------------------------------
-
 const testing = std.testing;
 
-/// Test-only: installs `core` into `s` with library bytes `lib` and a
-/// matching pin (`pin.testPin`'s, with `version` when given).
 pub fn installForTest(s: Store, gpa: std.mem.Allocator, core: []const u8, lib: []const u8, version: ?[]const u8) !void {
     var lbuf: catalog.LibNameBuf = undefined;
     try s.writeAtomic(s.libName(&lbuf, core), lib);
@@ -242,8 +195,6 @@ pub fn installForTest(s: Store, gpa: std.mem.Allocator, core: []const u8, lib: [
     try s.writePin(gpa, p);
 }
 
-/// Test-only: the names of the files in `s`'s dir (opened with `.iterate`),
-/// sorted. Caller frees with `Store.freeList`.
 pub fn fileNamesForTest(s: Store, gpa: std.mem.Allocator) ![][]u8 {
     var out: std.ArrayList([]u8) = .empty;
     errdefer Store.freeList(gpa, out.items);
@@ -317,7 +268,6 @@ test "status of each kind" {
     try testing.expectEqual(Status.broken, try t.store.status(gpa, "snes9x"));
     try testing.expectError(error.BrokenRecord, t.store.readPin(gpa, "snes9x"));
 
-    // A record whose core name disagrees with its file name.
     try installForTest(t.store, gpa, "gambatte", "gb", null);
     const json = try t.tmp.dir.readFileAlloc(testing.io, "gambatte.json", gpa, .limited(max_pin_bytes));
     defer gpa.free(json);
@@ -329,7 +279,6 @@ test "check reads the record before the library" {
     const gpa = testing.allocator;
     var t = TestStore.init();
     defer t.deinit();
-    // A library that can't be read: a directory under its name.
     try t.tmp.dir.createDir(testing.io, "snes9x_libretro.so", .default_dir);
     try testing.expectError(error.NotInstalled, t.store.status(gpa, "snes9x"));
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "snes9x.json", .data = "{" });
@@ -376,7 +325,6 @@ test "remove" {
     defer Store.freeList(gpa, names);
     try testing.expectEqual(@as(usize, 0), names.len);
 
-    // A record without a library still removes.
     try installForTest(t.store, gpa, "snes9x", "a", null);
     try t.tmp.dir.deleteFile(testing.io, "snes9x_libretro.so");
     try t.store.remove("snes9x");
@@ -392,7 +340,6 @@ test "sweepTemps deletes only old temp files" {
     try old.close();
     var fresh = try t.store.createTemp("snes9x.json");
     try fresh.close();
-    // An old non-temp file, which must survive.
     try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "" });
 
     const now = Io.Timestamp.now(testing.io, .real);

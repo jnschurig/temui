@@ -1,16 +1,3 @@
-//! The play loop's one blocking call (D8): wait until a deadline, terminal
-//! input, a resize or the control socket, whichever comes first. No
-//! busy-spinning.
-//!
-//! POSIX: `poll` on stdin, a self-pipe (SIGWINCH, and a graceful
-//! termination: `session.enableGracefulTermination`), the stdio containment
-//! pipe and the control sockets, with the timeout floored to whole ms and
-//! the sub-ms rest slept with `nanosleep`. Windows:
-//! `WaitForMultipleObjects` on the termination event, the console input
-//! handle, the control sockets' event and a high-resolution waitable timer;
-//! console `KEY_EVENT`s become `keys.Input`s (`console_keys.translate`, in
-//! `Wake.keys`), and `WINDOW_BUFFER_SIZE_EVENT` a resize.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -28,83 +15,53 @@ const win = std.os.windows;
 
 pub const Fd = session.Fd;
 
-/// One unit of raw terminal input: a byte (POSIX) or a console input record
-/// (Windows).
 pub const Raw = if (is_windows) console_keys.InputRecord else u8;
 
-/// Input the watchdog read on the loop's behalf, and the loop's waiting
-/// state, guarded by the watchdog's lock.
 pub const Handback = struct {
     ctx: *anyopaque,
-    /// Marks the loop as in its wait, and moves the input the watchdog read
-    /// into `out`. Returns how many units it moved.
     enterFn: *const fn (ctx: *anyopaque, out: []Raw) usize,
-    /// Marks the loop as busy again.
     leaveFn: *const fn (ctx: *anyopaque) void,
 };
 
 const Events = @This();
 
 pub const Options = struct {
-    /// Terminal input; null waits on time (and resize) only.
     in: ?Fd,
-    /// The terminal output, for `winSize`.
     out: Fd,
-    /// The stdio containment pipe's read end (POSIX), if any.
     stdio: ?Fd = null,
     handback: ?Handback = null,
-    /// The control socket, if there is one. May change between waits.
     control: ?*const Server = null,
 };
 
-/// What ended a wait. Several fields can be set at once; all empty means
-/// the deadline passed.
 pub const Wake = struct {
-    /// Bytes read from the terminal (POSIX; valid until the next `wait`).
     input: []const u8 = "",
-    /// Keys and focus changes (Windows; valid until the next `wait`).
     keys: []const keys.Input = &.{},
-    /// The terminal input reached end of file (it went away).
     eof: bool = false,
-    /// The window was resized; re-read `winSize`.
     resized: bool = false,
-    /// The stdio pipe has data to drain.
     stdio_ready: bool = false,
-    /// The control server has something to do (`Server.service`).
     control: bool = false,
-    /// A termination signal (Windows: a console close) asked the run to
-    /// end (`session.terminationRequested`): stop at once and tear down.
     terminate: bool = false,
 };
 
-/// Most `keys.Input`s one wait returns; a record's extra repeats past it
-/// are dropped.
 const max_keys = 128;
 
 io: Io,
 opts: Options,
 buf: [512]u8 = undefined,
-/// Console records read (Windows), and their translation.
 records: [64]console_keys.InputRecord = undefined,
 key_buf: [max_keys]keys.Input = undefined,
 down: console_keys.DownSet = .empty,
 vk_to_char: console_keys.VkToChar = console_keys.systemVkToChar,
-/// Windows: the waitable timer, and the event a graceful termination sets.
 timer: if (is_windows) win.HANDLE else void = undefined,
 term_event: if (is_windows) win.HANDLE else void = undefined,
-/// POSIX: the SIGWINCH self-pipe's read end and the previous action.
 winch_read: if (is_windows) void else c.fd_t = undefined,
 prev_winch: if (is_windows) void else posix.Sigaction = undefined,
 
-/// Sets up the resize wake (POSIX: a SIGWINCH handler and self-pipe;
-/// Windows: the timer). One instance at a time; undo with `deinit`.
 pub fn init(io: Io, opts: Options) !Events {
     var self: Events = .{ .io = io, .opts = opts };
     if (is_windows) {
         self.timer = CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) orelse
-            // Before Windows 10 1803 (below D2's minimum): ~15 ms precision.
             CreateWaitableTimerExW(null, null, 0, TIMER_ALL_ACCESS) orelse return error.TimerFailed;
-        // Manual reset: once set, every later wait returns at once.
         self.term_event = CreateEventW(null, .TRUE, .FALSE, null) orelse {
             win.CloseHandle(self.timer);
             return error.EventFailed;
@@ -122,9 +79,6 @@ pub fn init(io: Io, opts: Options) !Events {
         const act: posix.Sigaction = .{
             .handler = .{ .handler = onWinch },
             .mask = posix.sigemptyset(),
-            // Restart the core's interrupted syscalls (its stdio and file
-            // I/O), which may not retry on EINTR. The wait still wakes:
-            // `poll` is never restarted, and the self-pipe is readable.
             .flags = posix.SA.RESTART,
         };
         posix.sigaction(.WINCH, &act, &self.prev_winch);
@@ -145,19 +99,10 @@ pub fn deinit(self: *Events) void {
     }
 }
 
-/// What a graceful termination writes to or sets to wake the loop
-/// (`session.enableGracefulTermination`): the self-pipe's write end
-/// (POSIX), or the termination event (Windows).
 pub fn wakeFd(self: *const Events) Fd {
     return if (is_windows) self.term_event else winch_write;
 }
 
-/// Waits until `deadline_ns` (on `Io.Clock.awake`; null: no deadline),
-/// terminal input, a resize, stdio data, the control server or a
-/// termination, whichever comes first. Never returns before the deadline
-/// when nothing else happened. EINTR counts as a wake (with nothing set).
-/// Input the handback holds is returned at once, and a termination already
-/// requested at once, alone.
 pub fn wait(self: *Events, deadline_ns: ?i96) !Wake {
     if (session.terminationRequested()) return .{ .terminate = true };
     var deadline = deadline_ns;
@@ -184,7 +129,6 @@ fn waitInner(self: *Events, deadline_ns: ?i96) !Wake {
     return if (is_windows) self.waitWindows(deadline_ns) else self.waitPosix(deadline_ns);
 }
 
-/// The current window size of the terminal output.
 pub fn winSize(self: *const Events) ?caps.WinSize {
     return detect.winSize(self.opts.out);
 }
@@ -193,23 +137,15 @@ fn now(self: *const Events) i96 {
     return Io.Clock.awake.now(self.io).nanoseconds;
 }
 
-// ---------------------------------------------------------------- POSIX
-
-/// The self-pipe's write end, for the handlers. -1 when no instance
-/// exists. SIGWINCH writes `w`; a graceful termination writes `t`.
 var winch_write: c.fd_t = -1;
 
 fn onWinch(_: posix.SIG) callconv(.c) void {
     const saved_errno = c._errno().*;
     defer c._errno().* = saved_errno;
     const fd = winch_write;
-    // Full pipe: a resize is already pending, which is all that matters.
     if (fd >= 0) _ = c.write(fd, "w", 1);
 }
 
-/// `poll`'s timeout for `deadline_ns` at `now_ns`: -1 (none) without a
-/// deadline, 0 for one that has passed, else the time left floored to whole
-/// ms (`waitPosix` sleeps off the rest).
 fn pollTimeoutMs(deadline_ns: ?i96, now_ns: i96) c_int {
     const d = deadline_ns orelse return -1;
     const left = d - now_ns;
@@ -241,7 +177,6 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
         return error.PollFailed;
     }
     if (ready == 0) {
-        // Timed out: sleep off the sub-ms (or early-wake) remainder.
         if (deadline_ns) |d| {
             const left = d - self.now();
             if (left > 0) {
@@ -261,7 +196,6 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
         while (true) {
             const r = c.read(self.winch_read, &sink, sink.len);
             if (r <= 0) break;
-            // `t` (a termination) only wakes: `wait` reports it.
             if (std.mem.findScalar(u8, sink[0..@intCast(r)], 'w') != null) wake.resized = true;
         }
     }
@@ -283,8 +217,6 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
     return wake;
 }
 
-// ---------------------------------------------------------------- Windows
-
 const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: win.DWORD = 0x00000002;
 const TIMER_ALL_ACCESS: win.DWORD = 0x001F0003;
 const WAIT_OBJECT_0: win.DWORD = 0;
@@ -302,7 +234,6 @@ extern "kernel32" fn ReadConsoleInputW(in: win.HANDLE, records: [*]InputRecord, 
 
 fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
     var handles: [4]win.HANDLE = undefined;
-    // First: `WaitForMultipleObjects` reports the lowest index signalled.
     handles[0] = self.term_event;
     var n: win.DWORD = 1;
     const in_i = n;
@@ -310,7 +241,6 @@ fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
         handles[n] = h;
         n += 1;
     }
-    // Before the timer, or a loop that is always late would never see it.
     const control_i = n;
     if (self.opts.control) |s| {
         handles[n] = s.ready.event;
@@ -322,7 +252,6 @@ fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
         if (left <= 0) {
             ms = 0;
         } else {
-            // Relative due time, in 100 ns units (negative = relative).
             const due: i64 = -@as(i64, @intCast(@max(1, @divFloor(left, 100))));
             if (SetWaitableTimer(self.timer, &due, 0, null, null, .FALSE) == .FALSE) return error.TimerFailed;
             handles[n] = self.timer;
@@ -334,14 +263,10 @@ fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
     if (r == WAIT_TIMEOUT) return .{};
     if (r >= n) return error.WaitFailed;
     if (self.opts.control != null and r == WAIT_OBJECT_0 + control_i) return .{ .control = true };
-    // The termination event (`wait` reports it), or the timer.
     if (self.opts.in == null or r != WAIT_OBJECT_0 + in_i) return .{};
     return self.readConsole(self.opts.in.?);
 }
 
-/// Reads up to one batch of the queued records (`ReadConsoleInputW` blocks
-/// on an empty queue; the handle stays signalled while more are queued, so
-/// the next wait returns at once) and translates them.
 fn readConsole(self: *Events, in: win.HANDLE) !Wake {
     var queued: win.DWORD = 0;
     if (GetNumberOfConsoleInputEvents(in, &queued) == .FALSE) return error.ReadFailed;
@@ -352,8 +277,6 @@ fn readConsole(self: *Events, in: win.HANDLE) !Wake {
     return self.translateRecords(self.records[0..got]);
 }
 
-/// Console records → keys, focus changes and a resize flag. A record with
-/// `wRepeatCount` n stands for n events: the rest are repeats.
 fn translateRecords(self: *Events, records: []const InputRecord) Wake {
     var wake: Wake = .{};
     var n: usize = 0;
@@ -384,20 +307,14 @@ fn translateRecords(self: *Events, records: []const InputRecord) Wake {
     return wake;
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 
-/// Waits for `deadline` as the play loop does (a resize wakes it early).
-/// Returns how many `wait` calls it took.
 fn waitUntil(ev: *Events, deadline: i96) !usize {
     var calls: usize = 1;
     while ((try ev.wait(deadline)).resized) calls += 1;
     return calls;
 }
 
-// How accurate deadline wakes are is measured by `temui-bench wake`, not
-// tested: a loaded machine wakes late (D14).
 test "deadline wakes are never early and don't spin" {
     var ev: Events = try .init(testing.io, .{ .in = null, .out = undefined });
     defer ev.deinit();
@@ -405,12 +322,9 @@ test "deadline wakes are never early and don't spin" {
     const wall0 = ev.now();
     for (0..40) |_| {
         const deadline = ev.now() + 5 * std.time.ns_per_ms;
-        // One call per deadline, unless a real resize came in.
         try testing.expect(try waitUntil(&ev, deadline) <= 3);
         try testing.expect(ev.now() >= deadline);
     }
-    // A waiting thread sleeps: it uses far less CPU than the time it waited
-    // (a spinning one uses all of it). Load on the machine only lowers this.
     const cpu = Io.Clock.cpu_thread.now(testing.io).nanoseconds - cpu0;
     const wall = ev.now() - wall0;
     try testing.expect(cpu * 2 < wall);
@@ -440,9 +354,17 @@ test "SIGWINCH wakes a wait with no deadline" {
     _ = c.raise(.WINCH);
     const w = try ev.wait(null);
     try testing.expect(w.resized);
-    // Coalesced: both signals drained in one wake.
     const again = try ev.wait(ev.now());
     try testing.expect(!again.resized);
+}
+
+test "SIGWINCH restarts the core's calls that it interrupts" {
+    if (is_windows) return error.SkipZigTest;
+    var ev: Events = try .init(testing.io, .{ .in = null, .out = undefined });
+    defer ev.deinit();
+    var installed: posix.Sigaction = undefined;
+    posix.sigaction(.WINCH, null, &installed);
+    try testing.expect(installed.flags & posix.SA.RESTART != 0);
 }
 
 test "input, stdio readiness and end of input" {
@@ -475,7 +397,6 @@ test "input, stdio readiness and end of input" {
 }
 
 test "console records become keys, repeats, focus changes and resizes" {
-    // Pure: runs on every OS.
     var ev: Events = .{ .io = testing.io, .opts = .{ .in = null, .out = undefined }, .vk_to_char = console_keys.usTable };
     const rec = console_keys.testRecord;
     var held = rec(true, 'E', 'e', 0);
@@ -486,7 +407,7 @@ test "console records become keys, repeats, focus changes and resizes" {
         .keyRecord(rec(false, 'E', 'e', 0)),
         .focusRecord(false),
         .{ .EventType = console_keys.WINDOW_BUFFER_SIZE_EVENT, .Event = .{ .other = @splat(0) } },
-        .keyRecord(rec(true, 0x13, 0, 0)), // VK_PAUSE: not modelled, dropped
+        .keyRecord(rec(true, 0x13, 0, 0)),
         .focusRecord(true),
     };
     const w = ev.translateRecords(&records);
@@ -546,13 +467,11 @@ test "handed-back bytes are returned before a poll" {
     var ev: Events = try .init(testing.io, .{ .in = in[0], .out = undefined, .handback = fake.handback() });
     defer ev.deinit();
 
-    // Nothing on the pipe and no deadline: this would block if it polled.
     const w = try ev.wait(null);
     try testing.expectEqualStrings("xy", w.input);
     try testing.expectEqual(@as(usize, 1), fake.entered);
     try testing.expectEqual(@as(usize, 1), fake.left);
 
-    // Empty handback: a normal wait, still bracketed.
     _ = c.write(in[1], "z", 1);
     const z = try ev.wait(null);
     try testing.expectEqualStrings("z", z.input);

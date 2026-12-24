@@ -1,7 +1,3 @@
-//! Test-only: writes a zip archive (std.zip only reads them). Each entry is
-//! stored or raw-deflated, with its CRC-32, and a central directory. No
-//! zip64, so every size must fit in 32 bits.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const flate = std.compress.flate;
@@ -16,9 +12,8 @@ pub const Entry = struct {
 
 const version_needed = 20;
 const dos_time = 0;
-const dos_date = (1 << 5) | 1; // 1980-01-01
+const dos_date = (1 << 5) | 1;
 
-/// Caller owns the result.
 pub fn build(gpa: std.mem.Allocator, entries: []const Entry) ![]u8 {
     var out: Writer.Allocating = .init(gpa);
     errdefer out.deinit();
@@ -42,7 +37,7 @@ pub fn build(gpa: std.mem.Allocator, entries: []const Entry) ![]u8 {
         };
         try w.writeAll(&std.zip.local_file_header_sig);
         try w.writeInt(u16, version_needed, .little);
-        try w.writeInt(u16, 0, .little); // flags
+        try w.writeInt(u16, 0, .little);
         try w.writeInt(u16, @backingInt(e.method), .little);
         try w.writeInt(u16, dos_time, .little);
         try w.writeInt(u16, dos_date, .little);
@@ -50,7 +45,7 @@ pub fn build(gpa: std.mem.Allocator, entries: []const Entry) ![]u8 {
         try w.writeInt(u32, c.comp, .little);
         try w.writeInt(u32, c.uncomp, .little);
         try w.writeInt(u16, @intCast(e.name.len), .little);
-        try w.writeInt(u16, 0, .little); // extra
+        try w.writeInt(u16, 0, .little);
         try w.writeAll(e.name);
         try w.writeAll(body);
     }
@@ -58,9 +53,9 @@ pub fn build(gpa: std.mem.Allocator, entries: []const Entry) ![]u8 {
     const cd_offset: u32 = @intCast(out.written().len);
     for (entries, central) |e, c| {
         try w.writeAll(&std.zip.central_file_header_sig);
-        try w.writeInt(u16, version_needed, .little); // made by
         try w.writeInt(u16, version_needed, .little);
-        try w.writeInt(u16, 0, .little); // flags
+        try w.writeInt(u16, version_needed, .little);
+        try w.writeInt(u16, 0, .little);
         try w.writeInt(u16, @backingInt(e.method), .little);
         try w.writeInt(u16, dos_time, .little);
         try w.writeInt(u16, dos_date, .little);
@@ -68,24 +63,24 @@ pub fn build(gpa: std.mem.Allocator, entries: []const Entry) ![]u8 {
         try w.writeInt(u32, c.comp, .little);
         try w.writeInt(u32, c.uncomp, .little);
         try w.writeInt(u16, @intCast(e.name.len), .little);
-        try w.writeInt(u16, 0, .little); // extra
-        try w.writeInt(u16, 0, .little); // comment
-        try w.writeInt(u16, 0, .little); // disk
-        try w.writeInt(u16, 0, .little); // internal attributes
-        try w.writeInt(u32, 0, .little); // external attributes
+        try w.writeInt(u16, 0, .little);
+        try w.writeInt(u16, 0, .little);
+        try w.writeInt(u16, 0, .little);
+        try w.writeInt(u16, 0, .little);
+        try w.writeInt(u32, 0, .little);
         try w.writeInt(u32, c.offset, .little);
         try w.writeAll(e.name);
     }
     const cd_size: u32 = @intCast(out.written().len - cd_offset);
 
     try w.writeAll(&std.zip.end_record_sig);
-    try w.writeInt(u16, 0, .little); // disk
-    try w.writeInt(u16, 0, .little); // central directory disk
+    try w.writeInt(u16, 0, .little);
+    try w.writeInt(u16, 0, .little);
     try w.writeInt(u16, @intCast(entries.len), .little);
     try w.writeInt(u16, @intCast(entries.len), .little);
     try w.writeInt(u32, cd_size, .little);
     try w.writeInt(u32, cd_offset, .little);
-    try w.writeInt(u16, 0, .little); // comment
+    try w.writeInt(u16, 0, .little);
     return out.toOwnedSlice();
 }
 

@@ -1,21 +1,3 @@
-//! The shared-memory frame file (D6, `docs/protocol.md`): `<id>.frame` in
-//! the runtime directory, written by the instance (`Writer`) and mapped by
-//! local clients (`Reader`), so a frame costs one copy on each side and
-//! never goes through the socket. Little-endian:
-//!
-//!     Header              `Header`, 64 bytes
-//!     SlotHeader × 2      `SlotHeader`, 32 bytes each
-//!     pixels              packed RGB24, each slot's at its `offset`
-//!
-//! Frames go into the two slots in turn. A slot's `seq` is odd while it is
-//! being written and goes up by 2 with every frame, so a reader that finds
-//! the same even number before and after its copy has a whole frame; one that
-//! doesn't was too slow (error.Torn) and asks for a newer one.
-//!
-//! The file only ever grows, when a frame doesn't fit. That moves the
-//! pixels, so both slots change their `seq` first; `file_size` then tells a
-//! reader to map the file again.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -28,61 +10,47 @@ const magic = "TEMUIFRM".*;
 const layout_version: u32 = 1;
 const slot_count = 2;
 
-/// The most pixels per side to make room for up front. A core may claim any
-/// maximum; a frame that really is larger grows the file.
 const max_initial_side = 4096;
 
 const Header = extern struct {
     magic: [8]u8 = magic,
     version: u32 = layout_version,
     slot_count: u32 = slot_count,
-    /// The widest and the highest frame the file has room for.
     max_width: u32,
     max_height: u32,
-    /// How much of the file to map.
     file_size: u64,
     reserved: [32]u8 = @splat(0),
 };
 
 const SlotHeader = extern struct {
-    /// 0: never written.
     seq: u64 = 0,
-    /// The frame's number (`Engine.frame_number`).
     frame: u64 = 0,
-    /// Where its pixels start in the file.
     offset: u64,
     width: u32 = 0,
     height: u32 = 0,
 };
 
-/// All of the file but the pixels.
 const Head = extern struct {
     header: Header,
     slots: [slot_count]SlotHeader,
 };
 
 comptime {
-    // The layout is what other programs read.
     std.debug.assert(builtin.cpu.arch.endian() == .little);
     std.debug.assert(@sizeOf(Header) == 64 and @offsetOf(Header, "file_size") == 24);
     std.debug.assert(@sizeOf(SlotHeader) == 32 and @offsetOf(SlotHeader, "width") == 24);
     std.debug.assert(@sizeOf(Head) == 128);
 }
 
-/// The instance's side.
 pub const Writer = struct {
     io: Io,
-    /// The runtime directory; borrowed.
     dir: Io.Dir,
     name: registry.FileName(.frame),
     file: Io.File,
     map: Io.File.MemoryMap,
-    /// How much of each slot's room the filesystem has really set aside.
     backed: [slot_count]usize = @splat(0),
-    /// The slot the next frame goes to.
     next: u32 = 0,
 
-    /// Creates the file, with room for frames of `max_width` × `max_height`.
     pub fn create(io: Io, dir: Io.Dir, name: registry.FileName(.frame), max_width: u32, max_height: u32) !Writer {
         const file = try dir.createFile(io, &name, .{
             .read = true,
@@ -101,7 +69,6 @@ pub const Writer = struct {
             .header = .{ .max_width = width, .max_height = height, .file_size = size },
             .slots = .{ .{ .offset = pixelsAt(0, slot_size) }, .{ .offset = pixelsAt(1, slot_size) } },
         };
-        // Written, not mapped, so that a full disk is an error (`back`).
         try file.writePositionalAll(io, std.mem.asBytes(&first), 0);
         return .{
             .io = io,
@@ -112,9 +79,6 @@ pub const Writer = struct {
         };
     }
 
-    /// Unmaps and deletes the file. Clients that have it mapped keep their
-    /// mapping. Should the deletion fail, the entry's removal
-    /// (`registry.zig`) tries again and logs it.
     pub fn close(w: *Writer) void {
         w.map.destroy(w.io);
         w.file.close(w.io);
@@ -122,8 +86,6 @@ pub const Writer = struct {
         w.* = undefined;
     }
 
-    /// Copies a frame into the next slot and says where it is. After an
-    /// error no slot holds part of a frame, and the next one can succeed.
     pub fn publish(w: *Writer, frame: host.Frame, number: u64) !proto.ShmFrame {
         const width = std.math.cast(u32, frame.width) orelse return error.FrameTooBig;
         const height = std.math.cast(u32, frame.height) orelse return error.FrameTooBig;
@@ -148,8 +110,6 @@ pub const Writer = struct {
         return @ptrCast(w.map.memory.ptr);
     }
 
-    /// Makes room for frames of `width` × `height` beside those there was
-    /// room for. Neither slot holds a frame afterwards.
     fn grow(w: *Writer, width: u32, height: u32) !void {
         const max_width = @max(width, w.head().header.max_width);
         const max_height = @max(height, w.head().header.max_height);
@@ -157,7 +117,6 @@ pub const Writer = struct {
         const size = fileSize(slot_size);
         try w.file.setLength(w.io, size);
         const map = try mapFile(w.io, w.file, size, .{ .read = true, .write = true });
-        // Nothing fails from here on. The same file, mapped twice.
         w.map.destroy(w.io);
         w.map = map;
         w.backed = @splat(0);
@@ -176,19 +135,14 @@ pub const Writer = struct {
         }
     }
 
-    /// Has the filesystem set aside the space slot `i` needs for `rgb`. The
-    /// file starts as a hole, and storing to a hole through the mapping when
-    /// the disk is full kills the process (SIGBUS); a write only fails.
     fn back(w: *Writer, i: u32, rgb: []const u8) !void {
         const have = w.backed[i];
         if (rgb.len <= have) return;
-        // Past every frame the slot has held, so no reader looks there.
         try w.file.writePositionalAll(w.io, rgb[have..], w.head().slots[i].offset + have);
         w.backed[i] = rgb.len;
     }
 };
 
-/// A client's side.
 pub const Reader = struct {
     io: Io,
     file: Io.File,
@@ -196,7 +150,6 @@ pub const Reader = struct {
 
     pub const Frame = struct {
         number: u64,
-        /// Its pixels are in the caller's buffer.
         image: host.Frame,
     };
 
@@ -219,31 +172,22 @@ pub const Reader = struct {
         r.* = undefined;
     }
 
-    /// Copies the frame a reply or event put in `slot` as `seq` into `buf`.
-    /// error.Torn when the instance has reused the slot since, or did so
-    /// during the copy.
     pub fn read(r: *Reader, gpa: Allocator, buf: *std.ArrayList(u8), slot: u32, seq: u64) !Frame {
         const f = try r.copy(gpa, buf, slot, seq);
         try r.check(slot, seq);
         return f;
     }
 
-    /// `read` before its last check: what it returns may be torn.
     fn copy(r: *Reader, gpa: Allocator, buf: *std.ArrayList(u8), slot: u32, seq: u64) !Frame {
         if (slot >= slot_count) return error.BadFrameFile;
-        // Never written, or being written.
         if (seq == 0 or seq % 2 != 0) return error.Torn;
-        // The slot's number first: when it is the one asked for, the header
-        // is at least as new as the frame.
         if (@atomicLoad(u64, &headOf(&r.map).slots[slot].seq, .acquire) != seq) return error.Torn;
         const size = @atomicLoad(u64, &headOf(&r.map).header.file_size, .monotonic);
         if (size != r.map.memory.len) try r.remap(size);
 
-        // Volatile: loaded once, so what is checked here is what is used.
-        const s = @as(*const volatile SlotHeader, &headOf(&r.map).slots[slot]).*;
+        const s = loadOnce(SlotHeader, &headOf(&r.map).slots[slot]);
         const len = @as(u128, s.width) * s.height * 3;
         if (s.offset < @sizeOf(Head) or s.offset + len > r.map.memory.len) {
-            // Either half of an update, or not a frame file at all.
             try r.check(slot, seq);
             return error.BadFrameFile;
         }
@@ -253,14 +197,12 @@ pub const Reader = struct {
         return .{ .number = s.frame, .image = .{ .width = s.width, .height = s.height, .rgb = buf.items } };
     }
 
-    /// Whether what was copied from `slot` so far is all of `seq`'s frame.
     fn check(r: *const Reader, slot: u32, seq: u64) error{Torn}!void {
-        fence();
+        orderLoadsAndStores();
         if (@atomicLoad(u64, &headOf(&r.map).slots[slot].seq, .monotonic) != seq) return error.Torn;
     }
 
     fn remap(r: *Reader, size: u64) !void {
-        // Touching a mapping past the file's end kills the process.
         if (size < @sizeOf(Head) or size > try r.file.length(r.io)) return error.BadFrameFile;
         const map = try mapFile(r.io, r.file, size, .{ .read = true, .write = false });
         r.map.destroy(r.io);
@@ -272,27 +214,24 @@ pub const Reader = struct {
     }
 };
 
-/// Marks a slot as being written, before anything in it changes, and returns
-/// the number for `endWrite`.
+fn loadOnce(T: type, shared: *const T) T {
+    return @as(*const volatile T, shared).*;
+}
+
 fn beginWrite(s: *SlotHeader) u64 {
     const seq = s.seq;
     @atomicStore(u64, &s.seq, seq + 1, .monotonic);
-    fence();
+    orderLoadsAndStores();
     return seq + 2;
 }
 
-/// Marks a slot as holding `seq`'s frame, once all of it is there.
 fn endWrite(s: *SlotHeader, seq: u64) void {
     @atomicStore(u64, &s.seq, seq, .release);
 }
 
-/// Keeps the loads and the stores before it before those after it, for the
-/// compiler and the CPU: what `@atomicStore` and `@atomicLoad` alone can't
-/// say about a store followed by a copy, or a copy followed by a load.
-inline fn fence() void {
+inline fn orderLoadsAndStores() void {
     switch (builtin.cpu.arch) {
         .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
-        // The CPU keeps stores in order, and loads.
         .x86_64 => asm volatile ("" ::: .{ .memory = true }),
         else => @compileError("no fence for this CPU"),
     }
@@ -300,7 +239,6 @@ inline fn fence() void {
 
 fn slotSize(width: u32, height: u32) error{FrameTooBig}!u64 {
     const bytes = @as(u128, width) * height * 3;
-    // No real frame; and below this, file sizes can't overflow.
     if (bytes > 1 << 40) return error.FrameTooBig;
     return std.mem.alignForward(u64, @intCast(bytes), 64);
 }
@@ -313,10 +251,8 @@ fn fileSize(slot_size: u64) u64 {
     return pixelsAt(slot_count, slot_size);
 }
 
-/// Maps the start of the file, shared with everyone who has it mapped.
 fn mapFile(io: Io, file: Io.File, size: u64, protection: std.process.MemoryProtection) !Io.File.MemoryMap {
     var map = try file.createMemoryMap(io, .{ .len = @intCast(size), .protection = protection, .populate = false });
-    // Where the file can't be mapped, std hands out a private copy instead.
     if (map.section == null) {
         map.destroy(io);
         return error.MappingUnsupported;
@@ -324,15 +260,12 @@ fn mapFile(io: Io, file: Io.File, size: u64, protection: std.process.MemoryProte
     return map;
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const wait = @import("../testing/wait.zig");
 const tmp_mod = @import("../testing/tmp.zig");
 
 const test_name: registry.FileName(.frame) = "abcdef.frame".*;
 
-/// A frame whose every byte is `value`; free its `rgb`.
 fn solid(width: usize, height: usize, value: u8) !host.Frame {
     const rgb = try testing.allocator.alloc(u8, width * height * 3);
     @memset(rgb, value);
@@ -345,7 +278,6 @@ fn publishSolid(w: *Writer, width: usize, height: usize, value: u8) !proto.ShmFr
     return w.publish(f, value);
 }
 
-/// Reads `at` and checks that it is `publishSolid`'s frame.
 fn expectSolid(r: *Reader, at: proto.ShmFrame, width: usize, height: usize, value: u8) !void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
@@ -365,7 +297,6 @@ test "a published frame reads back, and the last two stay readable" {
     var r: Reader = try .open(testing.io, tmp.dir, &test_name);
     defer r.close();
 
-    // Every pixel in its place.
     var rgb: [4 * 3 * 3]u8 = undefined;
     for (&rgb, 0..) |*b, i| b.* = @intCast(i);
     const a = try w.publish(.{ .width = 4, .height = 3, .rgb = &rgb }, 7);
@@ -383,7 +314,6 @@ test "a published frame reads back, and the last two stay readable" {
     try expectSolid(&r, b, 8, 6, 8);
     _ = try r.read(testing.allocator, &buf, a.slot, a.seq);
 
-    // The third takes the first one's slot.
     const c = try publishSolid(&w, 2, 2, 9);
     try testing.expectEqual(a.slot, c.slot);
     try testing.expectError(error.Torn, r.read(testing.allocator, &buf, a.slot, a.seq));
@@ -409,13 +339,11 @@ test "a slot rewritten between the copy and the check is torn" {
     const a = try publishSolid(&w, 8, 6, 1);
     _ = try r.copy(testing.allocator, &buf, a.slot, a.seq);
     try r.check(a.slot, a.seq);
-    // The other slot's frame doesn't touch it, the one after does.
     _ = try publishSolid(&w, 8, 6, 2);
     try r.check(a.slot, a.seq);
     _ = try publishSolid(&w, 8, 6, 3);
     try testing.expectError(error.Torn, r.check(a.slot, a.seq));
 
-    // So does one that is only half written.
     const b = try publishSolid(&w, 8, 6, 4);
     _ = try r.copy(testing.allocator, &buf, b.slot, b.seq);
     const seq = beginWrite(&w.head().slots[b.slot]);
@@ -423,16 +351,38 @@ test "a slot rewritten between the copy and the check is torn" {
     try testing.expectError(error.Torn, r.read(testing.allocator, &buf, b.slot, b.seq + 1));
     endWrite(&w.head().slots[b.slot], seq);
 
-    // Nor are there frames nobody published.
     try testing.expectError(error.Torn, r.read(testing.allocator, &buf, 0, 0));
     try testing.expectError(error.Torn, r.read(testing.allocator, &buf, 0, 1000));
     try testing.expectError(error.BadFrameFile, r.read(testing.allocator, &buf, slot_count, 2));
 }
 
+test "a frame the disk has no room for is an error before the mapping is touched, and the next one can succeed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var w: Writer = try .create(testing.io, tmp.dir, test_name, 8, 6);
+    defer w.close();
+    var r: Reader = try .open(testing.io, tmp.dir, &test_name);
+    defer r.close();
+    const a = try publishSolid(&w, 8, 6, 1);
+
+    const unwritable = try tmp.dir.openFile(testing.io, &test_name, .{});
+    defer unwritable.close(testing.io);
+    const file = w.file;
+    w.file = unwritable;
+    const refused = publishSolid(&w, 8, 6, 2);
+    w.file = file;
+    if (refused) |_| return error.StoredWithoutRoom else |_| {}
+    try testing.expectEqual(0, w.head().slots[1].seq);
+    try expectSolid(&r, a, 8, 6, 1);
+
+    const b = try publishSolid(&w, 8, 6, 3);
+    try testing.expectEqual(1, b.slot);
+    try expectSolid(&r, b, 8, 6, 3);
+}
+
 test "a larger frame grows the file, and the reader follows" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    // A core may claim no size at all.
     var w: Writer = try .create(testing.io, tmp.dir, test_name, 0, 0);
     defer w.close();
     var r: Reader = try .open(testing.io, tmp.dir, &test_name);
@@ -444,11 +394,9 @@ test "a larger frame grows the file, and the reader follows" {
     try expectSolid(&r, small, 2, 2, 1);
     _ = try r.copy(testing.allocator, &buf, small.slot, small.seq);
     const wide = try publishSolid(&w, 300, 10, 2);
-    // Growing moves the other slot too.
     try testing.expectError(error.Torn, r.check(small.slot, small.seq));
     try expectSolid(&r, wide, 300, 10, 2);
 
-    // Room for the widest and the highest at once.
     const high = try publishSolid(&w, 10, 200, 3);
     try expectSolid(&r, high, 10, 200, 3);
     const size = w.map.memory.len;
@@ -459,7 +407,6 @@ test "a larger frame grows the file, and the reader follows" {
     try testing.expectEqual(300, w.head().header.max_width);
     try testing.expectEqual(200, w.head().header.max_height);
 
-    // One that opens it now sees the same.
     var late: Reader = try .open(testing.io, tmp.dir, &test_name);
     defer late.close();
     try expectSolid(&late, both, 300, 200, 4);
@@ -481,7 +428,6 @@ test "closing removes the file" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var w: Writer = try .create(testing.io, tmp.dir, test_name, 8, 6);
-    // One per instance.
     try testing.expectError(error.PathAlreadyExists, Writer.create(testing.io, tmp.dir, test_name, 8, 6));
     const at = try publishSolid(&w, 8, 6, 1);
     {
@@ -522,7 +468,6 @@ test "files that aren't frame files are refused" {
     cases[1].open = error.UnsupportedFrameFile;
     cases[2].head.header.slot_count = 3;
     cases[2].open = error.BadFrameFile;
-    // Past the file's end, or in the wrong place.
     cases[3].head.header.file_size = 1 << 40;
     cases[4].head.header.file_size = 1;
     cases[5].head.slots[0].offset = 8;
@@ -555,7 +500,6 @@ test "a reader racing the instance gets whole frames or none" {
     defer r.close();
 
     const Shared = struct {
-        /// The newest frame's `seq * 2 + slot`; 0 before the first.
         latest: std.atomic.Value(u64) = .init(0),
         stop: std.atomic.Value(bool) = .init(false),
         failed: std.atomic.Value(bool) = .init(false),
@@ -570,8 +514,6 @@ test "a reader racing the instance gets whole frames or none" {
         fn publishAll(s: *@This(), writer: *Writer) !void {
             var n: usize = 0;
             while (!s.stop.load(.acquire)) : (n += 1) {
-                // Now and then a larger one, up to a limit: the file grows
-                // while the reader has it mapped.
                 const side = 64 + @min(n / 64, 64);
                 const at = try publishSolid(writer, side, side, @truncate(n));
                 s.latest.store(at.seq * 2 + at.slot, .release);

@@ -1,9 +1,3 @@
-//! Half-block truecolor backend (D7): each cell shows two vertically stacked
-//! pixels, `▀` with fg = top and bg = bottom. The frame is area-averaged to
-//! the fitted box (cols × 2·rows pixels). Only cells that changed since the
-//! last `present` are redrawn; the first frame and any rect, box or cell-size
-//! change redraw everything and clear the margin.
-
 const std = @import("std");
 const layout = @import("layout.zig");
 const sgr = @import("sgr.zig");
@@ -26,12 +20,9 @@ pub const HalfBlock = struct {
     gpa: std.mem.Allocator,
     cell_px: CellPx,
     resampler: layout.Resampler,
-    /// Sampled pixels, `box.cols × 2·box.rows × 3`.
     pixels: []u8 = &.{},
     cur: []Cell = &.{},
     prev: []Cell = &.{},
-    /// The rect, fitted box and occluded cells of the previous `present`;
-    /// null forces a full redraw.
     last: ?struct { rect: Rect, box: Rect, occlude: sgr.Occlusion } = null,
     pen: sgr.Pen = .{},
 
@@ -47,7 +38,6 @@ pub const HalfBlock = struct {
         hb.* = undefined;
     }
 
-    /// Forget what is on screen: the next `present` redraws everything.
     pub fn invalidate(hb: *HalfBlock) void {
         hb.last = null;
     }
@@ -57,19 +47,12 @@ pub const HalfBlock = struct {
         hb.invalidate();
     }
 
-    /// Draws `frame` into `rect`, letterboxed to `aspect` (default: the
-    /// frame's own width / height). Cells of the box inside any `occlude`
-    /// rect (at most `sgr.max_occlusions`) are left alone (a box is drawn
-    /// there); cells covered last time and no longer are redrawn even if
-    /// unchanged. An empty frame or rect draws nothing.
     pub fn present(hb: *HalfBlock, w: *std.Io.Writer, frame: Frame, rect: Rect, aspect: ?f32, occlude: []const Rect) !void {
         if (frame.isEmpty() or rect.isEmpty()) return;
         const box = layout.fit(rect, hb.cell_px, aspect orelse frame.aspect());
         if (box.isEmpty()) return;
 
         const last = hb.last;
-        // Set again only on success: after any error the next present
-        // redraws everything.
         hb.last = null;
         const full = if (last) |l| !std.meta.eql(l.rect, rect) or !std.meta.eql(l.box, box) else true;
         const n = @as(usize, box.cols) * box.rows;
@@ -88,7 +71,6 @@ pub const HalfBlock = struct {
         hb.pen = .{};
         var wrote = full;
         if (full) {
-            // The previous rect's cells outside the new one, then the margin.
             if (last) |l| if (!std.meta.eql(l.rect, rect)) try sgr.clearMargin(w, l.rect, rect);
             try sgr.clearMargin(w, rect, box);
         }
@@ -132,8 +114,6 @@ pub const HalfBlock = struct {
         try sgr.cup(w, box.row + y, box.col + a);
         for (row[a..b]) |cell| {
             if (std.mem.eql(u8, &cell.top, &cell.bot)) {
-                // One colour: a space on the current bg, or a full block on
-                // the current fg, or set bg and space.
                 if (hb.pen.bgIs(cell.bot)) {
                     try w.writeByte(' ');
                 } else if (hb.pen.fgIs(cell.top)) {
@@ -150,8 +130,6 @@ pub const HalfBlock = struct {
     }
 };
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const golden = @import("golden.zig");
 
@@ -166,8 +144,6 @@ test "tiny frame: exact bytes, then an unchanged frame writes nothing" {
     const A = [3]u8{ 1, 2, 3 };
     const B = [3]u8{ 40, 50, 60 };
     const C = [3]u8{ 200, 0, 9 };
-    // A 2×2 image fills a 2×1 rect of 10×20 px cells exactly (2×2 sub-pixels).
-    // Cell 0 = A over C (▀); cell 1 = B over B (one colour: bg + space).
     const px = A ++ B ++ C ++ B;
     var hb: HalfBlock = .init(testing.allocator, .{ .w = 10, .h = 20 });
     defer hb.deinit();
@@ -197,9 +173,6 @@ test "changed cells: a shifted bar redraws one column only" {
     defer hb.deinit();
     testing.allocator.free(try render(&hb, frame, golden.rect));
 
-    // Invert source columns 100–101 on every row. The fitted box is 55
-    // cols at col 13; target column 21 covers source x ∈ [97.7, 102.4), so
-    // only cell column 13 + 21 = 34 changes, on all 24 rows.
     const moved = try testing.allocator.dupe(u8, frame.rgb);
     defer testing.allocator.free(moved);
     for (0..frame.height) |y| for (100..102) |x| for (0..3) |k| {
@@ -219,11 +192,9 @@ test "moving or shrinking the rect erases the old rect's uncovered cells" {
     defer hb.deinit();
     const frame: Frame = .{ .width = 2, .height = 2, .rgb = &px };
     testing.allocator.free(try render(&hb, frame, .{ .col = 3, .row = 5, .cols = 2, .rows = 1 }));
-    // One column right: old column 3 is erased.
     const moved = try render(&hb, frame, .{ .col = 4, .row = 5, .cols = 2, .rows = 1 });
     defer testing.allocator.free(moved);
     try testing.expect(std.mem.startsWith(u8, moved, "\x1b[0m\x1b[5;3H\x1b[1X"));
-    // One row shorter (room for a status line): old row 24 is erased.
     const g = try golden.loadFrame60(testing.allocator);
     defer testing.allocator.free(g.rgb);
     testing.allocator.free(try render(&hb, g, golden.rect));

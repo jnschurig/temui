@@ -1,9 +1,3 @@
-//! Which bindings the leader (`input.leader`) shadows, for the config
-//! check at startup. The leader is checked before every other binding in
-//! game mode, TUI mode and the browser, so a key it shares with another
-//! binding reaches only the menu; `find` lists those, running the leader
-//! through the real dispatch tables.
-
 const std = @import("std");
 const keyname = @import("keyname.zig");
 const map = @import("../controls/map.zig");
@@ -13,7 +7,6 @@ const Browser = @import("../browse/Browser.zig");
 
 const Key = keyname.Key;
 
-/// Where a shadowed binding lives.
 pub const Where = enum {
     game,
     tui,
@@ -44,12 +37,9 @@ pub const Where = enum {
     }
 };
 
-/// One binding the leader shadows, in every place it has that label.
 pub const Conflict = struct {
     label: []const u8,
     where: std.EnumSet(Where) = .empty,
-    /// A game binding: its controller (0-based) and the systems whose
-    /// mapping has it there.
     port: u8 = 0,
     systems: std.EnumSet(map.System) = .empty,
 };
@@ -68,7 +58,6 @@ pub const Conflicts = struct {
         _ = c.entry(label, 0, where);
     }
 
-    /// A game binding of `system`.
     fn addGame(c: *Conflicts, s: map.Slot, system: map.System) void {
         if (c.entry(@tagName(s.button), s.port, .game)) |x| x.systems.insert(system);
     }
@@ -86,10 +75,6 @@ pub const Conflicts = struct {
     }
 };
 
-/// The bindings `k` shadows: the speed keys and every system's game bindings
-/// (`mappings`), TUI mode's keys, the leader, framerate, audio, state and
-/// quit menus, the browser's keys and menu, and, for a leader that isn't
-/// printable, the browser's text prompts (a printable one is typed there).
 pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
     var out: Conflicts = .{};
     const e = leader.event(k);
@@ -105,7 +90,6 @@ pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
             if (item.direct) out.add(item.label, .tui);
             out.add(item.label, .menu);
         };
-        // The sync menu's keys are among them.
         for (Modes.framerate_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .framerate_menu);
         for (Modes.audio_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .audio_menu);
         for (Modes.state_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .state_menu);
@@ -120,7 +104,6 @@ pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
     return out;
 }
 
-/// `Leader , shadows: faster (game, TUI, framerate menu); b (game)`.
 pub fn formatConflicts(k: Key, list: []const Conflict, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print("Leader {f} shadows: ", .{leader.fmt(k)});
     for (list, 0..) |c, i| {
@@ -129,9 +112,6 @@ pub fn formatConflicts(k: Key, list: []const Conflict, w: *std.Io.Writer) std.Io
     }
 }
 
-/// `faster (game, TUI, framerate menu)`. A game binding names its controller past
-/// the first, and its systems unless every system has it:
-/// `controller 2 a (game: snes, nes)`.
 pub fn formatConflict(c: Conflict, w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (c.port > 0) try w.print("controller {d} ", .{c.port + 1});
     try w.print("{s} (", .{c.label});
@@ -152,8 +132,6 @@ pub fn formatConflict(c: Conflict, w: *std.Io.Writer) std.Io.Writer.Error!void {
     }
     try w.writeByte(')');
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -176,7 +154,6 @@ fn expectConflictsIn(lead: []const u8, all: *const map.Mappings, want: []const u
 }
 
 test "conflicts: what each leader shadows" {
-    // The default and a free character shadow nothing.
     try expectConflicts("space", "");
     try expectConflicts(",", "");
     try expectConflicts("f1", "");
@@ -192,18 +169,14 @@ test "conflicts: what each leader shadows" {
     try expectConflicts("=", "Leader = shadows: faster (game, TUI, framerate menu)");
     try expectConflicts("G", "Leader G shadows: select (game); last entry (browser)");
     try expectConflicts("R", "Leader R shadows: re-read directory (browser, browser menu)");
-    // A chord shadows prompt keys too, as it opens the menu there.
     try expectConflicts("ctrl-u", "Leader Ctrl-U shadows: page up (browser); clear (search, path prompt)");
     try expectConflicts("ctrl-w", "Leader Ctrl-W shadows: delete a path component (path prompt)");
-    // Ctrl with a named key is its own key: plain Tab and Enter stay free.
     for ([_][]const u8{ "ctrl-tab", "ctrl-enter", "ctrl-backspace", "ctrl-esc" }) |k| try expectConflicts(k, "");
 }
 
 test "conflicts: per system and per controller" {
-    // `;` is R on SNES and the RetroPad only.
     try expectConflicts(";", "Leader ; shadows: r (game: snes, retropad)");
     var all = map.defaultMappings();
-    // NES controller 2 A on `,`, and SNES's `k` moved to controller 2.
     _ = all.getPtr(.nes).bind(.{ .port = 1, .button = .a }, .{ .char = ',' });
     try expectConflictsIn(",", &all, "Leader , shadows: controller 2 a (game: nes)");
     _ = all.getPtr(.snes).bind(.{ .port = 1, .button = .b }, .{ .char = 'k' });

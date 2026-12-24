@@ -1,15 +1,8 @@
-//! Conversion from libretro's software framebuffer formats (D3) to temui's
-//! internal format: packed RGB888, 3 bytes per pixel, row-major, no padding.
-//! Pure: no allocation, no I/O.
-
 const std = @import("std");
 
 pub const Format = enum {
-    /// `RETRO_PIXEL_FORMAT_0RGB1555`, the libretro default. Bit 15 is ignored.
     rgb1555,
-    /// `RETRO_PIXEL_FORMAT_RGB565`.
     rgb565,
-    /// `RETRO_PIXEL_FORMAT_XRGB8888`. The X byte is ignored.
     xrgb8888,
 
     pub fn bytesPerPixel(f: Format) usize {
@@ -19,7 +12,6 @@ pub const Format = enum {
         };
     }
 
-    /// Maps a `retro_pixel_format` value; null for anything unsupported.
     pub fn fromRetro(value: i64) ?Format {
         return switch (value) {
             0 => .rgb1555,
@@ -40,10 +32,6 @@ pub const Format = enum {
 
 pub const rgb_bytes = 3;
 
-/// Converts a `width` × `height` image with rows `pitch` bytes apart from `src`
-/// into packed RGB888 in `dst` (`width * height * 3` bytes). Source pixels are
-/// little-endian, as on every D2 target. Bytes between the end of a row's
-/// pixels and `pitch` are never read.
 pub fn convert(format: Format, src: []const u8, width: usize, height: usize, pitch: usize, dst: []u8) void {
     const bpp = format.bytesPerPixel();
     std.debug.assert(pitch >= width * bpp);
@@ -67,7 +55,6 @@ pub fn convert(format: Format, src: []const u8, width: usize, height: usize, pit
                 out[x * 3 + 2] = expand5(@truncate(p));
             },
             .xrgb8888 => for (0..width) |x| {
-                // Little-endian 0xXXRRGGBB is stored as B, G, R, X.
                 out[x * 3 + 0] = row[x * 4 + 2];
                 out[x * 3 + 1] = row[x * 4 + 1];
                 out[x * 3 + 2] = row[x * 4 + 0];
@@ -76,13 +63,11 @@ pub fn convert(format: Format, src: []const u8, width: usize, height: usize, pit
     }
 }
 
-/// 5-bit to 8-bit by bit replication, so 31 maps to 255 and 0 to 0.
 fn expand5(v: u5) u8 {
     const w: u8 = v;
     return (w << 3) | (w >> 2);
 }
 
-/// 6-bit to 8-bit by bit replication, so 63 maps to 255 and 0 to 0.
 fn expand6(v: u6) u8 {
     const w: u8 = v;
     return (w << 2) | (w >> 4);
@@ -111,10 +96,10 @@ fn expectPixel(format: Format, src: []const u8, want: [3]u8) !void {
 test "bit replication" {
     try testing.expectEqual(@as(u8, 0), expand5(0));
     try testing.expectEqual(@as(u8, 255), expand5(31));
-    try testing.expectEqual(@as(u8, 132), expand5(16)); // 10000 → 10000100
+    try testing.expectEqual(@as(u8, 132), expand5(16));
     try testing.expectEqual(@as(u8, 0), expand6(0));
     try testing.expectEqual(@as(u8, 255), expand6(63));
-    try testing.expectEqual(@as(u8, 130), expand6(32)); // 100000 → 10000010
+    try testing.expectEqual(@as(u8, 130), expand6(32));
 }
 
 test "0RGB1555" {
@@ -123,8 +108,7 @@ test "0RGB1555" {
     try expectPixel(.rgb1555, &le16(0x7c00), .{ 255, 0, 0 });
     try expectPixel(.rgb1555, &le16(0x03e0), .{ 0, 255, 0 });
     try expectPixel(.rgb1555, &le16(0x001f), .{ 0, 0, 255 });
-    try expectPixel(.rgb1555, &le16(0x4210), .{ 132, 132, 132 }); // 16,16,16
-    // Bit 15 is ignored.
+    try expectPixel(.rgb1555, &le16(0x4210), .{ 132, 132, 132 });
     try expectPixel(.rgb1555, &le16(0x8000), .{ 0, 0, 0 });
     try expectPixel(.rgb1555, &le16(0xffff), .{ 255, 255, 255 });
 }
@@ -135,7 +119,7 @@ test "RGB565" {
     try expectPixel(.rgb565, &le16(0xf800), .{ 255, 0, 0 });
     try expectPixel(.rgb565, &le16(0x07e0), .{ 0, 255, 0 });
     try expectPixel(.rgb565, &le16(0x001f), .{ 0, 0, 255 });
-    try expectPixel(.rgb565, &le16(0x8410), .{ 132, 130, 132 }); // 16,32,16
+    try expectPixel(.rgb565, &le16(0x8410), .{ 132, 130, 132 });
 }
 
 test "XRGB8888" {
@@ -145,14 +129,11 @@ test "XRGB8888" {
     try expectPixel(.xrgb8888, &le32(0x0000ff00), .{ 0, 255, 0 });
     try expectPixel(.xrgb8888, &le32(0x000000ff), .{ 0, 0, 255 });
     try expectPixel(.xrgb8888, &le32(0x00804020), .{ 0x80, 0x40, 0x20 });
-    // The X byte is ignored.
     try expectPixel(.xrgb8888, &le32(0xff000000), .{ 0, 0, 0 });
     try expectPixel(.xrgb8888, &le32(0xab123456), .{ 0x12, 0x34, 0x56 });
 }
 
 test "pitch padding is skipped" {
-    // 2×2 RGB565 with a 6-byte pitch: 4 bytes of pixels + 2 bytes of padding
-    // filled with white, which must not leak into the output.
     const pad = le16(0xffff);
     const src = le16(0xf800) ++ le16(0x07e0) ++ pad ++ le16(0x001f) ++ le16(0x0000) ++ pad;
     var out: [2 * 2 * 3]u8 = undefined;
@@ -161,7 +142,6 @@ test "pitch padding is skipped" {
 }
 
 test "pitch padding is skipped (XRGB8888, last row short)" {
-    // The last row need not include its padding.
     const src = le32(0x00010203) ++ le32(0xffffffff) ++ le32(0x00040506);
     var out: [2 * 3]u8 = undefined;
     convert(.xrgb8888, &src, 1, 2, 8, &out);

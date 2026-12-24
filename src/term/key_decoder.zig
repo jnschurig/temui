@@ -1,43 +1,7 @@
-//! Terminal input bytes → `keys.Input`, for the kitty keyboard protocol and
-//! for plain legacy terminal input (item 06). Built over `replies.Parser`,
-//! so sequences split across reads are reassembled and late detection
-//! replies are swallowed.
-//!
-//! **Kitty mode** decodes `CSI code[:shifted[:base]] [;mods[:event]] u` and
-//! the functional keys the protocol still sends in legacy form (`CSI 1;mods:
-//! event A–D/H/F/P–S`, `CSI n;mods:event ~`), with press, repeat and
-//! release. With flag 8 the terminal never sends a key as a plain byte, so
-//! one arriving suggests the protocol is gone, but doesn't prove it (the
-//! rest of a sequence split across slow reads looks the same). Such keys
-//! are dropped, and `wantsQuery` asks the loop to send the terminal
-//! `session.kitty_query`; the answer (`takeAnswer`) decides. While a query
-//! is out, keys in legacy form are dropped too: they may predate the push,
-//! or be the tail of a split sequence. Ctrl-C always gets through.
-//!
-//! **Queries** (both modes): the reply to `CSI ? u` and the DA1 sentinel
-//! after it answer the query that is out. Nonzero flags mean the protocol
-//! is active; zero flags, or DA1 alone, mean it isn't. The session's query
-//! at enter is out from `init` in kitty mode; the loop's later ones, from
-//! `querySent`, are taken as unanswered after `query_timeout_ns`.
-//!
-//! **Legacy mode** decodes printable ASCII and UTF-8, Enter, Tab, Backspace,
-//! Ctrl chords, CSI/SS3 navigation keys with modifier parameters, and ESC +
-//! byte as Alt. Every event is a press. A lone ESC with nothing after it
-//! for `stale_ns` is Esc (`deadline` / `expire`).
-//!
-//! Both modes: `CSI I` / `CSI O` are focus reports. Unknown sequences are
-//! dropped. A 0x03 byte always resets the parser and is Ctrl-C, except in
-//! a paste.
-//!
-//! **Bracketed paste** (both modes): everything from `CSI 200 ~` to
-//! `CSI 201 ~` is discarded, so pasted text never reads as keys (or as
-//! legacy keys on the kitty path). If no byte arrives for `paste_idle_ns`
-//! before the end marker, the paste is ended there (`deadline` /
-//! `expire`), so a lost end marker can't lock out input.
-
 const std = @import("std");
 const keys = @import("keys.zig");
 const replies = @import("replies.zig");
+const text = @import("text.zig");
 
 const Event = keys.Event;
 const Input = keys.Input;
@@ -46,28 +10,16 @@ const Named = keys.Named;
 
 pub const Mode = enum { kitty, legacy };
 
-/// How long an unfinished escape sequence may wait for its next byte.
-/// Terminals send a sequence in one write, so a longer gap means a typed
-/// ESC (as vim's `ttimeoutlen`, 100 ms).
 pub const stale_ns: i96 = 100 * std.time.ns_per_ms;
 
-/// How long a paste may go without a byte before it is taken as ended.
-/// Terminals send a paste in a burst.
 pub const paste_idle_ns: i96 = 500 * std.time.ns_per_ms;
 
-/// How long a query sent by the loop may go unanswered before the protocol
-/// is taken as inactive. Every terminal answers DA1, so this only matters
-/// for a terminal that stopped answering, or a very slow link.
 pub const query_timeout_ns: i96 = 2 * std.time.ns_per_s;
 
-/// The terminal's answer to a kitty keyboard query.
 pub const Answer = enum { active, inactive };
 
 const Query = struct {
-    /// When the loop sent it; null for the session's own query at enter,
-    /// which never times out.
     sent_ns: ?i96,
-    /// The flags the terminal reported, once its `CSI ? flags u` arrived.
     flags: ?u32 = null,
 };
 
@@ -76,73 +28,52 @@ const paste_end = "\x1b[201~";
 const log = std.log.scoped(.input);
 
 const Paste = struct {
-    /// Bytes discarded so far, the end marker included.
     bytes: usize = 0,
-    /// How much of `paste_end` the last bytes matched.
     matched: u8 = 0,
 };
 
 pub const Decoder = struct {
     mode: Mode,
     parser: replies.Parser = .{},
-    /// When the last input arrived.
     last_ns: ?i96 = null,
-    /// The kitty keyboard query out, if any.
     query: ?Query = null,
-    /// The last query's answer, until `takeAnswer`.
     answer: ?Answer = null,
-    /// Kitty mode: a key arrived in legacy form with no query out.
     suspect: bool = false,
-    /// A partial UTF-8 character (legacy input).
     utf8: [4]u8 = undefined,
     utf8_len: u3 = 0,
     utf8_need: u3 = 0,
     utf8_alt: bool = false,
-    /// One input queued ahead of the bytes (a stale ESC found by `feed`).
     queued: ?Input = null,
-    /// Inside a bracketed paste.
     paste: ?Paste = null,
 
-    /// In kitty mode, the session's query at enter is out.
     pub fn init(mode: Mode) Decoder {
         return .{ .mode = mode, .query = if (mode == .kitty) .{ .sent_ns = null } else null };
     }
 
-    /// Kitty mode: a key arrived in legacy form, so the protocol may be
-    /// gone. Send `session.kitty_query`, then call `querySent`.
     pub fn wantsQuery(d: *const Decoder) bool {
         return d.suspect;
     }
 
-    /// The loop sent `session.kitty_query` at `now_ns`.
     pub fn querySent(d: *Decoder, now_ns: i96) void {
         d.suspect = false;
         d.query = .{ .sent_ns = now_ns };
     }
 
-    /// The answer to the last query, once; null while none has come.
     pub fn takeAnswer(d: *Decoder) ?Answer {
         defer d.answer = null;
         return d.answer;
     }
 
-    /// Decodes in legacy mode from now on (the protocol is gone).
     pub fn switchToLegacy(d: *Decoder) void {
         d.mode = .legacy;
         d.suspect = false;
     }
 
-    /// Decodes in kitty mode from now on (a recheck found the protocol).
     pub fn switchToKitty(d: *Decoder) void {
         d.mode = .kitty;
         d.suspect = false;
     }
 
-    /// The inputs in `bytes`, read at `now_ns`, in order. Parser state
-    /// carries over between calls, so a sequence split across reads is
-    /// still recognised, unless it has gone stale (see `stale_ns`): then a
-    /// held lone ESC comes out as Esc first, and any other partial
-    /// sequence is dropped.
     pub fn feed(d: *Decoder, bytes: []const u8, now_ns: i96) Iterator {
         if (bytes.len > 0) {
             if (d.paste != null) {
@@ -155,8 +86,6 @@ pub const Decoder = struct {
         return .{ .d = d, .rest = bytes };
     }
 
-    /// When a held lone ESC goes stale, a paste is taken as ended or a query
-    /// times out (call `expire` then), or null.
     pub fn deadline(d: *const Decoder) ?i96 {
         const q = d.queryDeadline();
         const i = d.inputDeadline() orelse return q;
@@ -175,9 +104,6 @@ pub const Decoder = struct {
         return last + stale_ns;
     }
 
-    /// Esc, if a lone ESC has been held for `stale_ns` by `now_ns`. Ends a
-    /// paste that has gone `paste_idle_ns` without a byte. A query out for
-    /// `query_timeout_ns` is answered `inactive`.
     pub fn expire(d: *Decoder, now_ns: i96) ?Input {
         if (d.queryDeadline()) |qd| if (now_ns >= qd) {
             log.warn("no answer to the kitty keyboard query in {d} ms; taking the protocol as inactive", .{@divTrunc(query_timeout_ns, std.time.ns_per_ms)});
@@ -194,7 +120,6 @@ pub const Decoder = struct {
         return d.takeStale();
     }
 
-    /// A paste byte: discarded, watching for the end marker.
     fn pasteByte(d: *Decoder, b: u8) void {
         const p = &d.paste.?;
         p.bytes += 1;
@@ -205,7 +130,6 @@ pub const Decoder = struct {
                 d.paste = null;
             }
         } else {
-            // ESC occurs only at the marker's start.
             p.matched = if (b == paste_end[0]) 1 else 0;
         }
     }
@@ -217,8 +141,6 @@ pub const Decoder = struct {
         return if (esc) d.legacy(.{ .key = .named(.escape) }) else null;
     }
 
-    /// Passes a legacy-form input through the kitty-mode rule: dropped, and
-    /// suspected unless a query is already out.
     fn legacy(d: *Decoder, in: Input) ?Input {
         if (d.mode == .legacy) return in;
         d.suspectLegacy();
@@ -250,7 +172,6 @@ pub const Decoder = struct {
                     d.parser = .{};
                     d.utf8_need = 0;
                     const ctrl_c: Input = .{ .key = .{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true } } };
-                    // Ctrl-C always gets through, even with a query out.
                     d.suspectLegacy();
                     return ctrl_c;
                 }
@@ -269,7 +190,6 @@ pub const Decoder = struct {
                 return null;
             },
             .da1 => {
-                // The sentinel after `CSI ? u`, which ends the query.
                 if (d.query) |q| {
                     d.query = null;
                     d.answer = if ((q.flags orelse 0) != 0) .active else .inactive;
@@ -284,12 +204,11 @@ pub const Decoder = struct {
         return switch (raw[1]) {
             '[' => if (raw.len >= 3) d.csi(raw[2 .. raw.len - 1], raw[raw.len - 1]) else null,
             'O' => if (raw.len == 3) d.ss3(raw[2]) else null,
-            'P', '_', ']', 'X', '^' => null, // strings
+            'P', '_', ']', 'X', '^' => null,
             else => if (raw.len == 2) d.byte(raw[1], true) else null,
         };
     }
 
-    /// A plain byte outside a sequence (or after ESC, with `alt`).
     fn byte(d: *Decoder, b: u8, alt: bool) ?Input {
         if (b >= 0x80) return d.utf8Byte(b, alt);
         d.utf8_need = 0;
@@ -304,7 +223,7 @@ pub const Decoder = struct {
             d.utf8_len += 1;
             if (d.utf8_len < d.utf8_need) return null;
             d.utf8_need = 0;
-            const cp = std.unicode.utf8Decode(d.utf8[0..d.utf8_len]) catch return null;
+            const cp = text.decodeCodePoint(d.utf8[0..d.utf8_len]) orelse return null;
             var ev: Event = .char(cp);
             ev.mods.alt = d.utf8_alt;
             return d.legacy(.{ .key = ev });
@@ -341,14 +260,12 @@ pub const Decoder = struct {
                     d.paste = .{};
                     return null;
                 }
-                // A stray end marker.
                 if (num == 200 or num == 201) return null;
                 const n = tildeKey(num) orelse return null;
                 return withEventMods(.named(n), fields[1]);
             },
             else => {
                 const n = letterKey(final) orelse return null;
-                // `CSI A` or `CSI 1;mods[:event] A`.
                 if (fields[0].len > 0 and !std.mem.eql(u8, sub(fields[0], 0), "1")) return null;
                 return withEventMods(.named(n), fields[1]);
             },
@@ -356,8 +273,6 @@ pub const Decoder = struct {
     }
 };
 
-/// `CSI 27;mods;code ~` (xterm modifyOtherKeys, as tmux's extended keys
-/// send it): a character key with modifiers. Press only.
 fn modifyOtherKeys(fields: [3][]const u8) ?Input {
     const code = parseNum(fields[2]) orelse return null;
     var ev = codeKey(code) orelse return null;
@@ -365,7 +280,6 @@ fn modifyOtherKeys(fields: [3][]const u8) ?Input {
     return .{ .key = ev };
 }
 
-/// `code[:shifted[:base]] ; mods[:event] [; text]`.
 fn kittyKey(fields: [3][]const u8) ?Input {
     const code = parseNum(sub(fields[0], 0)) orelse return null;
     var ev = codeKey(code) orelse return null;
@@ -377,7 +291,6 @@ fn kittyKey(fields: [3][]const u8) ?Input {
     return withEventMods(ev, fields[1]);
 }
 
-/// Applies `mods[:event]` (both optional) to `ev`.
 fn withEventMods(ev0: Event, field: []const u8) ?Input {
     var ev = ev0;
     const m = parseMods(sub(field, 0)) orelse return null;
@@ -394,9 +307,6 @@ fn withEventMods(ev0: Event, field: []const u8) ?Input {
     return .{ .key = ev };
 }
 
-/// A kitty modifier value (1 + bits): shift 1, alt 2, ctrl 4, super 8,
-/// hyper 16, meta 32 (both read as super), caps 64, num 128 (ignored).
-/// Empty is no modifiers.
 fn parseMods(s: []const u8) ?Mods {
     if (s.len == 0) return Mods.none;
     const v = parseNum(s) orelse return null;
@@ -410,7 +320,6 @@ fn parseMods(s: []const u8) ?Mods {
     };
 }
 
-/// A kitty key code (a Unicode codepoint or a private-use functional key).
 fn codeKey(code: u32) ?Event {
     const named: ?Named = switch (code) {
         27 => .escape,
@@ -418,7 +327,7 @@ fn codeKey(code: u32) ?Event {
         9 => .tab,
         127, 8 => .backspace,
         57358 => .caps_lock,
-        57414 => .enter, // keypad Enter
+        57414 => .enter,
         57417 => .left,
         57418 => .right,
         57419 => .up,
@@ -440,7 +349,6 @@ fn codeKey(code: u32) ?Event {
         else => null,
     };
     if (named) |n| return .named(n);
-    // Keypad characters.
     const kp: ?u21 = switch (code) {
         57399...57408 => @intCast('0' + (code - 57399)),
         57409 => '.',
@@ -453,8 +361,6 @@ fn codeKey(code: u32) ?Event {
         else => null,
     };
     if (kp) |c| return .char(c);
-    // Other private-use codes (media keys, F13+, hyper/meta keys, …) and
-    // anything that isn't a valid codepoint are dropped.
     if (code >= 0xe000 and code <= 0xf8ff) return null;
     if (code < 0x20 or code > 0x10ffff) return null;
     const c: u21 = @intCast(code);
@@ -466,7 +372,6 @@ fn codeKey(code: u32) ?Event {
     return ev;
 }
 
-/// The final byte of `CSI 1;mods X` / `SS3 X` navigation and F1–F4 keys.
 fn letterKey(final: u8) ?Named {
     return switch (final) {
         'A' => .up,
@@ -477,13 +382,12 @@ fn letterKey(final: u8) ?Named {
         'F' => .end,
         'P' => .f1,
         'Q' => .f2,
-        'R' => .f3, // safe: temui never asks for a cursor position report
+        'R' => .f3,
         'S' => .f4,
         else => null,
     };
 }
 
-/// The number of `CSI n ~`.
 fn tildeKey(n: u32) ?Named {
     return switch (n) {
         1, 7 => .home,
@@ -499,7 +403,6 @@ fn tildeKey(n: u32) ?Named {
     };
 }
 
-/// A legacy byte outside a sequence (not ESC, not 0x03, not ≥ 0x80).
 fn legacyByte(b: u8) Event {
     const c: Mods = .{ .ctrl = true };
     return switch (b) {
@@ -518,7 +421,6 @@ fn legacyByte(b: u8) Event {
     };
 }
 
-/// The `i`th `:`-separated part of `field`, or "".
 fn sub(field: []const u8, i: usize) []const u8 {
     var it = std.mem.splitScalar(u8, field, ':');
     var k: usize = 0;
@@ -531,13 +433,9 @@ fn parseNum(s: []const u8) ?u32 {
     return std.fmt.parseInt(u32, s, 10) catch null;
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 
-/// Feeds `input` in chunks of `chunk` bytes (all at time 0) and collects
-/// the inputs.
 fn collect(d: *Decoder, input: []const u8, chunk: usize, out: []Input) ![]Input {
     var n: usize = 0;
     var i: usize = 0;
@@ -575,7 +473,6 @@ fn printInput(in: Input) void {
     }
 }
 
-/// Checks `input` decodes to `want` at every chunk size.
 fn expectDecode(mode: Mode, input: []const u8, want: []const Input) !void {
     var buf: [64]Input = undefined;
     var chunk: usize = 1;
@@ -611,22 +508,21 @@ test "kitty: press, repeat, release of a letter, split at every boundary" {
 }
 
 test "kitty: modifiers, alternate keys and Ctrl-C" {
-    try expectDecode(.kitty, "\x1b[122:90;2u" ++ // Shift-z
-        "\x1b[61:43;2u" ++ // Shift-= gives +
-        "\x1b[99;5u" ++ // Ctrl-C
-        "\x1b[93;5u" ++ // Ctrl-]
-        "\x1b[101;3u" ++ // Alt-e
-        "\x1b[101;65u" ++ // e with Caps Lock (ignored)
-        "\x1b[101;9u", // Super-e
-        &.{
-            .{ .key = .{ .key = ch('z'), .shifted = 'Z', .mods = shift } },
-            .{ .key = .{ .key = ch('='), .shifted = '+', .mods = shift } },
-            key(ch('c'), ctrl, .press),
-            key(ch(']'), ctrl, .press),
-            key(ch('e'), .{ .alt = true }, .press),
-            key(ch('e'), none, .press),
-            key(ch('e'), .{ .super = true }, .press),
-        });
+    try expectDecode(.kitty, "\x1b[122:90;2u" ++
+        "\x1b[61:43;2u" ++
+        "\x1b[99;5u" ++
+        "\x1b[93;5u" ++
+        "\x1b[101;3u" ++
+        "\x1b[101;65u" ++
+        "\x1b[101;9u", &.{
+        .{ .key = .{ .key = ch('z'), .shifted = 'Z', .mods = shift } },
+        .{ .key = .{ .key = ch('='), .shifted = '+', .mods = shift } },
+        key(ch('c'), ctrl, .press),
+        key(ch(']'), ctrl, .press),
+        key(ch('e'), .{ .alt = true }, .press),
+        key(ch('e'), none, .press),
+        key(ch('e'), .{ .super = true }, .press),
+    });
 }
 
 test "kitty: named and functional keys" {
@@ -657,9 +553,8 @@ test "kitty: named and functional keys" {
         key(nm(.f12), none, .repeat),
         key(nm(.left_shift), shift, .press),
         key(nm(.left_shift), none, .release),
-        key(ch('0'), none, .press), // keypad 0
-        key(nm(.enter), none, .press), // keypad Enter
-        // 57428 (media play) is dropped.
+        key(ch('0'), none, .press),
+        key(nm(.enter), none, .press),
     });
 }
 
@@ -671,11 +566,11 @@ test "kitty: text field and unknown sequences are tolerated" {
 
 test "kitty: late detection replies are swallowed" {
     const late =
-        "\x1b[?62;22;52c" ++ // DA1
-        "\x1bP>|qterm p.1\x1b\\" ++ // XTVERSION
-        "\x1b_Gi=31;OK\x1b\\" ++ // kitty graphics reply
-        "\x1b]11;rgb:0000/0000/0000\x07" ++ // OSC
-        "\x1bP1$rq\x1b\\" ++ // DECRQSS
+        "\x1b[?62;22;52c" ++
+        "\x1bP>|qterm p.1\x1b\\" ++
+        "\x1b_Gi=31;OK\x1b\\" ++
+        "\x1b]11;rgb:0000/0000/0000\x07" ++
+        "\x1bP1$rq\x1b\\" ++
         "\x1b[6;20;10t";
     try expectDecode(.kitty, "\x1b[112u" ++ late ++ "\x1b[113u", &.{
         key(ch('p'), none, .press),
@@ -687,68 +582,59 @@ test "kitty: late detection replies are swallowed" {
     });
 }
 
-// Recorded from Rex 0.1.0-preview.19 with flags 15 pushed (roadmap 06 manual
-// run, `docs/bench/06-keyboard.md`): the reads logged by `play --verbose`
-// while `rex send-key` pressed and released keys, in order.
 test "recorded: Rex, kitty flags 15" {
-    try expectDecode(.kitty, "\x1b[?15u\x1b[?62;22c" ++ // detection replies
-        "\x1b[101u\x1b[101;1:3u" ++ // e
-        "\x1b[27u\x1b[27;1:3u" ++ // Esc
-        "\x1b[46u\x1b[46;1:3u" ++ // .
-        "\x1b[93;5u\x1b[93;5:3u" ++ // Ctrl-]
-        "\x1b[13u\x1b[13;1:3u" ++ // Enter
-        "\x1b[99;5u\x1b[99;5:3u" ++ // Ctrl-C
-        "\x1b[32u\x1b[32;1:3u\x1b[113u\x1b[113;1:3u" ++ // Space q, one read
-        "\x1b[O\x1b[O\x1b[I", // focus out twice, then in
-        &.{
-            key(ch('e'), none, .press),     key(ch('e'), none, .release),
-            key(nm(.escape), none, .press), key(nm(.escape), none, .release),
-            key(ch('.'), none, .press),     key(ch('.'), none, .release),
-            key(ch(']'), ctrl, .press),     key(ch(']'), ctrl, .release),
-            key(nm(.enter), none, .press),  key(nm(.enter), none, .release),
-            key(ch('c'), ctrl, .press),     key(ch('c'), ctrl, .release),
-            key(ch(' '), none, .press),     key(ch(' '), none, .release),
-            key(ch('q'), none, .press),     key(ch('q'), none, .release),
-            .{ .focus = false },            .{ .focus = false },
-            .{ .focus = true },
-        });
+    try expectDecode(.kitty, "\x1b[?15u\x1b[?62;22c" ++
+        "\x1b[101u\x1b[101;1:3u" ++
+        "\x1b[27u\x1b[27;1:3u" ++
+        "\x1b[46u\x1b[46;1:3u" ++
+        "\x1b[93;5u\x1b[93;5:3u" ++
+        "\x1b[13u\x1b[13;1:3u" ++
+        "\x1b[99;5u\x1b[99;5:3u" ++
+        "\x1b[32u\x1b[32;1:3u\x1b[113u\x1b[113;1:3u" ++
+        "\x1b[O\x1b[O\x1b[I", &.{
+        key(ch('e'), none, .press),     key(ch('e'), none, .release),
+        key(nm(.escape), none, .press), key(nm(.escape), none, .release),
+        key(ch('.'), none, .press),     key(ch('.'), none, .release),
+        key(ch(']'), ctrl, .press),     key(ch(']'), ctrl, .release),
+        key(nm(.enter), none, .press),  key(nm(.enter), none, .release),
+        key(ch('c'), ctrl, .press),     key(ch('c'), ctrl, .release),
+        key(ch(' '), none, .press),     key(ch(' '), none, .release),
+        key(ch('q'), none, .press),     key(ch('q'), none, .release),
+        .{ .focus = false },            .{ .focus = false },
+        .{ .focus = true },
+    });
 }
 
-// Recorded from Ghostty 1.4.0 with flags 15 pushed (same run): reads as
-// logged, including several events in one read.
 test "recorded: Ghostty, kitty flags 15" {
-    try expectDecode(.kitty, "\x1b[I\x1b[?15u\x1b[?62;22;52c" ++ // focus in, detection replies
-        "\x1b[101u\x1b[101;1:3u" ++ // e
-        "\x1b[102;1:2u\x1b[107u" ++ // f repeating, k pressed, one read
-        "\x1b[106;5:2u" ++ // Ctrl-j repeating
-        "\x1b[57441;2u\x1b[92:124;2u\x1b[92;2:3u\x1b[57441;1:3u" ++ // Shift-\ gives |
-        "\x1b[57448;5u\x1b[93;5u\x1b[93;5:3u" ++ // right Ctrl, Ctrl-]
-        "\x1b[57448;1:3u\x1b[O" ++ // right Ctrl up, then focus out (Cmd-Tab), one read
-        "\x1b[99;5u\x1b[99;5:3u" ++ // Ctrl-C
-        "\x1b[200~printf '\\033[<u' > /dev/ttys008\x1b[201~", // a paste, discarded
-        &.{
-            .{ .focus = true },
-            key(ch('e'), none, .press),
-            key(ch('e'), none, .release),
-            key(ch('f'), none, .repeat),
-            key(ch('k'), none, .press),
-            key(ch('j'), ctrl, .repeat),
-            key(nm(.left_shift), shift, .press),
-            .{ .key = .{ .key = ch('\\'), .shifted = '|', .mods = shift } },
-            key(ch('\\'), shift, .release),
-            key(nm(.left_shift), none, .release),
-            key(nm(.right_ctrl), ctrl, .press),
-            key(ch(']'), ctrl, .press),
-            key(ch(']'), ctrl, .release),
-            key(nm(.right_ctrl), none, .release),
-            .{ .focus = false },
-            key(ch('c'), ctrl, .press),
-            key(ch('c'), ctrl, .release),
-        });
+    try expectDecode(.kitty, "\x1b[I\x1b[?15u\x1b[?62;22;52c" ++
+        "\x1b[101u\x1b[101;1:3u" ++
+        "\x1b[102;1:2u\x1b[107u" ++
+        "\x1b[106;5:2u" ++
+        "\x1b[57441;2u\x1b[92:124;2u\x1b[92;2:3u\x1b[57441;1:3u" ++
+        "\x1b[57448;5u\x1b[93;5u\x1b[93;5:3u" ++
+        "\x1b[57448;1:3u\x1b[O" ++
+        "\x1b[99;5u\x1b[99;5:3u" ++
+        "\x1b[200~printf '\\033[<u' > /dev/ttys008\x1b[201~", &.{
+        .{ .focus = true },
+        key(ch('e'), none, .press),
+        key(ch('e'), none, .release),
+        key(ch('f'), none, .repeat),
+        key(ch('k'), none, .press),
+        key(ch('j'), ctrl, .repeat),
+        key(nm(.left_shift), shift, .press),
+        .{ .key = .{ .key = ch('\\'), .shifted = '|', .mods = shift } },
+        key(ch('\\'), shift, .release),
+        key(nm(.left_shift), none, .release),
+        key(nm(.right_ctrl), ctrl, .press),
+        key(ch(']'), ctrl, .press),
+        key(ch(']'), ctrl, .release),
+        key(nm(.right_ctrl), none, .release),
+        .{ .focus = false },
+        key(ch('c'), ctrl, .press),
+        key(ch('c'), ctrl, .release),
+    });
 }
 
-// Recorded from Rex through GNU screen 4.00 (no kitty protocol: the
-// disabled path): i, Enter, Ctrl-], Space, Ctrl-C.
 test "recorded: Rex through screen, legacy" {
     try expectDecode(.legacy, "i\x0d\x1d \x03", &.{
         key(ch('i'), none, .press),
@@ -823,17 +709,14 @@ test "legacy: a lone ESC goes stale into Esc, by expire or by the next input" {
     try expectInputsEql(&.{key(nm(.escape), none, .press)}, &.{d.expire(stale_ns).?});
     try testing.expectEqual(@as(?i96, null), d.deadline());
 
-    // Not expired, but the next byte comes late: Esc, then the byte.
     d = .init(.legacy);
     try expectInputsEql(&.{}, feedAll(&d, "\x1b", 0, &buf));
     try expectInputsEql(&.{ key(nm(.escape), none, .press), key(ch('e'), none, .press) }, feedAll(&d, "e", stale_ns, &buf));
 
-    // In time: Alt-e.
     d = .init(.legacy);
     try expectInputsEql(&.{}, feedAll(&d, "\x1b", 0, &buf));
     try expectInputsEql(&.{key(ch('e'), .{ .alt = true }, .press)}, feedAll(&d, "e", stale_ns - 1, &buf));
 
-    // A stale partial CSI is dropped, not Esc.
     d = .init(.legacy);
     try expectInputsEql(&.{}, feedAll(&d, "\x1b]", 0, &buf));
     try testing.expectEqual(@as(?i96, null), d.deadline());
@@ -857,9 +740,7 @@ test "kitty: keys in legacy form are dropped while the query at enter is out" {
     try expectInputsEql(&.{ key(ch('c'), ctrl, .press), key(ch('e'), none, .press) }, feedAll(&d, "x\x1bOA\x03\x1b[101u", 0, &buf));
     try testing.expect(!d.wantsQuery());
     try testing.expectEqual(null, d.takeAnswer());
-    // The query at enter never times out.
     try testing.expectEqual(null, d.deadline());
-    // The answer; then a plain byte is dropped and asks for a query.
     try expectInputsEql(&.{}, feedAll(&d, "\x1b[?15u\x1b[?62c", 0, &buf));
     try testing.expectEqual(Answer.active, d.takeAnswer().?);
     try testing.expectEqual(null, d.takeAnswer());
@@ -878,7 +759,6 @@ test "kitty: the answer is active for nonzero flags, inactive for zero flags or 
         var d: Decoder = .init(.kitty);
         _ = feedAll(&d, c.reply, 0, &buf);
         try testing.expectEqual(c.want, d.takeAnswer().?);
-        // With no query out, a late reply answers nothing.
         _ = feedAll(&d, c.reply, 0, &buf);
         try testing.expectEqual(null, d.takeAnswer());
     }
@@ -888,7 +768,6 @@ test "kitty: a key in legacy form asks for a query; the answer decides" {
     var buf: [8]Input = undefined;
     var d: Decoder = .init(.kitty);
     d.query = null;
-    // Kitty-form keys never count; Ctrl-C as 0x03 comes through and does.
     try expectInputsEql(&.{ key(ch('e'), none, .press), key(nm(.up), none, .press), key(nm(.up), ctrl, .release) }, feedAll(&d, "\x1b[101u\x1b[A\x1b[1;5:3A", 0, &buf));
     try testing.expect(!d.wantsQuery());
     try expectInputsEql(&.{key(ch('c'), ctrl, .press)}, feedAll(&d, "\x03", 0, &buf));
@@ -896,16 +775,12 @@ test "kitty: a key in legacy form asks for a query; the answer decides" {
     d.querySent(10);
     try testing.expect(!d.wantsQuery());
     try testing.expectEqual(@as(?i96, 10 + query_timeout_ns), d.deadline());
-    // While it is out, keys in legacy form are dropped and ask for nothing
-    // more; kitty-form keys still come through.
     try expectInputsEql(&.{key(ch('f'), none, .press)}, feedAll(&d, "x\x1b[102u", 20, &buf));
     try testing.expect(!d.wantsQuery());
-    // Still active: a false alarm.
     _ = feedAll(&d, "\x1b[?15u\x1b[?62c", 30, &buf);
     try testing.expectEqual(Answer.active, d.takeAnswer().?);
     try testing.expectEqual(null, d.deadline());
 
-    // Gone this time; after switchToLegacy, bytes decode as legacy keys.
     _ = feedAll(&d, "y", 40, &buf);
     try testing.expect(d.wantsQuery());
     d.querySent(40);
@@ -920,11 +795,9 @@ test "kitty: a sequence split across slow reads is a false alarm" {
     var d: Decoder = .init(.kitty);
     d.query = null;
     _ = feedAll(&d, "\x1b", 0, &buf);
-    // The lone ESC goes stale: dropped, and a query is asked for.
     try testing.expectEqual(null, d.expire(stale_ns));
     try testing.expect(d.wantsQuery());
     d.querySent(stale_ns);
-    // The rest of the sequence arrives as plain bytes: dropped.
     try expectInputsEql(&.{}, feedAll(&d, "[101u", stale_ns + 50 * std.time.ns_per_ms, &buf));
     try testing.expect(!d.wantsQuery());
     _ = feedAll(&d, "\x1b[?15u\x1b[?62c", stale_ns + 60 * std.time.ns_per_ms, &buf);
@@ -933,7 +806,6 @@ test "kitty: a sequence split across slow reads is a false alarm" {
 }
 
 test "a query unanswered for query_timeout_ns is answered inactive" {
-    // The warning is expected.
     const lv = logs.quiet();
     defer logs.restore(lv);
     var d: Decoder = .init(.legacy);
@@ -950,7 +822,6 @@ test "legacy: a recheck finds the protocol; then kitty mode's rule applies" {
     var buf: [8]Input = undefined;
     var d: Decoder = .init(.legacy);
     d.querySent(0);
-    // Keys still come through while it is out.
     try expectInputsEql(&.{key(ch('i'), none, .press)}, feedAll(&d, "i", 1, &buf));
     _ = feedAll(&d, "\x1b[?15u\x1b[?62c", 2, &buf);
     try testing.expectEqual(Answer.active, d.takeAnswer().?);
@@ -961,8 +832,6 @@ test "legacy: a recheck finds the protocol; then kitty mode's rule applies" {
 }
 
 test "paste: discarded in both modes, split at any boundary; a key after it is decoded" {
-    // Letters, Ctrl bytes (Ctrl-C and Ctrl-] included), ESC sequences and a
-    // partial end marker inside the paste.
     const paste = "\x1b[200~hello q\r\x03\x1d\x1b[A\x1b[201\x1b[20x\x1b[112u" ++ paste_end;
     try expectDecode(.kitty, "\x1b[101u" ++ paste ++ "\x1b[113u", &.{
         key(ch('e'), none, .press),
@@ -972,7 +841,6 @@ test "paste: discarded in both modes, split at any boundary; a key after it is d
         key(ch('e'), none, .press),
         key(ch('q'), none, .press),
     });
-    // Pasted plain bytes never count as legacy keys on the kitty path.
     var d: Decoder = .init(.kitty);
     d.query = null;
     var buf: [8]Input = undefined;
@@ -982,7 +850,6 @@ test "paste: discarded in both modes, split at any boundary; a key after it is d
 }
 
 test "paste: a start marker with no end is ended after 500 ms without a byte" {
-    // The warning is expected.
     const lv = logs.quiet();
     defer logs.restore(lv);
     const ms = std.time.ns_per_ms;
@@ -991,7 +858,6 @@ test "paste: a start marker with no end is ended after 500 ms without a byte" {
     var it = d.feed("\x1b[200~abc", 0);
     try testing.expectEqual(null, it.next());
     try testing.expectEqual(@as(?i96, 500 * ms), d.deadline());
-    // Bytes less than 500 ms apart keep it going, Ctrl-C included.
     for (1..5) |i| {
         it = d.feed("x\x03", @as(i96, @intCast(i)) * 400 * ms);
         try testing.expectEqual(null, it.next());
@@ -1005,8 +871,6 @@ test "paste: a start marker with no end is ended after 500 ms without a byte" {
     it = d.feed("\x1b[113u", 2200 * ms);
     try testing.expectEqual(key(ch('q'), none, .press), it.next().?);
 
-    // Without `expire`, a byte arriving after the gap ends the paste and is
-    // decoded itself.
     d = .init(.legacy);
     it = d.feed("\x1b[200~abc", 0);
     try testing.expectEqual(null, it.next());

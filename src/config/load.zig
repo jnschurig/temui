@@ -1,17 +1,3 @@
-//! Finds `config.lua`, reads it (Zig's file API, so any path works) and runs
-//! it through the shim. Returns the value tree for validation; nothing here
-//! knows the config's keys.
-//!
-//! The default file may be missing (built-in defaults apply); a file named by
-//! `--config` may not.
-//!
-//! `controls.lua` (item 11) is the module temui writes the controls screen's
-//! remaps to, beside the config in use. `require "controls"` is `return {}`
-//! until it exists. With `Options.controls`, the loader also runs it alone
-//! (its own value, for validation and for saving), and a missing default
-//! `config.lua` runs the built-in config, `return { controls = require
-//! "controls" }`, so remaps apply without a config.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -24,65 +10,41 @@ const lua = @import("lua.zig");
 
 const file_name = "config.lua";
 
-/// The module temui writes remaps to, and its file.
 pub const controls_module = "controls";
 const controls_file = @import("../controls/file.zig").name;
 
-/// What runs when there is no `config.lua` at the default path.
 const builtin_config = "return { controls = require \"controls\" }";
 
-/// The biggest config file read.
 const max_bytes = lua.max_module_bytes;
 
 pub const Options = struct {
-    /// `--config <path>`, as typed (a leading `~` is expanded).
     explicit: ?[]const u8 = null,
-    /// `--no-config`.
     skip: bool = false,
     os: Os = builtin.os.tag,
     env: dirs.Env,
-    /// The wall-clock time the config may run for.
     budget: Io.Duration = .fromSeconds(1),
-    /// Also run `controls.lua` alone, and the built-in config when the
-    /// default file is missing: for the commands that play games, and
-    /// `config check`.
     controls: bool = false,
 };
 
 pub const Loaded = union(enum) {
-    /// No file was run; built-in defaults apply.
     defaults: Why,
-    /// The file (or the built-in config) ran and returned `value`.
     loaded: Ran,
-    /// The file couldn't be read or run, or `controls.lua` couldn't.
-    /// `message` is `file:line: message` for Lua errors (`file` relative to
-    /// the config's directory), or what went wrong reading it.
     failed: struct { path: []const u8, output: []const u8, message: []const u8 },
 
     pub const Why = union(enum) {
-        /// `--no-config`.
         skipped,
-        /// No file at the default path (and `Options.controls` off).
         missing: []const u8,
-        /// No home directory to find the default path from.
         no_home,
     };
 };
 
 const Ran = struct {
-    /// The config file; for the built-in config, the default path where
-    /// there is no file.
     path: []const u8,
-    /// The built-in config ran: there is no `config.lua`.
     builtin: bool = false,
     output: []const u8,
     value: lua.Value,
-    /// The modules the config asked for.
     required: []const []const u8 = &.{},
-    /// `controls.lua` beside the config, whether or not it exists; null
-    /// without `Options.controls`.
     controls_path: ?[]const u8 = null,
-    /// Its own value, run alone; null when there is no such file.
     controls: ?lua.Value = null,
 
     pub fn requires(r: Ran, module: []const u8) bool {
@@ -91,9 +53,6 @@ const Ran = struct {
     }
 };
 
-/// The config file in use: `--config` (with `~` expanded) or the default
-/// path; null with `--no-config` or when there is no home directory.
-/// Allocated in `arena`.
 pub fn resolvePath(arena: Allocator, opts: Options) Allocator.Error!?[]const u8 {
     if (opts.skip) return null;
     if (opts.explicit) |p| return try path.expandHome(arena, p, dirs.homeDir(opts.os, opts.env), opts.os);
@@ -104,8 +63,6 @@ pub fn resolvePath(arena: Allocator, opts: Options) Allocator.Error!?[]const u8 
     return try path.join(arena, dir, file_name, opts.os);
 }
 
-/// Resolves, reads and runs the config. Everything returned is allocated in
-/// `arena`.
 pub fn load(io: Io, arena: Allocator, opts: Options) Allocator.Error!Loaded {
     if (opts.skip) return .{ .defaults = .skipped };
     const p = try resolvePath(arena, opts) orelse return .{ .defaults = .no_home };
@@ -122,8 +79,6 @@ pub fn load(io: Io, arena: Allocator, opts: Options) Allocator.Error!Loaded {
         .failed => |why| return failedRead(arena, p, why),
     };
     var ran: Ran = .{ .path = p, .builtin = builtin_ran, .output = "", .value = .nil };
-    // controls.lua first: its own errors name it, not the config that
-    // requires it.
     if (opts.controls) {
         const cp = try Io.Dir.path.join(arena, &.{ dir, controls_file });
         ran.controls_path = cp;
@@ -171,16 +126,11 @@ fn failedRead(arena: Allocator, p: []const u8, why: []const u8) Allocator.Error!
     return .{ .failed = .{ .path = p, .output = "", .message = try arena.print("{s}: {s}", .{ p, why }) } };
 }
 
-// ---- Tests --------------------------------------------------------------------
-
 const testing = std.testing;
 
-/// Test-only: a temporary directory that stands in for the config home, for
-/// the tests of `load`, `startup` and `command`.
 pub const TestDir = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
-    /// The temp dir's absolute path.
     path: []const u8,
 
     pub fn init() !TestDir {
@@ -198,30 +148,23 @@ pub const TestDir = struct {
         return t.arena.allocator();
     }
 
-    /// `<tmp>/<rel>`, absolute.
     pub fn sub(t: *TestDir, rel: []const u8) ![:0]const u8 {
         return Io.Dir.path.joinZ(t.a(), &.{ t.path, rel });
     }
 
-    /// An environment whose config dir is `<tmp>/temui` and whose home is
-    /// `<tmp>`.
     pub fn env(t: *const TestDir) dirs.Env {
         return if (builtin.os.tag == .windows) .{ .app_data = t.path, .home = t.path } else .{ .xdg_config_home = t.path, .home = t.path };
     }
 
-    /// An environment whose config dir is `<tmp>/<rel>/temui`, with a home
-    /// that doesn't exist.
     pub fn envAt(t: *TestDir, rel: []const u8) !dirs.Env {
         const base = try t.sub(rel);
         return if (builtin.os.tag == .windows) .{ .app_data = base } else .{ .xdg_config_home = base, .home = "/nonexistent-home" };
     }
 
-    /// The default `config.lua` of `env()`.
     pub fn configPath(t: *TestDir) ![]const u8 {
         return Io.Dir.path.join(t.a(), &.{ t.path, "temui", file_name });
     }
 
-    /// Writes `<tmp>/<rel>`, creating its directories.
     pub fn write(t: *TestDir, rel: []const u8, data: []const u8) !void {
         if (Io.Dir.path.dirname(rel)) |d| try t.tmp.dir.createDirPath(testing.io, d);
         try t.tmp.dir.writeFile(testing.io, .{ .sub_path = rel, .data = data });
@@ -240,12 +183,10 @@ test "resolvePath" {
     try testing.expectEqualStrings("/h/.config/temui/config.lua", (try resolvePath(a, .{ .os = .linux, .env = .{ .home = "/h" } })).?);
     try testing.expectEqualStrings("/Users/a/.config/temui/config.lua", (try resolvePath(a, .{ .os = .macos, .env = .{ .home = "/Users/a" } })).?);
     try testing.expectEqualStrings("C:\\R\\temui\\config.lua", (try resolvePath(a, .{ .os = .windows, .env = .{ .app_data = "C:\\R" } })).?);
-    // --config: as typed, with ~ expanded.
     try testing.expectEqualStrings("/h/c.lua", (try resolvePath(a, .{ .os = .linux, .explicit = "~/c.lua", .env = .{ .home = "/h" } })).?);
     try testing.expectEqualStrings("C:\\U\\c.lua", (try resolvePath(a, .{ .os = .windows, .explicit = "~\\c.lua", .env = .{ .user_profile = "C:\\U", .home = "/h" } })).?);
     try testing.expectEqualStrings("rel/c.lua", (try resolvePath(a, .{ .os = .linux, .explicit = "rel/c.lua", .env = .{} })).?);
     try testing.expectEqualStrings("~x/c.lua", (try resolvePath(a, .{ .os = .linux, .explicit = "~x/c.lua", .env = .{ .home = "/h" } })).?);
-    // --config wins without a home; --no-config wins over everything.
     try testing.expectEqualStrings("/c.lua", (try resolvePath(a, .{ .os = .linux, .explicit = "/c.lua", .env = .{} })).?);
     try testing.expectEqual(null, try resolvePath(a, .{ .os = .linux, .env = .{} }));
     try testing.expectEqual(null, try resolvePath(a, .{ .os = .linux, .skip = true, .explicit = "/c.lua", .env = .{ .home = "/h" } }));
@@ -338,7 +279,6 @@ test "controls: the built-in config runs without config.lua and picks up control
     var t: TestDir = try .init();
     defer t.deinit();
     const env = try t.envAt("cfg");
-    // No controls.lua either: `require` finds an empty module.
     const empty = (try load(testing.io, t.a(), .{ .env = env, .controls = true })).loaded;
     try testing.expect(empty.builtin);
     try testing.expect(empty.requires(controls_module));
@@ -351,9 +291,7 @@ test "controls: the built-in config runs without config.lua and picks up control
     try testing.expect(got.builtin);
     try testing.expectEqualStrings("m", got.value.get("controls").?.get("gb").?.table[0].value.get("keys").?.get("a").?.string);
     try testing.expect(got.controls.?.eql(got.value.get("controls").?));
-    // Without `controls` (core): defaults, as before.
     try testing.expect((try load(testing.io, t.a(), .{ .env = env })).defaults == .missing);
-    // --no-config runs nothing.
     try testing.expect((try load(testing.io, t.a(), .{ .env = env, .controls = true, .skip = true })).defaults == .skipped);
 }
 
@@ -380,7 +318,6 @@ test "controls: a broken controls.lua fails, required or not, naming it" {
         try testing.expect(std.mem.endsWith(u8, got.path, controls_file));
         try testing.expect(std.mem.startsWith(u8, got.message, "controls.lua:2: "));
     }
-    // Without `controls`, a config that doesn't require it never sees it.
     try t.write("cfg/temui/config.lua", "return {}");
     try testing.expect((try load(testing.io, t.a(), .{ .env = env })) == .loaded);
 }

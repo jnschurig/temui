@@ -1,18 +1,3 @@
-//! The status line on the window's bottom row (D13), lualine-style: a left,
-//! a center and a right segment, each built from a list of components.
-//!
-//!   ` TUI  LEGACY  Space: menu    Super Metroid · Snes9x 1.63    vol 80%  60.0 fps · 1× `
-//!   ` BROWSE  ?: help  Space: menu        Super Metroid · paused         12/40 `
-//!
-//! On a narrow window the center is cut first, then the right; the left is
-//! cut only by the window's edge. Drawing it is the viewer's job; this only
-//! builds the row, padded to exactly the window's width, and says which
-//! bytes of it are an alert (`GAME MODE DISABLED`, drawn white on red) and
-//! which are struck through (the kept volume in `mute 60%`).
-//!
-//! The layouts come from `status_line.game` and `.browser`; with Nerd Font
-//! icons (`status_line.icons`) the audio item reads `󰕾 60%` / `󰖁 60%`.
-
 const std = @import("std");
 const sgr = @import("../render/sgr.zig");
 const common = @import("common.zig");
@@ -21,16 +6,13 @@ const stats_line = @import("../play/stats_line.zig");
 const text = @import("../term/text.zig");
 const leader = @import("leader.zig");
 
-/// The mode's name, first on the line.
 pub const Label = enum {
     browse,
     search,
     path,
     game,
     tui,
-    /// The controls screen (item 11).
     controls,
-    /// The named-state explorer (item 25).
     states,
 
     pub fn fromMode(m: common.Mode) Label {
@@ -42,30 +24,13 @@ pub const Label = enum {
 };
 
 pub const Component = enum {
-    /// `GAME`, `TUI`, `BROWSE`, `SEARCH`, `PATH`, `CONTROLS` or `STATES`.
     mode,
-    /// `LEGACY` on the fixed-hold path, or `GAME MODE DISABLED` (an alert)
-    /// with game input disabled.
     flags,
-    /// `vol 60%`; `mute 60%` with the `60%` struck through; or `no audio`
-    /// when the game has no audio output. Nothing in the browser. With
-    /// Nerd Font icons, `󰕾 60%` and `󰖁 60%`.
     audio,
-    /// A box's text when the window is too small for the box, or a
-    /// notice; else `Space: menu` in TUI mode, `?: help  Space: menu` in
-    /// the browser, `?: help  Esc: back  Space: close` on the controls
-    /// screen and the explorer (the leader's name in place of Space).
     hint,
-    /// The ROM and core, e.g. `Super Metroid · Snes9x 1.63`, or the loaded
-    /// game in the browser; hidden while the detailed stats are on.
     game,
-    /// The browser's entries: `shown/total`.
     counts,
-    /// The stats line (`stats_line.writeDetailed`): all but emulated fps
-    /// and speed; only while on.
     detailed_stats,
-    /// `60.0 fps · 1×`, `paused`, or `paused (p)` for a pause that lasts
-    /// into game mode.
     basic_stats,
 };
 
@@ -81,7 +46,6 @@ pub const default_layout: Layout = .{
     .right = &.{ .audio, .basic_stats },
 };
 
-/// The browse layout: no stats, the entry counts on the right.
 pub const browser_layout: Layout = .{
     .left = &.{ .mode, .flags, .hint },
     .center = &.{.game},
@@ -90,67 +54,47 @@ pub const browser_layout: Layout = .{
 
 pub const Counts = struct { shown: usize, total: usize };
 
-/// How the audio item is drawn: words, or Nerd Font symbols.
 pub const Icons = enum { ascii, nerdfont };
 
-/// Nerd Font's `nf-md-volume_high` (U+F057E) and `nf-md-volume_off`
-/// (U+F0581), each one cell.
 const volume_icon = "\u{F057E}";
 const mute_icon = "\u{F0581}";
 
-/// The audio setting, not what is audible: paused or fast, it still
-/// reads `vol 60%`.
 pub const Audio = union(enum) {
-    /// No item (the browser).
     hidden,
-    /// No audio output: `no audio`.
     none,
     on: Volume,
 };
 
-/// The volume in percent, and whether it is muted.
 pub const Volume = struct { volume: u8, muted: bool };
 
 pub const State = struct {
     mode: Label,
     flag: common.Flag = .none,
-    /// Named in the hint.
     leader: leader.Key = .space,
-    /// A box that didn't fit, or a notice; its lines are joined with
-    /// spaces. Names in it are escaped.
     message: []const []const u8 = &.{},
-    /// Escaped (plain), since it holds a ROM's name.
     game: []const u8 = "",
     detailed: bool = false,
-    /// The game's stats; null in the browser.
     stats: ?stats_line.State = null,
-    /// A pause that lasts into game mode (`p`): `paused (p)`.
     held_pause: bool = false,
     audio: Audio = .hidden,
     icons: Icons = .ascii,
     counts: ?Counts = null,
 };
 
-/// Wider windows get a line this wide; the rest of the row is left alone.
 const max_cols = 1024;
 const seg_cap = 512;
-/// Large enough for any line `format` builds.
 pub const max_len = 3 * seg_cap + max_cols;
 
 const component_sep = "  ";
 
-/// Byte offsets, `start` inclusive and `end` exclusive.
 pub const Range = struct { start: usize, end: usize };
 
 pub const Row = struct {
     text: []const u8,
-    /// The bytes of `text` to draw as an alert, if any show.
     alert: ?Range = null,
-    /// The bytes of `text` to draw struck through, if any show.
     strike: ?Range = null,
 };
 
-/// Builds the row in `buf`: exactly `@min(cols, max_cols)` cells.
 pub fn format(buf: *[max_len]u8, st: State, layout: Layout, cols: u32) Row {
     var segs: [3][seg_cap]u8 = undefined;
     const left = segment(&segs[0], st, layout.left);
@@ -159,19 +103,17 @@ pub fn format(buf: *[max_len]u8, st: State, layout: Layout, cols: u32) Row {
 
     var w: std.Io.Writer = .fixed(buf);
     var row: Row = .{ .text = "" };
-    compose(&w, left, center, right, @min(cols, max_cols), &row) catch unreachable; // max_len fits
+    compose(&w, left, center, right, @min(cols, max_cols), &row) catch unreachable;
     row.text = w.buffered();
     return row;
 }
 
 const Segment = struct {
     text: []const u8,
-    /// Within `text`.
     alert: ?Range = null,
     strike: ?Range = null,
 };
 
-/// The segment's components that show, joined and cleaned.
 fn segment(buf: *[seg_cap]u8, st: State, list: []const Component) Segment {
     var w: std.Io.Writer = .fixed(buf);
     var alert: ?Range = null;
@@ -179,14 +121,12 @@ fn segment(buf: *[seg_cap]u8, st: State, list: []const Component) Segment {
     for (list) |c| {
         var tmp: [seg_cap]u8 = undefined;
         var tw: std.Io.Writer = .fixed(&tmp);
-        // A component longer than the segment is cut, not an error.
         writeComponent(&tw, st, c) catch {};
         if (tw.end == 0) continue;
         if (w.end > 0) _ = text.writeCleanFit(&w, component_sep, seg_cap);
         const start = w.end;
         _ = text.writeCleanFit(&w, tw.buffered(), seg_cap);
         if (c == .flags and st.flag == .game_disabled and w.end > start) alert = .{ .start = start, .end = w.end };
-        // The kept volume, after `mute ` or the icon.
         const lead = mutePrefix(st.icons).len;
         if (c == .audio and st.audio == .on and st.audio.on.muted and w.end > start + lead)
             strike = .{ .start = start + lead, .end = w.end };
@@ -255,17 +195,11 @@ fn volumePrefix(icons: Icons) []const u8 {
     };
 }
 
-/// Draws `row` (from `format`) on screen row `at`, in the boxes' colours,
-/// with its alert white on red and its strike range struck through. Ends
-/// with SGR reset.
 pub fn draw(w: *std.Io.Writer, at: u32, row: Row, basic_color: bool) std.Io.Writer.Error!void {
     const line = row.text;
     try sgr.cup(w, at, 1);
     const style = boxes.style(basic_color);
     try w.writeAll(style);
-    // The two ranges never overlap: they come from different components.
-    // `restyle`: the off sequence is a reset, so the line's style is set
-    // again after it.
     const Span = struct { r: Range, on: []const u8, off: []const u8, restyle: bool };
     var spans: [2]Span = undefined;
     var n: usize = 0;
@@ -292,8 +226,6 @@ pub fn draw(w: *std.Io.Writer, at: u32, row: Row, basic_color: bool) std.Io.Writ
     try w.writeAll(sgr.reset);
 }
 
-/// ` L  ..  C  ..  R `: one space at each edge and at least two between
-/// segments. `cols` cells exactly.
 fn compose(w: *std.Io.Writer, left: Segment, center: Segment, right: Segment, cols: u32, row: *Row) !void {
     if (cols == 0) return;
     var at: usize = 0;
@@ -304,19 +236,15 @@ fn compose(w: *std.Io.Writer, left: Segment, center: Segment, right: Segment, co
 
     const gap = 2;
     const rest = cols - at;
-    // The right segment keeps all it can (gap before, edge space after).
     const r_w = text.width(right.text);
     const r_cells: usize = if (r_w > 0 and rest > gap + 1) @min(r_w, rest - gap - 1) else 0;
     const r_total: usize = if (r_cells > 0) gap + r_cells + 1 else 0;
-    // The center gets what's left: a gap before it and, with no right
-    // segment after it, the edge space.
     const after: usize = if (r_cells > 0) 0 else 1;
     const c_room = rest - r_total;
     const c_w = text.width(center.text);
     const c_cells: usize = if (c_w > 0 and c_room > gap + after) @min(c_w, c_room - gap - after) else 0;
 
     if (c_cells > 0) {
-        // Centered on the whole row where possible.
         const ideal = (cols - c_cells) / 2;
         const lo = at + gap;
         const hi = cols - r_total - after - c_cells;
@@ -330,9 +258,6 @@ fn compose(w: *std.Io.Writer, left: Segment, center: Segment, right: Segment, co
     try pad(w, &at, cols);
 }
 
-/// Writes `seg` cut to `max_cells`, and moves its alert and strike ranges,
-/// or what is left of them, into the row's byte offsets (`row`'s). Returns
-/// the cells written.
 fn put(w: *std.Io.Writer, seg: Segment, max_cells: usize, row: *Row) !usize {
     const base = w.end;
     const cells = try text.writeClean(w, seg.text, max_cells);
@@ -341,7 +266,6 @@ fn put(w: *std.Io.Writer, seg: Segment, max_cells: usize, row: *Row) !usize {
     return cells;
 }
 
-/// `r` moved by `base` and cut at `end`; null if nothing is left.
 fn shift(r: ?Range, base: usize, end: usize) ?Range {
     const a = r orelse return null;
     const e = @min(base + a.end, end);
@@ -351,8 +275,6 @@ fn shift(r: ?Range, base: usize, end: usize) ?Range {
 fn pad(w: *std.Io.Writer, at: *usize, to: usize) !void {
     while (at.* < to) : (at.* += 1) try w.writeByte(' ');
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -429,11 +351,9 @@ test "the audio item: its four states, just before the stats" {
         var tail_buf: [64]u8 = undefined;
         const tail = try std.mem.print(&tail_buf, "  {s}  60.0 fps · 1× ", .{c.item});
         try testing.expect(std.mem.endsWith(u8, row.text, tail));
-        // Not in the left segment any more.
         try testing.expect(std.mem.startsWith(u8, row.text, " GAME    "));
         try testing.expectEqual(@as(?Range, null), row.alert);
         if (c.struck) |want| {
-            // Only the number and `%`, right after `mute `.
             const at = row.text.len - tail.len + 2 + "mute ".len;
             try testing.expectEqual(@as(?Range, .{ .start = at, .end = at + want.len }), row.strike);
             try testing.expectEqualStrings(want, strikeText(row).?);
@@ -464,11 +384,9 @@ test "the audio item on narrow windows: the stats go first, then the item, cutti
     row = format(&buf, st, default_layout, 16);
     try testing.expectEqualStrings(" GAME  mute 60% ", row.text);
     try testing.expectEqualStrings("60%", strikeText(row).?);
-    // A cut through the number shortens the range.
     row = format(&buf, st, default_layout, 14);
     try testing.expectEqualStrings(" GAME  mute 6 ", row.text);
     try testing.expectEqualStrings("6", strikeText(row).?);
-    // A cut before it drops it.
     row = format(&buf, st, default_layout, 13);
     try testing.expectEqualStrings(" GAME  mute  ", row.text);
     try testing.expectEqual(@as(?Range, null), row.strike);
@@ -509,7 +427,6 @@ test "draw: the strike keeps the line's style; with the alert, both in order" {
     try testing.expect(alert_at < strike_at);
     try testing.expect(std.mem.endsWith(u8, bytes, " " ++ sgr.reset));
 
-    // Unmuted: no strike sequence at all.
     row = format(&buf, .{ .mode = .game, .audio = audioOn(60, false), .stats = steady }, default_layout, 40);
     w = .fixed(&out);
     try draw(&w, 12, row, false);
@@ -533,7 +450,6 @@ test "paused and max on the right" {
     st.held_pause = true;
     try expectRow(" GAME                   paused (p) ", st, 35);
     st.stats.?.paused = false;
-    // Only a pause shows it.
     try expectRow(" GAME                  60.0 fps · 1× ", st, 37);
     st.held_pause = false;
     st.stats.?.speed = .max;
@@ -542,15 +458,11 @@ test "paused and max on the right" {
 
 test "truncation: the center goes first, then the right, never the left" {
     const st: State = .{ .mode = .tui, .flag = .legacy, .game = game, .stats = steady };
-    // Room for everything but part of the center.
     try expectRow(" TUI  LEGACY  Space: menu  Super Metr  60.0 fps · 1× ", st, 53);
-    // No room for the center: the right starts losing cells.
     try expectRow(" TUI  LEGACY  Space: menu  60.0 fps · 1× ", st, 41);
     try expectRow(" TUI  LEGACY  Space: menu  60.0 f ", st, 34);
-    // Only the left.
     try expectRow(" TUI  LEGACY  Space: menu   ", st, 28);
     try expectRow(" TUI  LEGACY  Space: menu ", st, 26);
-    // The window's edge cuts the left.
     try expectRow(" TUI  LEGACY  Spa", st, 17);
     try expectRow(" ", st, 1);
     try expectRow("", st, 0);
@@ -582,7 +494,6 @@ test "browser labels, hint, counts and the loaded game" {
     try testing.expectEqualStrings(" SEARCH      Zelda · paused        3/40 ", got.text);
     got = format(&buf, .{ .mode = .path }, lay, 12);
     try testing.expectEqualStrings(" PATH       ", got.text);
-    // A notice replaces the hint, escaped.
     got = format(&buf, .{ .mode = .browse, .message = &.{"no \x1b dir"} }, lay, 30);
     try testing.expectEqualStrings(" BROWSE  no \\e dir            ", got.text);
 }
@@ -600,6 +511,16 @@ test "very wide windows are capped" {
     try testing.expectEqual(max_cols, text.width(got.text));
 }
 
+test "three full segments on a very wide window fit the buffer" {
+    var buf: [max_len]u8 = undefined;
+    const bars: [seg_cap]["─".len]u8 = @splat("─".*);
+    const long: []const u8 = @ptrCast(&bars);
+    const layout: Layout = .{ .left = &.{.hint}, .center = &.{.game}, .right = &.{.hint} };
+    const got = format(&buf, .{ .mode = .tui, .message = &.{long}, .game = long }, layout, 5000);
+    try testing.expectEqual(max_cols, text.width(got.text));
+    try testing.expect(got.text.len > 3 * (seg_cap - "─".len));
+}
+
 test "game input disabled: the flag and its alert range" {
     const st: State = .{ .mode = .tui, .flag = .game_disabled, .game = game, .stats = steady };
     var buf: [max_len]u8 = undefined;
@@ -607,17 +528,14 @@ test "game input disabled: the flag and its alert range" {
     try testing.expect(std.mem.startsWith(u8, row.text, " TUI  GAME MODE DISABLED  Space: menu  Super Metroid"));
     try testing.expectEqualStrings("GAME MODE DISABLED", alertText(row).?);
     try testing.expectEqual(@as(?Range, .{ .start = 6, .end = 24 }), row.alert);
-    // Narrow: the center and right go; the left, alert included, stays.
     row = format(&buf, st, default_layout, 40);
     try testing.expectEqualStrings(" TUI  GAME MODE DISABLED  Space: menu   ", row.text);
     try testing.expectEqualStrings("GAME MODE DISABLED", alertText(row).?);
-    // The window's edge cuts the alert too.
     row = format(&buf, st, default_layout, 15);
     try testing.expectEqualStrings(" TUI  GAME MODE", row.text);
     try testing.expectEqualStrings("GAME MODE", alertText(row).?);
     row = format(&buf, st, default_layout, 5);
     try testing.expectEqual(@as(?Range, null), row.alert);
-    // In another segment, after other text.
     const layout: Layout = .{ .left = &.{.basic_stats}, .center = &.{}, .right = &.{ .mode, .flags } };
     row = format(&buf, st, layout, 50);
     try testing.expectEqualStrings("GAME MODE DISABLED", alertText(row).?);
@@ -629,7 +547,6 @@ test "the hint names the configured leader" {
     const lead: leader.Key = .{ .function = 1 };
     try testing.expectEqualStrings(" BROWSE  ?: help  F1: menu        12/40 ", format(&buf, .{ .mode = .browse, .leader = lead, .counts = .{ .shown = 12, .total = 40 } }, browser_layout, 40).text);
     try testing.expectEqualStrings(" TUI  ,: menu ", format(&buf, .{ .mode = .tui, .leader = .{ .char = ',' } }, default_layout, 14).text);
-    // A notice replaces it.
     try testing.expectEqualStrings(" TUI  Leader k shadows ", format(&buf, .{ .mode = .tui, .message = &.{"Leader k shadows"} }, default_layout, 23).text);
 }
 
@@ -642,11 +559,9 @@ test "Nerd Font icons: the audio item, its strike after the icon, one cell each"
     row = format(&buf, .{ .mode = .game, .audio = audioOn(60, true), .icons = .nerdfont }, default_layout, 13);
     try testing.expectEqualStrings(" GAME  " ++ mute_icon ++ " 60% ", row.text);
     try testing.expectEqualStrings("60%", strikeText(row).?);
-    // A cut through the number shortens the range; the icon is never struck.
     row = format(&buf, .{ .mode = .game, .audio = audioOn(60, true), .icons = .nerdfont }, default_layout, 12);
     try testing.expectEqualStrings(" GAME  " ++ mute_icon ++ " 60 ", row.text);
     try testing.expectEqualStrings("60", strikeText(row).?);
-    // No output keeps its words.
     row = format(&buf, .{ .mode = .game, .audio = .none, .icons = .nerdfont }, default_layout, 16);
     try testing.expectEqualStrings(" GAME  no audio ", row.text);
 }

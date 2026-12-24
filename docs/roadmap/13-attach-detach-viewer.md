@@ -7,7 +7,7 @@ Watch and control a running instance from any terminal, then detach and leave it
 
 ## Context
 - D5 — `temui attach` connects as a viewer; detaching never kills the instance.
-- D6 — the viewer uses the same protocol as `ctl` ([protocol.md](../protocol.md)). Item 12 built the transport: `attach {fps}` sends `frame` events that point into the shared-memory frame file, and an `exit` event with its reason; `src/control/client.zig` and `FrameShm.Reader` are the client side.
+- D6 — the viewer uses the same protocol as `ctl` ([protocol.md](../protocol.md)). Item 12 built the transport: `attach {fps}` sends `frame` events that point into the shared-memory frame file, and an `exit` event with its reason; `src/control/client.zig` and `frame_shm.Reader` are the client side.
 - D8 — each viewer sets its own presentation rate; speed control.
 - D10 — only one process plays audio; `--audio` moves audio to the attaching viewer.
 
@@ -20,6 +20,7 @@ Watch and control a running instance from any terminal, then detach and leave it
 - `kill` from the viewer asks before killing a session another client watches (`info.viewers`, `you_attached`), then sends `force`.
 - Audio handoff: stream audio samples to the attached viewer, or move device playback; only one audible process.
 - Detach with the leader key; the instance keeps running.
+- Before a process enters a second session with `contain_stdio`: a teardown, outside the signal path, that closes the private duplicates (`out_fd`, `saved_err`) and resets `stdio_read`. `signal_safe.uncontain` in `src/term/session.zig` leaves them open, which is harmless for the one session `play` enters.
 
 ## Out of scope
 - The session list (item 14). Showing several instances at once, or opening a viewer for each new headless run (item 30): a viewer shows one instance (D5).

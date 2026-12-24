@@ -1,8 +1,3 @@
-//! End-to-end smoke test for `temui play` (POSIX). The built binary runs as
-//! a subprocess on a pseudo-terminal: it can't run in-process, because
-//! `zig build test` talks to its test runner over stdin and stdout. Nothing
-//! answers the detection queries, so detection times out (about 1 s) first.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -21,13 +16,6 @@ const expectContains = pty.expectContains;
 const testcore = @import("testcore_spec");
 const marker = testcore.stdout_marker;
 
-/// Runs `temui play --no-audio` on the test core on a pty, with `extra`
-/// arguments, writing `script` once the alternate screen is entered.
-/// `--no-audio` keeps pacing on the wall clock, so frame counts are
-/// deterministic whether or not the machine has an audio device. The child
-/// has no `HOME` (`runTemui` passes only `TERM`), so without
-/// `--saves.dir` (a `SavesDir`) saving is off and quitting asks first: no
-/// run touches the user's own directories.
 fn runPlay(gpa: std.mem.Allocator, extra: []const [:0]const u8, script: []const Step) !Run {
     return runPlayWith(gpa, false, extra, script);
 }
@@ -52,8 +40,6 @@ fn runPlayEnv(gpa: std.mem.Allocator, env: []const [:0]const u8, audio: bool, ex
     defer args.deinit(gpa);
     try args.appendSlice(gpa, &.{ "play", rom, "--core", core, "--renderer", "ascii", "--log-file", log_path });
     if (!audio) try args.append(gpa, "--no-audio");
-    // A developer's own config can't change results; a test that wants one
-    // names it.
     const names_config = for (extra) |a| {
         if (std.mem.eql(u8, a, "--config")) break true;
     } else false;
@@ -65,15 +51,11 @@ fn runPlayEnv(gpa: std.mem.Allocator, env: []const [:0]const u8, audio: bool, ex
 test "play runs the test core on a pty for --duration and exits cleanly; core stdout goes to the log" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // `--keyboard kitty`, for the push, pop and focus bytes: nothing
-    // answers detection, so `auto` would disable game input.
     var r = try runPlay(gpa, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", testcore.marker_key ++ "=on" }, &.{});
     defer r.deinit(gpa);
     const out = r.out.items;
     try r.expectExit(0);
 
-    // Alternate screen entered and left, the kitty flags pushed and popped,
-    // focus reporting on and off; the core's stdout never shown.
     const enter = std.mem.find(u8, out, "\x1b[?1049h") orelse return error.NoAltScreenEnter;
     const leave = try r.leaveAt();
     try testing.expect(enter < leave);
@@ -83,11 +65,6 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     try expectBetween(out, enter, leave + 8, "\x1b[?1004l");
     try testing.expect(std.mem.find(u8, out, marker) == null);
 
-    // The summary, after the terminal is restored. A loaded machine runs
-    // fewer frames, never more than 60 fps allows (D14): one at once, then
-    // 60 a second, over the summary's own time, which starts before
-    // `--duration` does. (1.5 s, so the one-second stats line is logged
-    // before the duration ends.)
     const frames = try summaryFrames(out, leave);
     const fps = try summaryFps(out, leave);
     if (frames < 1 or fps > 60.0 + 1.0 / 1.5 + 0.01) {
@@ -96,7 +73,6 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
     }
     try expectContains(r.log_text, "info(play): --duration reached");
 
-    // The log has the per-second stats and the core's stdout.
     try expectContains(r.log_text, "info(play): stats: emu ");
     try expectContains(r.log_text, "info(core): stdio: " ++ marker);
     try expectContains(r.log_text, "info(play): keyboard: kitty (--keyboard), pushing flags 15");
@@ -106,14 +82,11 @@ test "play runs the test core on a pty for --duration and exits cleanly; core st
 test "play with audio exits cleanly, with or without a device, and says which" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // A real device where there is one, but silent samples: the same
-    // pacing and device path, without the tone on every test run.
     var r = try runPlayWith(gpa, true, &.{ "--duration", "1.5", "--keyboard", "kitty", "--option", testcore.tone_key ++ "=off" }, &.{});
     defer r.deinit(gpa);
     try r.expectExit(0);
     const leave = try r.leaveAt();
     _ = try summaryFrames(r.out.items, leave);
-    // CI runners usually have no device; a desktop does.
     const opened = std.mem.find(u8, r.log_text, "info(audio): opened ") != null;
     const none = std.mem.find(u8, r.log_text, "warning(play): audio: none: ") != null;
     if (opened == none) {
@@ -139,8 +112,6 @@ test "play --no-audio opens no device and says so" {
 test "play: the quit menu's q quits normally" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // `auto`, and nothing answers detection: game input is disabled, so
-    // play starts in TUI mode. Space, q, q.
     var r = try runPlay(gpa, &.{ "--duration", "15" }, &.{
         .{ .bytes = " " },
         .{ .bytes = "q", .log = "info(input): menu opened" },
@@ -151,7 +122,6 @@ test "play: the quit menu's q quits normally" {
     const leave = try r.leaveAt();
     _ = try summaryFrames(r.out.items, leave);
     try expectContains(r.log_text, "info(play): keyboard: disabled (no kitty keyboard protocol detected)");
-    // The flag, white on red.
     try expectBetween(r.out.items, 0, leave, "\x1b[97;41mGAME MODE DISABLED\x1b[0m");
     try expectContains(r.log_text, "info(input): menu opened");
     try expectContains(r.log_text, "info(input): quit (no resume state)");
@@ -161,9 +131,6 @@ test "play: the quit menu's q quits normally" {
 test "play: game input disabled, `i` rechecks the protocol: refused, then found and entered" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // Nothing answers detection, so game input starts disabled. The script
-    // answers the rechecks: DA1 alone (no protocol), then flags 15. Then
-    // the keys are kitty-form: Esc, Space, q, q.
     var r = try runPlay(gpa, &.{ "--duration", "15", "--verbose" }, &.{
         .{ .bytes = "i" },
         .{ .bytes = "\x1b[?62c", .out = "\x1b[>15u\x1b[?u\x1b[c" },
@@ -178,8 +145,6 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
     try r.expectExit(0);
     const out = r.out.items;
     const leave = try r.leaveAt();
-    // The first recheck pushes, the second sets; the pop comes before
-    // leaving the alternate screen.
     const push = std.mem.find(u8, out, "\x1b[>15u\x1b[?u\x1b[c") orelse return error.NoPush;
     const set = std.mem.find(u8, out, "\x1b[=15;1u\x1b[?u\x1b[c") orelse return error.NoSet;
     try testing.expect(push < set and set < leave);
@@ -194,8 +159,6 @@ test "play: game input disabled, `i` rechecks the protocol: refused, then found 
 test "play: a bracketed paste is discarded; the keys after it act" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // The paste holds the whole quit sequence and a pause; if it acted,
-    // play would quit before the script ends (`ScriptNotFinished`).
     var r = try runPlay(gpa, &.{ "--duration", "15", "--verbose" }, &.{
         .{ .bytes = "\x1b[200~ q\rp\x03\x03\x1b[201~" },
         .{ .bytes = " ", .log = "debug(input): paste: 6 bytes discarded" },
@@ -217,8 +180,6 @@ test "play: a bracketed paste is discarded; the keys after it act" {
 test "play: a core stuck in retro_run quits on two Ctrl-Cs via the watchdog" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
-    // Sent once the core hangs, so the loop never reads them; the watchdog
-    // does, once the loop has been stuck for a second.
     var r = try runPlay(gpa, &.{ "--duration", "15", "--option", testcore.hang_key ++ "=30" }, &.{
         .{ .bytes = "\x03\x03", .log = "temui test core: hanging after 30 frames" },
     });
@@ -229,13 +190,11 @@ test "play: a core stuck in retro_run quits on two Ctrl-Cs via the watchdog" {
         r.dump();
         return error.NoMessage;
     };
-    // The terminal restored, before the message; no summary.
     const leave = try r.leaveAt();
     try testing.expect(leave < not_responding);
     try testing.expect(std.mem.find(u8, out, " frames in ") == null);
 }
 
-/// The frame count in the exit summary printed after `from`.
 fn summaryFrames(out: []const u8, from: usize) !u64 {
     const at = std.mem.findPos(u8, out, from, " frames in ") orelse return error.NoSummary;
     var i = at;
@@ -285,7 +244,6 @@ test "play reads a config file, a dotted flag beats it, and a broken one stops b
         defer r.deinit(gpa);
         try r.expectExit(2);
         try expectContains(r.out.items, "bad.lua:2: broken on purpose");
-        // The terminal was never touched: no escape sequence at all.
         try testing.expect(std.mem.findScalar(u8, r.out.items, 0x1b) == null);
     }
 }
@@ -300,11 +258,6 @@ test "play: a key bound in the controls screen presses its button, persists in c
     defer gpa.free(dir);
     const config = try std.Io.Dir.path.joinZ(gpa, &.{ dir, "config.lua" });
     defer gpa.free(config);
-    // `legacy`: game input on without detection, in game mode. The test
-    // core is played as `retropad`, opened at its view; A is the fifth row
-    // (Up Down Left Right A). `h` goes up to the list, Esc closes; `m`,
-    // unbound by default, then presses A (RetroPad id 8: 0x0100). Space q
-    // Enter quits.
     const args = [_][:0]const u8{ "--duration", "30", "--keyboard", "legacy", "--verbose", "--config", config };
     {
         var r = try runPlay(gpa, &args, &.{
@@ -329,8 +282,6 @@ test "play: a key bound in the controls screen presses its button, persists in c
         return error.TestUnexpectedResult;
     }
     {
-        // Persisted: `m` presses A at once. Then controller 2: `a` adds
-        // it, `L` its tab, A bound to `n`, which reaches port 1.
         var r = try runPlay(gpa, &args, &.{
             .{ .bytes = "m" },
             .{ .bytes = " ", .log = "temui test core: port 0 buttons 0x0100" },
@@ -354,8 +305,6 @@ test "play: a configured leader opens the menu and names itself; one that shadow
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     {
-        // Game input is disabled (nothing answers detection): TUI mode,
-        // whose hint names the leader. `,` q q quits.
         var r = try runPlay(gpa, &.{ "--duration", "15", "--input.leader", "," }, &.{
             .{ .bytes = " " },
             .{ .bytes = ",", .out = ",: menu" },
@@ -364,7 +313,6 @@ test "play: a configured leader opens the menu and names itself; one that shadow
         });
         defer r.deinit(gpa);
         try r.expectExit(0);
-        // Space opened nothing: the only menu is the leader's.
         const first = std.mem.find(u8, r.log_text, "info(input): menu opened").?;
         try testing.expect(std.mem.findPos(u8, r.log_text, first + 1, "info(input): menu opened") == null);
         try expectContains(r.log_text, "info(input): quit (no resume state)");
@@ -379,7 +327,6 @@ test "play: a configured leader opens the menu and names itself; one that shadow
     }
 }
 
-/// A temp directory for `--saves.dir`, so no test touches the user's own.
 const SavesDir = struct {
     tmp: testing.TmpDir,
     path: [:0]u8,
@@ -402,7 +349,6 @@ const SavesDir = struct {
         return true;
     }
 
-    /// Fails, dumping `r`, unless it wrote SRAM and the resume state.
     fn expectSaved(s: *SavesDir, r: *const Run) !void {
         for ([_][]const u8{ sram_file, resume_file }) |f| {
             if (s.exists(f)) continue;
@@ -429,7 +375,6 @@ test "play: SIGTERM writes the resume state and SRAM, prints the summary, then e
     const gpa = testing.allocator;
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
-    // Sent once the game has run a second, so SRAM has changed.
     var r = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
         .{ .bytes = "", .log = "info(play): stats: ", .signal = .TERM },
     });
@@ -437,7 +382,6 @@ test "play: SIGTERM writes the resume state and SRAM, prints the summary, then e
     try expectKilledBy(&r, .TERM);
     try expectContains(r.log_text, "termination signal; quitting");
     try sd.expectSaved(&r);
-    // The terminal restored, then the summary.
     const out = r.out.items;
     const leave = try r.leaveAt();
     _ = try summaryFrames(out, leave);
@@ -449,7 +393,7 @@ test "play: the terminal going away (SIGHUP) still writes the resume state and S
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
     var r = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
-        .{ .bytes = "", .log = "info(play): stats: ", .close_pty = true },
+        .{ .bytes = "", .log = "info(play): stats: ", .hangup = .with_sighup },
     });
     defer r.deinit(gpa);
     try expectKilledBy(&r, .HUP);
@@ -461,10 +405,8 @@ test "play: a draw that fails because the terminal is gone, before any SIGHUP, s
     const gpa = testing.allocator;
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
-    // Closed inside a long frame, so what follows is a draw, not a wait
-    // (which would report the terminal's input closed).
     var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--option", testcore.stall_key ++ "=30" }, &.{
-        .{ .bytes = "", .log = "temui test core: stalling after 30 frames", .close_pty = true, .no_hup = true },
+        .{ .bytes = "", .log = "temui test core: stalling after 30 frames", .hangup = .without_sighup },
     });
     defer r.deinit(gpa);
     try sd.expectSaved(&r);
@@ -481,14 +423,11 @@ test "play: SIGTERM with a core stuck in retro_run still ends, by the fallback" 
     defer r.deinit(gpa);
     try expectKilledBy(&r, .TERM);
     const out = r.out.items;
-    // The terminal restored; no summary, and no resume state (the loop
-    // never got to serialize).
     const leave = try r.leaveAt();
     try testing.expectError(error.NoSummary, summaryFrames(out, leave));
     try testing.expect(!sd.exists(resume_file));
 }
 
-/// The test core's frame counter, as stored in its SRAM file.
 fn sramFrames(sd: *SavesDir) !u32 {
     var buf: [16]u8 = undefined;
     const got = try sd.tmp.dir.readFile(testing.io, sram_file, &buf);
@@ -501,7 +440,6 @@ test "play: SRAM persists across runs, and the game's frame counter continues fr
     const gpa = testing.allocator;
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
-    // No resume state, so only SRAM carries the counter over.
     const args: []const [:0]const u8 = &.{ "--saves.dir", sd.path, "--saves.resume", "false", "--duration", "0.5" };
     var first = try runPlay(gpa, args, &.{});
     defer first.deinit(gpa);
@@ -516,7 +454,6 @@ test "play: SRAM persists across runs, and the game's frame counter continues fr
     const f2 = try summaryFrames(second.out.items, 0);
     try expectContains(second.log_text, std.fmt.comptimePrint("info(saves): loaded saves/other/testcore.srm ({d} bytes)", .{testcore.sram_size}));
     try testing.expectEqual(f1 + f2, try sramFrames(&sd));
-    // The first write of the session kept what was on disk.
     try testing.expect(sd.exists("saves/other/testcore.srm.bak"));
 }
 
@@ -525,23 +462,16 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
     const gpa = testing.allocator;
     var sd: SavesDir = try .init(gpa);
     defer sd.deinit(gpa);
-    // Game input is disabled (nothing answers detection), so play starts
-    // in TUI mode, which then doesn't pause, and keys arrive in legacy
-    // form: Ctrl-S is 0x13, Ctrl-L 0x0c.
     const wrote = "info(saves): wrote states/other/testcore/";
     var first = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
-        // Space s 3: slot 3.
         .{ .bytes = " ", .log = "warning(input): game input disabled" },
         .{ .bytes = "s", .log = "info(input): menu opened" },
         .{ .bytes = "3", .log = "info(input): save_menu opened" },
-        // The quick save key.
         .{ .bytes = "\x13", .log = wrote ++ "slot3.state (" },
-        // Space s e: the explorer, its prompt focused; save as "boss".
         .{ .bytes = " ", .log = wrote ++ "quick.state (" },
         .{ .bytes = "s", .log = "info(input): menu opened" },
         .{ .bytes = "e", .log = "info(input): save_menu opened" },
         .{ .bytes = "boss\r", .log = "info(play): saves: save explorer opened" },
-        // Ctrl-C twice quits: the game resumes next time.
         .{ .bytes = "\x03", .log = wrote ++ "named/boss.state (" },
         .{ .bytes = "\x03", .log = "info(input): Ctrl-C: press it again to quit" },
     });
@@ -557,18 +487,14 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
 
     const loaded = "info(saves): load ";
     var second = try runPlay(gpa, &.{ "--saves.dir", sd.path }, &.{
-        // Resumed where it quit; then Space l 3.
         .{ .bytes = " ", .log = loaded ++ "resume: loaded states/other/testcore/resume.state (" },
         .{ .bytes = "l", .log = "info(input): menu opened" },
         .{ .bytes = "3", .log = "info(input): load_menu opened" },
-        // The quick load key.
         .{ .bytes = "\x0c", .log = loaded ++ "slot 3: loaded " },
-        // Space l e: the explorer's list, "boss" selected; Enter loads it.
         .{ .bytes = " ", .log = loaded ++ "quick: loaded " },
         .{ .bytes = "l", .log = "info(input): menu opened" },
         .{ .bytes = "e", .log = "info(input): load_menu opened" },
         .{ .bytes = "\r", .log = "info(play): saves: load explorer opened" },
-        // Space q q quits.
         .{ .bytes = " ", .log = loaded ++ "'boss': loaded " },
         .{ .bytes = "q", .log = "info(input): menu opened" },
         .{ .bytes = "q", .log = "info(input): quit menu opened" },
@@ -576,16 +502,12 @@ test "play: slots, quick keys and named states survive a restart; Ctrl-C twice q
     defer second.deinit(gpa);
     try second.expectExit(0);
     try expectContains(second.log_text, "info(input): quit (the game resumes next time)");
-    // The resume state stayed until this quit replaced it, keeping the
-    // old one.
     try testing.expect(sd.exists(resume_file));
     try testing.expect(sd.exists(resume_file ++ ".bak"));
-    // The game's menu offers the state items.
     try expectContains(second.out.items, "save state");
     try expectContains(second.out.items, "load state");
 }
 
-/// A step's act: `f` on the test's runtime directory.
 fn act(in: *const Instances, comptime f: fn (in: *const Instances) anyerror!void) pty.Act {
     return .{ .ctx = in, .func = struct {
         fn call(ctx: *const anyopaque) anyerror!void {
@@ -609,7 +531,6 @@ fn coveredAnswers(in: *const Instances) !void {
     try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":true");
     try in.expectCtl(&.{ "step", "1" }, 1, "covered");
     try in.expectCtl(&.{"resume"}, 1, "covered");
-    // Answered once written, though the game isn't ticked.
     try in.expectCtl(&.{ "save-state", "4" }, 0, "slot4.state");
 }
 
@@ -638,25 +559,19 @@ test "play: an instance that ls lists and ctl drives, also behind the controls s
     defer in.deinit();
     const env = try gpa.printSentinel("TEMUI_RUNTIME_DIR={s}", .{in.path}, 0);
     defer gpa.free(env);
-    // `legacy`: game mode without detection. The one-second stats come
-    // once it runs.
     var r = try runPlayEnv(gpa, &.{env}, false, &.{ "--saves.dir", sd.path, "--keyboard", "legacy" }, &.{
         .{ .bytes = "", .log = "info(play): stats: ", .act = act(&in, listedAndPaused) },
-        // The status line says so. Then the controls screen, whose close
-        // leaves the game paused.
         .{ .bytes = " ", .out = "(p)" },
         .{ .bytes = "c", .log = "info(input): menu opened" },
         .{ .bytes = "", .log = "info(controls): controls opened from game_mode", .act = act(&in, coveredAnswers) },
         .{ .bytes = "h\x1b" },
         .{ .bytes = "", .log = "info(controls): controls closed: back to game_mode\n", .act = act(&in, resumed) },
-        // Paused while the explorer is over the running game: it stays so.
         .{ .bytes = " " },
         .{ .bytes = "l", .log = "info(input): menu opened" },
         .{ .bytes = "e", .log = "info(input): load_menu opened" },
         .{ .bytes = "", .log = "info(play): saves: load explorer opened: game paused", .act = act(&in, coveredPause) },
         .{ .bytes = "\x1b" },
         .{ .bytes = "", .log = "info(play): saves: explorer closed\n", .act = act(&in, resumed) },
-        // A graceful quit.
         .{ .bytes = " " },
         .{ .bytes = "q", .log = "info(input): menu opened" },
         .{ .bytes = "q", .log = "info(input): quit menu opened" },
@@ -669,18 +584,14 @@ test "play: an instance that ls lists and ctl drives, also behind the controls s
     _ = try summaryFrames(r.out.items, try r.leaveAt());
 }
 
-/// `play` and two detached runs, as `ls` sees them.
 const Trio = struct {
     in: *const Instances,
     ids: [2][]const u8,
-    /// Each one's frame when it was paused.
     frames: [3]i64 = undefined,
 
     const Want = struct {
-        /// As `ls --json` has them, `play` first.
         speeds: [3][]const u8 = .{ "1", "1", "1" },
         paused: bool,
-        /// Frames since `frames` was taken.
         stepped: ?i64 = null,
     };
 
@@ -703,7 +614,6 @@ const Trio = struct {
         var frames: [3]i64 = undefined;
         for (parsed.value.array.items) |item| {
             const o = item.object;
-            // Too busy to answer: asked again.
             if (!std.mem.eql(u8, o.get("status").?.string, "ok")) return false;
             const id = o.get("id").?.string;
             const i: usize = for (t.ids, 1..) |known, n| {
@@ -748,14 +658,12 @@ test "play: the sync menu drives play and two detached runs, each from its own s
         .{ .bytes = " ", .log = "info(play): stats: " },
         .{ .bytes = "f", .log = "info(input): menu opened" },
         .{ .bytes = "s", .log = "info(input): framerate_menu opened" },
-        // Opened once; every key below finds it still open.
         .{ .bytes = "-", .log = "info(input): sync_menu opened", .act = trio.act(.{ .paused = false, .speeds = .{ "0.5", "8", "0.25" } }) },
         .{ .bytes = "=", .act = trio.act(.{ .paused = false, .speeds = .{ "1", "max", "0.5" } }) },
         .{ .bytes = "0", .act = trio.act(.{ .paused = false }) },
         .{ .bytes = "p", .act = trio.act(.{ .paused = true }) },
         .{ .bytes = "...", .act = trio.act(.{ .paused = true, .stepped = 3 }) },
         .{ .bytes = "p", .act = trio.act(.{ .paused = false }) },
-        // Back through the framerate menu, whose keys are for `play` alone.
         .{ .bytes = " -", .act = trio.act(.{ .paused = false, .speeds = .{ "0.5", "1", "1" } }) },
         .{ .bytes = " " },
         .{ .bytes = " " },
@@ -799,8 +707,6 @@ test "play: without a usable runtime directory it says so and plays on" {
     try expectContains(r.log_text, "info(play): stats: emu ");
 }
 
-/// Runs `temui run --headless` on the test core for one frame on a pty,
-/// with `extra` arguments.
 fn runRun(gpa: std.mem.Allocator, sd: *const SavesDir, extra: []const [:0]const u8) !Run {
     const o = @import("test_options");
     const log_path = try std.Io.Dir.path.joinZ(gpa, &.{ sd.path, "run.log" });
@@ -827,7 +733,6 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
 
     for ([_]struct { []const [:0]const u8, u8, []const u8 }{
         .{ &.{ "--state", "saves/a.state" }, 2, "'saves/a.state' is a relative path; use an absolute path or a state name" },
-        // The child has no HOME, so ~ can't expand.
         .{ &.{ "--state", "~/a.state" }, 2, "'~/a.state' is a relative path (no home directory for ~)" },
         .{ &.{ "--state", "3" }, 1, "temui: slot 3 is empty (no " },
         .{ &.{ "--state", "boss" }, 1, "temui: no state named 'boss' (no " },
@@ -844,7 +749,6 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
         try expectContains(r.out.items, "/states/other/testcore/slot3.state)");
     }
 
-    // `play`: a missing state is found before the terminal is touched.
     {
         var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", "quick" }, &.{});
         defer r.deinit(gpa);
@@ -852,8 +756,6 @@ test "--state: a bad value exits 2, a missing state 1, before the terminal; a re
         try expectContains(r.out.items, "temui: no quick save (no ");
         try testing.expect(std.mem.findScalar(u8, r.out.items, 0x1b) == null);
     }
-    // A refused one needs the core, loaded after the terminal: restored
-    // first, then the message.
     {
         var r = try runPlay(gpa, &.{ "--saves.dir", sd.path, "--state", bad }, &.{});
         defer r.deinit(gpa);

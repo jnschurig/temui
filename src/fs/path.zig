@@ -1,13 +1,3 @@
-//! Logical paths for the browser, as a shell keeps them: `.` and `..` are
-//! removed lexically and symlinks are never resolved, so `h` out of a
-//! symlinked directory goes back where it came from. Pure, and parametrized
-//! by OS so every branch is tested on any host.
-//!
-//! A normalized path is absolute, uses one separator (`/`, or `\` on
-//! Windows), has no `.`, `..` or empty components, and no trailing separator
-//! except in its root: `/`, `C:\` (drive letter upper-cased) or
-//! `\\server\share\`.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Os = std.Target.Os.Tag;
@@ -16,12 +6,10 @@ pub fn separator(os: Os) u8 {
     return if (os == .windows) '\\' else '/';
 }
 
-/// `/`, plus `\` on Windows.
 pub fn isSeparator(c: u8, os: Os) bool {
     return c == '/' or (os == .windows and c == '\\');
 }
 
-/// `C:` and the like: a letter and a colon.
 pub fn isDrive(p: []const u8) bool {
     return p.len >= 2 and std.ascii.isAlphabetic(p[0]) and p[1] == ':';
 }
@@ -30,22 +18,15 @@ fn isUnc(p: []const u8, os: Os) bool {
     return os == .windows and p.len >= 2 and isSeparator(p[0], os) and isSeparator(p[1], os);
 }
 
-/// POSIX: a leading `/`. Windows: a drive letter (`C:`, `C:\…`; there is no
-/// per-drive working directory, so `C:foo` means `C:\foo`) or a UNC prefix
-/// (`\\server\share`).
 pub fn isAbsolute(p: []const u8, os: Os) bool {
     if (os == .windows) return isDrive(p) or isUnc(p, os);
     return p.len > 0 and p[0] == '/';
 }
 
-/// The length of the root as it appears in `p` (not normalized): `/`, `C:`
-/// or `C:\`, `\\server\share` (with its trailing separator if present).
-/// 0 for a relative path.
 fn rootLen(p: []const u8, os: Os) usize {
     if (os != .windows) return if (p.len > 0 and p[0] == '/') 1 else 0;
     if (isDrive(p)) return if (p.len > 2 and isSeparator(p[2], os)) 3 else 2;
     if (!isUnc(p, os)) return 0;
-    // \\server\share\: skip the server, then the share.
     var i: usize = 2;
     var parts: u2 = 0;
     while (i < p.len) : (i += 1) {
@@ -57,11 +38,9 @@ fn rootLen(p: []const u8, os: Os) usize {
     return p.len;
 }
 
-/// Appends the normalized root of absolute `p` to `out`.
 fn appendRoot(out: *std.ArrayList(u8), gpa: Allocator, p: []const u8, os: Os) Allocator.Error!void {
     if (os != .windows) return out.append(gpa, '/');
     if (isDrive(p)) return out.appendSlice(gpa, &.{ std.ascii.toUpper(p[0]), ':', '\\' });
-    // UNC: the server and share, each separator made `\`, ending in `\`.
     const n = rootLen(p, os);
     try out.appendSlice(gpa, "\\\\");
     var it = std.mem.tokenizeAny(u8, p[2..n], "\\/");
@@ -71,9 +50,6 @@ fn appendRoot(out: *std.ArrayList(u8), gpa: Allocator, p: []const u8, os: Os) Al
     }
 }
 
-/// Normalizes absolute `p` (asserted): collapses separators, removes `.`
-/// and `..` lexically (`..` at the root stays at the root) and keeps the
-/// root. Allocated with `gpa`.
 pub fn normalize(gpa: Allocator, p: []const u8, os: Os) Allocator.Error![]u8 {
     std.debug.assert(isAbsolute(p, os));
     var out: std.ArrayList(u8) = .empty;
@@ -99,14 +75,10 @@ pub fn normalize(gpa: Allocator, p: []const u8, os: Os) Allocator.Error![]u8 {
 }
 
 pub const Parent = struct {
-    /// The parent directory, a slice of the path (normalized).
     dir: []const u8,
-    /// The last component, which `h` selects in the parent.
     child_name: []const u8,
 };
 
-/// The parent of normalized `p`, or null at a root (`/`, `C:\`, a UNC share
-/// root). Slices `p`; allocates nothing.
 pub fn parent(p: []const u8, os: Os) ?Parent {
     const root = rootLen(p, os);
     if (p.len <= root) return null;
@@ -116,9 +88,6 @@ pub fn parent(p: []const u8, os: Os) ?Parent {
     return .{ .dir = p[0 .. root + i], .child_name = p[root + i + 1 ..] };
 }
 
-/// `rel` resolved against normalized `dir`, normalized. An absolute `rel`
-/// replaces `dir`. On Windows a rooted `rel` (`\foo`) keeps `dir`'s drive or
-/// share. Allocated with `gpa`.
 pub fn join(gpa: Allocator, dir: []const u8, rel: []const u8, os: Os) Allocator.Error![]u8 {
     if (isAbsolute(rel, os)) return normalize(gpa, rel, os);
     const base = if (os == .windows and rel.len > 0 and isSeparator(rel[0], os))
@@ -130,9 +99,6 @@ pub fn join(gpa: Allocator, dir: []const u8, rel: []const u8, os: Os) Allocator.
     return normalize(gpa, joined, os);
 }
 
-/// Expands `~` alone or followed by a separator to `home`. `~user` and
-/// anything else is returned as is, as is everything when `home` is null or
-/// empty. Always allocated with `gpa`.
 pub fn expandHome(gpa: Allocator, text: []const u8, home: ?[]const u8, os: Os) Allocator.Error![]u8 {
     const h = home orelse "";
     const expand = h.len > 0 and text.len > 0 and text[0] == '~' and
@@ -141,13 +107,9 @@ pub fn expandHome(gpa: Allocator, text: []const u8, home: ?[]const u8, os: Os) A
     return std.mem.concat(gpa, u8, &.{ h, text[1..] });
 }
 
-/// Whether `p` can be stored in JSON: valid UTF-8, or WTF-8 on Windows
-/// (where paths may hold unpaired surrogates).
 pub fn storable(p: []const u8, os: Os) bool {
     return if (os == .windows) std.unicode.wtf8ValidateSlice(p) else std.unicode.utf8ValidateSlice(p);
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -169,7 +131,6 @@ test "normalize (POSIX)" {
         try expectNormalized(os, "/..", "/");
         try expectNormalized(os, "/../../a", "/a");
         try expectNormalized(os, "/a/..b/b..", "/a/..b/b..");
-        // Backslash is an ordinary character on POSIX.
         try expectNormalized(os, "/a\\b/c", "/a\\b/c");
     }
 }
@@ -268,7 +229,6 @@ test "isAbsolute and isSeparator" {
 test "storable" {
     try testing.expect(storable("/roms/日本", .linux));
     try testing.expect(!storable("/roms/\xff", .linux));
-    // An unpaired surrogate (WTF-8) is a valid Windows path, not valid UTF-8.
     try testing.expect(storable("C:\\a\xed\xa0\x80", .windows));
     try testing.expect(!storable("/a\xed\xa0\x80", .macos));
     try testing.expect(!storable("C:\\\xff", .windows));

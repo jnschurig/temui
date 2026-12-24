@@ -1,35 +1,22 @@
-//! libretro core signatures (`{core}_libretro.{ext}.sig`), reimplemented from
-//! the format's description. All fields are big-endian:
-//!
-//!     "RACSIG01" (8) | key id (8) | build time, u64 seconds, never 0 (8)
-//!     | SHA-256 of the extracted library (32) | name length (1)
-//!     | name (1–255) | r ‖ s (64)
-//!
-//! r ‖ s is a P-256 ECDSA signature (SHA-256) over every byte before it. The
-//! key id is the first 8 bytes of SHA-256 of the 65-byte uncompressed key.
-
 const std = @import("std");
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const magic = "RACSIG01";
-const head_len = magic.len + 8 + 8 + 32 + 1; // up to and including the name length
+const head_len = magic.len + 8 + 8 + 32 + 1;
 const sig_len = Ecdsa.Signature.encoded_length;
 
-/// A parsed `.sig`. `name` points into the bytes it was parsed from.
 pub const Sig = struct {
     key_id: [8]u8,
     build_time: u64,
     hash: [32]u8,
     name: []const u8,
-    /// Every byte before r ‖ s: what the signature covers.
     signed: []const u8,
     rs: [sig_len]u8,
 };
 
 pub const Key = struct {
     id: [8]u8,
-    /// 65-byte uncompressed SEC1 point (0x04 ‖ X ‖ Y).
     sec1: [65]u8,
 };
 
@@ -45,9 +32,7 @@ fn key(comptime id_hex: *const [16]u8, comptime sec1: [65]u8) Key {
     return .{ .id = id, .sec1 = sec1 };
 }
 
-/// libretro's two public signing keys, current first (key 2 is the standby,
-/// so a rotation keeps working). Data only: copied from RetroArch's
-/// `core_signing_keys.h`, no code.
+// https://github.com/libretro/RetroArch/blob/master/core_signing_keys.h
 pub const libretro_keys = [_]Key{
     key("d28989b6af403a92", .{
         0x04, 0xf5, 0x34, 0x74, 0x8b, 0x00, 0x9c, 0x94, 0x2e, 0xc7, 0x6a, 0x9a,
@@ -69,8 +54,6 @@ pub const libretro_keys = [_]Key{
 
 pub const Error = error{ Malformed, UnknownKey, WrongName, Modified, BadSignature };
 
-/// Parses a `.sig`. Anything that isn't exactly one well-formed signature
-/// (wrong length, bad magic, a zero build time, an empty name) is `Malformed`.
 pub fn parse(bytes: []const u8) error{Malformed}!Sig {
     if (bytes.len < head_len + 1 + sig_len) return error.Malformed;
     if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.Malformed;
@@ -89,10 +72,6 @@ pub fn parse(bytes: []const u8) error{Malformed}!Sig {
     };
 }
 
-/// Checks a parsed `.sig` against the extracted library. The signature is
-/// checked before the name and hash, so a forged file reports `BadSignature`
-/// rather than whatever field the forger got wrong; `WrongName` and
-/// `Modified` then mean libretro signed something other than what we have.
 pub fn verify(sig: Sig, expected_name: []const u8, lib_hash: [32]u8, keys: []const Key) Error!void {
     const k = for (keys) |k| {
         if (std.mem.eql(u8, &k.id, &sig.key_id)) break k;
@@ -103,10 +82,6 @@ pub fn verify(sig: Sig, expected_name: []const u8, lib_hash: [32]u8, keys: []con
     if (!std.mem.eql(u8, &sig.hash, &lib_hash)) return error.Modified;
 }
 
-// ---- Test-only signing -------------------------------------------------
-
-/// RFC 6979 A.2.5's P-256 key (the key RetroArch's own harness uses). Its
-/// private half is public, so it is only ever trusted in tests.
 const test_secret: [32]u8 = .{
     0xc9, 0xaf, 0xa9, 0xd8, 0x45, 0xba, 0x75, 0x16, 0x6b, 0x5c, 0x21, 0x57, 0x67, 0xb1, 0xd6, 0x93,
     0x4e, 0x50, 0xc3, 0xdb, 0x36, 0xe8, 0x9b, 0x12, 0x7b, 0x8a, 0x62, 0x2b, 0x12, 0x0f, 0x67, 0x21,
@@ -122,7 +97,6 @@ pub fn testKey() Key {
     return .{ .id = keyId(sec1), .sec1 = sec1 };
 }
 
-/// Builds a `.sig` for tests and the test server. Caller owns the result.
 pub fn sign(gpa: std.mem.Allocator, name: []const u8, lib_hash: [32]u8, build_time: u64, kp: Ecdsa.KeyPair) ![]u8 {
     std.debug.assert(name.len >= 1 and name.len <= 255);
     const out = try gpa.alloc(u8, head_len + name.len + sig_len);
@@ -138,8 +112,6 @@ pub fn sign(gpa: std.mem.Allocator, name: []const u8, lib_hash: [32]u8, build_ti
     out[signed_len..][0..sig_len].* = s.toBytes();
     return out;
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -183,7 +155,6 @@ test "malformed signatures" {
     defer gpa.free(good);
     _ = try parse(good);
 
-    // Truncated, and one byte too long.
     try testing.expectError(error.Malformed, parse(good[0 .. good.len - 1]));
     try testing.expectError(error.Malformed, parse(good[0..10]));
     try testing.expectError(error.Malformed, parse(""));
@@ -193,15 +164,12 @@ test "malformed signatures" {
 
     const bad = try gpa.dupe(u8, good);
     defer gpa.free(bad);
-    // Bad magic.
     bad[7] = '2';
     try testing.expectError(error.Malformed, parse(bad));
     @memcpy(bad, good);
-    // Zero build time.
     @memset(bad[16..24], 0);
     try testing.expectError(error.Malformed, parse(bad));
     @memcpy(bad, good);
-    // Name length that disagrees with the file length, and zero.
     bad[56] += 1;
     try testing.expectError(error.Malformed, parse(bad));
     bad[56] = 0;
@@ -220,7 +188,6 @@ test "verification failures" {
     try testing.expectError(error.WrongName, verify(s, "b_libretro.so", h, keys));
     try testing.expectError(error.Modified, verify(s, "a_libretro.so", hashOf("other"), keys));
 
-    // A flipped bit anywhere the signature covers, or in r ‖ s, fails.
     for ([_]usize{ 20, 30, 60, bytes.len - 1, bytes.len - 40 }) |i| {
         const bad = try gpa.dupe(u8, bytes);
         defer gpa.free(bad);
@@ -238,7 +205,6 @@ test "real snes9x .sig verifies against libretro key 1" {
     try testing.expectEqual(@as(usize, 139), bytes.len);
     const s = try parse(bytes);
     try testing.expectEqualSlices(u8, &libretro_keys[0].id, &s.key_id);
-    // The `.sig` signs a hash, not the library, so its own hash stands in.
     try verify(s, "snes9x_libretro.so", s.hash, &libretro_keys);
     try testing.expectError(error.Modified, verify(s, "snes9x_libretro.so", hashOf("x"), &libretro_keys));
 }

@@ -1,12 +1,7 @@
-//! "Did you mean …?": the nearest name to a misspelled one, for unknown
-//! config keys and unknown dotted-key flags.
-
 const std = @import("std");
 
-/// Suggestions are at most this many edits away.
 const max_distance = 2;
 
-/// The candidate nearest `name`, if one is within `max_distance` edits.
 pub fn nearest(name: []const u8, candidates: []const []const u8) ?[]const u8 {
     var best: ?[]const u8 = null;
     var best_d: usize = max_distance + 1;
@@ -20,8 +15,6 @@ pub fn nearest(name: []const u8, candidates: []const []const u8) ?[]const u8 {
     return best;
 }
 
-/// Levenshtein distance, ignoring ASCII case; names over 64 bytes are
-/// never near anything.
 fn distance(a: []const u8, b: []const u8) usize {
     const max = 64;
     if (a.len > max or b.len > max) return std.math.maxInt(usize);

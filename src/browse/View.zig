@@ -1,23 +1,3 @@
-//! Draws a `Browser` (D15): the whole window, every row written in full on
-//! each change, so nothing needs clearing first and nothing flickers.
-//!
-//!   ` ~/roms/snes                                              /mario `
-//!   ` Hacks/                                                          `
-//!   ` Super Mario World                                          SNES `
-//!   ` Super Mario Kart                                           SNES `
-//!   ...
-//!   `/mario█`                                  (only while a prompt is open)
-//!   ` BROWSE  ?: help  Space: menu      Zelda · paused          12/40 `
-//!
-//! Names and paths go through `text.writeEscaped`, so nothing read from the
-//! filesystem reaches the terminal raw. Boxes (the leader menu, the
-//! confirmations, help) are drawn over the rows with `boxes`; a box with no
-//! room puts its text on the status line, as over a game.
-//!
-//! Pure output: it writes bytes for the caller to send in one write. The
-//! only state it touches is the browser's page size (`setListRows`) and the
-//! help's scroll, both of which depend on the window.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
@@ -51,15 +31,11 @@ pub fn init(frame: panel.Frame) View {
     return .{ .frame = frame };
 }
 
-/// The list area's height for `b`: the window (or panel) minus the header,
-/// the status line (or bottom border) and an open prompt's row.
 pub fn listRows(v: *const View, b: *const Browser) u32 {
     const prompt: u32 = if (b.context() != .browse) 1 else 0;
     return v.frame.geom().bodyRows() -| prompt;
 }
 
-/// Writes the whole window for `b`. Sets `b`'s page size to the list
-/// area first, so the selection stays on screen.
 pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
     if (try v.frame.drawTooSmall(w)) return;
     const g = v.frame.geom();
@@ -68,7 +44,6 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
     try v.drawHeader(w, b);
     try v.drawList(w, b, list_rows);
     if (b.context() != .browse) {
-        // `/query█` or `:path█`, then the path prompt's message.
         const prefix = if (b.context() == .search) "/" else ":";
         try panel.drawPrompt(w, g, g.firstRow() + g.bodyRows() - 1, prefix, b.promptText().?, b.promptMessage());
     }
@@ -77,10 +52,6 @@ pub fn draw(v: *View, w: *Writer, b: *Browser) Writer.Error!void {
     try v.drawStatus(w, b, overflow);
 }
 
-// ---- Rows --------------------------------------------------------------
-
-/// The path, cut from the left so its end shows, and a kept filter on the
-/// right (at most half the row).
 fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
     const g = v.frame.geom();
     if (g.framed) return drawTopBorder(w, v.frame, b);
@@ -99,14 +70,11 @@ fn drawHeader(v: *View, w: *Writer, b: *const Browser) Writer.Error!void {
     try l.end();
 }
 
-/// The panel's top border, with the path as its title and a kept filter
-/// near its right end: `┌─ ~/roms ──── /mario ─┐`.
 fn drawTopBorder(w: *Writer, frame: panel.Frame, b: *const Browser) Writer.Error!void {
     var l = try frame.beginHeader(w);
     const inner = l.cols;
     try l.plain("─ ");
     const filter = b.keptFilter();
-    // ` /query ─`: the filter, a space each side and a closing `─`.
     const q_cells: usize = if (filter) |f| @min(1 + text.escapedWidth(f, .{}), inner / 3) else 0;
     const q_room: usize = if (q_cells > 0) q_cells + 3 else 0;
     if (b.headerDir()) |d| {
@@ -122,7 +90,6 @@ fn drawTopBorder(w: *Writer, frame: panel.Frame, b: *const Browser) Writer.Error
     try frame.endHeader(&l);
 }
 
-/// What the list area shows.
 const Fill = union(enum) {
     blank,
     reading: u32,
@@ -200,8 +167,6 @@ fn listRow(l: *panel.Line, b: *const Browser, fill: Fill, r: usize, rows: usize)
             if (i == s.sel) try l.w.writeAll(sgr.reverse);
             try l.plain(" ");
             if (e.isDir()) return entryName(l, e.name, true, inner, b.config.os);
-            // A ROM: its stem (or name), and its system right-aligned when
-            // there's room for both.
             const sys = systemLabel(e.system.?);
             const name = if (e.show_ext) e.name else e.stem();
             const with_sys = inner >= sys.len + 2 + 4;
@@ -214,8 +179,6 @@ fn listRow(l: *panel.Line, b: *const Browser, fill: Fill, r: usize, rows: usize)
     }
 }
 
-/// A name, with a trailing separator for a directory (kept when the name
-/// is cut).
 fn entryName(l: *panel.Line, name: []const u8, is_dir: bool, inner: usize, os: std.Target.Os.Tag) Writer.Error!void {
     if (!is_dir) return l.escaped(name, inner, false);
     if (inner == 0) return;
@@ -232,10 +195,6 @@ fn systemLabel(s: catalog.System) []const u8 {
     };
 }
 
-// ---- Boxes and the status line -----------------------------------------
-
-/// Draws the menu and the box. Returns the text of a box with no room,
-/// for the status line.
 fn drawLayers(v: *View, w: *Writer, b: *Browser) Writer.Error![]const []const u8 {
     const area = v.frame.boxArea();
     if (b.menu_open) {
@@ -249,11 +208,10 @@ fn drawLayers(v: *View, w: *Writer, b: *Browser) Writer.Error![]const []const u8
     return &.{};
 }
 
-/// `p  pause` lines for the menu's items, in `v`.
 fn menuLines(v: *View, items: []const Browser.MenuItem) []const []const u8 {
     std.debug.assert(items.len <= max_menu);
     for (items, 0..) |item, i| {
-        v.menu_lines[i] = std.mem.print(&v.menu_text[i], "{u}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
+        v.menu_lines[i] = std.mem.print(&v.menu_text[i], "{u}  {s}", .{ item.key, item.label }) catch unreachable;
     }
     return v.menu_lines[0..items.len];
 }
@@ -285,15 +243,11 @@ fn drawStatus(v: *View, w: *Writer, b: *const Browser, overflow: []const []const
     }, b.loadedName() orelse "");
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 const keys = @import("../term/keys.zig");
 const TestScreen = @import("../testing/TestScreen.zig");
 
-/// A listing of `names` in the order given: a trailing `/` makes a
-/// directory, a trailing `!` a ROM that shows its extension.
 const Harness = struct {
     b: Browser,
     view: View,
@@ -346,7 +300,6 @@ const Harness = struct {
         try testing.expectEqualStrings(want, h.line(row));
     }
 
-    /// Row `row` without trailing spaces.
     fn trimmed(h: *Harness, row: u32) []const u8 {
         return std.mem.trimEnd(u8, h.line(row), " ");
     }
@@ -365,7 +318,6 @@ fn shifted(base: u21, c: u21) keys.Event {
     return .{ .key = .{ .char = base }, .shifted = c, .mods = .{ .shift = true } };
 }
 
-/// `n` spaces.
 fn sp(comptime n: usize) *const [n]u8 {
     const a: [n]u8 = @splat(' ');
     return &a;
@@ -388,8 +340,6 @@ test "layout at 80x24: header, entries, status line" {
     try testing.expectEqualStrings("", h.trimmed(23));
     try testing.expect(std.mem.startsWith(u8, h.line(24), " BROWSE  ?: help  Space: menu"));
     try testing.expect(std.mem.endsWith(u8, h.line(24), "  6/6 "));
-    // Every row is written in full: the list is the window minus the
-    // header and the status line.
     try testing.expectEqual(@as(usize, 22), h.b.cursor.rows);
 }
 
@@ -400,7 +350,6 @@ test "narrow: names cut with …, the system column goes last" {
     try h.render();
     try h.expectLine(2, " A Very Long Dire…/ ");
     try h.expectLine(3, " Super Mario…  SNES ");
-    // Too narrow for the system column: the name gets the row.
     var n: Harness = .init(11, 6);
     defer n.deinit();
     try n.start("/r", &.{"Super Mario World.sfc"});
@@ -429,14 +378,12 @@ test "names are escaped (dimmed) and wide characters truncated whole" {
     try h.expectLine(2, " bad\\ename/     ");
     try testing.expect(h.screen.at(2, 5).dim and h.screen.at(2, 6).dim);
     try testing.expect(!h.screen.at(2, 4).dim and !h.screen.at(2, 7).dim);
-    // 16 cols: 14 inside, SNES and a gap leave 8 cells; 4 wide characters
-    // don't fit with the ellipsis, so 3 do.
     try h.expectLine(3, " ドラゴ…   SNES ");
     try h.expectLine(4, " a\\u{202E}b  GB ");
 }
 
 test "the selection is reverse video across the row, and scrolls into view" {
-    var h: Harness = .init(30, 5); // three list rows
+    var h: Harness = .init(30, 5);
     defer h.deinit();
     try h.start("/r", &tree);
     try h.render();
@@ -444,7 +391,6 @@ test "the selection is reverse video across the row, and scrolls into view" {
     try testing.expect(!h.rowSelected(3));
     for (0..4) |_| try h.key(.char('j'));
     try h.render();
-    // Entries 2..4 shown, the selection (Tetris) on the last row.
     try testing.expectEqualStrings(" Super Mario Kart        SNES", h.trimmed(2));
     try testing.expect(h.lineHas(4, "Tetris"));
     try testing.expect(h.rowSelected(4));
@@ -455,28 +401,24 @@ test "list states: reading, cannot read, empty, no matches" {
     var h: Harness = .init(50, 8);
     defer h.deinit();
     try h.start("/r", &tree);
-    // A read past 250 ms shows the notice instead of the list.
     try h.key(.char('R'));
     h.b.readProgress(1234, Browser.reading_notice_ns, &h.out);
     try h.render();
     try testing.expectEqualStrings(" Reading… 1234 entries (Esc cancels)", h.trimmed(2));
     try testing.expectEqualStrings("", h.trimmed(3));
-    // Esc abandons it and the listing is back.
     try h.key(.named(.escape));
     try h.render();
     try testing.expectEqualStrings(" Hacks/", h.trimmed(2));
 
-    // Cannot read.
     try h.key(.char('l'));
-    const lv = logs.quiet(); // the warning is expected
+    const lv = logs.quiet();
     try h.b.readFailed(error.AccessDenied, &h.out);
     logs.restore(lv);
     try h.render();
     try testing.expectEqualStrings(" /r/Hacks", h.trimmed(1));
     try testing.expect(std.mem.startsWith(u8, h.trimmed(2), " cannot read /r/Hacks: "));
-    try testing.expect(!std.mem.endsWith(u8, h.line(8), "/0 ")); // no counts
+    try testing.expect(!std.mem.endsWith(u8, h.line(8), "/0 "));
 
-    // Empty, with the hints.
     try h.key(.char('h'));
     try h.b.listingReady(try Listing.fakeForTest(&.{}), &h.out);
     try h.render();
@@ -484,7 +426,6 @@ test "list states: reading, cannot read, empty, no matches" {
     try testing.expectEqualStrings(" " ++ empty_hint, h.trimmed(3));
     try testing.expect(std.mem.endsWith(u8, h.line(8), " 0/0 "));
 
-    // No matches.
     try h.key(.char('R'));
     try h.b.listingReady(try Listing.fakeForTest(&tree), &h.out);
     try h.key(.char('/'));
@@ -502,10 +443,9 @@ test "prompts: search and path rows, the cursor, completion candidates and messa
     try h.key(.char('/'));
     try h.typeStr("mar");
     try h.render();
-    // The prompt row takes a list row.
     try testing.expectEqual(@as(usize, 5), h.b.cursor.rows);
     try testing.expectEqualStrings("/mar", h.trimmed(7));
-    try testing.expect(h.screen.at(7, 5).bg); // the cursor
+    try testing.expect(h.screen.at(7, 5).bg);
     try testing.expect(std.mem.startsWith(u8, h.line(8), " SEARCH "));
     try testing.expect(std.mem.endsWith(u8, h.line(8), " 2/6 "));
     try h.key(.named(.escape));
@@ -526,14 +466,12 @@ test "prompts: search and path rows, the cursor, completion candidates and messa
     try testing.expect(h.rowSelected(3));
     try testing.expectEqualStrings(":snes/Mario World.sfc", h.trimmed(7));
 
-    // A message follows the text.
     try h.key(.char('x'));
     try h.key(.named(.tab));
     try h.b.listingReady(try Listing.fakeForTest(&.{"a.gb"}), &h.out);
     try h.render();
     try testing.expectEqualStrings(":snes/Mario World.sfcx   no matches", h.trimmed(7));
 
-    // A long path is cut from the left, keeping the cursor in view.
     try h.key(.{ .key = .{ .char = 'u' }, .mods = .{ .ctrl = true } });
     try h.typeStr("/a/very/long/path/that/does/not/fit/in/forty");
     try h.render();
@@ -547,7 +485,6 @@ test "boxes: menu, quit, an error with an escaped name, and help that scrolls" {
     try h.start("/r", &tree);
     try h.key(.char(' '));
     try h.render();
-    // Seven items, anchored at the bottom of the rows above the status line.
     try testing.expect(h.lineHas(3, "┌"));
     try testing.expect(h.lineHas(4, "/  search"));
     try testing.expect(h.lineHas(7, "~  ROM directory"));
@@ -565,7 +502,6 @@ test "boxes: menu, quit, an error with an escaped name, and help that scrolls" {
     try testing.expect(h.lineHas(6, "cannot load a\\eb.gb"));
     try h.key(.char('x'));
 
-    // Help: 11 rows above the status line, 9 inside the box.
     try h.key(shifted('/', '?'));
     try h.render();
     try testing.expect(h.lineHas(2, "Browse"));
@@ -577,7 +513,6 @@ test "boxes: menu, quit, an error with an escaped name, and help that scrolls" {
     try testing.expect(h.lineHas(2, panel.more_above));
     try testing.expect(h.lineHas(10, "close help"));
     try testing.expect(!h.lineHas(10, panel.more_below));
-    // Clamped: one step up shows the line before.
     try h.key(.char('k'));
     try h.render();
     try testing.expect(h.lineHas(10, panel.more_below));
@@ -611,7 +546,7 @@ test "boxes: install, its progress, the switch confirmation and Ctrl-C" {
     h.b.installEnded(&h.out);
 
     try h.b.setLoaded("/r/Zelda.gbc", "Zelda");
-    for (0..4) |_| try h.key(.char('j')); // Tetris
+    for (0..4) |_| try h.key(.char('j'));
     try h.key(.named(.enter));
     try h.render();
     try testing.expect(h.lineHas(5, "Stop Zelda and launch Tetris? Unsaved progress is lost."));
@@ -661,7 +596,6 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     h.view.frame.panel = panel.panelFor(80, 24).?;
     try h.start("/home/u/roms", &tree);
     try h.b.setLoaded("/home/u/roms/Tetris.gb", "Tetris");
-    // Something on screen already, standing for the dimmed game.
     for (1..24) |r| {
         var buf: [16]u8 = undefined;
         try h.screen.feed(try std.mem.print(&buf, "\x1b[{d};1H", .{r}));
@@ -672,15 +606,12 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     try testing.expectEqual(@as(u32, p.rows - 2), h.b.cursor.rows);
     try testing.expectEqualStrings(&hashes, h.line(1));
     try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));
-    // Top border: `┌─ /home/u/roms ───…┐`, framed by the game.
     try testing.expect(std.mem.startsWith(u8, h.line(p.row), hashes[0..10] ++ "┌─ /home/u/roms ──"));
     try testing.expect(std.mem.endsWith(u8, h.line(p.row), "──┐" ++ hashes[0..10]));
     try h.expectLine(p.row + 1, hashes[0..10] ++ "│ Hacks/" ++ sp(51) ++ "│" ++ hashes[0..10]);
     try h.expectLine(p.row + 3, hashes[0..10] ++ "│ Super Mario Kart" ++ sp(36) ++ "SNES │" ++ hashes[0..10]);
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
     try testing.expect(std.mem.find(u8, h.line(24), "Tetris · paused") != null);
-    // A kept filter shows near the border's right end; the prompt is the
-    // panel's last inside row.
     try h.key(.char('/'));
     try h.typeStr("mar");
     try h.render();
@@ -688,7 +619,6 @@ test "over a game: a bordered panel, the path in its top border, nothing drawn o
     try h.key(.named(.enter));
     try h.render();
     try testing.expect(std.mem.endsWith(u8, h.line(p.row), " /mar ─┐" ++ hashes[0..10]));
-    // Boxes stay inside the panel.
     try h.key(.char(' '));
     try h.render();
     try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));

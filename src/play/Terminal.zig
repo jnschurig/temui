@@ -1,19 +1,6 @@
-//! The terminal side of a run, shared by `play` and the app (bare `temui`):
-//! detection, the renderer and input path choices, the session (alternate
-//! screen, raw mode, stdio contained), the stdio drain, the `Watchdog`,
-//! `Events` and the key decoder, plus the kitty keyboard query handling
-//! both loops do.
-//!
-//! Startup order: detection (raw mode only while it queries), renderer
-//! choice, then the session, so anything a core prints while loading is
-//! contained. `leave` tears down in reverse; the caller stops the watchdog
-//! and unloads any core first (cores print in `retro_deinit` too).
-//!
-//! A `Terminal` must not move once entered: `Events` holds the watchdog's
-//! handback.
-
 const std = @import("std");
 const time = @import("../time.zig");
+const Pinned = @import("../Pinned.zig");
 const builtin = @import("builtin");
 const cli = @import("../cli.zig");
 const Config = @import("../config/Config.zig");
@@ -23,7 +10,7 @@ const caps = @import("../term/caps.zig");
 const detect = @import("../term/detect.zig");
 const session = @import("../term/session.zig");
 const key_decoder = @import("../term/key_decoder.zig");
-const Events = @import("events.zig");
+const Events = @import("Events.zig");
 const Modes = @import("Modes.zig");
 const Watchdog = @import("Watchdog.zig");
 const stdio = @import("stdio.zig");
@@ -34,30 +21,22 @@ const Terminal = @This();
 const log = std.log.scoped(.play);
 const is_windows = builtin.os.tag == .windows;
 
-/// The kitty keyboard flags pushed (D9): disambiguate, event types,
-/// alternate keys and all keys as escape codes.
 const kitty_flags: u8 = 15;
 
-/// The window size assumed when the terminal reports none.
 const fallback_window: caps.WinSize = .{ .cols = 80, .rows = 24, .px_w = 0, .px_h = 0 };
 
 pub const Options = struct {
-    /// The config's `video.renderer`.
     renderer: Config.Renderer,
-    /// `--renderer` or `--video.renderer` set it.
     renderer_flag: bool = false,
-    /// The config's `status_line.icons`.
     icons: Config.Icons = .auto,
     keyboard: cli.Keyboard,
-    /// For "<what> needs a terminal on stdin and stdout".
     what: []const u8,
 };
 
+pinned: Pinned,
 choice: caps.Choice,
-/// `status_line.icons`, with `auto` resolved for this terminal.
 icons: statusline.Icons,
 path: Modes.Path,
-/// The window size detection saw.
 detected_window: ?caps.WinSize,
 pipe_fd: ?session.Fd,
 drain: ?stdio.Drain,
@@ -65,12 +44,8 @@ watchdog: Watchdog,
 events: Events,
 decoder: key_decoder.Decoder,
 
-/// Detects the terminal and enters the session, in place. On failure `diag`
-/// says why, when known, and the terminal is as it was.
-/// `error.Interrupted`: Ctrl-C during detection.
 pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, opts: Options, diag: *host.Diagnostic) !void {
     const cs = detect.run(arena, io, env, .{}) catch |err| {
-        // Windows sends no queries, so it can't be interrupted.
         if (comptime builtin.os.tag != .windows) if (err == error.Interrupted) return error.Interrupted;
         if (err == error.InputNotPollable) {
             diag.set("{s}", .{detect.input_not_pollable_msg});
@@ -108,15 +83,12 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
         .contain_stdio = if (log_mod.isActive()) .pipe else .discard,
         .kitty_keyboard_flags = if (t.path == .kitty) kitty_flags else null,
         .focus_events = true,
-        // A paste is discarded, never read as keys (D9).
         .bracketed_paste = true,
         .vt_input = false,
     }) catch |err| {
         diag.set("cannot set up the terminal: {t}", .{err});
         return err;
     };
-    // Closed only after `restore`: fds 1 and 2 point at its write end until
-    // then, and writing to a pipe with no reader raises SIGPIPE.
     t.pipe_fd = session.stdioPipe();
     errdefer if (t.pipe_fd) |fd| closeFd(fd);
     errdefer session.restore();
@@ -126,7 +98,6 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
         if (t.drain) |*d| d.finish(stdio.LogSink{});
     }
 
-    // Armed just before the first wait (`armWatchdog`).
     t.watchdog = .init(io, .{ .in = session.inFd(), .clock = time.awake(io) });
     t.events = Events.init(io, .{
         .in = session.inFd(),
@@ -137,13 +108,11 @@ pub fn enter(t: *Terminal, arena: std.mem.Allocator, io: std.Io, env: *const std
         diag.set("cannot wait for terminal events: {t}", .{err});
         return err;
     };
-    // SIGTERM and SIGHUP (Windows: console close) now wake the loop, which
-    // tears down gracefully (saves included); `leave` undoes it.
     session.enableGracefulTermination(t.events.wakeFd());
     t.decoder = .init(if (t.path == .kitty) .kitty else .legacy);
+    t.pinned.pin();
 }
 
-/// Why the renderer was chosen, for the log.
 const Why = struct {
     pick: Config.Renderer.Pick,
     flag: bool,
@@ -158,11 +127,8 @@ const Why = struct {
     }
 };
 
-/// Stops the watchdog, then restores the terminal: termination signals
-/// back to ending the process at once, events closed, C stdio flushed and
-/// drained into the log, session restored, pipe closed. Unload any core
-/// first.
 pub fn leave(t: *Terminal) void {
+    t.pinned.assertNotMoved();
     t.watchdog.stop();
     session.disableGracefulTermination();
     t.events.deinit();
@@ -173,19 +139,16 @@ pub fn leave(t: *Terminal) void {
     t.* = undefined;
 }
 
-/// The session's stdio drain, if any.
 pub fn drainPtr(t: *Terminal) ?*stdio.Drain {
     return if (t.drain) |*d| d else null;
 }
 
-/// The window to draw in now (see `startWindow`).
 pub fn window(t: *const Terminal) caps.WinSize {
     return startWindow(t.events.winSize(), t.detected_window);
 }
 
-/// Arms the watchdog once the loop runs, so detection and core loading
-/// never count. On failure `diag` says why.
 pub fn armWatchdog(t: *Terminal, diag: *host.Diagnostic) !void {
+    t.pinned.assertNotMoved();
     if (t.watchdog.thread != null) return;
     t.watchdog.start() catch |err| {
         diag.set("cannot start the watchdog thread: {t}", .{err});
@@ -193,14 +156,9 @@ pub fn armWatchdog(t: *Terminal, diag: *host.Diagnostic) !void {
     };
 }
 
-/// After a wait's keys are handled (POSIX): a key in legacy form asks the
-/// terminal whether the protocol is still on, and its answer is applied.
-/// Returns true when `modes` changed (its flag may differ).
 pub fn afterKeys(t: *Terminal, modes: *Modes, paused: bool, now: i96, fx: *Modes.Effects) bool {
     if (is_windows) return false;
     if (t.decoder.wantsQuery()) {
-        // A key in legacy form: maybe the protocol is gone, maybe the tail
-        // of a split sequence. The terminal says which.
         log.info("a key arrived in legacy form; asking the terminal for the kitty keyboard flags", .{});
         session.writeOut(session.kitty_query) catch |err| log.warn("kitty keyboard query: {t}", .{err});
         t.decoder.querySent(now);
@@ -210,15 +168,11 @@ pub fn afterKeys(t: *Terminal, modes: *Modes, paused: bool, now: i96, fx: *Modes
     return true;
 }
 
-/// Asks the terminal for the kitty keyboard protocol again, for a recheck
-/// before game mode (POSIX). A failed write leaves the query to time out.
 pub fn recheckKeyboard(t: *Terminal, now: i96) void {
     session.requestKittyFlags(kitty_flags) catch |err| log.warn("kitty keyboard recheck: {t}", .{err});
     t.decoder.querySent(now);
 }
 
-/// The terminal's answer to a kitty keyboard query (POSIX): the one at
-/// enter, one after a key in legacy form, or a recheck before game mode.
 fn keyboardAnswer(answer: key_decoder.Answer, decoder: *key_decoder.Decoder, modes: *Modes, paused: bool, t: i96, fx: *Modes.Effects) void {
     if (modes.rechecking) {
         if (answer == .active) decoder.switchToKitty();
@@ -229,14 +183,12 @@ fn keyboardAnswer(answer: key_decoder.Answer, decoder: *key_decoder.Decoder, mod
         .active => log.debug("kitty keyboard protocol active", .{}),
         .inactive => if (modes.path == .kitty) {
             log.warn("the kitty keyboard protocol isn't active", .{});
-            // TUI keys still arrive, in legacy form.
             decoder.switchToLegacy();
             modes.switchToDisabled(paused, fx);
         },
     }
 }
 
-/// `status_line.icons` for this terminal, logged with why.
 fn resolveIcons(setting: Config.Icons, xtversion: ?[]const u8, term_program: ?[]const u8) statusline.Icons {
     switch (setting) {
         .ascii, .nerdfont => {
@@ -253,9 +205,6 @@ fn resolveIcons(setting: Config.Icons, xtversion: ?[]const u8, term_program: ?[]
     }
 }
 
-/// The terminal that ships Nerd Font symbols, by XTVERSION (`ghostty
-/// 1.2.3`, `kitty(0.39.1)`) and then `TERM_PROGRAM`, or null. Kitty
-/// counts from 0.36, so only by XTVERSION, which has its version.
 fn nerdFontTerminal(xtversion: ?[]const u8, term_program: ?[]const u8) ?[]const u8 {
     if (xtversion) |v| {
         var it = std.mem.tokenizeAny(u8, v, " (");
@@ -273,7 +222,6 @@ fn shipsNerdFont(name: []const u8) bool {
     return false;
 }
 
-/// `0.39.1)` (after `kitty(`) is 0.36 or later.
 fn kittyHasNerdFont(version: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, version, ".)");
     const major = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
@@ -281,9 +229,6 @@ fn kittyHasNerdFont(version: []const u8) bool {
     return major > 0 or minor >= 36;
 }
 
-/// The input path: Windows console input always; otherwise `--keyboard`,
-/// with `auto` following detection. Without the kitty protocol, `auto`
-/// disables game input (D9); only `--keyboard legacy` gives the fixed hold.
 fn inputPath(k: cli.Keyboard, detected: bool, windows: bool) Modes.Path {
     if (windows) return .console;
     return switch (k) {
@@ -293,10 +238,6 @@ fn inputPath(k: cli.Keyboard, detected: bool, windows: bool) Modes.Path {
     };
 }
 
-/// The window to start in: the first size that is known and non-empty. A
-/// pty whose size was never set reports 0x0 (a container's `-t` before its
-/// first resize), which would draw nothing until a resize. A 0x0 resize
-/// later on is taken as given: the window really is too small.
 fn startWindow(now: ?caps.WinSize, at_detect: ?caps.WinSize) caps.WinSize {
     for ([_]?caps.WinSize{ now, at_detect }) |ws| {
         if (ws) |s| if (s.cols > 0 and s.rows > 0) return s;
@@ -365,7 +306,6 @@ test "nerdFontTerminal: XTVERSION, then TERM_PROGRAM; kitty from 0.36" {
         .{ .xt = "kitty(0.35.2)", .tp = null, .want = null },
         .{ .xt = "kitty(odd)", .tp = null, .want = null },
         .{ .xt = "kitty", .tp = null, .want = null },
-        // No XTVERSION reply, or a multiplexer's: the environment decides.
         .{ .xt = null, .tp = "ghostty", .want = "ghostty" },
         .{ .xt = null, .tp = "WezTerm", .want = "WezTerm" },
         .{ .xt = "tmux 3.5a", .tp = "Rex", .want = "Rex" },

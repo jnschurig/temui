@@ -1,15 +1,3 @@
-//! Solid boxes drawn over the image: the leader menu (anchored at the
-//! bottom of the image box) and the centered prompts. Every cell, border
-//! and padding included, gets a non-default background, so with kitty
-//! graphics a box covers the image through item 05's z-index rule (D7).
-//!
-//!   ┌──────────────────────────────┐
-//!   │ Press Ctrl-C again to quit   │
-//!   └──────────────────────────────┘
-//!
-//! Lines are drawn escaped (`text.writeEscaped`), since they can hold file
-//! names and paths, and cut with `…` when they don't fit.
-
 const std = @import("std");
 const Rect = @import("../render/layout.zig").Rect;
 const sgr = @import("../render/sgr.zig");
@@ -17,17 +5,12 @@ const text = @import("../term/text.zig");
 
 pub const Anchor = enum { center, bottom };
 
-/// Below this, `layout` gives up and the text belongs on the status line.
 const min_cols = 20;
 const min_rows = 3;
 
-/// A border cell and a space of padding on each side.
 const frame_cols = 4;
 const frame_rows = 2;
 
-/// Where a box for `lines` goes within `within`, clipped to it. Null when
-/// `within` is narrower than `min_cols` or shorter than `min_rows`, or
-/// there are no lines.
 pub fn layout(lines: []const []const u8, anchor: Anchor, within: Rect) ?Rect {
     if (lines.len == 0 or within.cols < min_cols or within.rows < min_rows) return null;
     var widest: usize = 0;
@@ -45,21 +28,17 @@ pub fn layout(lines: []const []const u8, anchor: Anchor, within: Rect) ?Rect {
     };
 }
 
-/// The box's colours: reverse video on basic-colour terminals, else
-/// light grey on dark grey.
 pub fn style(basic_color: bool) []const u8 {
     return if (basic_color) "\x1b[0;7m" else "\x1b[0;38;5;252;48;5;236m";
 }
 
-/// Draws the box at `rect` (from `layout`): lines past the box are left
-/// out and long ones cut. Ends with SGR reset.
+pub const LineSet = std.bit_set.Static(64);
+
 pub fn draw(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basic_color: bool) !void {
-    return drawDimmed(w, rect, lines, basic_color, 0);
+    return drawDimmed(w, rect, lines, basic_color, .empty);
 }
 
-/// `draw`, with the lines whose bit is set in `dim` (bit 0: the first line)
-/// faint (SGR 2), unless `basic_color`, where they are plain.
-pub fn drawDimmed(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basic_color: bool, dim: u64) !void {
+pub fn drawDimmed(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basic_color: bool, faint: LineSet) !void {
     std.debug.assert(rect.cols >= frame_cols and rect.rows >= frame_rows);
     const inner = rect.cols - frame_cols;
     try w.writeAll(style(basic_color));
@@ -72,18 +51,17 @@ pub fn drawDimmed(w: *std.Io.Writer, rect: Rect, lines: []const []const u8, basi
             continue;
         }
         try w.writeAll("│ ");
-        const l = if (r - 1 < lines.len) lines[r - 1] else "";
-        const faint = !basic_color and r - 1 < 64 and dim & (@as(u64, 1) << @intCast(r - 1)) != 0;
-        if (faint) try w.writeAll(sgr.dim);
+        const i = r - 1;
+        const l = if (i < lines.len) lines[i] else "";
+        const dim = !basic_color and i < LineSet.bit_length and faint.isSet(i);
+        if (dim) try w.writeAll(sgr.dim);
         var n = try text.writeEscaped(w, l, inner, .{});
         while (n < inner) : (n += 1) try w.writeByte(' ');
-        if (faint) try w.writeAll(sgr.no_dim);
+        if (dim) try w.writeAll(sgr.no_dim);
         try w.writeAll(" │");
     }
     try w.writeAll(sgr.reset);
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const TestScreen = @import("../testing/TestScreen.zig");
@@ -107,7 +85,6 @@ test "layout: skipped when the space is too small" {
     try testing.expectEqual(null, layout(&ctrl_c, .center, .{ .cols = 19, .rows = 10 }));
     try testing.expectEqual(null, layout(&ctrl_c, .center, .{ .cols = 80, .rows = 2 }));
     try testing.expectEqual(null, layout(&.{}, .center, image));
-    // A box smaller than the minimum is fine when the space isn't.
     try testing.expect(layout(&.{"q  quit"}, .bottom, .{ .cols = 20, .rows = 3 }) != null);
 }
 
@@ -125,7 +102,6 @@ test "drawn solid, border and padding included" {
         const rect = layout(&lines, .center, image).?;
         try drawOn(&screen, rect, &lines, basic);
         try screen.expectSolid(rect);
-        // Nothing outside it.
         try testing.expect(!screen.at(rect.row - 1, rect.col).bg);
         try testing.expect(!screen.at(rect.row, rect.col + rect.cols).bg);
         try testing.expect(!screen.at(rect.row + rect.rows, rect.col).bg);
@@ -168,11 +144,13 @@ test "drawDimmed: the marked lines are faint, unless basic colour" {
     const rect = layout(&lines, .bottom, image).?;
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try drawDimmed(&w, rect, &lines, false, 0b10);
+    var second: LineSet = .empty;
+    second.set(1);
+    try drawDimmed(&w, rect, &lines, false, second);
     const out = w.buffered();
     try testing.expect(std.mem.find(u8, out, "\x1b[2m2  empty") != null);
     try testing.expect(std.mem.find(u8, out, "\x1b[2m1") == null);
     w = .fixed(&buf);
-    try drawDimmed(&w, rect, &lines, true, 0b10);
+    try drawDimmed(&w, rect, &lines, true, second);
     try testing.expect(std.mem.find(u8, w.buffered(), "\x1b[2m") == null);
 }

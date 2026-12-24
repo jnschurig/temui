@@ -1,7 +1,3 @@
-//! A client of an in-process control server, on the test's own thread: it
-//! turns the server's loop until what it waits for has been sent, and only
-//! then reads.
-
 const std = @import("std");
 const testing = std.testing;
 const sock = @import("../control/sock.zig");
@@ -12,9 +8,7 @@ const wait = @import("wait.zig");
 
 const ControlClient = @This();
 
-/// The server's side: one turn of the loop that serves it.
 pub const Loop = struct {
-    /// Null once it is gone: what it sent is read, then the end.
     server: ?*Server,
     ctx: *anyopaque,
     turnFn: *const fn (ctx: *anyopaque) anyerror!void,
@@ -30,13 +24,10 @@ const read_chunk = 64 * 1024;
 
 loop: *const Loop,
 socket: sock.Handle,
-/// The connection's number (`Server.connections`).
 number: u32,
 lines: LineBuf = .init(proto.max_output),
-/// Bytes read so far.
 got: u64 = 0,
 
-/// Connects, and has the server accept it.
 pub fn connect(loop: *const Loop, path: []const u8) !ControlClient {
     const server = loop.server.?;
     const before = server.connections;
@@ -50,7 +41,6 @@ pub fn connect(loop: *const Loop, path: []const u8) !ControlClient {
     return .{ .loop = loop, .socket = socket, .number = server.connections };
 }
 
-/// Connected and past the handshake.
 pub fn open(loop: *const Loop, path: []const u8) !ControlClient {
     var t = try connect(loop, path);
     errdefer t.close();
@@ -61,8 +51,6 @@ pub fn open(loop: *const Loop, path: []const u8) !ControlClient {
 
 const elsewhere: Loop = .{ .server = null, .ctx = undefined, .turnFn = undefined };
 
-/// Past the handshake with an instance that runs elsewhere: on another
-/// thread, or in another process.
 pub fn remote(path: []const u8) !ControlClient {
     var t: ControlClient = .{ .loop = &elsewhere, .socket = try sock.connect(path, wait.default_timeout), .number = 0 };
     errdefer t.close();
@@ -71,7 +59,6 @@ pub fn remote(path: []const u8) !ControlClient {
     return t;
 }
 
-/// Asks for `info` until frame `n` has run.
 pub fn waitForFrame(t: *ControlClient, n: u64) !void {
     const d: wait.Deadline = .start(testing.io, "the instance to run");
     while (true) {
@@ -85,7 +72,6 @@ pub fn waitForFrame(t: *ControlClient, n: u64) !void {
     }
 }
 
-/// Reads to the end, and checks for `part` in the last line.
 pub fn expectLast(t: *ControlClient, part: []const u8) !void {
     var last: [512]u8 = undefined;
     var len: usize = 0;
@@ -112,7 +98,6 @@ pub fn send(t: *ControlClient, bytes: []const u8) !void {
     };
 }
 
-/// The next line, serving until it is here; null once disconnected.
 pub fn line(t: *ControlClient) !?[]const u8 {
     const d: wait.Deadline = .start(testing.io, "a line from the server");
     while (true) {
@@ -153,8 +138,6 @@ pub fn expectClosed(t: *ControlClient) !void {
     }
 }
 
-/// Sends `request` (a JSON object, without its newline) and checks that the
-/// reply is exactly `reply`.
 pub fn ask(t: *ControlClient, request: []const u8, reply: []const u8) !void {
     try t.send(request);
     try t.send("\n");

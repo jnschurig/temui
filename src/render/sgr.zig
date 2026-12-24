@@ -1,6 +1,3 @@
-//! Small helpers shared by the cell backends: cursor moves, SGR colour with
-//! redundant-change elision, changed-run detection, and margin clearing.
-
 const std = @import("std");
 const Rect = @import("layout.zig").Rect;
 
@@ -9,24 +6,16 @@ pub const Rgb = [3]u8;
 pub const reset = "\x1b[0m";
 pub const reverse = "\x1b[7m";
 pub const no_reverse = "\x1b[27m";
-/// Faint.
 pub const dim = "\x1b[2m";
-/// Normal intensity (ends `dim`, and bold).
 pub const no_dim = "\x1b[22m";
-/// Strikethrough on and off (SGR 9, 29), which keep the line's colours. A
-/// terminal without them shows plain text.
 pub const strike = "\x1b[9m";
 pub const no_strike = "\x1b[29m";
-/// White on red, from the basic 16 colours, so every terminal shows it.
 pub const alert_style = "\x1b[97;41m";
 
-/// CUP: move to 1-based `row`, `col`.
 pub fn cup(w: *std.Io.Writer, row: u32, col: u32) !void {
     try w.print("\x1b[{d};{d}H", .{ row, col });
 }
 
-/// Truecolor pen: remembers the colours last sent so unchanged ones are
-/// skipped. A zeroed pen (`.{}`) knows nothing and sends everything.
 pub const Pen = struct {
     fg: ?Rgb = null,
     bg: ?Rgb = null,
@@ -39,8 +28,6 @@ pub const Pen = struct {
         return p.bg != null and std.mem.eql(u8, &p.bg.?, &c);
     }
 
-    /// Sets fg and/or bg (null: leave as is); writes one SGR for whatever
-    /// actually changes, or nothing.
     pub fn set(p: *Pen, w: *std.Io.Writer, fg: ?Rgb, bg: ?Rgb) !void {
         const do_fg = if (fg) |c| !p.fgIs(c) else false;
         const do_bg = if (bg) |c| !p.bgIs(c) else false;
@@ -61,11 +48,8 @@ pub const Pen = struct {
     }
 };
 
-/// Changed runs separated by at most this many unchanged cells are merged:
-/// re-sending a few cells is cheaper than another cursor move.
 pub const merge_gap = 2;
 
-/// A column range `[a, b)` within a row; empty when `a >= b`.
 pub const Span = [2]u32;
 pub const no_span: Span = .{ 0, 0 };
 
@@ -73,11 +57,8 @@ fn inSpan(s: Span, i: u32) bool {
     return i >= s[0] and i < s[1];
 }
 
-/// The most occluding rects a present takes (the leader menu and a
-/// centered box, with room to spare).
 pub const max_occlusions = 4;
 
-/// Up to `max_occlusions` spans of one row; they may overlap.
 pub const SpanSet = struct {
     spans: [max_occlusions]Span = undefined,
     len: u8 = 0,
@@ -90,8 +71,6 @@ pub const SpanSet = struct {
         return set;
     }
 
-    /// The columns of `box` row `row` that `rects` cover, relative to
-    /// `box.col` (see `rowSpan`).
     pub fn ofRow(rects: []const Rect, box: Rect, row: u32) SpanSet {
         std.debug.assert(rects.len <= max_occlusions);
         var set: SpanSet = .{};
@@ -99,7 +78,6 @@ pub const SpanSet = struct {
         return set;
     }
 
-    /// Adds `s`; empty spans are dropped.
     pub fn add(set: *SpanSet, s: Span) void {
         if (s[0] >= s[1]) return;
         std.debug.assert(set.len < max_occlusions);
@@ -113,7 +91,6 @@ pub const SpanSet = struct {
     }
 };
 
-/// A copy of up to `max_occlusions` rects, kept between presents.
 pub const Occlusion = struct {
     buf: [max_occlusions]Rect = undefined,
     len: u8 = 0,
@@ -130,12 +107,7 @@ pub const Occlusion = struct {
     }
 };
 
-/// Iterates the runs `[a, b)` of a row where `new` differs from `old`
-/// (`Cell.eql`), merging runs separated by at most `merge_gap` unchanged
-/// cells. Cells in `force` count as changed (a full redraw forces the whole
-/// row); cells in `skip` never do, and no run crosses them (they are under
-/// a box the caller draws).
-pub fn ChangedRuns(comptime Cell: type) type {
+pub fn ChangedRuns(Cell: type) type {
     return struct {
         new: []const Cell,
         old: []const Cell,
@@ -155,7 +127,6 @@ pub fn ChangedRuns(comptime Cell: type) type {
             const a = it.x;
             var last = a;
             var j = a + 1;
-            // `j - last - 1` unchanged cells lie between `last` and `j`.
             while (j < n and j - last - 1 <= merge_gap and !it.skip.contains(j)) : (j += 1) {
                 if (it.changed(j)) last = j;
             }
@@ -165,8 +136,6 @@ pub fn ChangedRuns(comptime Cell: type) type {
     };
 }
 
-/// The columns of `box` row `row` (absolute, 1-based) that `r` covers, as a
-/// span relative to `box.col`; `no_span` when `r` misses the row.
 pub fn rowSpan(o: Rect, box: Rect, row: u32) Span {
     if (row < o.row or row >= o.row + o.rows) return no_span;
     const a = @max(o.col, box.col);
@@ -175,8 +144,6 @@ pub fn rowSpan(o: Rect, box: Rect, row: u32) Span {
     return .{ a - box.col, b - box.col };
 }
 
-/// Resets SGR, then erases (ECH, default background) every cell of `rect`
-/// outside `box`. `box` may lie partly or wholly outside `rect`.
 pub fn clearMargin(w: *std.Io.Writer, rect: Rect, box: Rect) !void {
     try w.writeAll(reset);
     const box_end_col = box.col + box.cols;
@@ -195,7 +162,6 @@ pub fn clearMargin(w: *std.Io.Writer, rect: Rect, box: Rect) !void {
     }
 }
 
-/// Resets SGR and erases every cell of `rect`.
 pub fn clearRect(w: *std.Io.Writer, rect: Rect) !void {
     try clearMargin(w, rect, .{ .col = rect.col, .row = rect.row });
 }
@@ -237,8 +203,6 @@ test "ChangedRuns merges small gaps" {
     var new = old;
     for ([_]usize{ 1, 4, 8, 10 }) |i| new[i].v = 1;
     var it: ChangedRuns(C) = .{ .new = &new, .old = &old };
-    // 1 and 4 have 2 unchanged cells between them (merged); 8 has 3 after
-    // 4 (new run), and 10 has 1 after 8 (merged).
     try std.testing.expectEqual([2]u32{ 1, 5 }, it.next().?);
     try std.testing.expectEqual([2]u32{ 8, 11 }, it.next().?);
     try std.testing.expectEqual(@as(?[2]u32, null), it.next());
@@ -257,17 +221,13 @@ test "ChangedRuns: force redraws equal cells, skip is never drawn or bridged" {
     var new = old;
     new[5].v = 1;
     new[7].v = 1;
-    // A forced whole row with cells 4..6 skipped splits around them.
     var full: ChangedRuns(C) = .{ .new = &new, .old = &old, .force = .one(.{ 0, 12 }), .skip = .one(.{ 4, 6 }) };
     try std.testing.expectEqual([2]u32{ 0, 4 }, full.next().?);
     try std.testing.expectEqual([2]u32{ 6, 12 }, full.next().?);
     try std.testing.expectEqual(@as(?[2]u32, null), full.next());
-    // Changed cells 5 and 7 with 6 skipped: 5 is hidden, 7 drawn alone (the
-    // gap merge would otherwise bridge 6).
     var skip: ChangedRuns(C) = .{ .new = &new, .old = &old, .skip = .one(.{ 5, 7 }) };
     try std.testing.expectEqual([2]u32{ 7, 8 }, skip.next().?);
     try std.testing.expectEqual(@as(?[2]u32, null), skip.next());
-    // Uncovered cells 0..2 forced; merged with changed 5 across the gap.
     var force: ChangedRuns(C) = .{ .new = &new, .old = &old, .force = .one(.{ 0, 2 }) };
     try std.testing.expectEqual([2]u32{ 0, 2 }, force.next().?);
     try std.testing.expectEqual([2]u32{ 5, 8 }, force.next().?);
@@ -283,8 +243,6 @@ test "ChangedRuns: several skipped and forced spans" {
     const old: [16]C = @splat(.{ .v = 0 });
     var new = old;
     for (&new) |*c| c.v = 1;
-    // Every cell changed; two disjoint skips split the row in three, and
-    // an overlapping pair acts as their union.
     var skip: SpanSet = .{};
     skip.add(.{ 2, 4 });
     skip.add(.{ 9, 11 });
@@ -294,11 +252,10 @@ test "ChangedRuns: several skipped and forced spans" {
     try std.testing.expectEqual([2]u32{ 4, 9 }, it.next().?);
     try std.testing.expectEqual([2]u32{ 12, 16 }, it.next().?);
     try std.testing.expectEqual(@as(?[2]u32, null), it.next());
-    // Unchanged row: only the forced spans, each its own run.
     var force: SpanSet = .{};
     force.add(.{ 0, 1 });
     force.add(.{ 8, 10 });
-    force.add(.{ 5, 5 }); // empty: dropped
+    force.add(.{ 5, 5 });
     try std.testing.expectEqual(2, force.len);
     var f: ChangedRuns(C) = .{ .new = &old, .old = &old, .force = force };
     try std.testing.expectEqual([2]u32{ 0, 1 }, f.next().?);
@@ -311,7 +268,7 @@ test "SpanSet.ofRow keeps only the rects on the row" {
     const rects = [_]Rect{
         .{ .col = 11, .row = 3, .cols = 4, .rows = 2 },
         .{ .col = 20, .row = 4, .cols = 3, .rows = 1 },
-        .{ .col = 40, .row = 3, .cols = 3, .rows = 1 }, // outside the box
+        .{ .col = 40, .row = 3, .cols = 3, .rows = 1 },
     };
     const r3 = SpanSet.ofRow(&rects, box, 3);
     try std.testing.expectEqual(1, r3.len);
@@ -328,7 +285,6 @@ test "rowSpan clips to the box" {
     const o: Rect = .{ .col = 11, .row = 3, .cols = 8, .rows = 1 };
     try std.testing.expectEqual(Span{ 0, 8 }, rowSpan(o, box, 3));
     try std.testing.expectEqual(no_span, rowSpan(o, box, 4));
-    // Partly left of and past the right edge of the box.
     try std.testing.expectEqual(Span{ 0, 4 }, rowSpan(.{ .col = 5, .row = 3, .cols = 10, .rows = 1 }, box, 3));
     try std.testing.expectEqual(Span{ 15, 20 }, rowSpan(.{ .col = 26, .row = 3, .cols = 50, .rows = 1 }, box, 3));
     try std.testing.expectEqual(no_span, rowSpan(.{ .col = 40, .row = 3, .cols = 5, .rows = 1 }, box, 3));

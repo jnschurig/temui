@@ -1,13 +1,3 @@
-//! HTTPS downloads for core acquisition, over `std.http.Client` with the
-//! system certificate store (D1, D4).
-//!
-//! temui follows redirects itself (std's automatic handling accepts a switch
-//! from HTTPS to HTTP): at most 3 hops, each keeping the original scheme and
-//! passing `checkUrl`. The request runs as a concurrent task while the caller
-//! polls its progress, so a connect timeout or a stalled body cancels it
-//! without cutting off a slow but steady download. Bodies go through `Capped`,
-//! so a size cap counts bytes actually received.
-
 const std = @import("std");
 const Io = std.Io;
 const http = std.http;
@@ -18,34 +8,20 @@ const text = @import("text.zig");
 const log = std.log.scoped(.cores);
 
 const max_redirects = 3;
-/// Longer URLs (ours or a redirect's) are refused.
 const max_url_len = 2048;
-/// How often the caller checks timeouts and redraws progress (≤ 10 a second).
 const tick: Io.Duration = .fromMilliseconds(100);
 
 pub const Options = struct {
-    /// The environment to read `https_proxy`, `HTTPS_PROXY` and `all_proxy`
-    /// (and the `http_` forms) from. Null means no proxy, which tests rely on
-    /// so a runner's proxy can't capture loopback traffic.
     proxy_env: ?*const std.process.Environ.Map = null,
     connect_timeout: Io.Duration = .fromSeconds(15),
     stall_timeout: Io.Duration = .fromSeconds(30),
-    /// Set from another thread to give up: checked every tick, after which
-    /// the request is cancelled and `get` returns `Canceled`. A connect
-    /// stuck in the kernel ends at the latest with `connect_timeout`.
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 
-/// The one-line reason a request failed: names the URL (credentials removed)
-/// and what went wrong, with any server text sanitized.
 pub const Diagnostic = @import("../term/text.zig").Message(1024);
 
-/// How a download shows its progress.
 pub const Progress = union(enum) {
-    /// A line on a terminal (the caller only passes one when stderr is a
-    /// TTY): `downloading <label>  N KiB / M KiB`, cleared when done.
     line: Line,
-    /// Counters another thread reads (the TUI's install box).
     counters: *Counters,
 
     pub const Line = struct {
@@ -54,17 +30,13 @@ pub const Progress = union(enum) {
     };
 };
 
-/// Bytes of the current download, updated every tick once connected.
-/// `total` is 0 while unknown. Each `get` starts them from 0.
 pub const Counters = struct {
     received: std.atomic.Value(u64) = .init(0),
     total: std.atomic.Value(u64) = .init(0),
 };
 
 pub const Result = struct {
-    /// A 2xx status, or `.not_found` (whose body is discarded).
     status: http.Status,
-    /// `Last-Modified` in seconds since the epoch, if present and parseable.
     last_modified: ?u64 = null,
 };
 
@@ -77,11 +49,8 @@ pub const GetError = error{
     TooLarge,
     ConnectTimeout,
     StallTimeout,
-    /// The system certificate store failed to load. Never retried without it.
     CertificateBundleLoadFailure,
-    /// Any other network, TLS or protocol failure; the diagnostic names it.
     RequestFailed,
-    /// The sink failed (e.g. a disk write).
     SinkFailed,
     ConcurrencyUnavailable,
     OutOfMemory,
@@ -90,8 +59,6 @@ pub const GetError = error{
 
 pub const url_rule = "only https:// URLs are allowed, or http:// to 127.0.0.1 or [::1]";
 
-/// HTTPS, or `http://` to the literal loopback addresses (for tests).
-/// `localhost` is refused: a hosts-file entry could point it elsewhere.
 pub fn checkUrl(url: []const u8) error{ InvalidUrl, UrlRefused }!void {
     if (url.len > max_url_len) return error.InvalidUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
@@ -105,9 +72,6 @@ pub fn checkUrl(url: []const u8) error{ InvalidUrl, UrlRefused }!void {
     return error.UrlRefused;
 }
 
-/// A redirect target is allowed if it passes `checkUrl` and keeps the
-/// original scheme, so HTTPS stays HTTPS and a loopback start stays on
-/// loopback.
 fn checkHop(original: []const u8, next: []const u8) bool {
     checkUrl(next) catch return false;
     const a = std.Uri.parse(original) catch return false;
@@ -115,14 +79,10 @@ fn checkHop(original: []const u8, next: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a.scheme, b.scheme);
 }
 
-/// What the request task shares with the polling caller.
 const Live = struct {
-    /// False while connecting (including TLS), true once a request is open.
     connected: std.atomic.Value(bool) = .init(false),
-    /// Bumped on every sign of life: a connection, a head, body bytes.
     activity: std.atomic.Value(u64) = .init(0),
     received: std.atomic.Value(u64) = .init(0),
-    /// `Content-Length` of the final response, 0 if unknown.
     total: std.atomic.Value(u64) = .init(0),
 
     fn bump(l: *Live) void {
@@ -138,7 +98,6 @@ opts: Options,
 
 const Fetcher = @This();
 
-/// `f` must not move after `init`.
 pub fn init(f: *Fetcher, gpa: std.mem.Allocator, io: Io, opts: Options) !void {
     f.* = .{
         .gpa = gpa,
@@ -156,11 +115,6 @@ pub fn deinit(f: *Fetcher) void {
     f.arena.deinit();
 }
 
-/// GETs `url` into `sink`, failing past `max_bytes`. A 404 is a result, not
-/// an error; any other non-2xx status is `HttpStatus`. On error `diag` holds
-/// the reason, for the caller to report and log (it isn't logged here).
-/// `sink` is written from another task, so the caller must not touch it
-/// until this returns.
 pub fn get(
     f: *Fetcher,
     url: []const u8,
@@ -174,14 +128,10 @@ pub fn get(
         return err;
     };
 
-    const U = union(enum) {
-        done: GetError!Result,
-        tick: Io.Cancelable!void,
-    };
     var live: Live = .{};
-    var buf: [2]U = undefined;
-    var sel: Io.Select(U) = .init(f.io, &buf);
-    defer sel.cancelDiscard();
+    var buf: [2]Event = undefined;
+    var sel: Io.Select(Event) = .init(f.io, &buf);
+    defer finishTask(&sel);
     sel.concurrent(.done, run, .{ f, url, sink, max_bytes, &live, diag }) catch {
         diag.set("{f}: cannot start the download task", .{text.redacted(url)});
         return error.ConcurrencyUnavailable;
@@ -204,8 +154,7 @@ pub fn get(
             .done => |r| return r,
             .tick => {
                 if (f.opts.cancel) |c| if (c.load(.acquire)) {
-                    // Wait for the task to finish before returning.
-                    sel.cancelDiscard();
+                    finishTask(&sel);
                     log.info("{f}: canceled", .{text.redacted(url)});
                     return error.Canceled;
                 };
@@ -218,8 +167,7 @@ pub fn get(
                 const connected = live.connected.load(.acquire);
                 const limit = if (connected) f.opts.stall_timeout else f.opts.connect_timeout;
                 if (since.durationTo(now).nanoseconds > limit.nanoseconds) {
-                    // Wait for the task to finish before writing `diag`.
-                    sel.cancelDiscard();
+                    finishTask(&sel);
                     const ms = limit.toMilliseconds();
                     if (connected) {
                         diag.set("{f}: no data for {d} ms (stall timeout)", .{ text.redacted(url), ms });
@@ -244,12 +192,20 @@ pub fn get(
     }
 }
 
+const Event = union(enum) {
+    done: GetError!Result,
+    tick: Io.Cancelable!void,
+};
+
+fn finishTask(sel: *Io.Select(Event)) void {
+    sel.cancelDiscard();
+}
+
 fn sleepTick(io: Io) Io.Cancelable!void {
     return io.sleep(tick, .awake);
 }
 
 fn drawProgress(p: Progress.Line, received: u64, total: u64) void {
-    // Progress is cosmetic: a failed write to stderr is ignored.
     if (total != 0) {
         p.out.print("\r\x1b[2Kdownloading {f}  {d} KiB / {d} KiB", .{ text.sanitized(p.label), received / 1024, total / 1024 }) catch {};
     } else {
@@ -263,7 +219,6 @@ fn clearProgress(out: *Writer) void {
     out.flush() catch {};
 }
 
-/// The request task: every hop, then the body of the final response.
 fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live, diag: *Diagnostic) GetError!Result {
     var hop_bufs: [2][max_url_len]u8 = undefined;
     var current: []const u8 = url;
@@ -286,7 +241,6 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
             else => return failed(diag, current, err),
         };
         defer req.deinit();
-        // A core zip is already compressed; ask for it as is.
         req.accept_encoding = @splat(false);
         req.accept_encoding[@backingInt(http.ContentEncoding.identity)] = true;
         live.connected.store(true, .release);
@@ -359,7 +313,6 @@ fn run(f: *Fetcher, url: []const u8, sink: *Writer, max_bytes: u64, live: *Live,
     }
 }
 
-/// The error behind a `ReadFailed`/`WriteFailed` on the request's connection.
 fn connectionError(req: *http.Client.Request, fallback: anyerror) anyerror {
     const conn = req.connection orelse return fallback;
     return conn.getReadError() orelse fallback;
@@ -381,7 +334,6 @@ fn sinkFailed(diag: *Diagnostic, url: []const u8, capped: *const Capped, max_byt
     return error.SinkFailed;
 }
 
-/// Resolves `location` against `base` into `out`, or null if it can't be.
 fn resolve(base: []const u8, location: []const u8, out: *[max_url_len]u8) ?[]const u8 {
     const base_uri = std.Uri.parse(base) catch return null;
     var scratch: [max_url_len * 2]u8 = undefined;
@@ -394,11 +346,9 @@ fn resolve(base: []const u8, location: []const u8, out: *[max_url_len]u8) ?[]con
     return w.buffered();
 }
 
-/// An IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) in seconds since the
-/// epoch, or null for anything else.
 fn parseHttpDate(s: []const u8) ?u64 {
     var it = std.mem.tokenizeScalar(u8, s, ' ');
-    _ = it.next() orelse return null; // day name
+    _ = it.next() orelse return null;
     const day = std.fmt.parseInt(u8, it.next() orelse return null, 10) catch return null;
     const mon_s = it.next() orelse return null;
     const year = std.fmt.parseInt(u16, it.next() orelse return null, 10) catch return null;
@@ -414,7 +364,7 @@ fn parseHttpDate(s: []const u8) ?u64 {
     const mm = std.fmt.parseInt(u8, time[3..5], 10) catch return null;
     const ss = std.fmt.parseInt(u8, time[6..8], 10) catch return null;
     if (year < 1970 or day < 1 or day > 31 or hh > 23 or mm > 59 or ss > 60) return null;
-    // Days from civil (Howard Hinnant), for dates from 1970.
+    // https://howardhinnant.github.io/date_algorithms.html#days_from_civil
     const y: i64 = @as(i64, year) - @intFromBool(month <= 2);
     const era = @divFloor(y, 400);
     const yoe = y - era * 400;
@@ -424,8 +374,6 @@ fn parseHttpDate(s: []const u8) ?u64 {
     const days = era * 146097 + doe - 719468;
     return @intCast(days * 86400 + @as(i64, hh) * 3600 + @as(i64, mm) * 60 + ss);
 }
-
-// ---- tests ------------------------------------------------------------------
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
@@ -512,7 +460,6 @@ test "200 with Last-Modified, and 404" {
     const nf = try h.get("/gone", 1024);
     try testing.expectEqual(http.Status.not_found, nf.status);
     try testing.expectEqualStrings("", h.out.written());
-    // The connection is reused and still works after a 404.
     _ = try h.get("/a.zip", 1024);
     try testing.expectEqual(2, h.server.hits("/a.zip"));
 }
@@ -560,7 +507,6 @@ test "redirects: followed on loopback, refused off it, at most 3" {
 }
 
 test "an https→http redirect is refused before it is followed" {
-    // No TLS server here, so this checks the rule the hop loop applies.
     try testing.expect(!checkHop("https://buildbot.libretro.com/nightly/x.zip", "http://buildbot.libretro.com/nightly/x.zip"));
     try testing.expect(!checkHop("https://buildbot.libretro.com/x", "http://127.0.0.1/x"));
 }
@@ -583,8 +529,6 @@ test "a stalled body hits the stall timeout" {
     const start = Io.Timestamp.now(testing.io, .awake);
     try testing.expectError(error.StallTimeout, f.get(server.url(&buf, "/stall"), &out.writer, 1 << 20, null, &diag));
     const elapsed = start.durationTo(Io.Timestamp.now(testing.io, .awake)).toMilliseconds();
-    // Not early. No upper bound: the route stalls for an hour, so without
-    // the timeout the test would hang until --test-timeout (D14).
     try testing.expect(elapsed >= 200);
     try testing.expect(std.mem.find(u8, diag.message(), "stall timeout") != null);
 }
@@ -662,7 +606,6 @@ test "counters advance, and cancel stops a stalled download" {
 
     const Canceler = struct {
         fn run(c: *Counters, flag: *std.atomic.Value(bool)) void {
-            // Cancel once the counters show the first 3 KiB.
             while (c.received.load(.acquire) < 3072) std.Thread.yield() catch {};
             flag.store(true, .release);
         }

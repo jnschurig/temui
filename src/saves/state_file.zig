@@ -1,30 +1,12 @@
-//! The save-state file format (D11). Little-endian:
-//!
-//!     "TEMUISTA"          magic, 8 bytes
-//!     u32                 format version (1)
-//!     u32                 header length, from the start of the file
-//!     i64                 save time, Unix seconds
-//!     u64                 ROM hash (`rom_hash.zig`)
-//!     u64                 payload length
-//!     u16 + bytes         core name
-//!     u16 + bytes         core version
-//!     payload             `retro_serialize` output, from the header length on
-//!
-//! The header length lets a later version add fields an older temui skips.
-
 const std = @import("std");
 const Io = std.Io;
 
 const magic = "TEMUISTA";
 const version: u32 = 1;
 
-/// Magic to payload length.
 const fixed_len = magic.len + 4 + 4 + 8 + 8 + 8;
-/// Core names and versions longer than this are cut short.
 const max_text = 255;
-/// The longest version-1 header.
 const max_header = fixed_len + 2 * (2 + max_text);
-/// Headers longer than this are refused as bad (a corrupt length).
 const max_header_read = 64 * 1024;
 
 pub const Header = struct {
@@ -35,7 +17,6 @@ pub const Header = struct {
     core_version: []const u8,
 };
 
-/// Writes `h`'s header (its `payload_len` is `payload.len`) then `payload`.
 fn encode(w: *Io.Writer, h: Header, payload: []const u8) Io.Writer.Error!void {
     var hp = h;
     hp.payload_len = payload.len;
@@ -43,7 +24,6 @@ fn encode(w: *Io.Writer, h: Header, payload: []const u8) Io.Writer.Error!void {
     try w.writeAll(payload);
 }
 
-/// Writes `h`'s header only, `h.payload_len` included: `headerLen(h)` bytes.
 pub fn encodeHeader(w: *Io.Writer, h: Header) Io.Writer.Error!void {
     const name = h.core_name[0..@min(h.core_name.len, max_text)];
     const ver = h.core_version[0..@min(h.core_version.len, max_text)];
@@ -59,17 +39,14 @@ pub fn encodeHeader(w: *Io.Writer, h: Header) Io.Writer.Error!void {
     try w.writeAll(ver);
 }
 
-/// The encoded header's length for `h`'s core strings.
 pub fn headerLen(h: Header) usize {
     return encodedLen(h, 0);
 }
 
-/// The encoded size of a state with `h`'s core strings and `payload_len`.
 fn encodedLen(h: Header, payload_len: usize) usize {
     return fixed_len + 2 + @min(h.core_name.len, max_text) + 2 + @min(h.core_version.len, max_text) + payload_len;
 }
 
-/// Encodes into a new buffer owned by the caller.
 pub fn encodeAlloc(gpa: std.mem.Allocator, h: Header, payload: []const u8) error{OutOfMemory}![]u8 {
     const buf = try gpa.alloc(u8, encodedLen(h, payload.len));
     var w: Io.Writer = .fixed(buf);
@@ -82,14 +59,9 @@ pub const DecodeError = error{ BadHeader, Truncated };
 
 pub const Decoded = struct {
     header: Header,
-    /// Where the payload starts.
     header_len: u32,
 };
 
-/// Reads the header from a file's first bytes (`bytes` may hold all of it,
-/// or only the start: at least `max_header` bytes, or the whole file if
-/// shorter). Core strings point into `bytes`. `Truncated` means the header
-/// itself is cut short; `checkLength` checks the payload.
 pub fn decodeHeader(bytes: []const u8) DecodeError!Decoded {
     if (bytes.len < magic.len) return if (std.mem.startsWith(u8, magic, bytes) and bytes.len > 0) error.Truncated else error.BadHeader;
     if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return error.BadHeader;
@@ -118,15 +90,12 @@ fn takeText(r: *Io.Reader) DecodeError![]const u8 {
     return r.take(n) catch error.Truncated;
 }
 
-/// Whether a file of `file_len` bytes holds all of `d`'s payload. A longer
-/// file is refused too: it isn't what was written.
 pub fn checkLength(d: Decoded, file_len: u64) DecodeError!void {
     const want = @as(u64, d.header_len) +| d.header.payload_len;
     if (file_len < want) return error.Truncated;
     if (file_len > want) return error.BadHeader;
 }
 
-/// What a state must match to be loaded.
 pub const Expected = struct {
     rom_hash: u64,
     core_name: []const u8,
@@ -135,22 +104,17 @@ pub const Expected = struct {
 
 pub const Check = enum {
     ok,
-    /// Loads, with a warning.
     core_version_differs,
     other_rom,
     other_core,
 };
 
-/// Compares a decoded header with the loaded game. The ROM is checked
-/// first: a state from another game says so whatever its core.
 pub fn check(h: Header, e: Expected) Check {
     if (h.rom_hash != e.rom_hash) return .other_rom;
     if (!std.mem.eql(u8, h.core_name, e.core_name[0..@min(e.core_name.len, max_text)])) return .other_core;
     if (!std.mem.eql(u8, h.core_version, e.core_version[0..@min(e.core_version.len, max_text)])) return .core_version_differs;
     return .ok;
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -170,7 +134,6 @@ test "a state round-trips" {
     try testing.expectEqualStrings("1.63 abc", d.header.core_version);
     try testing.expectEqualStrings("payload!", bytes[d.header_len..]);
     try checkLength(d, bytes.len);
-    // Decoding from the file's start only (the header) works too.
     const d2 = try decodeHeader(bytes[0..d.header_len]);
     try testing.expectEqual(d.header_len, d2.header_len);
 }
@@ -189,14 +152,12 @@ test "corrupt and short files are refused" {
     try testing.expectError(error.Truncated, checkLength(d, bytes.len - 1));
     try testing.expectError(error.BadHeader, checkLength(d, bytes.len + 1));
 
-    // A header length past the strings, or absurdly long.
     const bad = try gpa.dupe(u8, bytes);
     defer gpa.free(bad);
     std.mem.writeInt(u32, bad[12..16], 10, .little);
     try testing.expectError(error.BadHeader, decodeHeader(bad));
     std.mem.writeInt(u32, bad[12..16], 1 << 30, .little);
     try testing.expectError(error.BadHeader, decodeHeader(bad));
-    // Version 0 is never written.
     @memcpy(bad, bytes);
     std.mem.writeInt(u32, bad[8..12], 0, .little);
     try testing.expectError(error.BadHeader, decodeHeader(bad));
@@ -207,7 +168,6 @@ test "a longer header from a later version is skipped" {
     const bytes = try encodeAlloc(gpa, sample, "data");
     defer gpa.free(bytes);
     const d = try decodeHeader(bytes);
-    // Insert 6 bytes of future fields after the strings.
     var later: std.ArrayList(u8) = .empty;
     defer later.deinit(gpa);
     try later.appendSlice(gpa, bytes[0..d.header_len]);

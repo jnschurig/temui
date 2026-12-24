@@ -1,29 +1,21 @@
-//! Input that clients sent ahead of time (`set_input`), by the frame it is
-//! for. An entry is in effect for its frame and every later one, until the
-//! port's next. `Engine` takes what is due right before each frame.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const host = @import("../libretro/host.zig");
 
 const InputQueue = @This();
 
-/// The most entries waiting, over all ports.
 pub const cap = 4096;
 
-/// Every port's button state.
 pub const Ports = [host.max_ports]host.Buttons;
 
 const Entry = struct {
     frame: u64,
-    /// 0-based, below `host.max_ports`.
     port: u8,
     buttons: host.Buttons,
 };
 
 pub const PutError = error{ FrameInPast, QueueFull, OutOfMemory };
 
-/// By frame; `entries.items[0..start]` are taken already.
 entries: std.ArrayList(Entry) = .empty,
 start: usize = 0,
 
@@ -32,19 +24,15 @@ pub fn deinit(q: *InputQueue, gpa: Allocator) void {
     q.* = undefined;
 }
 
-/// Entries waiting.
 pub fn len(q: *const InputQueue) usize {
     return q.entries.items.len - q.start;
 }
 
-/// Queues `buttons` on `port` for `frame` (null: the next one), replacing
-/// what the port had for that frame. `last_run` is the last frame run.
 pub fn put(q: *InputQueue, gpa: Allocator, last_run: u64, port: u8, buttons: host.Buttons, frame: ?u64) PutError!void {
     std.debug.assert(port < host.max_ports);
     const f = frame orelse last_run + 1;
     if (f <= last_run) return error.FrameInPast;
 
-    // From the end: scripts mostly queue in order.
     var at = q.entries.items.len;
     while (at > q.start and q.entries.items[at - 1].frame >= f) {
         at -= 1;
@@ -63,8 +51,6 @@ pub fn put(q: *InputQueue, gpa: Allocator, last_run: u64, port: u8, buttons: hos
     try q.entries.insert(gpa, at, .{ .frame = f, .port = port, .buttons = buttons });
 }
 
-/// Takes the entries due by `frame` and puts them into `ports`, which then
-/// holds the state in effect for it.
 pub fn take(q: *InputQueue, frame: u64, ports: *Ports) void {
     while (q.start < q.entries.items.len) {
         const e = q.entries.items[q.start];
@@ -75,8 +61,6 @@ pub fn take(q: *InputQueue, frame: u64, ports: *Ports) void {
     q.entries.clearRetainingCapacity();
     q.start = 0;
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -133,7 +117,6 @@ test "the same port and frame again replaces, even when full" {
     try q.put(gpa, 0, 0, pressed(9), 1);
     try testing.expectEqual(cap, q.len());
 
-    // Taking one makes room for one.
     var ports: Ports = @splat(@splat(false));
     q.take(1, &ports);
     try testing.expectEqual(pressed(9), ports[0]);
@@ -146,7 +129,6 @@ test "queueing ahead forever keeps the buffer small" {
     var q: InputQueue = .{};
     defer q.deinit(gpa);
     var ports: Ports = @splat(@splat(false));
-    // Always 8 waiting, so it is never empty.
     for (1..9) |f| try q.put(gpa, 0, 0, pressed(f % 16), f);
     for (1..50_000) |f| {
         q.take(f, &ports);

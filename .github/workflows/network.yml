@@ -1,13 +1,9 @@
-# Installs a real core from the libretro buildbot on every runner, to check
-# that TLS (certificate loading) and the download/verify/pin path work per OS.
-# The main CI stays offline (D14); this is the only workflow that touches the
-# network.
 name: Network
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+    - cron: "17 6 * * 1"
   pull_request:
     paths:
       - .github/workflows/network.yml
@@ -48,6 +44,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Build
         run: zig build
@@ -65,7 +62,6 @@ jobs:
         if: matrix.target == 'windows-aarch64'
         run: |
           set -uo pipefail
-          # The default shell runs with -e, so capture the expected failure.
           code=0
           zig-out/bin/temui core install snes 2> "$RUNNER_TEMP/err.txt" || code=$?
           cat "$RUNNER_TEMP/err.txt"

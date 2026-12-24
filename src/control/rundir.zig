@@ -1,14 +1,3 @@
-//! The runtime directory (D5): where instances register, one per user. It
-//! holds each instance's lock, socket, metadata and frame file
-//! (`registry.zig`), so only its owner may get in: temui creates it 0700 and
-//! refuses one that isn't private.
-//!
-//! - Linux: `$XDG_RUNTIME_DIR/temui`, else `/tmp/temui-<uid>`.
-//! - macOS: `$TMPDIR/temui` (per user, under `/var/folders`), else
-//!   `/tmp/temui-<uid>`.
-//! - Windows: `%LOCALAPPDATA%\temui\run`, private through the profile's ACL.
-//! - `TEMUI_RUNTIME_DIR` replaces all of these.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -23,9 +12,7 @@ const registry = @import("registry.zig");
 const os = builtin.os.tag;
 const is_windows = os == .windows;
 
-/// The runtime directory, open for iteration.
 pub const RunDir = struct {
-    /// Absolute and normalized.
     path: []u8,
     dir: Io.Dir,
 
@@ -36,24 +23,16 @@ pub const RunDir = struct {
     }
 };
 
-/// Why there is no usable runtime directory. `{f}` writes it as a sentence.
 pub const Failure = struct {
-    /// The directory, or the variable's value when that is what's wrong.
-    /// Free with `deinit`.
     path: []u8,
     why: Why,
 
     pub const Why = union(enum) {
-        /// Windows: `LOCALAPPDATA` is unset.
         no_base,
-        /// `TEMUI_RUNTIME_DIR` isn't an absolute path.
         relative,
-        /// A socket in it wouldn't fit `sun_path`.
         too_long,
         not_a_directory,
-        /// Owned by this user id.
         not_ours: u32,
-        /// Others may get in, by this mode.
         open_to_others: u32,
         failed: anyerror,
     };
@@ -76,11 +55,10 @@ pub const Failure = struct {
     }
 };
 
-fn Result(comptime T: type) type {
+fn Result(T: type) type {
     return union(enum) { ok: T, err: Failure };
 }
 
-/// The runtime directory for this process, created if needed and checked.
 pub fn open(gpa: Allocator, io: Io, env: dirs.Env) Allocator.Error!Result(RunDir) {
     return switch (try runtimeDir(gpa, os, env, currentUid())) {
         .err => |f| .{ .err = f },
@@ -88,9 +66,6 @@ pub fn open(gpa: Allocator, io: Io, env: dirs.Env) Allocator.Error!Result(RunDir
     };
 }
 
-/// Where the runtime directory is, allocated with `gpa`. Pure. A default
-/// too long for a socket path falls back to `/tmp/temui-<uid>`; a
-/// `TEMUI_RUNTIME_DIR` never does, as whoever set it looks for it there.
 pub fn runtimeDir(gpa: Allocator, target: Os, env: dirs.Env, uid: u32) Allocator.Error!Result([]u8) {
     if (dirs.nonEmpty(env.temui_runtime_dir)) |p| {
         if (!fs_path.isAbsolute(p, target)) return failure(try gpa.dupe(u8, p), .relative);
@@ -110,7 +85,6 @@ pub fn runtimeDir(gpa: Allocator, target: Os, env: dirs.Env, uid: u32) Allocator
             gpa.free(dir);
         }
     }
-    // Always short enough.
     return .{ .ok = try gpa.print("/tmp/temui-{d}", .{uid}) };
 }
 
@@ -118,15 +92,11 @@ fn failure(path: []u8, why: Failure.Why) Result([]u8) {
     return .{ .err = .{ .path = path, .why = why } };
 }
 
-/// Whether the path of a socket in `dir` fits `sun_path`, with its
-/// terminating NUL.
 fn fits(dir: []const u8, target: Os) bool {
     const sun_path: usize = if (target == .macos) 104 else 108;
     return dir.len + 1 + registry.socket_name_len < sun_path;
 }
 
-/// Creates (0700) and opens `path`, which it takes over, and checks that it
-/// is a directory only this user can enter.
 fn openPath(io: Io, path: []u8) Result(RunDir) {
     const dir = openChecked(io, path) catch |err| return .{ .err = .{ .path = path, .why = .{ .failed = err } } };
     return switch (dir) {
@@ -141,19 +111,15 @@ fn openChecked(io: Io, path: []const u8) !union(enum) { ok: Io.Dir, refused: Fai
         try cwd.createDirPath(io, path);
         return .{ .ok = try cwd.openDir(io, path, .{ .iterate = true }) };
     }
-    // Only the last component: its parent is the system's to make.
     cwd.createDir(io, path, .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => |e| return e,
     };
-    // Not through a symlink: in /tmp anyone can plant one, to a private
-    // directory of ours that isn't a runtime directory.
     const dir = cwd.openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.NotDir, error.SymLinkLoop => return .{ .refused = .not_a_directory },
         else => |e| return e,
     };
     errdefer dir.close(io);
-    // The open directory's, so nothing can change in between.
     const st = try dirOwner(dir);
     if (refusal(st, currentUid())) |why| {
         dir.close(io);
@@ -170,10 +136,8 @@ fn refusal(o: Owner, uid: u32) ?Failure.Why {
     return null;
 }
 
-/// POSIX. `Io.Dir.stat` leaves out the owner.
 fn dirOwner(dir: Io.Dir) error{Unexpected}!Owner {
     if (os == .linux) {
-        // The system call: glibc has no `fstat` symbol before 2.33.
         const linux = std.os.linux;
         var st: linux.Statx = undefined;
         const rc = linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, .{ .MODE = true, .UID = true }, &st);
@@ -188,8 +152,6 @@ fn dirOwner(dir: Io.Dir) error{Unexpected}!Owner {
 fn currentUid() u32 {
     return if (is_windows) 0 else std.c.getuid();
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const tmp_paths = @import("../testing/tmp.zig");
@@ -218,7 +180,6 @@ fn expectRefused(want: []const u8, target: Os, env: dirs.Env) !void {
     }
 }
 
-/// Frees `f`.
 fn expectMessage(want: []const u8, f: Failure) !void {
     defer f.deinit(testing.allocator);
     const got = try testing.allocator.print("{f}", .{f});
@@ -255,7 +216,6 @@ test "TEMUI_RUNTIME_DIR overrides, and must be absolute" {
 }
 
 test "a directory too long for a socket path falls back, an override fails" {
-    // `<dir>/temui/abcdef.sock` and a NUL just fit, then don't.
     for ([_]struct { Os, usize }{ .{ .linux, 108 }, .{ .macos, 104 } }) |c| {
         const target, const sun_path = c;
         const longest = sun_path - 1 - "/abcdef.sock".len;
@@ -334,7 +294,6 @@ test "open refuses what isn't a private directory of ours" {
     try expectOpenRefused(&tmp, "link", .not_a_directory);
     try expectOpenRefused(&tmp, "no/parent", .failed);
 
-    // Another user's can't be made here without being root.
     try testing.expectEqual(Failure.Why{ .not_ours = 0 }, refusal(.{ .uid = 0, .mode = 0o40700 }, 501).?);
     try testing.expectEqual(Failure.Why{ .open_to_others = 0o710 }, refusal(.{ .uid = 501, .mode = 0o40710 }, 501).?);
     try testing.expectEqual(null, refusal(.{ .uid = 501, .mode = 0o40700 }, 501));

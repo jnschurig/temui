@@ -1,5 +1,3 @@
-//! `temui ls`: every live instance and what it is doing, as a table or JSON.
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -14,13 +12,10 @@ const rundir = @import("rundir.zig");
 const Cell = table.Cell;
 const ascii = Cell.ascii;
 
-/// For each step of asking an instance (`client.list`). Short: they are all
-/// asked at once, and one that hangs shouldn't hold up the list.
 const timeout: Io.Duration = .fromSeconds(1);
 
 const max_name_cells = 32;
 
-/// The exit status: 1 when there is no usable runtime directory.
 pub fn run(gpa: Allocator, io: Io, env: dirs.Env, json: bool, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
     var dir = switch (try rundir.open(gpa, io, env)) {
         .ok => |r| r,
@@ -39,8 +34,6 @@ pub fn run(gpa: Allocator, io: Io, env: dirs.Env, json: bool, stdout: *Io.Writer
     return 0;
 }
 
-/// One object per instance: `info`'s result, and `status`. One that can't be
-/// asked has the fields its metadata knows.
 fn writeJson(w: *Io.Writer, items: []const client.Listed) Io.Writer.Error!void {
     var jw: std.json.Stringify = .{ .writer = w, .options = .{ .whitespace = .indent_2 } };
     try jw.beginArray();
@@ -54,7 +47,6 @@ fn writeJson(w: *Io.Writer, items: []const client.Listed) Io.Writer.Error!void {
                 try jw.write(@field(i, name));
             },
             else => inline for (@typeInfo(registry.Metadata).@"struct".field_names) |name| {
-                // The file's own version, which says nothing here.
                 if (comptime std.mem.eql(u8, name, "version")) continue;
                 try jw.objectField(name);
                 try jw.write(@field(item.meta, name));
@@ -69,7 +61,6 @@ fn writeJson(w: *Io.Writer, items: []const client.Listed) Io.Writer.Error!void {
 const columns = [_][]const u8{ "id", "name", "pid", "kind", "system", "rom", "frame", "fps", "state", "speed", "viewers", "uptime" };
 const Row = [columns.len]Cell;
 
-/// `now` is Unix time, in seconds.
 fn writeTable(gpa: Allocator, w: *Io.Writer, items: []const client.Listed, now: i64) !void {
     if (items.len == 0) return w.writeAll("No instances are running. To start one: temui run --headless --detach --rom <path>\n");
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -98,7 +89,6 @@ fn rowFor(arena: Allocator, item: *const client.Listed, now: i64) !Row {
     set(&r, "kind", ascii(if (m.detached) try arena.print("{t} (detached)", .{m.kind}) else @tagName(m.kind)));
     if (m.system) |s| if (try Cell.clean(arena, s, max_name_cells)) |c| set(&r, "system", c);
     if (try Cell.clean(arena, Io.Dir.path.basename(m.rom), max_name_cells)) |c| set(&r, "rom", c);
-    // A clock set back since it started.
     var uptime: f64 = @floatFromInt(@max(now - m.started, 0));
     set(&r, "state", ascii(switch (item.state) {
         .unresponsive => "unresponsive",
@@ -117,20 +107,16 @@ fn rowFor(arena: Allocator, item: *const client.Listed, now: i64) !Row {
     return r;
 }
 
-// ---- Words `ctl` uses too --------------------------------------------------
-
 pub fn stateText(i: *const proto.Info) []const u8 {
     return if (i.covered) "covered" else if (i.paused) "paused" else "running";
 }
 
-/// `120`, or `120/600 (20%)` for a run with a limit.
 pub const Progress = struct {
     info: *const proto.Info,
 
     pub fn format(p: Progress, w: *Io.Writer) Io.Writer.Error!void {
         try w.print("{d}", .{p.info.frame});
         const limit = p.info.frame_limit orelse return;
-        // Down: 100% only when it is done.
         try w.print("/{d} ({d}%)", .{ limit, @as(u64, @intCast(@as(u128, p.info.frame) * 100 / @max(limit, 1))) });
     }
 };
@@ -146,7 +132,6 @@ pub const SpeedText = struct {
     }
 };
 
-/// The two largest units: `42s`, `3m 05s`, `2h 14m`, `3d 04h`.
 pub const Uptime = struct {
     seconds: f64,
 
@@ -158,8 +143,6 @@ pub const Uptime = struct {
         return w.print("{d}d {d:0>2}h", .{ s / 86400, s % 86400 / 3600 });
     }
 };
-
-// ---- Tests -----------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -239,7 +222,6 @@ test "the table: every state" {
         var rest = line;
         for (want) |cell| {
             if (cell.ptr == null_rom.ptr) {
-                // However the control character shows, it isn't sent.
                 try testing.expectEqual(null, std.mem.findScalar(u8, rest, 0x1b));
                 const end = std.mem.find(u8, rest, ".sfc").? + ".sfc".len;
                 rest = std.mem.trimStart(u8, rest[end..], " ");

@@ -1,15 +1,3 @@
-//! The config's keys, declared once: each key's path, doc line, what it
-//! accepts and how to read it (from `config.lua`'s value tree or from a
-//! dotted-key flag's text); `show` writes any key's value as Lua, by its
-//! type. Validation, the `--a.b` flags, the startup log of resolved values
-//! and the `config init` template all come from this table, so they can't
-//! drift apart.
-//!
-//! Validation is strict about types and values (all errors are collected,
-//! not only the first) and lenient about unknown keys, which are warnings
-//! with the nearest known key suggested, so a config written for a newer
-//! temui still loads.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -30,37 +18,21 @@ const lua = @import("lua.zig");
 const Value = lua.Value;
 const described = lua.described;
 
-/// How a flag's text becomes a value for `Key.apply`.
 const Text = enum {
-    /// Always a string.
     string,
-    /// `true` and `false` are booleans; anything else stays a string.
     boolean,
-    /// A decimal number (`2`, `-1`, `0.5`) is a number; anything else stays
-    /// a string, so `max` and `last` still reach the key.
     number,
 };
 
 pub const Key = struct {
-    /// `section.name`.
     path: []const u8,
-    /// One line, for the template and `--help`.
     doc: []const u8,
-    /// More for the template only: lines printed as comments after `doc`.
     note: ?[]const u8 = null,
-    /// What the key accepts, for messages: `expected <this>, got …`.
     expected: []const u8,
-    /// Settable as `--<path>`: false for keys whose value is a table.
     flag: bool = true,
     text: Text = .string,
-    /// Used by `run`, `saves` and `core` too; else only by `play` and bare
-    /// `temui`.
     all_commands: bool = false,
-    /// Used by `run` and `saves` too (not `core`): `saves.dir`, to find a
-    /// state by name.
     run_too: bool = false,
-    /// Sets the key in `ctx.cfg` from `v`, or returns `error.Invalid`
-    /// (with `ctx.detail` set for a problem inside a table).
     apply: *const fn (ctx: *Ctx, v: Value) Fail!void,
 
     pub fn section(k: Key) []const u8 {
@@ -75,43 +47,24 @@ pub const Key = struct {
 const Fail = error{ Invalid, OutOfMemory };
 
 pub const Options = struct {
-    /// For a leading `~` in paths.
     home: ?[]const u8 = null,
     os: Os = builtin.os.tag,
-    /// `validate` ends with `crossCheck`. Startup turns it off and checks
-    /// once flags are applied, so a flag can undo a clash in the file.
     cross_check: bool = true,
-    /// `controls.lua`'s own value, validated on its own (`validateControlsLua`):
-    /// an entry of the config's `controls` equal to its entry here came
-    /// through `require "controls"` and is skipped, so its problems are
-    /// reported once, against `controls.lua`.
     controls_lua: ?Value = null,
 };
 
-/// What an `apply` works with.
 const Ctx = struct {
     cfg: *Config,
-    /// Messages and other short-lived allocations.
     scratch: Allocator,
     opts: Options,
-    /// The key being applied.
     path: []const u8,
-    /// Before `path` in messages: the file, for a value from one other
-    /// than `config.lua` (`controls.lua: `, with `path` `snes`).
     label: []const u8 = "",
     warnings: *std.ArrayList([]const u8),
-    /// A problem inside the value, at `path ++ at`.
     detail: ?Detail = null,
-    /// Whole messages (`path ++ at: …`), for a key that reports several
-    /// problems at once; `apply` returns `error.Invalid` after adding any.
-    /// Only table keys use it (they are never flags, so `path` is the
-    /// prefix).
     errors: std.ArrayList([]const u8) = .empty,
 
-    /// `why`: a reason added after the value, in parentheses.
     pub const Detail = struct { at: []const u8, expected: []const u8, got: Value, why: ?[]const u8 = null };
 
-    /// Records a problem at `path ++ at` and returns `error.Invalid`.
     fn invalid(ctx: *Ctx, at: []const u8, expected: []const u8, got: Value) Fail {
         ctx.detail = .{ .at = at, .expected = expected, .got = got };
         return error.Invalid;
@@ -121,7 +74,6 @@ const Ctx = struct {
         try ctx.warnings.append(ctx.scratch, try ctx.scratch.print(fmt, args));
     }
 
-    /// Adds `path ++ at: <message>` to `errors`.
     fn fail(ctx: *Ctx, at: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         const m = try ctx.scratch.print(fmt, args);
         try ctx.errors.append(ctx.scratch, try ctx.scratch.print("{s}{s}{s}: {s}", .{ ctx.label, ctx.path, at, m }));
@@ -221,7 +173,6 @@ pub const keys = [_]Key{
     controlsKey(.retropad),
 };
 
-/// The top-level tables, in `keys` order.
 pub const sections = blk: {
     var out: []const []const u8 = &.{};
     for (keys) |k| {
@@ -233,25 +184,17 @@ pub const sections = blk: {
     break :blk out;
 };
 
-/// The index of the key at `path` in `keys`.
 pub fn find(path: []const u8) ?usize {
     for (keys, 0..) |k, i| if (std.mem.eql(u8, k.path, path)) return i;
     return null;
 }
 
 const Report = struct {
-    /// `key.path: expected …, got …`, in key order.
     errors: []const []const u8,
-    /// Unknown keys, each with the nearest known key when there is one.
     warnings: []const []const u8,
-    /// The systems in the config's `controls` skipped as equal to
-    /// `Options.controls_lua`'s.
     via_controls_lua: std.EnumSet(map.System) = .empty,
 };
 
-/// Applies `root`, the value `config.lua` returned, to `cfg`, marking each
-/// key it sets as `.config`. Messages are allocated in `scratch`. With
-/// errors, `cfg` is partly applied and should not be used.
 pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Allocator.Error!Report {
     var errors: std.ArrayList([]const u8) = .empty;
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -278,8 +221,6 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
             continue;
         }
         const own: ?Value = if (std.mem.eql(u8, sec, "controls")) opts.controls_lua else null;
-        // `controls = require "controls"` with a module that returned no
-        // table: `controls.lua`'s own message covers it.
         if (own != null and own.?.eql(e.value) and e.value != .table) continue;
         if (e.value != .table) {
             try errors.append(scratch, try scratch.print("{s}: expected a table, got {f}", .{ sec, described(e.value) }));
@@ -310,9 +251,6 @@ pub fn validate(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Al
     return .{ .errors = errors.items, .warnings = warnings.items, .via_controls_lua = via };
 }
 
-/// Validates `root`, the value `controls.lua` returns run alone, into
-/// `cfg.controls_lua`. Messages read `controls.lua: snes[2].keys.a: …`.
-/// Reserved keys are left to `crossCheck`.
 pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: Options) Allocator.Error!Report {
     var errors: std.ArrayList([]const u8) = .empty;
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -331,7 +269,6 @@ pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: 
             try warnings.append(scratch, try unknownKey(scratch, try scratch.print(controls_label ++ "{s}", .{e.key.string}), e.key.string, &system_names));
             continue;
         };
-        // Into a scratch config: only the mapping is kept.
         var tmp: Config = .{};
         if (try applyOne(&tmp, scratch, controlsIndex(sys), e.value, opts, &warnings, &errors, .{ .prefix = controls_label ++ "", .label = controls_label, .path = e.key.string }))
             own.set(sys, tmp.controlsFor(sys).*);
@@ -339,7 +276,6 @@ pub fn validateControlsLua(cfg: *Config, scratch: Allocator, root: Value, opts: 
     return .{ .errors = errors.items, .warnings = warnings.items };
 }
 
-/// Before a message about `controls.lua`'s value.
 const controls_label = @import("../controls/file.zig").name ++ ": ";
 
 const system_names = blk: {
@@ -349,23 +285,17 @@ const system_names = blk: {
     break :blk out;
 };
 
-/// `config.lua`'s value layered over `controls.lua`'s (null: no such file):
-/// `controls.lua` is validated alone first, then the config, skipping what
-/// came through `require "controls"` unchanged, which takes `controls.lua`'s
-/// mapping. `requires` says whether the config asked for the module.
 pub fn validateLayered(cfg: *Config, scratch: Allocator, root: Value, controls_lua: ?Value, requires: bool, opts: Options) Allocator.Error!Report {
     cfg.requires_controls = requires;
     var own_report: Report = .{ .errors = &.{}, .warnings = &.{} };
     if (controls_lua) |v| own_report = try validateControlsLua(cfg, scratch, v, opts);
     var o = opts;
     o.controls_lua = controls_lua;
-    // Cross-checked once both are in.
     o.cross_check = false;
     const report = try validate(cfg, scratch, root, o);
     var it = report.via_controls_lua.iterator();
     while (it.next()) |sys| {
         const own = cfg.controls_lua orelse break;
-        // Invalid in controls.lua: its errors are already reported.
         const m = own.get(sys) orelse continue;
         cfg.controlsForMut(sys).* = m;
         cfg.source[controlsIndex(sys)] = .config;
@@ -382,10 +312,6 @@ pub fn validateLayered(cfg: *Config, scratch: Allocator, root: Value, controls_l
     return .{ .errors = errors.items, .warnings = warnings.items, .via_controls_lua = report.via_controls_lua };
 }
 
-/// Applies `<flag> text` to `keys[i]`, marking the key as `.flag`. `flag`
-/// is the option as typed: `--emulation.speed` or an alias such as
-/// `--speed`. Returns null, or the message: `--speed: expected …, got
-/// "fast"`. Call `crossCheck` once every flag is applied.
 pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, flag: []const u8, opts: Options) Allocator.Error!?[]const u8 {
     std.debug.assert(keys[i].flag);
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -395,8 +321,6 @@ pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, f
     return null;
 }
 
-/// Resets every key that isn't `all_commands` or `run_too` to its
-/// default: what `run` and `saves` keep of a config file.
 pub fn keepRunKeys(cfg: *Config) void {
     const defaults: Config = .{};
     inline for (keys, 0..) |k, i| if (!k.all_commands and !k.run_too) {
@@ -406,15 +330,8 @@ pub fn keepRunKeys(cfg: *Config) void {
     cfg.controls_from = defaults.controls_from;
 }
 
-/// Checks across keys, once every key is applied: the messages, empty when
-/// there are none. The leader, the mode key and the quick save and load
-/// keys must all differ, and no game binding the config wrote may be a
-/// reserved key (one of those, a speed key, Esc). The built-in bindings a
-/// leader shadows are only a notice (`conflicts.find`), and controls.lua's
-/// are warnings (`shadowedInControlsLua`).
 pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    // The first is named first in the message.
     const pairs = [_][2]keyname.Reserved.Which{
         .{ .leader, .mode_key },
         .{ .quick_save, .leader },
@@ -432,14 +349,6 @@ pub fn crossCheck(cfg: *const Config, scratch: Allocator) Allocator.Error![]cons
     return out.items;
 }
 
-/// controls.lua's bindings on reserved keys, once every key is applied,
-/// whether or not the config uses it: warnings, never errors. temui writes
-/// the file and its screen refuses reserved keys, so such a binding comes
-/// from elsewhere: a default kept where the leader covers it, or a leader
-/// changed since (`--input.leader` for one session, or `run`, which keeps
-/// the default leader). The reserved key acts first in game mode, so the
-/// binding only does nothing; an error would stop temui over a file its own
-/// screen wrote.
 pub fn shadowedInControlsLua(cfg: *const Config, scratch: Allocator) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const own = cfg.controls_lua orelse return out.items;
@@ -454,7 +363,6 @@ fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]cons
     for (m.slice(), 1..) |*c, n| for (m.system.buttons()) |b| {
         const k = c.keys.get(b) orelse continue;
         const why = keyname.reservedReason(k, cfg.input) orelse continue;
-        // A reserved key set by a flag is named, as the clash may be the flag's.
         var flag: []const u8 = "";
         if (why.by) |w| if (cfg.source[reservedIndex(w)] == .flag) {
             flag = try scratch.print(" (--input.{t})", .{w});
@@ -463,34 +371,27 @@ fn reservedIn(cfg: *const Config, scratch: Allocator, out: *std.ArrayList([]cons
     };
 }
 
-/// The index in `keys` of `input.<w>`.
 pub fn reservedIndex(w: keyname.Reserved.Which) usize {
     return switch (w) {
         inline else => |t| comptime find("input." ++ @tagName(t)).?,
     };
 }
 
-/// The index in `keys` of `controls.<sys>`.
 pub fn controlsIndex(sys: map.System) usize {
     return switch (sys) {
         inline else => |t| comptime find("controls." ++ @tagName(t)).?,
     };
 }
 
-/// Writes `keys[i]`'s value in `cfg` as Lua.
 pub fn show(cfg: *const Config, i: usize, w: *Writer) Writer.Error!void {
     inline for (keys, 0..) |k, j| if (i == j) return writeValue(w, get(k.path, cfg));
     unreachable;
 }
 
-/// The key path nearest `name` among the flag keys, for an unknown
-/// `--name` (without the dashes).
 pub fn suggestFlag(name: []const u8) ?[]const u8 {
     return suggest.nearest(name, &flag_paths);
 }
 
-/// A flag's text as the value `Key.apply` takes, so a flag goes through the
-/// same parser as the key in `config.lua`.
 fn fromText(t: Text, s: []const u8) Value {
     return switch (t) {
         .string => .{ .string = s },
@@ -499,19 +400,12 @@ fn fromText(t: Text, s: []const u8) Value {
     };
 }
 
-// ---- Applying one key ------------------------------------------------------
-
-/// Where a value being applied is, for messages.
 const At = struct {
-    /// Before a message about the whole value: the key path, or the flag
-    /// as typed.
     prefix: []const u8,
-    /// `Ctx.label` and `Ctx.path`; null: the key's path.
     label: []const u8 = "",
     path: ?[]const u8 = null,
 };
 
-/// Applies `keys[i]`: true, or false with its messages added to `errors`.
 fn applyOne(
     cfg: *Config,
     scratch: Allocator,
@@ -567,8 +461,6 @@ fn unknownKey(scratch: Allocator, shown: []const u8, name: []const u8, candidate
     return scratch.print("{s}: unknown key, ignored", .{shown});
 }
 
-// ---- Field access by path ------------------------------------------------------
-
 fn sectionOf(comptime p: []const u8) []const u8 {
     return p[0..comptime std.mem.findScalar(u8, p, '.').?];
 }
@@ -589,11 +481,6 @@ fn get(comptime p: []const u8, c: *const Config) FieldType(p) {
     return @field(@field(c, sectionOf(p)), nameOf(p));
 }
 
-// ---- Value parsers ------------------------------------------------------------
-
-/// `-?digits(.digits?)?` or `-?.digits`: an integer when it has no '.' and
-/// fits, else a float. No signs other than '-', no exponents, `inf` or
-/// `nan` (as a flag's number: `positiveText`).
 fn numeric(s: []const u8) ?Value {
     const body = if (s.len > 0 and s[0] == '-') s[1..] else s;
     var dots: usize = 0;
@@ -614,8 +501,6 @@ fn number(v: Value) ?f64 {
     };
 }
 
-/// An integer in `lo..hi`; a float with an integral value counts (Lua's
-/// `100 / 2` is `50.0`).
 fn integer(v: Value, lo: i64, hi: i64) ?i64 {
     const n: i64 = switch (v) {
         .integer => |i| i,
@@ -625,28 +510,20 @@ fn integer(v: Value, lo: i64, hi: i64) ?i64 {
     return if (n >= lo and n <= hi) n else null;
 }
 
-/// The range `--speed`, `--present-fps`, `--duration` and their config
-/// keys take. Both ends keep later conversions to nanoseconds far from
-/// overflow: a frame period at the smallest speed or present rate is still
-/// well inside an i96.
 pub const min_number: f64 = 0.001;
 pub const max_number: f64 = 1_000_000;
 
-/// A flag's text as a number from `min_number` to `max_number`: digits with
-/// at most one '.', so no signs, exponents, `inf` or `nan`.
 pub fn positiveText(s: []const u8) ?f64 {
     return positive(numeric(s) orelse return null);
 }
 
-/// A number from `min_number` to `max_number`.
 fn positive(v: Value) ?f64 {
     const x = number(v) orelse return null;
     return if (x >= min_number and x <= max_number) x else null;
 }
 
-const renderer_names = term_text.joinList(term_text.quoted(&[_][]const u8{"auto"} ++ std.meta.fieldNames(Backend)), " or ");
+const renderer_names = term_text.joinList(term_text.quoted(&[_][]const u8{"auto"} ++ @typeInfo(Backend).@"enum".field_names), " or ");
 
-/// A renderer name; null is `auto`.
 fn renderer(v: Value) error{Invalid}!?Backend {
     if (v != .string) return error.Invalid;
     if (std.mem.eql(u8, v.string, "auto")) return null;
@@ -655,7 +532,6 @@ fn renderer(v: Value) error{Invalid}!?Backend {
 
 const mode_key_expected = "a Ctrl chord: \"ctrl-a\" to \"ctrl-z\" (not \"ctrl-c\"), \"ctrl-[\", \"ctrl-]\", \"ctrl-\\\\\", \"ctrl-^\", \"ctrl-tab\", \"ctrl-enter\", \"ctrl-backspace\" or \"ctrl-esc\"";
 
-/// The mode key: a Ctrl chord `keyname` accepts.
 fn modeKey(text: []const u8) ?keyname.Key {
     const k = keyname.parse(text) orelse return null;
     return switch (k) {
@@ -666,9 +542,6 @@ fn modeKey(text: []const u8) ?keyname.Key {
 
 const quick_key_expected = "a Ctrl chord or a function key: \"ctrl-<key>\" (not \"ctrl-c\"), \"ctrl-<tab|enter|backspace|esc>\" or \"f1\" to \"f12\"";
 
-/// A quick save or load key: a Ctrl chord or a function key `keyname`
-/// accepts. A printable key would be typed in the explorer's prompt and
-/// taken from the game.
 pub fn quickKey(text: []const u8) ?keyname.Key {
     const k = keyname.parse(text) orelse return null;
     return switch (k) {
@@ -677,17 +550,12 @@ pub fn quickKey(text: []const u8) ?keyname.Key {
     };
 }
 
-/// The largest `saves.autosave_interval`: a day.
 const max_autosave_interval = 86400;
 
-/// `"a", "b" or "c"`.
-fn choices(comptime E: type) []const u8 {
-    return comptime term_text.joinList(term_text.quoted(std.meta.fieldNames(E)), " or ");
+fn choices(E: type) []const u8 {
+    return comptime term_text.joinList(term_text.quoted(@typeInfo(E).@"enum".field_names), " or ");
 }
 
-// ---- Keys ----------------------------------------------------------------------
-
-/// A path: a non-empty string without NUL, `~` expanded.
 fn pathValue(ctx: *Ctx, v: Value) Fail![]const u8 {
     if (v != .string or v.string.len == 0 or std.mem.findScalar(u8, v.string, 0) != null) return error.Invalid;
     return path_mod.expandHome(ctx.cfg.allocator(), v.string, ctx.opts.home, ctx.opts.os);
@@ -707,8 +575,6 @@ fn applyModeKey(ctx: *Ctx, v: Value) Fail!void {
     ctx.cfg.input.mode_key = modeKey(v.string) orelse return refusedKey(ctx, mode_key_expected, v);
 }
 
-/// `error.Invalid`, saying why when the key is a chord terminals can't
-/// tell apart from another key.
 fn refusedKey(ctx: *Ctx, expected: []const u8, v: Value) Fail {
     ctx.detail = .{ .at = "", .expected = expected, .got = v, .why = keyname.refusedWhy(v.string) };
     return error.Invalid;
@@ -724,8 +590,6 @@ fn quickKeyFor(comptime p: []const u8, comptime doc: []const u8) Key {
     return .{ .path = p, .doc = doc, .expected = quick_key_expected, .apply = S.apply };
 }
 
-/// Absolute as the browser takes it (`C:saves` is `C:\saves`), and
-/// normalized, so the OS opens it as shown.
 fn applySavesDir(ctx: *Ctx, v: Value) Fail!void {
     const p = try pathValue(ctx, v);
     if (!path_mod.isAbsolute(p, ctx.opts.os)) return error.Invalid;
@@ -763,8 +627,6 @@ fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
             return ctx.invalid(try ctx.scratch.print("[{f}]", .{described(e.key)}), "a terminal name as the key", e.key);
         const at = try ctx.scratch.print(".{s}", .{e.key.string});
         const b = renderer(e.value) catch return ctx.invalid(at, renderer_names, e.value);
-        // Names are matched case-insensitively, `default` too, so each may
-        // appear once in any case.
         if (std.ascii.eqlIgnoreCase(e.key.string, "default")) {
             if (seen_default) return ctx.invalid(at, once, e.key);
             seen_default = true;
@@ -817,7 +679,7 @@ fn boolKey(comptime p: []const u8, comptime doc: []const u8) Key {
     return .{ .path = p, .doc = doc, .expected = "true or false", .text = .boolean, .apply = S.apply };
 }
 
-fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, comptime all_commands: bool) Key {
+fn enumKey(comptime p: []const u8, E: type, comptime doc: []const u8, comptime all_commands: bool) Key {
     const S = struct {
         fn apply(ctx: *Ctx, v: Value) Fail!void {
             if (v != .string) return error.Invalid;
@@ -828,7 +690,7 @@ fn enumKey(comptime p: []const u8, comptime E: type, comptime doc: []const u8, c
 }
 
 const component_expected = "a component: " ++ choices(statusline.Component);
-const segments = std.meta.fieldNames(statusline.Layout);
+const segments = @typeInfo(statusline.Layout).@"struct".field_names;
 
 fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
     const S = struct {
@@ -863,7 +725,6 @@ fn layoutKey(comptime p: []const u8, comptime doc: []const u8) Key {
     };
 }
 
-/// A list of component names, at `ctx.path ++ "." ++ seg`.
 fn components(ctx: *Ctx, seg: []const u8, v: Value) Fail![]const statusline.Component {
     const at = try ctx.scratch.print(".{s}", .{seg});
     if (v != .table) return ctx.invalid(at, "a list of component names", v);
@@ -875,8 +736,6 @@ fn components(ctx: *Ctx, seg: []const u8, v: Value) Fail![]const statusline.Comp
     }
     return out;
 }
-
-// ---- Controls (item 11) -------------------------------------------------------
 
 const controller_example = "{ keys = { a = \"l\", b = \"k\" } }";
 
@@ -901,7 +760,6 @@ fn controlsKey(comptime sys: map.System) Key {
     };
 }
 
-/// `sys`'s button names, for messages: `up, down, … or select`.
 fn buttonList(sys: map.System) []const u8 {
     return switch (sys) {
         inline else => |t| comptime blk: {
@@ -912,7 +770,6 @@ fn buttonList(sys: map.System) []const u8 {
     };
 }
 
-/// A game key as a message shows it: `"k"`, `"space"`, `"lshift"`.
 fn gameName(k: term_keys.Key) GameName {
     return .{ .k = k };
 }
@@ -923,17 +780,14 @@ const GameName = struct {
     pub fn format(g: GameName, w: *Writer) Writer.Error!void {
         var buf: [keyname.max_game_name]u8 = undefined;
         var bw: Writer = .fixed(&buf);
-        keyname.formatGame(g.k, &bw) catch unreachable; // sized for the longest
+        keyname.formatGame(g.k, &bw) catch unreachable;
         try lua.writeString(w, bw.buffered());
     }
 };
 
-/// A `controls.<sys>` list. Collects every problem in `ctx.errors`; with
-/// none, the mapping.
 fn mapping(ctx: *Ctx, sys: map.System, v: Value) Fail!map.Mapping {
     if (v != .table) return error.Invalid;
     for (v.table, 1..) |e, n| if (e.key != .integer or e.key.integer != n) {
-        // `{ keys = … }` alone: one controller without the list around it.
         if (v.get("keys") != null)
             ctx.detail = .{ .at = "", .expected = keys[controlsIndex(sys)].expected, .got = v, .why = "a controller without the list around it: wrap it in another { }" };
         return error.Invalid;
@@ -946,7 +800,6 @@ fn mapping(ctx: *Ctx, sys: map.System, v: Value) Fail!map.Mapping {
     return m;
 }
 
-/// Controller `port + 1` of `m`, from `v`.
 fn controller(ctx: *Ctx, m: *map.Mapping, port: u8, v: Value) Fail!void {
     const at = try ctx.scratch.print("[{d}]", .{port + 1});
     if (v != .table) return ctx.fail(at, "expected a controller such as {s}, got {f}", .{ controller_example, described(v) });
@@ -969,7 +822,6 @@ fn controller(ctx: *Ctx, m: *map.Mapping, port: u8, v: Value) Fail!void {
     }
 }
 
-/// One `button = "key"` of controller `port + 1`, at `kat` (`[n].keys`).
 fn binding(ctx: *Ctx, m: *map.Mapping, port: u8, kat: []const u8, e: lua.Entry) Fail!void {
     const sys = m.system;
     if (e.key != .string)
@@ -993,11 +845,6 @@ fn binding(ctx: *Ctx, m: *map.Mapping, port: u8, kat: []const u8, e: lua.Entry) 
     m.controllers[port].keys.set(btn, k);
 }
 
-// ---- Writing values as Lua ---------------------------------------------------
-
-/// Writes a config value as Lua, by its type: the template, the startup log
-/// and tests use it. A union writes its payload, or its tag as a string when
-/// it has none (`emulation.speed`: `2` or `"max"`).
 fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
     const T = @TypeOf(v);
     if (T == keyname.Key) {
@@ -1019,8 +866,6 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
         return w.writeAll(" }");
     }
     if (T == map.Mapping) {
-        // `{ { keys = { up = "e", … } }, { keys = {} } }`, buttons in the
-        // system's display order.
         try w.writeAll("{ ");
         for (v.slice(), 0..) |*c, n| {
             if (n > 0) try w.writeAll(", ");
@@ -1057,11 +902,8 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
     }
 }
 
-// ---- Tests ---------------------------------------------------------------------
-
 const testing = std.testing;
 
-/// Test-only: what `checkForTest` returns.
 pub const Checked = struct {
     arena: std.heap.ArenaAllocator,
     cfg: Config,
@@ -1073,15 +915,11 @@ pub const Checked = struct {
     }
 };
 
-/// Test-only: how `checkForTest` runs the source.
 pub const CheckOptions = struct {
-    /// `lua.Options`' fields of the same names.
     module_dir: ?[]const u8 = null,
     empty_modules: []const []const u8 = &.{},
 };
 
-/// Test-only: runs `source` as `config.lua` and validates what it returns,
-/// for Linux with home `/h`.
 pub fn checkForTest(source: []const u8, opts: CheckOptions) !Checked {
     var c: Checked = .{ .arena = .init(testing.allocator), .cfg = try .init(testing.allocator), .report = undefined };
     errdefer c.deinit();
@@ -1098,8 +936,6 @@ pub fn checkForTest(source: []const u8, opts: CheckOptions) !Checked {
     return c;
 }
 
-/// Test-only: `show`'s text for the key at `p`, in a static buffer that the
-/// next call overwrites.
 pub fn showForTest(cfg: *const Config, p: []const u8) ![]const u8 {
     const S = struct {
         var buf: [512]u8 = undefined;
@@ -1109,8 +945,6 @@ pub fn showForTest(cfg: *const Config, p: []const u8) ![]const u8 {
     return w.buffered();
 }
 
-/// Test-only: fails, printing the report, unless it has exactly `errors`
-/// and `warnings`.
 pub fn expectReport(c: *const Checked, errors: []const []const u8, warnings: []const []const u8) !void {
     errdefer {
         for (c.report.errors) |e| std.debug.print("error: {s}\n", .{e});
@@ -1122,7 +956,6 @@ pub fn expectReport(c: *const Checked, errors: []const []const u8, warnings: []c
     for (warnings, c.report.warnings) |want, got| try testing.expectEqualStrings(want, got);
 }
 
-/// `return { <section> = { <name> = <lua> } }` for `p = section.name`.
 fn sourceFor(buf: []u8, p: []const u8, value_lua: []const u8) ![]const u8 {
     const k = keys[find(p).?];
     return std.mem.print(buf, "return {{ {s} = {{ {s} = {s} }} }}", .{ k.section(), k.name(), value_lua });
@@ -1162,7 +995,6 @@ test "every key: its default" {
     };
     try testing.expectEqual(keys.len, want.len);
     for (want) |w| try testing.expectEqualStrings(w[1], try showForTest(&c, w[0]));
-    // An empty config changes nothing.
     var e = try checkForTest("return {}", .{});
     defer e.deinit();
     try expectReport(&e, &.{}, &.{});
@@ -1345,7 +1177,6 @@ test "every flag key: valid and invalid text" {
             try testing.expectEqual(Config.Source.default, cfg.source[i]);
         }
     }
-    // The message a config would give, prefixed by the flag.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var cfg: Config = try .init(testing.allocator);
@@ -1424,7 +1255,6 @@ test "unknown keys are warnings, with the nearest key" {
         "newthing: unknown key, ignored",
         "status_line.game.centre: unknown key, ignored (did you mean center?)",
     });
-    // Known keys beside them still apply.
     try testing.expectEqual(@as(u8, 30), c.cfg.audio.step);
     try testing.expectEqual(@as(usize, 1), c.cfg.status_line.game.left.len);
 }
@@ -1445,7 +1275,6 @@ test "the leader and the mode key must differ" {
     var d = try checkForTest("return { input = { leader = 'ctrl-g', mode_key = 'ctrl-k' } }", .{});
     defer d.deinit();
     try expectReport(&d, &.{}, &.{});
-    // Checked again after flags.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqual(null, try applyText(&d.cfg, arena.allocator(), find("input.mode_key").?, "ctrl-g", "--input.mode_key", .{}));
@@ -1489,12 +1318,10 @@ test "controls: every error, with its key path" {
         .{ "{ snes = { { keys = { a = '\\t' } } } }", "controls.snes[1].keys.a: expected " ++ keyname.expected_game ++ ", got \"\\t\"" },
         .{ "{ snes = { { keys = { a = 'l' } }, { keys = { b = 'L' } } } }", "controls.snes[2].keys.b: \"l\" is also on controls.snes[1].keys.a; a key presses one button" },
         .{ "{ snes = { { keys = { a = 'l', b = 'l' } } } }", "controls.snes[1].keys.b: \"l\" is also on controls.snes[1].keys.a; a key presses one button" },
-        // Reserved keys, after every key is applied.
         .{ "{ snes = { { keys = { a = 'esc' } } } }", "controls.snes[1].keys.a: \"esc\" is Esc, which leaves game mode and backs out of menus" },
         .{ "{ snes = { { keys = { a = 'space' } } } }", "controls.snes[1].keys.a: \"space\" is the leader" },
         .{ "{ snes = { { keys = { a = '=' } } } }", "controls.snes[1].keys.a: \"=\" is a speed key" },
     };
-    // A configured quick key is reserved too.
     var q = try checkForTest("return { input = { quick_save = 'f5', quick_load = 'ctrl-h' }, controls = { snes = { { keys = { a = 'f5', b = 'backspace' } } } } }", .{});
     defer q.deinit();
     try expectReport(&q, &.{
@@ -1531,7 +1358,6 @@ test "controls: one key reports every problem; warnings beside them" {
         "controls.nes[2][2]: unknown key, ignored",
         "controls.nes[2].keys.start: \"!\" is typed with Shift on US keyboards; it matches only where the terminal reports it without Shift",
     });
-    // The system keeps its default; others are untouched.
     try testing.expectEqual(Config.Source.default, c.cfg.source[controlsIndex(.nes)]);
 }
 
@@ -1549,14 +1375,11 @@ test "controls: a valid list replaces the defaults wholesale" {
     try testing.expectEqual(map.Slot{ .port = 0, .button = .a }, m.find(.{ .char = 'm' }).?);
     try testing.expectEqual(map.Slot{ .port = 1, .button = .a }, m.find(.{ .char = 'l' }).?);
     try testing.expectEqual(map.Slot{ .port = 1, .button = .up }, m.find(.{ .named = .up }).?);
-    // A button left out is unbound: the default `e` is gone.
     try testing.expectEqual(null, m.find(.{ .char = 'e' }));
     try testing.expect(!m.controllers[2].bound());
-    // Systems not given keep their defaults.
     const nes = map.System.nes.defaults();
     try testing.expect(c.cfg.controlsFor(.nes).eql(&nes));
     try testing.expectEqual(Config.Source.default, c.cfg.source[controlsIndex(.nes)]);
-    // What `show` writes reads back as the same mapping.
     var again = try checkForTest(try c.arena.allocator().print("return {{ controls = {{ snes = {s} }} }}", .{try showForTest(&c.cfg, "controls.snes")}), .{});
     defer again.deinit();
     try expectReport(&again, &.{}, &.{});
@@ -1564,8 +1387,6 @@ test "controls: a valid list replaces the defaults wholesale" {
 }
 
 test "controls: reserved keys follow the leader and mode key, flags included" {
-    // The config's own leader: `k` (a default binding) is only a notice,
-    // but a binding the config writes on it is an error.
     var c = try checkForTest("return { input = { leader = 'k', mode_key = 'ctrl-i' }, controls = { gb = { { keys = { a = 'k', b = 'tab' } } } } }", .{});
     defer c.deinit();
     try expectReport(&c, &.{
@@ -1573,7 +1394,6 @@ test "controls: reserved keys follow the leader and mode key, flags included" {
         "controls.gb[1].keys.b: \"tab\" is the mode key, as it arrives without the kitty keyboard protocol",
     }, &.{});
 
-    // Checked again after flags: a flag can make a binding reserved...
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1587,7 +1407,6 @@ test "controls: reserved keys follow the leader and mode key, flags included" {
     try testing.expectEqual(1, got.len);
     try testing.expectEqualStrings("controls.nes[1].keys.a: \",\" is the leader (--input.leader)", got[0]);
 
-    // ...or undo one the file made.
     var d: Config = try .init(testing.allocator);
     defer d.deinit();
     const res2 = try lua.run(testing.io, a, .{ .source = "return { input = { leader = 'm' }, controls = { nes = { { keys = { a = 'm' } } } } }", .name = "config.lua" });

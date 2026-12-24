@@ -1,7 +1,3 @@
-//! temui's internals as a library, for tools built beside the main binary
-//! (`temui-bench`). The `temui` executable itself is rooted at `main.zig`;
-//! this file only re-exports.
-
 pub const render = struct {
     pub const Renderer = @import("render/Renderer.zig");
     pub const layout = @import("render/layout.zig");
@@ -17,10 +13,9 @@ pub const term = struct {
 };
 
 pub const play = struct {
-    pub const events = @import("play/events.zig");
+    pub const events = @import("play/Events.zig");
 };
 
-/// The control protocol's client side.
 pub const control = struct {
     pub const client = @import("control/client.zig");
     pub const proto = @import("control/proto.zig");
@@ -30,7 +25,6 @@ pub const control = struct {
 
 pub const host = @import("libretro/host.zig");
 pub const log = @import("log.zig");
-/// Test helpers, for the bench's own tests.
 pub const testing = struct {
     pub const wait = @import("testing/wait.zig");
 };

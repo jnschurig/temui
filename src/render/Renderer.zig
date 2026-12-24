@@ -1,13 +1,3 @@
-//! The renderer interface (D7): one API over the kitty, half-block and ASCII
-//! backends. Output goes to a caller-supplied writer, never straight to fd 1
-//! (D13). A frame is drawn letterboxed into a cell rect; the first frame and
-//! any rect, fitted-box or cell-size change redraw everything and clear the
-//! margin.
-//!
-//! Lifetime: `init`, any number of `present`/`resize`, then `clear` (removes
-//! what this renderer drew: its kitty images and its rect) and `deinit`
-//! (frees memory; for kitty also unlinks leftover shm/file objects).
-
 const std = @import("std");
 const caps = @import("../term/caps.zig");
 const layout = @import("layout.zig");
@@ -28,13 +18,7 @@ pub const Options = struct {
 };
 
 pub const PresentOptions = struct {
-    /// Display aspect (width / height); default: the frame's own.
     aspect: ?f32 = null,
-    /// Cells boxes occupy, at most `sgr.max_occlusions` rects. Half-block
-    /// and ASCII never draw inside them, and redraw what they uncover on the
-    /// next `present` once one shrinks or goes (even if the pixels there are
-    /// unchanged). Kitty ignores them: its image sits below cells with a
-    /// background (`Choice.kitty_z`).
     occlude: []const Rect = &.{},
 };
 
@@ -44,8 +28,6 @@ impl: union(Backend) {
     ascii: Ascii,
 },
 
-/// Builds the backend `choice` names, with its cell size, kitty transport
-/// order and z-index, and ASCII colour mode.
 pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, opts: Options) !Renderer {
     var kitty_opts = opts.kitty;
     kitty_opts.z = choice.kitty_z;
@@ -56,7 +38,6 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, opts: Optio
     } };
 }
 
-/// Frees memory. Call `clear` first to remove what was drawn.
 pub fn deinit(r: *Renderer) void {
     switch (r.impl) {
         inline else => |*b| b.deinit(),
@@ -68,7 +49,6 @@ pub fn backend(r: *const Renderer) Backend {
     return r.impl;
 }
 
-/// Draws `frame` into `rect`. An empty frame or rect draws nothing.
 pub fn present(r: *Renderer, w: *std.Io.Writer, frame: Frame, rect: Rect, opts: PresentOptions) !void {
     switch (r.impl) {
         .kitty => |*k| try k.present(w, frame, rect, opts.aspect),
@@ -76,8 +56,6 @@ pub fn present(r: *Renderer, w: *std.Io.Writer, frame: Frame, rect: Rect, opts: 
     }
 }
 
-/// The box `present` would draw `frame` into: `rect` letterboxed to `aspect`
-/// (default: the frame's own). Empty when nothing would be drawn.
 pub fn fitted(r: *const Renderer, frame: Frame, rect: Rect, aspect: ?f32) Rect {
     if (frame.isEmpty() or rect.isEmpty()) return .{ .col = rect.col, .row = rect.row };
     const cell = switch (r.impl) {
@@ -86,17 +64,12 @@ pub fn fitted(r: *const Renderer, frame: Frame, rect: Rect, aspect: ?f32) Rect {
     return layout.fit(rect, cell, aspect orelse frame.aspect());
 }
 
-/// The terminal's cell size changed (or the screen was otherwise disturbed):
-/// the next `present` redraws everything.
 pub fn resize(r: *Renderer, cell_px: CellPx) void {
     switch (r.impl) {
         inline else => |*b| b.setCellPx(cell_px),
     }
 }
 
-/// Removes everything this renderer drew: kitty deletes its own two images
-/// (never other instances'), and the last rect is erased. The next `present`
-/// starts from scratch.
 pub fn clear(r: *Renderer, w: *std.Io.Writer) !void {
     switch (r.impl) {
         .kitty => |*k| try k.clear(w),
@@ -107,12 +80,9 @@ pub fn clear(r: *Renderer, w: *std.Io.Writer) !void {
     }
 }
 
-/// `host.Frame` (or anything with `width`, `height`, `rgb`) as a render frame.
 pub fn frameFrom(f: anytype) Frame {
     return .{ .width = f.width, .height = f.height, .rgb = f.rgb };
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const golden = @import("golden.zig");
@@ -133,7 +103,6 @@ fn draw(r: *Renderer, frame: Frame, rect: Rect) ![]u8 {
     return aw.toOwnedSlice();
 }
 
-/// Whether `out` contains an ECH (`CSI n X`), i.e. a margin clear.
 fn hasEch(out: []const u8) bool {
     var rest = out;
     while (std.mem.find(u8, rest, "\x1b[")) |at| {
@@ -192,7 +161,6 @@ test "present twice: cell backends write nothing; kitty sends the next id" {
             .kitty => {
                 try testing.expect(std.mem.find(u8, again, "a=T,i=42,") != null);
                 try testing.expect(std.mem.find(u8, again, "a=d,d=i,i=41,") != null);
-                // No margin clear: the rect didn't change.
                 try testing.expect(!hasEch(again));
             },
             .halfblock, .ascii => try testing.expectEqualStrings("", again),
@@ -210,7 +178,6 @@ test "rect change, aspect change and resize force a full redraw with margin clea
         defer r.deinit();
         gpa.free(try draw(&r, frame, golden.rect));
 
-        // Each of these must clear the margin (ECH) and redraw the box.
         var outs: [3][]u8 = undefined;
         outs[0] = try draw(&r, frame, moved);
         defer gpa.free(outs[0]);
@@ -234,11 +201,9 @@ test "rect change, aspect change and resize force a full redraw with margin clea
             try testing.expect(std.mem.startsWith(u8, out, sgr.reset) and hasEch(out));
             switch (b) {
                 .kitty => try testing.expect(std.mem.find(u8, out, "a=T,") != null),
-                // 55×24 at 8:7; 4:3 at 10×20 px cells fits 64×24.
                 .halfblock, .ascii => try testing.expect((try golden.scan(out)).glyphs >= 55 * 24),
             }
         }
-        // The 4:3 box is wider than the 8:7 one.
         if (b != .kitty) try testing.expectEqual(@as(usize, 64 * 24), (try golden.scan(outs[2])).glyphs);
     }
 }
@@ -256,7 +221,6 @@ test "clear erases the rect; kitty also deletes its own images" {
     for (cases) |c| {
         var r: Renderer = try .init(gpa, testing.io, testChoice(c[0]), .{ .kitty = .{ .pair = 30 } });
         defer r.deinit();
-        // Nothing drawn yet: nothing to clear.
         const none = try clearOut(&r);
         defer gpa.free(none);
         try testing.expectEqualStrings("", none);
@@ -266,7 +230,6 @@ test "clear erases the rect; kitty also deletes its own images" {
         defer gpa.free(out);
         try testing.expectEqualStrings(c[1], out);
 
-        // After a clear, the next present is a full redraw again.
         const redraw = try draw(&r, frame, rect);
         defer gpa.free(redraw);
         try testing.expect(std.mem.startsWith(u8, redraw, "\x1b[0m"));
@@ -346,7 +309,6 @@ test "occlusion: covered cells are never drawn; uncovered ones are redrawn" {
     defer gpa.free(inverted);
     for (inverted) |*v| v.* ^= 0xff;
     const inv: Frame = .{ .width = frame.width, .height = frame.height, .rgb = inverted };
-    // The overlay line: 20 cells at the box's top-left (box is 55×24 at col 13).
     const wide: Rect = .{ .col = 13, .row = 1, .cols = 20, .rows = 1 };
     const narrow: Rect = .{ .col = 13, .row = 1, .cols = 8, .rows = 1 };
     const box_cells = 55 * 24;
@@ -354,27 +316,21 @@ test "occlusion: covered cells are never drawn; uncovered ones are redrawn" {
         var r: Renderer = try .init(gpa, testing.io, testChoice(b), .{});
         defer r.deinit();
 
-        // First (full) present: everything but the overlay's cells.
         var cells = try drawWith(&r, frame, golden.rect, &.{wide});
         try testing.expectEqual(box_cells - 20, countCells(cells, null));
         try testing.expectEqual(0, countCells(cells, wide));
 
-        // Same frame and overlay: nothing.
         cells = try drawWith(&r, frame, golden.rect, &.{wide});
         try testing.expectEqual(0, countCells(cells, null));
 
-        // Every pixel changes under the overlay: still not drawn there.
         cells = try drawWith(&r, inv, golden.rect, &.{wide});
         try testing.expectEqual(box_cells - 20, countCells(cells, null));
         try testing.expectEqual(0, countCells(cells, wide));
 
-        // The overlay shrinks with the pixels unchanged: exactly the 12
-        // uncovered cells are redrawn.
         cells = try drawWith(&r, inv, golden.rect, &.{narrow});
         try testing.expectEqual(12, countCells(cells, null));
         try testing.expectEqual(12, countCells(cells, .{ .col = 21, .row = 1, .cols = 12, .rows = 1 }));
 
-        // The overlay goes away: its 8 cells come back, nothing else.
         cells = try drawWith(&r, inv, golden.rect, &.{});
         try testing.expectEqual(8, countCells(cells, null));
         try testing.expectEqual(8, countCells(cells, narrow));
@@ -390,7 +346,6 @@ test "occlusion outside the box, or overlapping its edge, is clipped" {
     for ([_]Backend{ .halfblock, .ascii }) |b| {
         var r: Renderer = try .init(gpa, testing.io, testChoice(b), .{});
         defer r.deinit();
-        // Cols 1..20 of row 3: only box cols 13..20 (8 cells) are inside.
         const cells = try drawWith(&r, frame, golden.rect, &.{.{ .col = 1, .row = 3, .cols = 20, .rows = 1 }});
         try testing.expectEqual(55 * 24 - 8, countCells(cells, null));
     }
@@ -400,14 +355,11 @@ test "occlusion: several rects, on one row and on different rows, overlapping" {
     const gpa = testing.allocator;
     const frame = try golden.loadFrame60(gpa);
     defer gpa.free(frame.rgb);
-    const box_cells = 55 * 24; // the box is 55×24 at col 13
-    // Two disjoint rects on row 2, one 2-row rect lower down, and one that
-    // overlaps its bottom-right corner by 2 cells (cols 28–29 of row 11).
+    const box_cells = 55 * 24;
     const a: Rect = .{ .col = 13, .row = 2, .cols = 5, .rows = 1 };
     const b: Rect = .{ .col = 30, .row = 2, .cols = 4, .rows = 1 };
     const c: Rect = .{ .col = 20, .row = 10, .cols = 10, .rows = 2 };
     const d: Rect = .{ .col = 28, .row = 11, .cols = 6, .rows = 3 };
-    // Union: 5 + 4 + 20 + 18, minus the 2-cell overlap.
     const covered = 5 + 4 + 20 + 18 - 2;
     for ([_]Backend{ .halfblock, .ascii }) |be| {
         var r: Renderer = try .init(gpa, testing.io, testChoice(be), .{});
@@ -416,8 +368,6 @@ test "occlusion: several rects, on one row and on different rows, overlapping" {
         try testing.expectEqual(box_cells - covered, countCells(cells, null));
         for ([_]Rect{ a, b, c, d }) |o| try testing.expectEqual(0, countCells(cells, o));
 
-        // Remove b and c: exactly their cells come back, minus what d still
-        // covers of c.
         cells = try drawWith(&r, frame, golden.rect, &.{ a, d });
         try testing.expectEqual(4 + 20 - 2, countCells(cells, null));
         try testing.expectEqual(4, countCells(cells, b));
@@ -425,7 +375,6 @@ test "occlusion: several rects, on one row and on different rows, overlapping" {
         try testing.expectEqual(0, countCells(cells, a));
         try testing.expectEqual(0, countCells(cells, d));
 
-        // Removing the rest brings back a and d only.
         cells = try drawWith(&r, frame, golden.rect, &.{});
         try testing.expectEqual(5 + 18, countCells(cells, null));
         cells = try drawWith(&r, frame, golden.rect, &.{});

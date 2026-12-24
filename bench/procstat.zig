@@ -1,8 +1,3 @@
-//! Finds the terminal's processes and samples their CPU time (macOS libproc,
-//! no subprocesses), and this process's own CPU time (any POSIX). Ported
-//! from `spikes/termbench/procstat.zig`. On other systems terminal CPU is
-//! not measured: `discover` finds nothing.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
@@ -14,13 +9,10 @@ extern "c" fn proc_name(pid: c_int, buffer: *anyopaque, buffersize: u32) c_int;
 extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;
 extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *anyopaque) c_int;
 
-/// Unlike PROC_PIDTBSDINFO and proc_name, this works for root-owned
-/// processes such as `login`, which sits between a terminal and its shell.
 const PROC_PIDT_SHORTBSDINFO = 13;
 const RUSAGE_INFO_V2 = 2;
 const RUSAGE_INFO_V4 = 4;
 
-/// `struct proc_bsdshortinfo` (64 bytes).
 const ShortInfo = extern struct {
     pid: u32,
     ppid: u32,
@@ -30,7 +22,6 @@ const ShortInfo = extern struct {
     _rest: [64 - 32]u8,
 };
 
-/// `struct rusage_info_v2` (160 bytes); times are Mach absolute-time ticks.
 const RusageV2 = extern struct {
     uuid: [16]u8,
     user_time: u64,
@@ -38,7 +29,6 @@ const RusageV2 = extern struct {
     _rest: [160 - 32]u8,
 };
 
-/// `struct rusage_info_v4` (296 bytes).
 const RusageV4 = extern struct {
     uuid: [16]u8,
     user_time: u64,
@@ -58,27 +48,20 @@ comptime {
 pub const Proc = struct { pid: i32, name: []const u8 };
 
 pub const Method = enum {
-    /// `--term-pid`.
     cli,
-    /// A known terminal among the bench's ancestors (plus its companions).
     known_ancestor,
-    /// The first ancestor that isn't a shell or login.
     ancestor,
     none,
 };
 
 pub const Discovery = struct { method: Method, procs: []const Proc };
 
-/// Process names of known terminals. The first ancestor with `name` is the
-/// PTY owner; `companions` are other processes of the same terminal found
-/// by exact name (Rex: the server owns the PTY, the app renders).
 const Known = struct { name: []const u8, companions: []const []const u8 };
 const known = [_]Known{
     .{ .name = "ghostty", .companions = &.{} },
     .{ .name = "rex", .companions = &.{"Rex"} },
 };
 
-/// Skipped by the ancestry fallback.
 const not_terminals = [_][]const u8{ "zsh", "bash", "sh", "dash", "fish", "nu", "login", "sudo", "su", "env" };
 
 fn shortInfo(pid: i32) ?ShortInfo {
@@ -88,8 +71,6 @@ fn shortInfo(pid: i32) ?ShortInfo {
     return info;
 }
 
-/// Process name (`p_name`, else the 16-byte `p_comm` for processes we may
-/// not inspect fully), or null if the process is gone.
 pub fn name(pid: i32, buf: *[64]u8) ?[]const u8 {
     const n = proc_name(pid, buf, buf.len);
     if (n > 0) return buf[0..@intCast(n)];
@@ -169,8 +150,6 @@ fn ticksToNs(ticks: u64) u64 {
     return @intCast(@as(u128, ticks) * numer / denom);
 }
 
-/// User+system CPU of `pids` in ns. Processes that exited count as 0, so
-/// compare samples of the same pid set.
 pub fn cpuNs(pids: []const Proc) u64 {
     if (comptime !is_macos) return 0;
     var total: u64 = 0;
@@ -182,15 +161,10 @@ pub fn cpuNs(pids: []const Proc) u64 {
     return total;
 }
 
-/// What a process has used since it started. Without hardware counters, as
-/// in some virtual machines, instructions and cycles stay 0.
 pub const Usage = struct { cpu_ns: u64, instructions: u64, cycles: u64 };
 
-/// Whether `usage` and `usageAtExit` work on this OS.
 pub const has_usage = is_macos;
 
-/// Null: there is no such process, or this OS doesn't say (`has_usage`).
-/// One that has exited but wasn't waited for still counts.
 pub fn usage(pid: i32) ?Usage {
     if (comptime !is_macos) return null;
     var ru: RusageV4 = undefined;
@@ -200,21 +174,18 @@ pub fn usage(pid: i32) ?Usage {
 
 extern "c" fn waitid(idtype: c_int, id: c_uint, info: *align(8) [104]u8, options: c_int) c_int;
 
-/// Waits until the child `pid` has exited, and leaves it to be waited for;
-/// all it used. Null as `usage`, then without waiting.
 pub fn usageAtExit(pid: i32) ?Usage {
     if (comptime !is_macos) return null;
     const P_PID = 1;
     const WEXITED = 0x4;
     const WNOWAIT = 0x20;
-    var info: [104]u8 align(8) = undefined; // siginfo_t
+    var info: [104]u8 align(8) = undefined;
     while (waitid(P_PID, @intCast(pid), &info, WEXITED | WNOWAIT) != 0) {
         if (std.c.errno(@as(c_int, -1)) != .INTR) return null;
     }
     return usage(pid);
 }
 
-/// This process's user+system CPU in ns (all threads); 0 on Windows.
 pub fn selfCpuNs() u64 {
     if (comptime builtin.os.tag == .windows) return 0;
     var ru: c.rusage = undefined;
@@ -223,8 +194,6 @@ pub fn selfCpuNs() u64 {
         @as(u64, @intCast(ru.utime.usec)) + @as(u64, @intCast(ru.stime.usec));
     return us * std.time.ns_per_us;
 }
-
-// ---- tests ----
 
 const testing = std.testing;
 
@@ -237,7 +206,6 @@ fn spin(ms: u64) void {
     }
 }
 
-/// Monotonic nanoseconds, from `clock_gettime` (no `Io` needed).
 pub fn nowNs() u64 {
     var ts: c.timespec = undefined;
     _ = c.clock_gettime(.MONOTONIC, &ts);
@@ -252,7 +220,6 @@ test "cpu time of this process increases after a busy loop" {
     spin(50);
     const b = cpuNs(&me);
     const s1 = selfCpuNs();
-    // Both clocks moved forward. How far depends on the machine's load (D14).
     try testing.expect(b > a);
     try testing.expect(s1 > s0);
 }
@@ -266,7 +233,7 @@ test "usage of this process grows; a process that isn't there has none" {
     if (b.instructions != 0) try testing.expect(b.instructions > a.instructions);
     if (b.cycles != 0) try testing.expect(b.cycles > a.cycles);
     try testing.expectEqual(null, usage(-5));
-    try testing.expectEqual(null, usageAtExit(c.getpid())); // not a child
+    try testing.expectEqual(null, usageAtExit(c.getpid()));
 }
 
 test "names, parents, overrides" {
@@ -275,7 +242,6 @@ test "names, parents, overrides" {
     try testing.expect(name(c.getpid(), &buf) != null);
     try testing.expectEqual(@as(?i32, c.getppid()), parent(c.getpid()));
     try testing.expectEqual(@as(?[]const u8, null), name(-5, &buf));
-    // launchd is root-owned: proc_name fails, the short-info fallback works.
     try testing.expectEqualStrings("launchd", name(1, &buf).?);
     try testing.expectEqual(@as(?i32, 0), parent(1));
 

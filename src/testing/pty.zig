@@ -1,8 +1,3 @@
-//! A pty harness for the end-to-end smoke tests (POSIX): runs the built
-//! `temui` as a subprocess on a pseudo-terminal, feeds it a script of steps
-//! and collects its output and log. Used by `play/smoke_test.zig` and
-//! `browse/smoke_test.zig`.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
@@ -12,51 +7,30 @@ const Instances = @import("Instances.zig");
 
 const runtime_var = "TEMUI_RUNTIME_DIR=";
 
-// libc, not `openpty`: that needs libutil on glibc 2.28.
-extern "c" fn posix_openpt(flags: c_int) c_int;
-extern "c" fn grantpt(fd: c_int) c_int;
-extern "c" fn unlockpt(fd: c_int) c_int;
-extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
+const glibc_2_28_pty = struct {
+    extern "c" fn posix_openpt(flags: c_int) c_int;
+    extern "c" fn grantpt(fd: c_int) c_int;
+    extern "c" fn unlockpt(fd: c_int) c_int;
+    extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
+};
 
-/// How long one step may wait, and the exit after the last: a hang guard,
-/// not a speed check (D14).
 const timeout_ns = 30 * std.time.ns_per_s;
-/// `_IOW('t', 103, struct winsize)`; std.c lacks it for Darwin.
 const tiocswinsz = if (builtin.os.tag.isDarwin()) @as(c_int, @bitCast(@as(u32, 0x80087467))) else c.T.IOCSWINSZ;
 
-/// One script step: `bytes` is written to the pty once the alternate screen
-/// is up and what the step waits for has appeared since the previous step
-/// was sent. A step waits for the effect of the one before it, never for a
-/// fixed time (D14).
 pub const Step = struct {
     bytes: []const u8,
-    /// Text the log must gain.
     log: ?[]const u8 = null,
-    /// Bytes the pty output must gain.
     out: ?[]const u8 = null,
-    /// Sent to the child after `bytes`.
     signal: ?posix.SIG = null,
-    /// Close the pty master after `bytes`: the terminal goes away, and the
-    /// kernel sends the child (its session leader) SIGHUP. Nothing more is
-    /// read from it.
-    close_pty: bool = false,
-    /// With `close_pty`: that SIGHUP never comes, as the pty isn't the
-    /// child's controlling terminal. Reads and writes failing are then all
-    /// that tells it, as they do for a moment before a SIGHUP.
-    no_hup: bool = false,
-    /// Run after `bytes`, on a thread of its own, as the child must not
-    /// wait for its output to be read meanwhile. The next step (or the end)
-    /// waits until it is done.
+    hangup: enum { none, with_sighup, without_sighup } = .none,
     act: ?Act = null,
 };
 
-/// Something a test does to the child from outside its terminal.
 pub const Act = struct {
     ctx: *const anyopaque,
     func: *const fn (ctx: *const anyopaque) anyerror!void,
 };
 
-/// The step's `Act` under way.
 const Acting = struct {
     act: Act,
     thread: std.Thread = undefined,
@@ -72,9 +46,7 @@ const Acting = struct {
 };
 
 pub const Run = struct {
-    /// The raw `waitpid` status.
     status: u32,
-    /// Everything the child wrote to the terminal.
     out: std.ArrayList(u8),
     log_text: []u8,
 
@@ -91,7 +63,6 @@ pub const Run = struct {
         std.debug.print("status {d}; pty output:\n{f}\nlog:\n{s}\n", .{ r.status, std.ascii.hexEscape(r.out.items, .lower), r.log_text });
     }
 
-    /// Fails, dumping the run, unless the child exited with `code`.
     pub fn expectExit(r: *const Run, code: u8) !void {
         if (r.exitCode() == code) return;
         std.debug.print("expected exit {d}\n", .{code});
@@ -99,85 +70,98 @@ pub const Run = struct {
         return error.TestUnexpectedResult;
     }
 
-    /// Where the child left the alternate screen.
     pub fn leaveAt(r: *const Run) error{NoAltScreenLeave}!usize {
         return std.mem.find(u8, r.out.items, "\x1b[?1049l") orelse error.NoAltScreenLeave;
     }
 };
 
 pub const Spawn = struct {
-    /// The arguments after the program name.
     args: []const [:0]const u8,
-    /// The `--log-file` given in `args` (absolute): read after the run.
     log_path: [:0]const u8,
-    /// `NAME=value` entries besides `TERM`. Without a `TEMUI_RUNTIME_DIR`
-    /// the child gets one of its own, so it never registers in the user's.
     env: []const [:0]const u8 = &.{},
-    /// The child's working directory (absolute), if not this one.
     cwd: ?[:0]const u8 = null,
 };
 
-/// Runs the built binary on a pty, writing `script` once the alternate
-/// screen is entered. Reads the pty until the child has exited and its
-/// output is drained, so it never blocks writing to the terminal.
-pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run {
-    const o = @import("test_options");
+const PreparedChild = struct {
+    exe: [:0]u8,
+    argv: [32:null]?[*:0]const u8,
+    envp: [16:null]?[*:0]const u8,
+    cwd: ?[:0]const u8,
+    own_runtime: ?OwnRuntime,
 
-    // Everything the child needs is prepared before fork.
-    // Absolute: the child may change directory first.
-    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, o.temui_exe, gpa);
-    defer gpa.free(exe);
-    var argv_buf: [32:null]?[*:0]const u8 = undefined;
-    std.debug.assert(spawn.args.len + 1 < argv_buf.len);
-    argv_buf[0] = exe;
-    for (spawn.args, 1..) |a, i| argv_buf[i] = a.ptr;
-    argv_buf[spawn.args.len + 1] = null;
-    const argv: [*:null]const ?[*:0]const u8 = &argv_buf;
-    var envp: [16:null]?[*:0]const u8 = undefined;
-    std.debug.assert(spawn.env.len + 2 < envp.len);
-    envp[0] = "TERM=xterm-256color";
-    for (spawn.env, 1..) |e, i| envp[i] = e.ptr;
-    envp[spawn.env.len + 1] = null;
-    const has_runtime = for (spawn.env) |e| {
-        if (std.mem.startsWith(u8, e, runtime_var)) break true;
-    } else false;
-    var own: ?Instances = if (has_runtime) null else try .init();
-    defer if (own) |*in| in.deinit();
-    const own_var: ?[:0]u8 = if (own) |in| try gpa.printSentinel(runtime_var ++ "{s}", .{in.path}, 0) else null;
-    defer if (own_var) |v| gpa.free(v);
-    if (own_var) |v| {
-        envp[spawn.env.len + 1] = v.ptr;
-        envp[spawn.env.len + 2] = null;
+    const OwnRuntime = struct { instances: Instances, env_entry: [:0]u8 };
+
+    fn deinit(p: *PreparedChild, gpa: std.mem.Allocator) void {
+        gpa.free(p.exe);
+        if (p.own_runtime) |*own| {
+            gpa.free(own.env_entry);
+            own.instances.deinit();
+        }
     }
+};
 
-    const ctty = for (script) |st| {
-        if (st.no_hup) break false;
+fn prepareChild(gpa: std.mem.Allocator, spawn: Spawn) !PreparedChild {
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").temui_exe, gpa);
+    errdefer gpa.free(exe);
+    var p: PreparedChild = .{ .exe = exe, .argv = @splat(null), .envp = @splat(null), .cwd = spawn.cwd, .own_runtime = null };
+    std.debug.assert(spawn.args.len + 1 < p.argv.len);
+    p.argv[0] = exe;
+    for (spawn.args, 1..) |a, i| p.argv[i] = a.ptr;
+    std.debug.assert(spawn.env.len + 2 < p.envp.len);
+    p.envp[0] = "TERM=xterm-256color";
+    for (spawn.env, 1..) |e, i| p.envp[i] = e.ptr;
+    for (spawn.env) |e| {
+        if (std.mem.startsWith(u8, e, runtime_var)) return p;
+    }
+    var instances: Instances = try .init();
+    errdefer instances.deinit();
+    const env_entry = try gpa.printSentinel(runtime_var ++ "{s}", .{instances.path}, 0);
+    p.envp[spawn.env.len + 1] = env_entry.ptr;
+    p.own_runtime = .{ .instances = instances, .env_entry = env_entry };
+    return p;
+}
+
+const ChildPty = struct { master: c_int, slave: [:0]const u8, controlling: bool };
+
+fn forkChild(child: *const PreparedChild, pty: ChildPty) error{ForkFailed}!c.pid_t {
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid > 0) return pid;
+    _ = c.close(pty.master);
+    _ = c.setsid();
+    const fd = c.open(pty.slave, .{ .ACCMODE = .RDWR, .NOCTTY = !pty.controlling });
+    if (fd < 0) c._exit(120);
+    const ws: c.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
+    _ = c.ioctl(fd, tiocswinsz, @intFromPtr(&ws));
+    if (c.dup2(fd, 0) < 0 or c.dup2(fd, 1) < 0 or c.dup2(fd, 2) < 0) c._exit(121);
+    if (fd > 2) _ = c.close(fd);
+    if (child.cwd) |d| if (c.chdir(d) != 0) c._exit(123);
+    _ = c.execve(child.exe, &child.argv, &child.envp);
+    c._exit(122);
+}
+
+pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run {
+    var child = try prepareChild(gpa, spawn);
+    defer child.deinit(gpa);
+
+    const controlling = for (script) |st| {
+        if (st.hangup == .without_sighup) break false;
     } else true;
 
-    var master = posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
+    var master = glibc_2_28_pty.posix_openpt(@bitCast(@as(u32, @bitCast(c.O{ .ACCMODE = .RDWR, .NOCTTY = true }))));
     if (master < 0) return error.OpenPtFailed;
     defer if (master >= 0) {
         _ = c.close(master);
     };
-    if (grantpt(master) != 0 or unlockpt(master) != 0) return error.PtyFailed;
+    if (glibc_2_28_pty.grantpt(master) != 0 or glibc_2_28_pty.unlockpt(master) != 0) return error.PtyFailed;
     var slave_buf: [128]u8 = undefined;
-    const slave = try std.mem.printSentinel(&slave_buf, "{s}", .{ptsname(master) orelse return error.PtyFailed}, 0);
-    var ws: c.winsize = .{ .row = 24, .col = 80, .xpixel = 0, .ypixel = 0 };
-
-    const pid = c.fork();
-    if (pid < 0) return error.ForkFailed;
-    if (pid == 0) {
-        _ = c.close(master);
-        _ = c.setsid();
-        const fd = c.open(slave, .{ .ACCMODE = .RDWR, .NOCTTY = !ctty });
-        if (fd < 0) c._exit(120);
-        _ = c.ioctl(fd, tiocswinsz, @intFromPtr(&ws));
-        if (c.dup2(fd, 0) < 0 or c.dup2(fd, 1) < 0 or c.dup2(fd, 2) < 0) c._exit(121);
-        if (fd > 2) _ = c.close(fd);
-        if (spawn.cwd) |d| if (c.chdir(d) != 0) c._exit(123);
-        _ = c.execve(exe, argv, &envp);
-        c._exit(122);
-    }
+    const slave = try std.mem.printSentinel(&slave_buf, "{s}", .{glibc_2_28_pty.ptsname(master) orelse return error.PtyFailed}, 0);
+    var log_mark = log_end: {
+        const earlier_runs = try readLog(gpa, spawn.log_path);
+        defer gpa.free(earlier_runs);
+        break :log_end earlier_runs.len;
+    };
+    const pid = try forkChild(&child, .{ .master = master, .slave = slave, .controlling = controlling });
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -188,15 +172,10 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             return std.Io.Clock.awake.now(testing.io).nanoseconds;
         }
     }.f;
-    // The current wait (a step, or the exit after the last) started here.
     var since = now();
     var next_step: usize = 0;
-    // Where the next step's `out` and `log` are searched from. The output
-    // mark is null until the alternate screen is entered.
     var out_mark: ?usize = null;
-    var log_mark: usize = 0;
     var acting: ?Acting = null;
-    // An act that still runs ends by its own deadlines.
     defer if (acting) |*a| a.thread.join();
     while (true) {
         if (acting) |*a| if (a.done.load(.acquire)) {
@@ -239,12 +218,11 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             defer if (log_now) |l| gpa.free(l);
             const log_ok = if (log_now) |l| if (st.log) |want| std.mem.find(u8, l[@min(log_mark, l.len)..], want) != null else true else false;
             if (out_ok and log_ok) {
-                // Marked before writing: the reply may come at once.
                 out_mark = out.items.len;
                 log_mark = log_now.?.len;
                 if (c.write(master, st.bytes.ptr, st.bytes.len) != @as(isize, @intCast(st.bytes.len))) return error.WriteFailed;
                 if (st.signal) |sig| _ = c.kill(pid, sig);
-                if (st.close_pty) {
+                if (st.hangup != .none) {
                     _ = c.close(master);
                     master = -1;
                 }
@@ -258,7 +236,6 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
             }
         };
         if (master < 0) {
-            // The terminal is gone: only the exit is left to wait for.
             if (acting == null and c.waitpid(pid, &status, c.W.NOHANG) == pid) break;
             std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
             continue;
@@ -282,10 +259,8 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
         }
         if (c.waitpid(pid, &status, c.W.NOHANG) == pid) {
             exited = true;
-            continue; // drain what's left
+            continue;
         }
-        // The master reports a hangup (no data) while no slave is open, so
-        // poll returns at once; don't spin.
         if (ready > 0) std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
     }
     if (next_step < script.len) {
@@ -296,8 +271,6 @@ pub fn runTemui(gpa: std.mem.Allocator, spawn: Spawn, script: []const Step) !Run
     return .{ .status = @bitCast(status), .out = out, .log_text = try readLog(gpa, spawn.log_path) };
 }
 
-/// The log so far; empty before it exists (and when temui stops before
-/// logging starts: a config error).
 fn readLog(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(4 << 20)) catch |err| switch (err) {
         error.FileNotFound => try gpa.alloc(u8, 0),
@@ -305,7 +278,6 @@ fn readLog(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     };
 }
 
-/// `needle` occurs in `out[from..to]`.
 pub fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8) !void {
     const end = @min(to, out.len);
     if (std.mem.find(u8, out[from..end], needle) != null) return;
@@ -313,7 +285,6 @@ pub fn expectBetween(out: []const u8, from: usize, to: usize, needle: []const u8
     return error.TestUnexpectedResult;
 }
 
-/// `needle` occurs exactly `n` times in `log_text`.
 pub fn expectCount(log_text: []const u8, needle: []const u8, n: usize) !void {
     const got = std.mem.count(u8, log_text, needle);
     if (got == n) return;

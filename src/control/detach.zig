@@ -1,13 +1,3 @@
-//! `run --detach` (D5): temui starts itself again in the background, on
-//! every OS in the same way, waits until that run is listening, prints its
-//! id and leaves it running.
-//!
-//! The run (the child: `--detached-child`) has pipes to the first process as
-//! its stdout and stderr. Once it listens it ends its stderr with a NUL and
-//! writes a NUL, its id and a newline to stdout: a core may have printed to
-//! either before, but no NULs. Then it lets go of both pipes. If it fails
-//! instead, its stderr says why and its exit status is passed on.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -17,28 +7,20 @@ const win = std.os.windows;
 
 const is_windows = builtin.os.tag == .windows;
 
-/// What the child is started with, besides the user's own arguments.
 pub const child_flag = "--detached-child";
 
 const mark = 0;
 
 pub const Started = union(enum) {
-    /// It listens.
     id: registry.Id,
-    /// It didn't get there. Its exit status, or 1 if it couldn't be started.
     failed: u8,
 };
 
 pub const Options = struct {
-    /// Null: this temui's.
     exe: ?[]const u8 = null,
-    /// Null: this process's.
     environ: ?*const std.process.Environ.Map = null,
 };
 
-/// Runs temui again with `args` (without the program's name) in the
-/// background, and prints its id on `stdout` once it listens. The exit
-/// status: 0 then; else its own, with its reason on `stderr`.
 pub fn launch(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
     const plain = try gpa.alloc([]const u8, args.len);
     defer gpa.free(plain);
@@ -53,8 +35,6 @@ pub fn launch(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, stdout
     }
 }
 
-/// Runs temui with `args`, which must ask for `run --detach`, and waits
-/// until it listens. Its warnings, and why it failed, go to `stderr`.
 pub fn start(gpa: std.mem.Allocator, io: Io, args: []const []const u8, o: Options, stderr: *Io.Writer) !Started {
     const own_exe: ?[:0]u8 = if (o.exe != null) null else std.process.executablePathAlloc(io, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -75,14 +55,9 @@ pub fn start(gpa: std.mem.Allocator, io: Io, args: []const []const u8, o: Option
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        // A console of its own, without a window: this one's Ctrl-C and its
-        // closing don't reach the run.
         .create_no_window = true,
     }) catch |err| return failed(stderr, "cannot start {s}: {t}", .{ exe, err });
 
-    // Each pipe is read to its mark or its end, and no further: Zig 0.17.1's
-    // `MultiReader` would have to cancel a read of a pipe that stays open,
-    // which on Windows waits for that read first.
     var warnings: Warnings = .{ .io = io, .pipe = child.stderr.?, .text = .init(gpa) };
     defer warnings.text.deinit();
     const thread = std.Thread.spawn(.{}, Warnings.read, .{&warnings}) catch |err| {
@@ -99,7 +74,6 @@ pub fn start(gpa: std.mem.Allocator, io: Io, args: []const []const u8, o: Option
         child.kill(io);
         return failed(stderr, "cannot read from the detached run: {t}", .{out.err.?});
     }) |i| {
-        // The run goes on without them.
         child.stdout.?.close(io);
         child.stderr.?.close(io);
         return .{ .id = i };
@@ -119,7 +93,6 @@ fn failed(stderr: *Io.Writer, comptime fmt: []const u8, args: anytype) Io.Writer
     return .{ .failed = 1 };
 }
 
-/// The id in what the child writes to stdout; null if it ends without one.
 fn readId(r: *Io.Reader) error{ReadFailed}!?registry.Id {
     _ = r.discardDelimiterInclusive(mark) catch |err| switch (err) {
         error.EndOfStream => return null,
@@ -132,8 +105,6 @@ fn readId(r: *Io.Reader) error{ReadFailed}!?registry.Id {
     return if (line.len == registry.id_len) line[0..registry.id_len].* else null;
 }
 
-/// What the child writes to stderr until it listens or ends, read on a
-/// thread of its own: a full pipe would stop the child.
 const Warnings = struct {
     io: Io,
     pipe: File,
@@ -142,33 +113,21 @@ const Warnings = struct {
     fn read(w: *Warnings) void {
         var buf: [1024]u8 = undefined;
         var r = w.pipe.readerStreaming(w.io, &buf);
-        // Best effort: the run's log has them too.
         _ = r.interface.streamDelimiterEnding(&w.text.writer, mark) catch {};
     }
 };
 
-/// Keeps this process's own stdio from the child. Windows hands a child
-/// every inheritable handle, so `id=$(temui run --detach ...)` would wait
-/// for the end of a pipe that the run holds open.
 fn keepStdio() void {
-    if (!is_windows) return; // replaced in the child
+    if (!is_windows) return;
     for ([_]File{ .stdin(), .stdout(), .stderr() }) |f| _ = SetHandleInformation(f.handle, HANDLE_FLAG_INHERIT, 0);
 }
 
-/// The run's side.
 pub const Child = struct {
-    /// The process's stdout and stderr.
     stdout: *File.Writer,
     stderr: *File.Writer,
 
-    /// Says that instance `id` listens, and leaves the starting process's
-    /// session and its pipes: what is printed from now on is dropped. Fails
-    /// if that process is gone, as after a Ctrl-C: nobody knows of the run.
-    ///
-    /// Only now, so that a Ctrl-C while the game loads still ends both.
     pub fn announce(c: *Child, id: []const u8) error{ WriteFailed, NoNullDevice }!void {
         const null_device = try openNull();
-        // Fails only for a process that leads a group: one started by hand.
         if (!is_windows) _ = std.c.setsid();
         const err = &c.stderr.interface;
         try err.writeByte(mark);
@@ -177,9 +136,6 @@ pub const Child = struct {
         try out.print("{c}{s}\n", .{ mark, id });
         try out.flush();
         if (is_windows) {
-            // The pipes' handles stay open, with nobody at the other end: the
-            // core's C runtime holds their numbers, which could otherwise
-            // come to mean another file.
             c.stdout.file = null_device;
             c.stderr.file = null_device;
             _ = SetStdHandle(STD_OUTPUT_HANDLE, null_device.handle);
@@ -237,7 +193,6 @@ test "run --detach prints the id of a run that goes on by itself" {
     var in: Instances = try .init();
     defer in.deinit();
     defer in.killAll();
-    // Its output ends, so the run holds on to neither pipe.
     const r = try in.run(&.{ "run", "--headless", "--rom", rom, "--detach", "--paused", "--option", "temui_test_nope=1" });
     defer r.deinit();
     try testing.expectEqualStrings("temui: warning: option \"temui_test_nope\" is not declared by the core; ignored\n", r.stderr);
@@ -261,6 +216,29 @@ test "run --detach prints the id of a run that goes on by itself" {
     try c.send("{\"id\":2,\"cmd\":\"kill\"}\n");
     try c.expectLast("\"id\":2,\"ok\":true");
     try in.expectNone();
+}
+
+test "run --detach starts a run that has more warnings than a pipe holds" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const windows_command_line_max = 32 * 1024;
+    const options = 64;
+    const key_len = if (is_windows) windows_command_line_max / options / 2 else 1100;
+    const padding: [key_len]u8 = @splat('x');
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena.allocator(), &.{ "run", "--headless", "--rom", rom, "--detach", "--paused" });
+    for (0..options) |i|
+        try args.appendSlice(arena.allocator(), &.{ "--option", try arena.allocator().print("{d}{s}=1", .{ i, &padding }) });
+
+    const r = try in.run(args.items);
+    defer r.deinit();
+    try testing.expectEqual(options, std.mem.countScalar(u8, r.stderr, '\n'));
+    try testing.expect(r.stderr.len > options * key_len);
+    try testing.expectEqual(registry.id_len + 1, r.stdout.len);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
 }
 
 test "run --detach fails with the run's reason and status" {

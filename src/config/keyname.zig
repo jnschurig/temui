@@ -1,23 +1,13 @@
-//! Key names, as config and flags spell them: `space`, one printable
-//! character (`,`, `q`, `Q`), `f1`–`f12`, `ctrl-<key>` or `ctrl-<name>`
-//! (`ctrl-tab`, `ctrl-enter`, `ctrl-backspace`, `ctrl-esc`). Used by
-//! `input.leader`, `input.mode_key`, `input.quick_save` and
-//! `input.quick_load`. Words are case-insensitive (`Space`, `F1`, `Ctrl-G`,
-//! `CTRL+TAB`); a single character is taken as is. `ctrl+` reads as
-//! `ctrl-`.
-
 const std = @import("std");
 const keys = @import("../term/keys.zig");
 const term_text = @import("../term/text.zig");
 
-/// The named keys a Ctrl chord can take.
 pub const Named = enum {
     tab,
     enter,
     backspace,
     esc,
 
-    /// The key it names.
     pub fn key(n: Named) keys.Named {
         return switch (n) {
             .tab => .tab,
@@ -29,27 +19,18 @@ pub const Named = enum {
 };
 
 pub const Key = union(enum) {
-    /// Space (' ') or a printable ASCII character.
     char: u8,
-    /// F1–F12.
     function: u4,
-    /// A Ctrl chord: the key, lowercase. Never Ctrl-C (quit). Ctrl-H, -I,
-    /// -J, -M and -[ arrive as Backspace, Tab, Enter and Esc where the
-    /// kitty keyboard protocol is off.
     ctrl: u8,
-    /// Ctrl with a named key. Arrives as the plain key where the kitty
-    /// keyboard protocol is off.
     ctrl_named: Named,
 
     pub const space: Key = .{ .char = ' ' };
-    /// The default mode key, `ctrl-]`.
     pub const ctrl_bracket: Key = .{ .ctrl = ']' };
 
     pub fn eql(a: Key, b: Key) bool {
         return std.meta.eql(a, b);
     }
 
-    /// The name `parse` reads back: `space`, `,`, `f1`, `ctrl-]`, `ctrl-tab`.
     pub fn format(k: Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (k) {
             .char => |c| if (c == ' ') try w.writeAll("space") else try w.writeByte(c),
@@ -60,16 +41,13 @@ pub const Key = union(enum) {
     }
 };
 
-/// Why `text` is refused, for messages: null unless it is Ctrl-C.
 pub fn refusedWhy(text: []const u8) ?[]const u8 {
     const k = ctrlRest(text) orelse return null;
     return if (std.ascii.eqlIgnoreCase(k, "c")) "reserved for quitting; it can't be used" else null;
 }
 
-/// What `parse` accepts, for messages.
 pub const expected = "a key name: \"space\", one printable character, \"f1\" to \"f12\", \"ctrl-<key>\" or \"ctrl-<tab|enter|backspace|esc>\"";
 
-/// What follows `ctrl-` or `ctrl+` (any case), when `text` starts so.
 fn ctrlRest(text: []const u8) ?[]const u8 {
     const p = "ctrl-";
     if (text.len <= p.len or !std.ascii.startsWithIgnoreCase(text[0..4], "ctrl")) return null;
@@ -77,7 +55,6 @@ fn ctrlRest(text: []const u8) ?[]const u8 {
     return text[p.len..];
 }
 
-/// Named keys by every spelling `parse` takes.
 const names = [_]struct { []const u8, Named }{
     .{ "tab", .tab },
     .{ "enter", .enter },
@@ -109,20 +86,9 @@ pub fn parse(text: []const u8) ?Key {
     return null;
 }
 
-// ---- Game keys (item 11) ------------------------------------------------------
-//
-// A game binding is a plain key, `keys.Key`: never a chord. Names are
-// `space`, one printable character (a letter is lowercased, as keys match
-// with Shift ignored), or a word: the words below, `f1`–`f12`, `lshift`,
-// `rshift`, and `esc` (which parses only so validation can say why it is
-// refused). Words are case-insensitive.
-
-/// What `parseGame` accepts, for messages: `space`, a character, and the
-/// first spelling of each bindable word, with `f1`–`f12` before the shift
-/// keys.
 pub const expected_game = blk: {
     var list: []const []const u8 = &.{ "\"space\"", "one printable character" };
-    var seen: []const keys.Named = &.{.escape}; // parses, but can't be bound
+    var seen: []const keys.Named = &.{.escape};
     for (game_words) |g| {
         if (std.mem.findScalar(keys.Named, seen, g[1]) != null) continue;
         seen = seen ++ &[_]keys.Named{g[1]};
@@ -132,8 +98,6 @@ pub const expected_game = blk: {
     break :blk "a key name: " ++ term_text.joinList(list, " or ");
 };
 
-/// Game key words, by every spelling `parseGame` takes; the first spelling
-/// of each key is the one `formatGame` writes.
 const game_words = [_]struct { []const u8, keys.Named }{
     .{ "enter", .enter },
     .{ "tab", .tab },
@@ -154,12 +118,11 @@ const game_words = [_]struct { []const u8, keys.Named }{
     .{ "rshift", .right_shift },
 };
 
-/// A game key from its name, or null.
 pub fn parseGame(text: []const u8) ?keys.Key {
     if (std.ascii.eqlIgnoreCase(text, "space")) return .{ .char = ' ' };
     const n = std.unicode.utf8ByteSequenceLength(if (text.len > 0) text[0] else 0) catch 0;
     if (n > 0 and n == text.len) {
-        const c = std.unicode.utf8Decode(text) catch return null;
+        const c = term_text.decodeCodePoint(text) orelse return null;
         return if (printable(c)) .{ .char = keys.lower(c) } else null;
     }
     for (game_words) |g| if (std.ascii.eqlIgnoreCase(text, g[0])) return .{ .named = g[1] };
@@ -167,14 +130,10 @@ pub fn parseGame(text: []const u8) ?keys.Key {
     return null;
 }
 
-/// A printable character: not a control, not Space (which is `space`).
 fn printable(c: u21) bool {
     return c > ' ' and c != 0x7f and !(c >= 0x80 and c < 0xa0);
 }
 
-/// The name `parseGame` reads back: `space`, `l`, `;`, `enter`, `f5`,
-/// `lshift`. Keys that can't be bound get a name for messages
-/// (`left_ctrl`, `U+0007`).
 pub fn formatGame(k: keys.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (k) {
         .char => |c| if (c == ' ')
@@ -193,12 +152,10 @@ pub fn formatGame(k: keys.Key, w: *std.Io.Writer) std.Io.Writer.Error!void {
     }
 }
 
-/// The longest text `formatGame` writes: a word, a key's tag name,
-/// `U+10FFFF`, or a code point (4 bytes).
 pub const max_game_name = blk: {
     var n: usize = "U+10FFFF".len;
     for (game_words) |g| n = @max(n, g[0].len);
-    for (std.meta.fieldNames(keys.Named)) |t| n = @max(n, t.len);
+    for (@typeInfo(keys.Named).@"enum".field_names) |t| n = @max(n, t.len);
     break :blk n;
 };
 
@@ -206,8 +163,6 @@ pub fn gameFmt(k: keys.Key) std.fmt.Alt(keys.Key, formatGame) {
     return .{ .data = k };
 }
 
-/// Null if `k` can be a game binding, else why not. Esc is left to
-/// `reservedWhy`.
 pub fn bindable(k: keys.Key) ?[]const u8 {
     return switch (k) {
         .char => |c| if (c == ' ' or printable(c)) null else "not a printable character",
@@ -218,18 +173,12 @@ pub fn bindable(k: keys.Key) ?[]const u8 {
     };
 }
 
-/// The keys temui takes before a game binding: the leader, the mode key
-/// and the quick save and load keys (the config's `input` section).
 pub const Reserved = struct {
     leader: Key = .space,
-    /// Always a `.ctrl` chord.
     mode_key: Key = .ctrl_bracket,
-    /// A Ctrl chord or a function key: writes the quick save state.
     quick_save: Key = .{ .ctrl = 's' },
-    /// A Ctrl chord or a function key: loads the quick save state.
     quick_load: Key = .{ .ctrl = 'l' },
 
-    /// One of the keys, by name (the config path is `input.` and the name).
     pub const Which = std.meta.FieldEnum(Reserved);
 
     pub fn get(r: Reserved, w: Which) Key {
@@ -239,25 +188,15 @@ pub const Reserved = struct {
     }
 };
 
-/// Why a key isn't free for a game binding.
 pub const Reason = struct {
-    /// To follow "is": "the leader", "a speed key".
     text: []const u8,
-    /// The reserved key that takes it; null: Esc or a speed key.
     by: ?Reserved.Which = null,
 };
 
-/// Null if `k` is free for a game binding, else what it is, to follow
-/// "is": "the leader", "a speed key" (`reservedReason`'s text).
 pub fn reservedWhy(k: keys.Key, r: Reserved) ?[]const u8 {
     return (reservedReason(k, r) orelse return null).text;
 }
 
-/// Null if `k` is free for a game binding, else why not. A Ctrl key in `r`
-/// also takes the plain key it arrives as without the kitty keyboard
-/// protocol (Ctrl-I as Tab, Ctrl-H as Backspace, Ctrl-J and Ctrl-M as
-/// Enter, Ctrl-[ as Esc). `+`/`=`, `-` and `0` change the speed in game
-/// mode (D15).
 pub fn reservedReason(k: keys.Key, r: Reserved) ?Reason {
     if (k == .named and k.named == .escape) return .{ .text = "Esc, which leaves game mode and backs out of menus" };
     const named = [_]struct { Reserved.Which, []const u8, []const u8 }{
@@ -280,11 +219,8 @@ pub fn reservedReason(k: keys.Key, r: Reserved) ?Reason {
     return null;
 }
 
-/// How the reserved key `r` takes the plain key `k`, if it does.
 fn takes(r: Key, k: keys.Key) ?enum { itself, legacy } {
     switch (r) {
-        // An uppercase leader is Shift and the letter: the plain letter
-        // still reaches the game.
         .char => |c| return if (k == .char and k.char == c) .itself else null,
         .function => |n| return if (k == .named and k.named == keys.Named.f(n - 1)) .itself else null,
         .ctrl => |c| {
@@ -301,9 +237,6 @@ fn takes(r: Key, k: keys.Key) ?enum { itself, legacy } {
     }
 }
 
-/// A symbol typed with Shift on a US layout. Keys match by their unshifted
-/// character, so a binding on one fires only where the terminal reports
-/// that character unshifted; config warns about it.
 pub fn usShifted(k: keys.Key) bool {
     return k == .char and k.char < 0x80 and std.mem.findScalar(u8, "~!@#$%^&*()_+{}|:\"<>?", @intCast(k.char)) != null;
 }
@@ -461,7 +394,7 @@ test "bindable" {
     try testing.expect(bindable(.{ .named = .f5 }) == null);
     try testing.expect(bindable(.{ .named = .left_shift }) == null);
     try testing.expect(bindable(.{ .named = .right_shift }) == null);
-    try testing.expect(bindable(.{ .named = .escape }) == null); // reservedWhy's
+    try testing.expect(bindable(.{ .named = .escape }) == null);
     for ([_]keys.Named{ .left_ctrl, .right_ctrl, .left_alt, .right_alt, .left_super, .right_super, .caps_lock }) |n|
         try testing.expect(bindable(.{ .named = n }) != null);
     try testing.expect(bindable(.{ .char = 0x07 }) != null);
@@ -477,15 +410,12 @@ test "reservedWhy: Esc, the leader, the mode key, the speed keys" {
     try testing.expect(reservedWhy(.{ .named = .enter }, .{ .leader = space, .mode_key = cb }) == null);
     try testing.expect(reservedWhy(.{ .named = .tab }, .{ .leader = space, .mode_key = cb }) == null);
 
-    // Another leader frees Space and takes its own key.
     const comma: Key = .{ .char = ',' };
     try testing.expect(reservedWhy(.{ .char = ' ' }, .{ .leader = comma, .mode_key = cb }) == null);
     try testing.expectEqualStrings("the leader", reservedWhy(.{ .char = ',' }, .{ .leader = comma, .mode_key = cb }).?);
     try testing.expectEqualStrings("the leader", reservedWhy(.{ .named = .f1 }, .{ .leader = .{ .function = 1 }, .mode_key = cb }).?);
     try testing.expect(reservedWhy(.{ .named = .f2 }, .{ .leader = .{ .function = 1 }, .mode_key = cb }) == null);
-    // An uppercase leader is Shift and the letter; the plain letter is free.
     try testing.expect(reservedWhy(.{ .char = 'q' }, .{ .leader = .{ .char = 'Q' }, .mode_key = cb }) == null);
-    // A Ctrl leader takes nothing plain, unless it arrives as a named key.
     try testing.expect(reservedWhy(.{ .char = 'g' }, .{ .leader = .{ .ctrl = 'g' }, .mode_key = cb }) == null);
 }
 
@@ -506,19 +436,16 @@ test "reservedWhy: a Ctrl key that arrives as a plain key without the kitty prot
         if (c[1] != .escape) try testing.expectEqualStrings("the mode key, as it arrives without the kitty keyboard protocol", why);
     }
     try testing.expectEqualStrings("the leader, as it arrives without the kitty keyboard protocol", reservedWhy(.{ .named = .tab }, .{ .leader = .{ .ctrl = 'i' }, .mode_key = .ctrl_bracket }).?);
-    // The default mode key takes no plain key.
     try testing.expect(reservedWhy(.{ .char = ']' }, .{ .leader = space, .mode_key = .ctrl_bracket }) == null);
 }
 
 test "reservedWhy: the quick save and load keys" {
-    // The defaults (Ctrl-S, Ctrl-L) take no plain key: `s` and `l` stay free.
     try testing.expect(reservedWhy(.{ .char = 's' }, .{}) == null);
     try testing.expect(reservedWhy(.{ .char = 'l' }, .{}) == null);
     try testing.expectEqualStrings("the quick-save key", reservedWhy(.{ .named = .f5 }, .{ .quick_save = .{ .function = 5 } }).?);
     try testing.expectEqualStrings("the quick-load key", reservedWhy(.{ .named = .f9 }, .{ .quick_load = .{ .function = 9 } }).?);
     try testing.expectEqualStrings("the quick-save key, as it arrives without the kitty keyboard protocol", reservedWhy(.{ .named = .tab }, .{ .quick_save = .{ .ctrl = 'i' } }).?);
     try testing.expectEqualStrings("the quick-load key, as it arrives without the kitty keyboard protocol", reservedWhy(.{ .named = .backspace }, .{ .quick_load = .{ .ctrl_named = .backspace } }).?);
-    // The leader is named first when keys overlap.
     try testing.expectEqualStrings("the leader", reservedWhy(.{ .named = .f5 }, .{ .leader = .{ .function = 5 }, .quick_save = .{ .function = 5 } }).?);
 }
 

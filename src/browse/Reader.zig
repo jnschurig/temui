@@ -1,24 +1,3 @@
-//! Reads directories off the main loop, so a slow or stuck mount never
-//! freezes keys, resizes or Ctrl-C. The main loop alone calls a `Reader`;
-//! each read runs on its own detached thread and hands its result back
-//! through an atomic state, which `poll` checks.
-//!
-//! There are two slots: the **current** read, and one **abandoned** read
-//! (Esc, or the startup fallback), left to finish in the background. A new
-//! read of the abandoned path re-adopts it instead of starting another. If
-//! a read is abandoned while the abandoned slot is taken, it is orphaned:
-//! its thread frees it when it ends, and `start` says `busy` until either
-//! stuck read finishes. So at most two stuck reads linger.
-//!
-//! These are `std.Thread`s rather than `io.concurrent` futures because a
-//! future must be awaited or cancelled, and an abandoned read is neither: a
-//! read stuck in the kernel (a hard NFS mount) can't be interrupted, and
-//! quitting must not wait for it. For the same reason reads allocate from
-//! their own thread-safe allocator (`std.heap.smp_allocator` in the app),
-//! never from `main`'s `gpa`, which `main` tears down on exit while a stuck
-//! thread may still hold memory. The app exits the process instead of
-//! returning while `pending()` (see `browse.zig`).
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -36,22 +15,16 @@ pub const ReadFn = *const fn (
 ) Listing.Outcome;
 
 io: Io,
-/// Thread-safe, and outlives every read thread.
-gpa: Allocator,
+thread_safe_gpa: Allocator,
 readFn: ReadFn = Listing.read,
 current: ?*Job = null,
 abandoned: ?*Job = null,
 
-/// Orphaned reads still running, process-wide: an orphan's thread outlives
-/// its `Reader`, so the count can't live in one.
 var orphans_alive: std.atomic.Value(u32) = .init(0);
 
 const State = enum(u8) {
-    /// The thread owns `outcome`.
     running,
-    /// `outcome` is set; the `Reader` frees the job.
     finished,
-    /// No `Reader` holds the job; its thread frees it.
     orphaned,
 };
 
@@ -69,7 +42,6 @@ const Job = struct {
     fn run(job: *Job) void {
         job.outcome = job.readFn(job.io, job.gpa, job.path, job.opts, &job.progress, &job.cancel);
         if (job.state.cmpxchgStrong(.running, .finished, .acq_rel, .acquire) == null) return;
-        // Orphaned: nobody will read the result.
         job.destroy();
         _ = orphans_alive.fetchSub(1, .release);
     }
@@ -93,20 +65,16 @@ const Job = struct {
     }
 };
 
-pub fn init(io: Io, gpa: Allocator) Reader {
-    return .{ .io = io, .gpa = gpa };
+pub fn init(io: Io, thread_safe_gpa: Allocator) Reader {
+    return .{ .io = io, .thread_safe_gpa = thread_safe_gpa };
 }
 
 pub const Start = enum {
-    /// A thread is reading.
     started,
-    /// The abandoned read of the same path is current again.
     readopted,
-    /// A read is current, or two are stuck: try again once one finishes.
     busy,
 };
 
-/// Starts reading `path` (absolute) with `opts`.
 pub fn start(r: *Reader, path: []const u8, opts: Listing.Options) (Allocator.Error || std.Thread.SpawnError)!Start {
     if (r.current != null) return .busy;
     if (r.abandoned) |a| {
@@ -123,11 +91,11 @@ pub fn start(r: *Reader, path: []const u8, opts: Listing.Options) (Allocator.Err
 }
 
 fn spawn(r: *Reader, path: []const u8, opts: Listing.Options) !*Job {
-    const job = try r.gpa.create(Job);
-    errdefer r.gpa.destroy(job);
-    const owned = try r.gpa.dupe(u8, path);
-    errdefer r.gpa.free(owned);
-    job.* = .{ .gpa = r.gpa, .io = r.io, .readFn = r.readFn, .path = owned, .opts = opts };
+    const job = try r.thread_safe_gpa.create(Job);
+    errdefer r.thread_safe_gpa.destroy(job);
+    const owned = try r.thread_safe_gpa.dupe(u8, path);
+    errdefer r.thread_safe_gpa.free(owned);
+    job.* = .{ .gpa = r.thread_safe_gpa, .io = r.io, .readFn = r.readFn, .path = owned, .opts = opts };
     const t = try std.Thread.spawn(.{}, Job.run, .{job});
     t.detach();
     return job;
@@ -135,14 +103,11 @@ fn spawn(r: *Reader, path: []const u8, opts: Listing.Options) !*Job {
 
 pub const Poll = union(enum) {
     idle,
-    /// The entries read so far.
     reading: u32,
-    /// The caller owns the listing.
     done: Listing,
     failed: anyerror,
 };
 
-/// Checks on the current read, and frees the abandoned one if it ended.
 pub fn poll(r: *Reader) Poll {
     if (r.abandoned) |a| if (a.isFinished()) {
         a.destroy();
@@ -151,7 +116,7 @@ pub fn poll(r: *Reader) Poll {
     const job = r.current orelse return .idle;
     if (!job.isFinished()) return .{ .reading = job.progress.load(.monotonic) };
     const outcome = job.outcome;
-    job.outcome = .canceled; // moved out
+    job.outcome = .canceled;
     switch (outcome) {
         .done, .failed => {
             job.destroy();
@@ -163,7 +128,6 @@ pub fn poll(r: *Reader) Poll {
             };
         },
         .canceled => {
-            // Re-adopted after it saw the cancel flag: read again.
             r.current = null;
             const again = r.spawn(job.path, job.opts);
             job.destroy();
@@ -173,7 +137,6 @@ pub fn poll(r: *Reader) Poll {
     }
 }
 
-/// Abandons the current read: it is cancelled and its result discarded.
 pub fn abandon(r: *Reader) void {
     const job = r.current orelse return;
     r.current = null;
@@ -188,21 +151,17 @@ pub fn abandon(r: *Reader) void {
 fn orphan(job: *Job) void {
     _ = orphans_alive.fetchAdd(1, .acq_rel);
     if (job.state.cmpxchgStrong(.running, .orphaned, .acq_rel, .acquire) != null) {
-        // Already finished: its thread is done with it.
         _ = orphans_alive.fetchSub(1, .acq_rel);
         job.destroy();
     }
 }
 
-/// Whether any read, current, abandoned or orphaned, is still running. The
-/// app exits the process rather than return while one is.
 pub fn pending(r: *const Reader) bool {
     if (r.current) |c| if (!c.isFinished()) return true;
     if (r.abandoned) |a| if (!a.isFinished()) return true;
     return orphans_alive.load(.acquire) > 0;
 }
 
-/// Orphans any running read and frees finished ones.
 pub fn deinit(r: *Reader) void {
     inline for (.{ &r.current, &r.abandoned }) |slot| {
         if (slot.*) |job| {
@@ -213,14 +172,9 @@ pub fn deinit(r: *Reader) void {
     }
 }
 
-// ---- Tests -------------------------------------------------------------
-
 const testing = std.testing;
 const Deadline = @import("../testing/wait.zig").Deadline;
 
-/// A fake read for path `/N[x]`: it counts three entries, then blocks on
-/// `gates[N]`. `x` makes it fail. Once released it honors the cancel flag,
-/// as `Listing.read` does between entries.
 const Fake = struct {
     var gates: [3]Io.Event = @splat(.unset);
 
@@ -251,7 +205,6 @@ fn testReader() Reader {
     return r;
 }
 
-/// Polls until the read ends.
 fn waitResult(r: *Reader) !Poll {
     const d: Deadline = .start(testing.io, "the read to end");
     while (true) {
@@ -261,7 +214,6 @@ fn waitResult(r: *Reader) !Poll {
     }
 }
 
-/// Waits until nothing is pending (so `testing.allocator` sees no leak).
 fn waitQuiet(r: *Reader) !void {
     const d: Deadline = .start(testing.io, "every read to end");
     while (true) {
@@ -271,7 +223,6 @@ fn waitQuiet(r: *Reader) !void {
     }
 }
 
-/// Waits until every orphaned read has freed itself.
 fn waitNoOrphans() !void {
     const d: Deadline = .start(testing.io, "the orphaned reads to free themselves");
     while (orphans_alive.load(.acquire) != 0) try d.tick();
@@ -322,7 +273,6 @@ test "an abandoned read doesn't block a read of another path" {
     try testing.expectEqual(Start.started, try r.start("/1", .{}));
     Fake.release(1);
     try expectDone(try waitResult(&r), "/1");
-    // The abandoned read is still stuck, then ends and is discarded.
     try testing.expect(r.pending());
     Fake.release(0);
     try waitQuiet(&r);
@@ -357,12 +307,10 @@ test "two stuck reads make the reader busy until one ends" {
     _ = try r.start("/0", .{});
     r.abandon();
     _ = try r.start("/1", .{});
-    r.abandon(); // orphaned
+    r.abandon();
     try testing.expectEqual(Start.busy, try r.start("/2", .{}));
-    // Re-adopting the abandoned one is still allowed.
     try testing.expectEqual(Start.readopted, try r.start("/0", .{}));
     r.abandon();
-    // The orphan ends and frees itself.
     Fake.release(1);
     try waitNoOrphans();
     try testing.expectEqual(Start.started, try r.start("/2", .{}));
@@ -378,10 +326,8 @@ test "a read re-adopted after it saw the cancel flag is read again" {
     _ = try r.start("/0", .{});
     r.abandon();
     Fake.release(0);
-    // Let the read end as canceled while abandoned...
     const d: Deadline = .start(testing.io, "the abandoned read to end");
     while (!r.abandoned.?.isFinished()) try d.tick();
-    // ...then re-adopt it before a poll discards it.
     try testing.expectEqual(Start.readopted, try r.start("/0", .{}));
     try expectDone(try waitResult(&r), "/0");
 }

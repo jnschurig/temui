@@ -1,20 +1,12 @@
-//! Test-only: a tiny terminal model that replays the bytes the viewer and
-//! boxes write. It knows CUP, SGR (whether the background is non-default,
-//! and dim), ECH and `CSI 2 J`. A wide character takes two cells (the
-//! second holds `wide_tail`), and a combining mark joins the cell before.
-//! Other sequences (private modes, kitty graphics) are skipped.
-
 const std = @import("std");
 const text = @import("../term/text.zig");
 const Rect = @import("../render/layout.zig").Rect;
 const TestScreen = @This();
 
-/// The second cell of a wide character; `line` leaves it out.
 pub const wide_tail: u21 = 0;
 
 pub const Cell = struct {
     cp: u21 = ' ',
-    /// A non-default background (a colour or reverse video).
     bg: bool = false,
     dim: bool = false,
 };
@@ -35,7 +27,6 @@ pub fn init(cols: u32, rows: u32) TestScreen {
     return .{ .cols = cols, .rows = rows };
 }
 
-/// The cell at 1-based `row`, `col`.
 pub fn at(s: *const TestScreen, row: u32, col: u32) Cell {
     return s.cells[(row - 1) * s.cols + (col - 1)];
 }
@@ -46,8 +37,6 @@ fn put(s: *TestScreen, cp: u21, bg: bool) void {
     s.col += 1;
 }
 
-/// A character as it lands on screen: wide ones take two cells, and
-/// combining marks none.
 fn putChar(s: *TestScreen, cp: u21, bg: bool) void {
     switch (text.displayWidth(cp)) {
         0 => {},
@@ -65,7 +54,6 @@ pub fn feed(s: *TestScreen, bytes: []const u8) !void {
         if (bytes[i] == 0x1b) {
             if (i + 1 >= bytes.len) return error.TruncatedEscape;
             if (bytes[i + 1] == '_') {
-                // APC (kitty graphics), up to ST.
                 const st = std.mem.findPos(u8, bytes, i + 2, "\x1b\\") orelse return error.TruncatedEscape;
                 i = st + 2;
                 continue;
@@ -79,14 +67,14 @@ pub fn feed(s: *TestScreen, bytes: []const u8) !void {
             continue;
         }
         const n = try std.unicode.utf8ByteSequenceLength(bytes[i]);
-        const cp = try std.unicode.utf8Decode(bytes[i .. i + n]);
+        const cp = text.decodeCodePoint(bytes[i .. i + n]) orelse return error.InvalidUtf8;
         s.putChar(cp, s.bg_set or s.reverse);
         i += n;
     }
 }
 
 fn csi(s: *TestScreen, params: []const u8, final: u8) !void {
-    if (params.len > 0 and (params[0] < '0' or params[0] > ';')) return; // private
+    if (params.len > 0 and (params[0] < '0' or params[0] > ';')) return;
     var nums: [16]u32 = undefined;
     var n: usize = 0;
     var it = std.mem.splitAny(u8, params, ";:");
@@ -133,12 +121,10 @@ fn csi(s: *TestScreen, params: []const u8, final: u8) !void {
     }
 }
 
-/// Row `row` as text, trailing spaces kept.
 pub fn line(s: *const TestScreen, buf: []u8, row: u32) []const u8 {
     return s.span(buf, row, 1, s.cols);
 }
 
-/// Columns `col` to `col + cols - 1` of row `row` as text.
 pub fn span(s: *const TestScreen, buf: []u8, row: u32, col: u32, cols: u32) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     for (col..col + cols) |c| {
@@ -151,7 +137,6 @@ pub fn span(s: *const TestScreen, buf: []u8, row: u32, col: u32, cols: u32) []co
     return w.buffered();
 }
 
-/// Fails unless every cell of `rect` has a non-default background.
 pub fn expectSolid(s: *const TestScreen, rect: Rect) !void {
     for (rect.row..rect.row + rect.rows) |r| for (rect.col..rect.col + rect.cols) |c| {
         if (!s.at(@intCast(r), @intCast(c)).bg) {
@@ -161,8 +146,6 @@ pub fn expectSolid(s: *const TestScreen, rect: Rect) !void {
     };
 }
 
-/// Fails unless `got` agrees with `want` on every cell of the top
-/// `cols`×`rows`.
 pub fn expectSame(want: *const TestScreen, got: *const TestScreen, cols: u32, rows: u32) !void {
     for (1..rows + 1) |r| for (1..cols + 1) |c| {
         const a = want.at(@intCast(r), @intCast(c));

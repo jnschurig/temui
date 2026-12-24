@@ -1,11 +1,3 @@
-//! One directory's browsable entries: its subdirectories, then its ROM files
-//! (files whose extension `catalog.systemForRom` maps), each sorted
-//! case-insensitively by name and then by bytes. Nothing recurses.
-//!
-//! `read` runs on the reader thread (`Reader.zig`), so it reports progress
-//! and checks a cancel flag through atomics, and allocates only from the
-//! allocator it is given (one arena, freed by `deinit`).
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -16,26 +8,19 @@ const fs_reason = @import("../fs/reason.zig");
 const Listing = @This();
 
 arena: std.heap.ArenaAllocator,
-/// Directories first, then ROMs.
 entries: []Entry,
-/// The number of directories at the front of `entries`.
 dir_count: usize,
-/// The read stopped at `Options.max_entries` entries seen.
 truncated: bool,
 
 pub const Entry = struct {
     name: []const u8,
-    /// Null for a directory.
     system: ?catalog.System,
-    /// Show the extension: another ROM here has the same stem and system.
     show_ext: bool = false,
 
     pub fn isDir(e: Entry) bool {
         return e.system == null;
     }
 
-    /// The name without its extension, for a ROM; the whole name for a
-    /// directory.
     pub fn stem(e: Entry) []const u8 {
         if (e.isDir()) return e.name;
         return e.name[0 .. e.name.len - Io.Dir.path.extension(e.name).len];
@@ -43,10 +28,7 @@ pub const Entry = struct {
 };
 
 pub const Options = struct {
-    /// Path completion offers hidden entries when the typed component starts
-    /// with `.`; browsing never shows them.
     include_hidden: bool = false,
-    /// Entries seen (of any kind) before the read stops.
     max_entries: u32 = 50_000,
 };
 
@@ -56,9 +38,6 @@ pub const Outcome = union(enum) {
     canceled,
 };
 
-/// Reads directory `path` (absolute). `progress` counts entries seen;
-/// `cancel` is checked once per entry. Errors opening or iterating the
-/// directory are returned as `.failed` (see `reason`).
 pub fn read(
     io: Io,
     gpa: Allocator,
@@ -114,7 +93,7 @@ fn readInto(
             .directory => true,
             .file => false,
             .sym_link, .unknown => follow: {
-                const st = dir.statFile(io, e.name, .{}) catch continue; // broken link
+                const st = dir.statFile(io, e.name, .{}) catch continue;
                 break :follow switch (st.kind) {
                     .directory => true,
                     .file => false,
@@ -144,9 +123,6 @@ fn lessThan(_: void, l: Entry, r: Entry) bool {
     };
 }
 
-/// Sets `show_ext` on ROMs sharing a stem and system with another ROM.
-/// Such ROMs need not be adjacent in display order (`Game.sfc`,
-/// `Game.sfc.gb`, `Game.smc`), so they are grouped through a sorted index.
 fn markDuplicateStems(a: Allocator, entries: []Entry) !void {
     if (entries.len < 2) return;
     const idx = try a.alloc(usize, entries.len);
@@ -180,25 +156,18 @@ pub fn deinit(l: *Listing) void {
     l.* = undefined;
 }
 
-/// The index of the entry named exactly `name`.
 pub fn find(l: *const Listing, name: []const u8) ?usize {
     for (l.entries, 0..) |e, i| if (std.mem.eql(u8, e.name, name)) return i;
     return null;
 }
 
-/// The text for "cannot read <dir>: <reason>".
 pub fn reason(err: anyerror) []const u8 {
     return if (err == error.FileNotFound) "no such directory" else fs_reason.of(err);
 }
 
-// ---- Tests -------------------------------------------------------------
-
 const testing = std.testing;
 const posix_fs = builtin.os.tag != .windows;
 
-/// Test-only: a listing of `names`, read from no directory. A name ending
-/// in `/` is a directory, one ending in `!` a ROM shown with its extension,
-/// anything else a ROM.
 pub fn fakeForTest(names: []const []const u8) !Listing {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     errdefer arena.deinit();
@@ -217,7 +186,6 @@ pub fn fakeForTest(names: []const []const u8) !Listing {
     return .{ .arena = arena, .entries = entries, .dir_count = dirs, .truncated = false };
 }
 
-/// Test-only: reads `path` as the reader thread does, on this thread.
 pub fn readForTest(path: []const u8, opts: Options) !Listing {
     var progress: std.atomic.Value(u32) = .init(0);
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -228,10 +196,8 @@ pub fn readForTest(path: []const u8, opts: Options) !Listing {
     };
 }
 
-/// Test-only: a temporary directory to list.
 pub const TestTree = struct {
     tmp: testing.TmpDir,
-    /// Its absolute path.
     path: [:0]u8,
 
     pub fn init() !TestTree {
@@ -246,7 +212,6 @@ pub const TestTree = struct {
         t.tmp.cleanup();
     }
 
-    /// Empty files, at paths relative to the tree.
     pub fn files(t: *TestTree, names: []const []const u8) !void {
         for (names) |n| try t.tmp.dir.writeFile(testing.io, .{ .sub_path = n, .data = "" });
     }
@@ -278,7 +243,6 @@ test "directories first, then ROMs, case-insensitive then by bytes" {
     try testing.expectEqual(catalog.System.snes, l.entries[3].system.?);
     try testing.expectEqualStrings("a", l.entries[3].stem());
     try testing.expectEqualStrings("snes", l.entries[2].stem());
-    // Names equal but for case (not creatable on macOS or Windows) order by bytes.
     const upper: Entry = .{ .name = "Nes", .system = null };
     const lower: Entry = .{ .name = "nes", .system = null };
     try testing.expect(lessThan({}, upper, lower));
@@ -327,7 +291,6 @@ test "symlinks are followed, broken ones skipped" {
     try d.symLink(testing.io, "loop", "loop", .{});
     var l = try t.read(.{});
     defer l.deinit();
-    // A link named like a ROM is a ROM, whatever its target is called.
     try expectNames(l, &.{ "linkdir", "real", "link.gb", "notes-link.nes" });
     try testing.expect(l.entries[0].isDir());
 }
@@ -380,8 +343,6 @@ test "a missing directory or a file fails with a reason" {
     const missing = try std.mem.concat(testing.allocator, u8, &.{ t.path, Io.Dir.path.sep_str, "nope" });
     defer testing.allocator.free(missing);
     const out = Listing.read(testing.io, testing.allocator, missing, .{}, &progress, &cancel);
-    // The path prompt's Enter tells a missing path and a file apart by
-    // these two errors.
     try testing.expectEqual(error.FileNotFound, out.failed);
     try testing.expectEqualStrings("no such directory", reason(out.failed));
 
@@ -394,7 +355,6 @@ test "a missing directory or a file fails with a reason" {
 }
 
 test "an unreadable directory fails with a reason" {
-    // Root reads anything, so the permission check needs a normal user.
     if (!posix_fs) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
     var t: TestTree = try .init();

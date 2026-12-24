@@ -1,8 +1,3 @@
-//! Turns `play`/`run`'s `--core` (or, without it, the ROM's extension) into
-//! the path of a library to load. A path is used as is (D4's local-path
-//! override); a name or system must be installed, and its library must
-//! still match its pin. Nothing here downloads.
-
 const std = @import("std");
 const catalog = @import("catalog.zig");
 const text = @import("text.zig");
@@ -12,21 +7,14 @@ const Store = store_mod.Store;
 
 const log = std.log.scoped(.cores);
 
-/// Why a core couldn't be resolved: one line, for `temui: ` on stderr or
-/// an error box. The same type as `host.Diagnostic`.
 pub const Reason = term_text.Message(1024);
 
-/// Where installed cores live, as far as `main` could tell.
 pub const Cores = union(enum) {
     dir: Store,
-    /// The cores dir doesn't exist yet: nothing is installed.
     none,
-    /// No home directory, so there is no cores dir.
     no_home,
 };
 
-/// The cores dir at `path` (null: no home directory), as `resolve` takes
-/// it: a missing one is `.none`. Close it with `closeCores`.
 pub fn openCores(io: std.Io, path: ?[]const u8) std.Io.Dir.OpenError!Cores {
     const p = path orelse return .no_home;
     const dir = std.Io.Dir.cwd().openDir(io, p, .{}) catch |err| switch (err) {
@@ -36,11 +24,8 @@ pub fn openCores(io: std.Io, path: ?[]const u8) std.Io.Dir.OpenError!Cores {
     return .{ .dir = .{ .io = io, .dir = dir, .path = p, .platform = .native() } };
 }
 
-/// The cores dir `resolve` needs for `core_arg`: none for a path, else
-/// `openCores(path)`. On failure `why` says why, the reason is logged, and
-/// the result is `error.Reported`.
 pub fn openCoresFor(io: std.Io, path: ?[]const u8, core_arg: []const u8, why: *Reason) error{ Reported, Canceled }!Cores {
-    if (core_arg.len > 0 and isPath(core_arg)) return .none; // a path needs no cores dir
+    if (core_arg.len > 0 and isPath(core_arg)) return .none;
     return openCores(io, path) catch |e| switch (e) {
         error.Canceled => return error.Canceled,
         else => {
@@ -50,8 +35,6 @@ pub fn openCoresFor(io: std.Io, path: ?[]const u8, core_arg: []const u8, why: *R
     };
 }
 
-/// Sets `why` to "cannot open the cores directory <path>: <e>" and logs
-/// it at err.
 pub fn cannotOpenCores(why: *Reason, path: []const u8, e: anyerror) void {
     why.set("cannot open the cores directory {s}: {t}", .{ path, e });
     log.err("cannot open the cores directory {f}: {t}", .{ text.sanitized(path), e });
@@ -64,7 +47,6 @@ pub fn closeCores(cores: Cores) void {
     }
 }
 
-/// A path, not a name: it has a separator or a library extension.
 pub fn isPath(arg: []const u8) bool {
     if (std.mem.findAny(u8, arg, "/\\") != null) return true;
     const ext = std.Io.Dir.path.extension(arg);
@@ -72,28 +54,16 @@ pub fn isPath(arg: []const u8) bool {
     return false;
 }
 
-/// What `resolveOutcome` found.
 pub const Outcome = union(enum) {
-    /// The library to load. Caller owns it.
     path: []u8,
-    /// Nothing installed for the ROM. The app offers to install `core`.
     not_installed: NotInstalled,
 };
 
 pub const NotInstalled = struct {
-    /// `--core <name>` as given, or the system's default core. Points into
-    /// `core_arg` or static memory.
     core: []const u8,
-    /// The system the core was picked for, if any.
     system: ?catalog.System,
 };
 
-/// The library to load for `core_arg` (empty when `--core` wasn't given)
-/// and `rom`. On failure `why` says why, the reason is logged, and the
-/// result is `error.Reported`. Caller owns the path.
-///
-/// The hash is checked here, before the library is loaded by path; anyone
-/// who can swap the file in between can already write the cores dir.
 pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, why: *Reason) ![]u8 {
     return switch (try resolveOutcome(gpa, cores, core_arg, rom, why)) {
         .path => |p| p,
@@ -101,13 +71,9 @@ pub fn resolve(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: 
     };
 }
 
-/// As `resolve`, but a core that isn't installed is an outcome rather than
-/// a message, so the app can offer to install it. Every other failure is
-/// reported as `resolve` reports it.
 pub fn resolveOutcome(gpa: std.mem.Allocator, cores: Cores, core_arg: []const u8, rom: []const u8, why: *Reason) !Outcome {
     if (core_arg.len > 0 and isPath(core_arg)) return .{ .path = try gpa.dupe(u8, core_arg) };
 
-    // The cores to try, in order, and what to install when none is.
     var one: [1][]const u8 = undefined;
     var candidates: []const []const u8 = undefined;
     var missing: NotInstalled = undefined;
@@ -166,14 +132,11 @@ fn notInstalled(why: *Reason, label: []const u8) error{Reported} {
     return fail(why, "no core installed for {s}; run: temui core install {s}", .{ label, label });
 }
 
-/// Sets `why`, logs it at warn, and returns `error.Reported`.
 fn fail(why: *Reason, comptime fmt: []const u8, args: anytype) error{Reported} {
     why.set(fmt, args);
     log.warn(fmt, args);
     return error.Reported;
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
@@ -184,7 +147,6 @@ const Fixture = struct {
     log_level: std.log.Level,
 
     fn init() Fixture {
-        // Refusals log warnings on purpose.
         return .{ .tmp = testing.tmpDir(.{}), .log_level = logs.quiet() };
     }
 
@@ -201,7 +163,6 @@ const Fixture = struct {
         return .{ .dir = f.store() };
     }
 
-    /// Installs `core` with library bytes `lib` and a matching pin.
     fn install(f: *Fixture, core: []const u8, lib: []const u8) !void {
         try store_mod.installForTest(f.store(), testing.allocator, core, lib, null);
     }
@@ -215,7 +176,6 @@ const Fixture = struct {
         try testing.expectEqualStrings("", f.why.message());
     }
 
-    /// `want` is the reason as `main` prints it.
     fn expectRefused(f: *Fixture, cores_: Cores, core_arg: []const u8, rom: []const u8, want: []const u8) !void {
         f.why.clear();
         try testing.expectError(error.Reported, resolve(testing.allocator, cores_, core_arg, rom, &f.why));
@@ -257,11 +217,8 @@ test "names and systems resolve to installed cores" {
     try f.install("mgba", "gba lib");
     try f.expectPath("snes9x", "snes9x", "g.zip");
     try f.expectPath("snes9x", "snes", "g.zip");
-    // fceumm, nes's default, isn't installed: its alternative is used.
     try f.expectPath("nestopia", "nes", "g.nes");
-    // A core outside the built-in map, by name.
     try f.expectPath("mgba", "mgba", "g.gba");
-    // The default wins over the alternative once installed.
     try f.install("fceumm", "nes lib");
     try f.expectPath("fceumm", "nes", "g.nes");
 }
@@ -307,7 +264,6 @@ test "resolveOutcome: not installed names the core to install" {
     }
     try testing.expectEqualStrings("", f.why.message());
 
-    // Installed, and the other failures, are unchanged.
     try f.install("snes9x", "snes lib");
     const o = try resolveOutcome(testing.allocator, f.cores(), "", "g.sfc", &f.why);
     defer testing.allocator.free(o.path);
@@ -334,7 +290,6 @@ test "a modified, missing or broken core is refused with the update hint" {
     defer testing.allocator.free(missing);
     try f.expectRefused(f.cores(), "snes9x", "g.sfc", missing);
 
-    // A broken default is refused rather than skipped for the alternative.
     try f.install("nestopia", "nes alt lib");
     try s.dir.writeFile(testing.io, .{ .sub_path = "fceumm.json", .data = "{" });
     const pin_path = try s.pathOf(testing.allocator, "fceumm.json");

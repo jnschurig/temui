@@ -1,22 +1,13 @@
-//! Default log, cores, state, data and config directories per OS. Pure:
-//! the environment is passed in, so every OS branch is testable on any
-//! host.
-
 const std = @import("std");
 
-/// The environment variables the functions here consult. Empty strings
-/// count as unset.
 pub const Env = struct {
     xdg_state_home: ?[]const u8 = null,
     xdg_data_home: ?[]const u8 = null,
     xdg_config_home: ?[]const u8 = null,
     home: ?[]const u8 = null,
     local_app_data: ?[]const u8 = null,
-    /// `APPDATA`, the roaming profile on Windows (config).
     app_data: ?[]const u8 = null,
-    /// `USERPROFILE`, the home directory on Windows (the path prompt's `~`).
     user_profile: ?[]const u8 = null,
-    // The runtime directory's (`control/rundir.zig`).
     xdg_runtime_dir: ?[]const u8 = null,
     tmpdir: ?[]const u8 = null,
     temui_runtime_dir: ?[]const u8 = null,
@@ -24,68 +15,30 @@ pub const Env = struct {
 
 pub const Error = error{NoHomeDirectory} || std.mem.Allocator.Error;
 
-/// Returns the default log directory for `os`, allocated with `gpa`.
-/// - Linux (and other Unix): `$XDG_STATE_HOME/temui/logs`, or
-///   `$HOME/.local/state/temui/logs` when `XDG_STATE_HOME` is unset, empty or
-///   relative (the XDG spec says relative values are invalid).
-/// - macOS: `$HOME/Library/Logs/temui`
-/// - Windows: `%LOCALAPPDATA%\temui\logs`
 pub fn logDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
     return userDir(gpa, os, env, .{ .windows = .local, .xdg = .state, .parts = &.{ "temui", "logs" }, .macos = &.{ "Library", "Logs", "temui" } });
 }
 
-/// Returns the directory installed cores live in, allocated with `gpa`.
-/// Installed cores are pinned, so they are user data rather than cache (D4).
-/// - Linux (and other Unix): `$XDG_DATA_HOME/temui/cores`, or
-///   `$HOME/.local/share/temui/cores` when `XDG_DATA_HOME` is unset, empty or
-///   relative.
-/// - macOS: `$HOME/Library/Application Support/temui/cores`
-/// - Windows: `%LOCALAPPDATA%\temui\cores`
 pub fn coresDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
     return userDir(gpa, os, env, .{ .windows = .local, .xdg = .data, .parts = &.{ "temui", "cores" }, .macos = &.{ "Library", "Application Support", "temui", "cores" } });
 }
 
-/// Returns the per-user state directory (the browser's state file), allocated
-/// with `gpa`. It is disposable state, not user data.
-/// - Linux (and other Unix): `$XDG_STATE_HOME/temui`, or
-///   `$HOME/.local/state/temui` when `XDG_STATE_HOME` is unset, empty or
-///   relative.
-/// - macOS: `$HOME/Library/Application Support/temui`
-/// - Windows: `%LOCALAPPDATA%\temui`
 pub fn stateDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
     return userDir(gpa, os, env, .{ .windows = .local, .xdg = .state, .parts = &.{"temui"}, .macos = &.{ "Library", "Application Support", "temui" } });
 }
 
-/// Returns the per-user data directory, the default root of saves and save
-/// states (user data, unlike `stateDir`'s), allocated with `gpa`.
-/// - Linux (and other Unix): `$XDG_DATA_HOME/temui`, or
-///   `$HOME/.local/share/temui` when `XDG_DATA_HOME` is unset, empty or
-///   relative.
-/// - macOS: `$HOME/Library/Application Support/temui`
-/// - Windows: `%APPDATA%\temui` (roaming, like the config)
 pub fn dataDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
     return userDir(gpa, os, env, .{ .windows = .roaming, .xdg = .data, .parts = &.{"temui"}, .macos = &.{ "Library", "Application Support", "temui" } });
 }
 
-/// Returns the directory `config.lua` lives in, allocated with `gpa`.
-/// - Linux, macOS (and other Unix): `$XDG_CONFIG_HOME/temui`, or
-///   `$HOME/.config/temui` when `XDG_CONFIG_HOME` is unset, empty or relative.
-///   macOS uses `~/.config` as terminal tools there do, not
-///   `~/Library/Application Support` (where its state, logs and cores go).
-/// - Windows: `%APPDATA%\temui` (roaming: config follows the user).
 pub fn configDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env) Error![]u8 {
     return userDir(gpa, os, env, .{ .windows = .roaming, .xdg = .config, .parts = &.{"temui"}, .macos = null });
 }
 
-/// Where one of the directories above lives, per OS.
 const Spec = struct {
-    /// Windows: under `%LOCALAPPDATA%` or `%APPDATA%` (roaming), then `parts`.
     windows: enum { local, roaming },
-    /// Linux (and other Unix): under this XDG variable, then `parts`.
     xdg: Xdg,
-    /// The directory's own parts, below the Windows or XDG base.
     parts: []const []const u8,
-    /// macOS: the parts below `$HOME`; null: as on Linux.
     macos: ?[]const []const u8,
 };
 
@@ -102,8 +55,6 @@ const Xdg = enum {
         };
     }
 
-    /// The variable's default below `$HOME`, used when it is unset, empty
-    /// or relative (the XDG spec says relative values are invalid).
     fn fallback(comptime x: Xdg) []const []const u8 {
         return switch (x) {
             .state => &.{ ".local", "state" },
@@ -132,14 +83,10 @@ fn userDir(gpa: std.mem.Allocator, os: std.Target.Os.Tag, env: Env, comptime spe
     return join(gpa, '/', home, comptime spec.xdg.fallback() ++ spec.parts);
 }
 
-/// The user's home directory, what a leading `~` stands for: `USERPROFILE`
-/// on Windows, `HOME` elsewhere. Null when unset or empty.
 pub fn homeDir(os: std.Target.Os.Tag, env: Env) ?[]const u8 {
     return nonEmpty(if (os == .windows) env.user_profile else env.home);
 }
 
-/// Reads the variables the functions here need from the process
-/// environment.
 pub fn envFromProcess(map: *const std.process.Environ.Map) Env {
     return .{
         .xdg_state_home = map.get("XDG_STATE_HOME"),
@@ -160,8 +107,6 @@ pub fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-/// Joins `base` and `parts` with `sep`, dropping trailing separators from
-/// `base`. Uses the target's separator rather than the host's.
 fn join(gpa: std.mem.Allocator, sep: u8, base: []const u8, parts: []const []const u8) Error![]u8 {
     const trimmed = std.mem.trimEnd(u8, base, if (sep == '\\') "\\/" else "/");
     var out: std.ArrayList(u8) = .empty;
@@ -225,7 +170,6 @@ test "cores: linux falls back to HOME when XDG_DATA_HOME is unset, empty or rela
     try expectDir(coresDir, "/home/a/.local/share/temui/cores", .linux, .{ .xdg_data_home = "", .home = "/home/a" });
     try expectDir(coresDir, "/home/a/.local/share/temui/cores", .linux, .{ .xdg_data_home = "rel/data", .home = "/home/a" });
     try expectDir(coresDir, "/home/a/.local/share/temui/cores", .linux, .{ .home = "/home/a/" });
-    // XDG_STATE_HOME is for logs only.
     try expectDir(coresDir, "/home/a/.local/share/temui/cores", .linux, .{ .xdg_state_home = "/xdg", .home = "/home/a" });
 }
 
@@ -259,7 +203,6 @@ test "state: linux falls back to HOME when XDG_STATE_HOME is unset, empty or rel
     try expectDir(stateDir, "/home/a/.local/state/temui", .linux, .{ .home = "/home/a" });
     try expectDir(stateDir, "/home/a/.local/state/temui", .linux, .{ .xdg_state_home = "", .home = "/home/a" });
     try expectDir(stateDir, "/home/a/.local/state/temui", .linux, .{ .xdg_state_home = "rel", .home = "/home/a/" });
-    // XDG_DATA_HOME is for cores only.
     try expectDir(stateDir, "/home/a/.local/state/temui", .linux, .{ .xdg_data_home = "/d", .home = "/home/a" });
     try testing.expectError(error.NoHomeDirectory, stateDir(testing.allocator, .linux, .{ .xdg_state_home = "rel" }));
 }
@@ -284,7 +227,6 @@ test "data: linux falls back to HOME when XDG_DATA_HOME is unset, empty or relat
     try expectDir(dataDir, "/home/a/.local/share/temui", .linux, .{ .home = "/home/a" });
     try expectDir(dataDir, "/home/a/.local/share/temui", .linux, .{ .xdg_data_home = "", .home = "/home/a" });
     try expectDir(dataDir, "/home/a/.local/share/temui", .linux, .{ .xdg_data_home = "rel", .home = "/home/a/" });
-    // The other XDG variables don't move data.
     try expectDir(dataDir, "/home/a/.local/share/temui", .linux, .{ .xdg_state_home = "/s", .xdg_config_home = "/c", .home = "/home/a" });
     try testing.expectError(error.NoHomeDirectory, dataDir(testing.allocator, .linux, .{}));
     try testing.expectError(error.NoHomeDirectory, dataDir(testing.allocator, .linux, .{ .xdg_data_home = "rel" }));
@@ -313,7 +255,6 @@ test "config: linux falls back to HOME when XDG_CONFIG_HOME is unset, empty or r
     try expectDir(configDir, "/home/a/.config/temui", .linux, .{ .home = "/home/a" });
     try expectDir(configDir, "/home/a/.config/temui", .linux, .{ .xdg_config_home = "", .home = "/home/a" });
     try expectDir(configDir, "/home/a/.config/temui", .linux, .{ .xdg_config_home = "rel", .home = "/home/a/" });
-    // The other XDG variables don't move config.
     try expectDir(configDir, "/home/a/.config/temui", .linux, .{ .xdg_state_home = "/s", .xdg_data_home = "/d", .home = "/home/a" });
     try testing.expectError(error.NoHomeDirectory, configDir(testing.allocator, .linux, .{}));
     try testing.expectError(error.NoHomeDirectory, configDir(testing.allocator, .linux, .{ .xdg_config_home = "rel" }));

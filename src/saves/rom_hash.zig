@@ -1,7 +1,3 @@
-//! The ROM hash a save state records (D11), so a state is never loaded into
-//! another game: 64-bit XxHash3 of the ROM's bytes. Not cryptographic; it
-//! only has to tell ROMs apart.
-
 const std = @import("std");
 const Io = std.Io;
 const host = @import("../libretro/host.zig");
@@ -10,8 +6,6 @@ pub fn ofBytes(bytes: []const u8) u64 {
     return std.hash.XxHash3.hash(0, bytes);
 }
 
-/// Hashes the file at `path`, streamed (for cores that load the ROM
-/// themselves, `need_fullpath`).
 pub fn ofFile(io: Io, path: []const u8) !u64 {
     const f = try Io.Dir.cwd().openFile(io, path, .{});
     defer f.close(io);

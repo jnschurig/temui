@@ -21,9 +21,23 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Check formatting
         run: zig fmt --check .
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Run every linter
+        run: zig build lint
 
   cross:
     name: cross-compile (Linux, Windows)
@@ -33,9 +47,8 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
-      # macOS targets need the macOS SDK (miniaudio's Core Audio backend), so
-      # they are built by the cross-macos job.
       - name: Build Linux and Windows targets
         run: zig build cross-linux cross-windows -Doptimize=ReleaseSafe
 
@@ -60,7 +73,8 @@ jobs:
         run: |
           set -euo pipefail
           for bin in zig-out/linux-x86_64/temui zig-out/linux-aarch64/temui; do
-            readelf -d "$bin" | grep -q 'NEEDED.*\[libc\.so\.6\]' \
+            dynamic=$(readelf -d "$bin")
+            grep -q 'NEEDED.*\[libc\.so\.6\]' <<<"$dynamic" \
               || { echo "::error file=$bin::no NEEDED libc.so.6"; exit 1; }
             max=$(readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/GLIBC_//' | sort -uV | tail -1)
             echo "$bin: max GLIBC_$max"
@@ -70,9 +84,6 @@ jobs:
             fi
           done
 
-      # Audio backends (ALSA, PulseAudio, …) are loaded at run time (D10), so
-      # only glibc's own libraries may be linked. Before glibc 2.34, dlopen and
-      # threads live in libdl and libpthread.
       - name: Check linked libraries (glibc only)
         run: |
           set -euo pipefail
@@ -118,6 +129,7 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Build macOS targets
         run: zig build cross-macos -Doptimize=ReleaseSafe
@@ -137,13 +149,13 @@ jobs:
           check zig-out/macos-x86_64/temui  '^Mach-O 64-bit (executable x86_64|x86_64 executable)'
           check zig-out/macos-aarch64/temui '^Mach-O 64-bit (executable arm64|arm64 executable)'
 
-      # Core Audio's frameworks are loaded at run time (D10): only libSystem.
       - name: Check linked libraries (no frameworks)
         run: |
           set -euo pipefail
           for bin in zig-out/macos-x86_64/temui zig-out/macos-aarch64/temui; do
-            otool -L "$bin"
-            if otool -L "$bin" | tail -n +2 | grep -q '\.framework/'; then
+            linked=$(otool -L "$bin")
+            echo "$linked"
+            if tail -n +2 <<<"$linked" | grep '\.framework/' >/dev/null; then
               echo "::error file=$bin::links a framework"
               exit 1
             fi
@@ -175,7 +187,6 @@ jobs:
           - { target: windows-x86_64, runner: windows-2025 }
           - { target: windows-aarch64, runner: windows-11-arm }
     runs-on: ${{ matrix.runner }}
-    # A run takes 2-6 minutes; a hang fails here instead of at GitHub's 6 h.
     timeout-minutes: 30
     defaults:
       run:
@@ -185,13 +196,11 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           cache: true
+          install_args: zig
 
       - name: Unit tests
-        # --test-timeout names a hanging test (the slowest takes ~15 s).
         run: zig build test --summary all --test-timeout 2m
 
-      # temui-bench imports temui's internals, so a change to temui can break
-      # it unseen; its tests build it. Run on Linux and macOS.
       - name: Bench tests
         if: runner.os != 'Windows'
         run: zig build bench-test --summary all --test-timeout 2m

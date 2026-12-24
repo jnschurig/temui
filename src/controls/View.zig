@@ -1,33 +1,6 @@
-//! Draws the controls screen (item 11) as `browse/View` draws the browser:
-//! the whole window, or a bordered panel over a loaded game, every row
-//! written in full on each change.
-//!
-//!   `─ Controls ───────────────────────────────────────────────────────`
-//!   ` config.lua doesn't require "controls": remaps here last only …   `  (a warning, when one applies)
-//!   ` System   │ Controller 1 │ Controller 2 │                         `
-//!   `──────────┼──────────────┴──────────────┴─────────────────────────`
-//!   ` SNES     │ Up      e                                             `
-//!   ` NES      │ Down    unbound                                       `
-//!   ` Game Boy │ ...                                                   `
-//!   ` CONTROLS  ?: help  Esc: back  Space: close     Zelda · paused    `
-//!
-//! The systems are a pane on the left under a `System` header that lines
-//! up with the tabs, the selected one highlighted, and a divider. In the
-//! system list the pane to its right is empty; opening a system fills it
-//! with the system's controllers, and going back to the list empties it.
-//! "config.lua overrides controls.lua" shows under the warning when it is
-//! true of the selected system. The binding prompt, confirmations, errors
-//! and help are boxes over it; a box with no room puts its text on the
-//! status line.
-//!
-//! Key labels go through `text.writeEscaped` (a config can name any
-//! character). Pure output: it writes bytes for the caller to send in one
-//! write; the only state it touches is the help's scroll and page size.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const sgr = @import("../render/sgr.zig");
-const text = @import("../term/text.zig");
 const boxes = @import("../ui/boxes.zig");
 const common = @import("../ui/common.zig");
 const panel = @import("../ui/panel.zig");
@@ -39,22 +12,16 @@ const Screen = @import("Screen.zig");
 const View = @This();
 
 const title = "Controls";
-/// The systems pane's header, beside the tabs.
 const system_header = "System";
 const unbound_text = "unbound";
 
-/// Columns of the systems pane (` Game Boy `), and of a view row's button
-/// label.
 const systems_cols = 10;
 const button_cols = 8;
 
 frame: panel.Frame,
-/// The loaded game's name, for the status line (`Zelda · paused`); empty
-/// when none is loaded. Not owned.
 game: []const u8 = "",
 help_buf: [panel.help_buf_len]u8 = undefined,
 help_lines: [panel.max_help_lines][]const u8 = undefined,
-/// A box's lines that didn't fit, copied for the status line.
 overflow_buf: [1024]u8 = undefined,
 overflow_lines: [4][]const u8 = undefined,
 overflow_len: usize = 0,
@@ -63,7 +30,6 @@ pub fn init(frame: panel.Frame) View {
     return .{ .frame = frame };
 }
 
-/// Writes the whole window (or panel and status line) for `s`.
 pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
     if (try v.frame.drawTooSmall(w)) return;
     try drawHeader(w, v.frame);
@@ -73,23 +39,16 @@ pub fn draw(v: *View, w: *Writer, s: *Screen) Writer.Error!void {
     try v.drawStatus(w, s, overflow);
 }
 
-// ---- Header and body ---------------------------------------------------
-
-/// `─ Controls ───…`: a rule with the title, setting it apart from the
-/// `System` header below; the panel's top border, corners and all, over a
-/// game.
 fn drawHeader(w: *Writer, frame: panel.Frame) Writer.Error!void {
     var l = try frame.beginHeader(w);
     try l.plain("─ " ++ title ++ " ");
     try frame.endHeader(&l);
 }
 
-/// The rows below the header: the warning and the override note, then the
-/// systems pane and, in a system, its controller pane.
 fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
     const total = g.bodyRows();
     var row = g.firstRow();
-    const last = row + total; // exclusive
+    const last = row + total;
     var notes: [2][]const u8 = undefined;
     var n_notes: usize = 0;
     if (s.warning()) |t| {
@@ -108,7 +67,6 @@ fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
         try l.end();
         row += 1;
     }
-    // Below the headers (`System` and the tabs) and their rule.
     const list_rows = (last -| row) -| 2;
     const systems = std.enums.values(map.System);
     const sys_scroll = scrollFor(@backingInt(s.system), list_rows);
@@ -132,7 +90,6 @@ fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
             },
         }
         try l.padTo(systems_cols);
-        // The divider stays in the list, with the controller pane empty.
         if (s.layer == .view) switch (i) {
             0 => try tabsRow(&l, s),
             1 => try ruleRow(&l, s),
@@ -147,13 +104,11 @@ fn drawBody(w: *Writer, g: Geom, s: *Screen) Writer.Error!void {
     }
 }
 
-/// The first item shown so that item `sel` is within `rows` rows.
 fn scrollFor(sel: usize, rows: u32) usize {
     if (rows == 0) return sel;
     return if (sel >= rows) sel + 1 - rows else 0;
 }
 
-/// ` SNES     `, in reverse video across the pane when selected.
 fn systemCell(l: *Line, s: *const Screen, sys: map.System) Writer.Error!void {
     const sel = sys == s.system;
     if (sel) try l.w.writeAll(sgr.reverse);
@@ -163,8 +118,6 @@ fn systemCell(l: *Line, s: *const Screen, sys: map.System) Writer.Error!void {
     if (sel) try l.w.writeAll(sgr.no_reverse);
 }
 
-/// How wide each tab's label is: ` Controller 1 ` when every tab fits so
-/// beside the systems pane, else ` 1 `.
 fn tabCells(l: *const Line, s: *const Screen) usize {
     const n = s.mapping().len;
     const room = l.cols -| (systems_cols + 1);
@@ -179,8 +132,6 @@ fn tabLabel(buf: []u8, cells: usize, i: usize) []const u8 {
         std.mem.print(buf, " Controller {d} ", .{i + 1}) catch unreachable;
 }
 
-/// `│ Controller 1 │ Controller 2 │`, the current controller in reverse
-/// video.
 fn tabsRow(l: *Line, s: *const Screen) Writer.Error!void {
     const cells = tabCells(l, s);
     try l.plain("│");
@@ -193,8 +144,6 @@ fn tabsRow(l: *Line, s: *const Screen) Writer.Error!void {
     }
 }
 
-/// `┼──────────────┴──────────────┴────…`: the line under the tabs, to the
-/// pane's edge, continuing the one under `System`.
 fn ruleRow(l: *Line, s: *const Screen) Writer.Error!void {
     const cells = tabCells(l, s);
     try l.plain("┼");
@@ -205,8 +154,6 @@ fn ruleRow(l: *Line, s: *const Screen) Writer.Error!void {
     l.pad = "─";
 }
 
-/// ` A       l`, or a dimmed `unbound`; the selected row in reverse video to
-/// the pane's edge.
 fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.Error!void {
     const base = l.at;
     if (selected) try l.w.writeAll(sgr.reverse);
@@ -216,7 +163,7 @@ fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.E
     if (s.mapping().get(.{ .port = s.tab, .button = b })) |k| {
         var buf: [32]u8 = undefined;
         var kw: Writer = .fixed(&buf);
-        Screen.writeKey(k, &kw) catch unreachable; // labels are short
+        Screen.writeKey(k, &kw) catch unreachable;
         try l.escaped(kw.buffered(), l.cols, false);
     } else {
         try l.w.writeAll(sgr.dim);
@@ -225,10 +172,6 @@ fn buttonRow(l: *Line, s: *const Screen, b: map.Button, selected: bool) Writer.E
     }
 }
 
-// ---- Boxes and the status line -----------------------------------------
-
-/// Draws the open overlay. Returns the text of a box with no room, for the
-/// status line.
 fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8 {
     const area = v.frame.boxArea();
     const o = s.overlay orelse return &.{};
@@ -243,7 +186,7 @@ fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8
         .err => s.errLines(),
         .prompt => blk: {
             var bw: Writer = .fixed(&buf);
-            s.writePrompt(&bw) catch {}; // cut short, still shown
+            s.writePrompt(&bw) catch {};
             lines_buf[0] = bw.buffered();
             if (s.message()) |m| {
                 lines_buf[1] = m;
@@ -259,7 +202,6 @@ fn drawOverlay(v: *View, w: *Writer, s: *Screen) Writer.Error![]const []const u8
         },
     };
     const r = boxes.layout(lines, .center, area) orelse {
-        // The lines point into this frame: copy them for the status line.
         v.overflow_len = 0;
         var ow: Writer = .fixed(&v.overflow_buf);
         for (lines, 0..) |line, i| {
@@ -289,21 +231,17 @@ fn drawStatus(v: *View, w: *Writer, s: *const Screen, overflow: []const []const 
     }, v.game);
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const keys = @import("../term/keys.zig");
 const TestScreen = @import("../testing/TestScreen.zig");
 
 const Harness = struct {
-    /// The screen, its store and its effects.
     ctl: Screen.Harness = .{},
     view: View = undefined,
     term: TestScreen = undefined,
     bytes: std.Io.Writer.Allocating = undefined,
     line_buf: [1024]u8 = undefined,
 
-    /// Heap-allocated: the screen points into it.
     fn create(cols: u32, rows: u32) !*Harness {
         const h = try testing.allocator.create(Harness);
         h.* = .{};
@@ -317,10 +255,6 @@ const Harness = struct {
     fn destroy(h: *Harness) void {
         h.bytes.deinit();
         testing.allocator.destroy(h);
-    }
-
-    fn press(h: *Harness, e: keys.Event) void {
-        _ = h.ctl.press(e);
     }
 
     fn char(h: *Harness, c: u21) void {
@@ -353,21 +287,17 @@ const Harness = struct {
         return std.mem.find(u8, h.line(row), needle) != null;
     }
 
-    /// The first row holding `needle`.
     fn rowOf(h: *Harness, needle: []const u8) ?u32 {
         for (1..h.term.rows + 1) |r| if (h.lineHas(@intCast(r), needle)) return @intCast(r);
         return null;
     }
 
-    /// The whole row, inside a panel's border when there is one, is
-    /// reverse video.
     fn rowSelected(h: *const Harness, row: u32, from: u32, to: u32) bool {
         for (from..to + 1) |c| if (!h.term.at(row, @intCast(c)).bg) return false;
         return true;
     }
 };
 
-/// `─ Controls ───…` to the window's edge.
 fn isTitleRule(line: []const u8) bool {
     const head = "─ " ++ title ++ " ";
     if (!std.mem.startsWith(u8, line, head)) return false;
@@ -391,8 +321,6 @@ test "system list: a pane of system names, the selection; the status line" {
     try testing.expectEqualStrings(" Game Boy │", h.trimmed(6));
     try testing.expectEqualStrings(" RetroPad │", h.trimmed(7));
     try testing.expectEqualStrings("          │", h.trimmed(8));
-    // The highlight spans the pane only; the divider stays, the pane beside
-    // it empty.
     try testing.expect(h.rowSelected(4, 1, 10));
     try testing.expect(!h.term.at(4, 11).bg);
     try testing.expect(!h.rowSelected(5, 1, 10));
@@ -404,7 +332,6 @@ test "system list: a pane of system names, the selection; the status line" {
     try testing.expect(h.rowSelected(6, 1, 10));
     try testing.expect(!h.rowSelected(4, 1, 10));
 
-    // config.lua overriding controls.lua is noted for the selected system.
     const gb = h.ctl.store.systems.getPtr(.gb);
     gb.source = .config;
     gb.config_sets = true;
@@ -431,14 +358,12 @@ test "system view: the systems pane stays, a divider, tabs, button rows, the sel
     try testing.expectEqualStrings(" RetroPad │ Right   f", h.trimmed(7));
     try testing.expectEqualStrings("          │ Select  g", h.trimmed(11));
     try testing.expectEqualStrings("          │", h.trimmed(12));
-    // The system stays highlighted; the current tab and button row too.
     try testing.expect(h.rowSelected(5, 1, 10));
     try testing.expect(!h.term.at(5, 11).bg);
     try testing.expect(h.term.at(2, 13).bg and !h.term.at(2, 28).bg);
     try testing.expect(h.rowSelected(4, 12, 50));
     try testing.expect(!h.term.at(4, 11).bg);
 
-    // Controller 2: every row unbound, dimmed.
     h.char('L');
     h.char('j');
     try h.render();
@@ -448,7 +373,6 @@ test "system view: the systems pane stays, a divider, tabs, button rows, the sel
     try testing.expect(h.rowSelected(5, 12, 50));
     try testing.expect(!h.rowSelected(4, 12, 50));
 
-    // A named key and an unbound row on controller 1.
     h.char('H');
     h.named(.enter);
     h.named(.up);
@@ -458,7 +382,6 @@ test "system view: the systems pane stays, a divider, tabs, button rows, the sel
     try testing.expectEqualStrings(" NES      │ Down    ↑", h.trimmed(5));
     try testing.expectEqualStrings(" Game Boy │ Left    unbound", h.trimmed(6));
 
-    // Back to the list: the controller pane closes.
     h.char('h');
     try h.render();
     try testing.expectEqualStrings(" System   │", h.trimmed(2));
@@ -480,7 +403,7 @@ test "system view: short tab labels when the long ones don't fit" {
 }
 
 test "system view scrolls to keep the selected row in view" {
-    var h = try Harness.create(40, 9); // 7 body rows: tabs, rule and 5 buttons
+    var h = try Harness.create(40, 9);
     defer h.destroy();
     h.openAt(.snes);
     for (0..11) |_| h.char('j');
@@ -503,7 +426,6 @@ test "the prompt box: the question, a refusal under it, and the move question" {
     try h.render();
     const refusal = h.rowOf("Space can't be bound: it is the leader").?;
     try testing.expect(h.lineHas(refusal - 1, "Press a key for controller 1 Up"));
-    // The refusal is in the box, not the status line.
     try testing.expect(!h.lineHas(16, "can't be bound"));
 
     h.char('k');
@@ -530,7 +452,6 @@ test "confirmation, error and help boxes; a message on the status line" {
     try testing.expect(h.lineHas(e + 1, "kept until temui quits"));
     h.char('x');
 
-    // Help scrolls in the box.
     h.char('?');
     try h.render();
     try testing.expect(h.lineHas(2, "Systems"));
@@ -608,7 +529,6 @@ test "too small, a box with no room on the status line, and a panel over a game"
     try testing.expect(h.rowSelected(p.row + 4, p.col + 1, p.col + 10));
     try testing.expect(std.mem.startsWith(u8, h.line(p.row + p.rows - 1), hashes[0..10] ++ "└──"));
     try testing.expect(h.lineHas(24, "Zel\\eda · paused"));
-    // Boxes stay inside the panel.
     h.char('?');
     try h.render();
     try testing.expectEqualStrings(&hashes, h.line(p.row + p.rows));

@@ -1,29 +1,22 @@
-//! The libretro host engine (D3). libretro callbacks carry no context pointer,
-//! so the host is process-wide: one loaded core per process (D5). Callers
-//! drive it through the functions below; the callbacks convert video into
-//! packed RGB888 and buffer audio for the caller to drain.
-
 const std = @import("std");
 const c = @import("libretro");
 const DynLib = @import("DynLib.zig");
 const env = @import("env.zig");
 const pixels = @import("pixels.zig");
 const core_log = @import("core_log.zig");
+const symbols = @import("symbols.zig");
+const Symbols = symbols.Symbols;
 
 const log = std.log.scoped(.libretro);
 
 pub const Config = struct {
     core_path: []const u8,
     rom_path: []const u8,
-    /// Returned by `GET_SYSTEM_DIRECTORY` (BIOS files etc.).
     system_dir: []const u8,
-    /// Returned by `GET_SAVE_DIRECTORY`.
     save_dir: []const u8,
-    /// `--option` overrides, applied to the core's declared options.
     options: []const env.Override = &.{},
 };
 
-/// The one-line reason a `load` failed.
 pub const Diagnostic = @import("../term/text.zig").Message(1024);
 
 pub const LoadError = error{
@@ -36,20 +29,15 @@ pub const LoadError = error{
     OutOfMemory,
 };
 
-/// Content larger than this is refused when the core wants it in memory.
 pub const max_rom_bytes = 1 << 30;
 
-/// RetroPad buttons, indexed by `RETRO_DEVICE_ID_JOYPAD_*`.
 pub const Buttons = [16]bool;
 
-/// The ports the core can read; past these it reads nothing pressed.
 pub const max_ports = 8;
 
 pub const Frame = struct {
     width: usize,
     height: usize,
-    /// Packed RGB888, `width * height * 3` bytes. Valid until the next
-    /// `runFrame` or `unload`.
     rgb: []const u8,
 };
 
@@ -57,56 +45,6 @@ pub const SystemInfo = struct {
     name: []const u8,
     version: []const u8,
 };
-
-/// Every `retro_*` entry point, resolved by name when a core is opened. The
-/// types are spelled out rather than taken from the header's `extern fn`
-/// declarations: referencing those makes some backends (x86_64 debug) emit
-/// relocations against symbols that temui itself never defines.
-const Symbols = struct {
-    retro_set_environment: *const fn (c.retro_environment_t) callconv(.c) void,
-    retro_set_video_refresh: *const fn (c.retro_video_refresh_t) callconv(.c) void,
-    retro_set_audio_sample: *const fn (c.retro_audio_sample_t) callconv(.c) void,
-    retro_set_audio_sample_batch: *const fn (c.retro_audio_sample_batch_t) callconv(.c) void,
-    retro_set_input_poll: *const fn (c.retro_input_poll_t) callconv(.c) void,
-    retro_set_input_state: *const fn (c.retro_input_state_t) callconv(.c) void,
-    retro_init: *const fn () callconv(.c) void,
-    retro_deinit: *const fn () callconv(.c) void,
-    retro_api_version: *const fn () callconv(.c) c_uint,
-    retro_get_system_info: *const fn (*c.struct_retro_system_info) callconv(.c) void,
-    retro_get_system_av_info: *const fn (*c.struct_retro_system_av_info) callconv(.c) void,
-    retro_set_controller_port_device: *const fn (c_uint, c_uint) callconv(.c) void,
-    retro_reset: *const fn () callconv(.c) void,
-    retro_run: *const fn () callconv(.c) void,
-    retro_serialize_size: *const fn () callconv(.c) usize,
-    retro_serialize: *const fn (?*anyopaque, usize) callconv(.c) bool,
-    retro_unserialize: *const fn (?*const anyopaque, usize) callconv(.c) bool,
-    retro_cheat_reset: *const fn () callconv(.c) void,
-    retro_cheat_set: *const fn (c_uint, bool, [*c]const u8) callconv(.c) void,
-    retro_load_game: *const fn (*const c.struct_retro_game_info) callconv(.c) bool,
-    retro_load_game_special: *const fn (c_uint, [*c]const c.struct_retro_game_info, usize) callconv(.c) bool,
-    retro_unload_game: *const fn () callconv(.c) void,
-    retro_get_region: *const fn () callconv(.c) c_uint,
-    retro_get_memory_data: *const fn (c_uint) callconv(.c) ?*anyopaque,
-    retro_get_memory_size: *const fn (c_uint) callconv(.c) usize,
-};
-
-/// Resolves every field of `Symbols` through `lookup`. On a miss, `missing` is
-/// set to the symbol's name.
-fn resolveSymbols(
-    ctx: anytype,
-    comptime lookup: fn (@TypeOf(ctx), [:0]const u8) ?*anyopaque,
-    missing: *[]const u8,
-) error{MissingSymbol}!Symbols {
-    var s: Symbols = undefined;
-    inline for (@typeInfo(Symbols).@"struct".field_names) |name| {
-        const p = lookup(ctx, name) orelse {
-            missing.* = name;
-            return error.MissingSymbol;
-        };
-        @field(s, name) = @ptrCast(@alignCast(p));
-    }
-    return s;
-}
 
 fn lookupLib(lib: *const DynLib, name: [:0]const u8) ?*anyopaque {
     return lib.lookup(name);
@@ -121,21 +59,16 @@ const State = struct {
     system_dir: [:0]const u8,
     save_dir: [:0]const u8,
     rom_path: [:0]const u8,
-    /// Kept until unload: some cores read the content after `retro_load_game`.
     rom_data: ?[]u8,
     info: c.struct_retro_system_info,
     av: c.struct_retro_system_av_info = .{},
-    /// The libretro default until the core asks for another.
     format: pixels.Format = .rgb1555,
     rgb: std.ArrayList(u8) = .empty,
     frame_w: usize = 0,
     frame_h: usize = 0,
     audio: std.ArrayList(i16) = .empty,
-    /// Per port; ports nobody set stay zero.
     buttons: [max_ports]Buttons = @splat(@splat(false)),
-    /// Set by a callback that could not allocate; returned by `runFrame`.
     oom: bool = false,
-    /// A mid-game sample-rate change has been logged (it isn't followed).
     rate_change_logged: bool = false,
 
     fn deinit(s: *State) void {
@@ -152,9 +85,6 @@ const State = struct {
 
 var state: ?State = null;
 
-/// Opens the core at `config.core_path` and loads `config.rom_path` into it.
-/// On failure, everything done so far is undone and `diag` holds a one-line
-/// reason.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnostic) LoadError!void {
     if (state != null) {
         diag.set("a core is already loaded", .{});
@@ -166,12 +96,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnosti
     errdefer lib.close();
     const sym = core.sym;
 
-    // Allowed before retro_init, and tells us how the core wants the content.
     var info: c.struct_retro_system_info = .{};
     sym.retro_get_system_info(&info);
 
-    // Callbacks need the state from here on: retro_set_environment calls back
-    // straight away (SET_VARIABLES, GET_LOG_INTERFACE).
     state = try initState(gpa, io, config, lib, sym, info, diag);
     errdefer {
         state.?.deinit();
@@ -201,12 +128,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnosti
         return error.LoadGameFailed;
     }
     errdefer sym.retro_unload_game();
-    // An allocation failed in a callback during load (e.g. a partial option
-    // set): fail the load rather than run with incomplete state.
-    if (s.oom) {
-        s.oom = false;
-        return error.OutOfMemory;
-    }
+    try failOnCallbackOom(s);
 
     sym.retro_get_system_av_info(&s.av);
     try s.options.validate();
@@ -230,7 +152,6 @@ pub const ProbeError = error{
     OutOfMemory,
 };
 
-/// What `probe` read from a core. The strings are owned copies, unsanitized.
 pub const ProbeInfo = struct {
     library_name: []const u8,
     library_version: []const u8,
@@ -241,12 +162,6 @@ pub const ProbeInfo = struct {
     }
 };
 
-/// Opens the library at `path`, checks that it is a libretro core with the
-/// expected API version, reads its system info and closes it again. The core
-/// is never initialized (`retro_init` is not called) and the process-wide
-/// state is not touched, so it runs before a library is installed. It refuses
-/// to run while a core is loaded, since reopening the same library would
-/// share that core's globals.
 pub fn probe(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) ProbeError!ProbeInfo {
     if (state != null) {
         diag.set("a core is already loaded", .{});
@@ -259,7 +174,6 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagno
 
     var info: c.struct_retro_system_info = .{};
     sym.retro_get_system_info(&info);
-    // Copied before the library closes: the strings live in its data.
     const name = try gpa.dupe(u8, cstr(info.library_name));
     errdefer gpa.free(name);
     const version = try gpa.dupe(u8, cstr(info.library_version));
@@ -268,9 +182,6 @@ pub fn probe(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagno
 
 const OpenCoreError = error{ CoreOpenFailed, MissingSymbol, ApiVersionMismatch, OutOfMemory };
 
-/// Opens the library at `path` and checks that it is a libretro core with
-/// the expected API version. On failure the library is closed again and
-/// `diag` holds a one-line reason; on success the caller closes it.
 fn openCore(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnostic) OpenCoreError!struct { lib: DynLib, sym: Symbols } {
     var reason_buf: [768]u8 = undefined;
     var reason: std.Io.Writer = .fixed(&reason_buf);
@@ -284,7 +195,7 @@ fn openCore(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnos
     errdefer lib.close();
 
     var missing: []const u8 = "";
-    const sym = resolveSymbols(&lib, lookupLib, &missing) catch {
+    const sym = symbols.resolve(&lib, lookupLib, &missing) catch {
         diag.set("{s} is not a libretro core: missing symbol {s}", .{ path, missing });
         return error.MissingSymbol;
     };
@@ -296,7 +207,6 @@ fn openCore(gpa: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diagnos
     return .{ .lib = lib, .sym = sym };
 }
 
-/// Everything `State` owns, allocated with nothing left behind on failure.
 fn initState(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -339,8 +249,6 @@ fn initState(
     };
 }
 
-/// Unloads the game and the core, in libretro order. Does nothing if no core
-/// is loaded.
 pub fn unload() void {
     const s = &(state orelse return);
     s.sym.retro_unload_game();
@@ -354,29 +262,26 @@ pub fn isLoaded() bool {
     return state != null;
 }
 
-/// The console's reset button: `retro_reset`. The game stays loaded.
 pub fn reset() void {
     loaded().sym.retro_reset();
 }
 
-/// Runs one frame. The frame's video and audio are available afterwards.
 pub fn runFrame() error{OutOfMemory}!void {
     const s = loaded();
     s.sym.retro_run();
-    if (s.oom) {
-        s.oom = false;
-        return error.OutOfMemory;
-    }
+    try failOnCallbackOom(s);
 }
 
-/// The latest frame the core presented (0×0 before the first).
+fn failOnCallbackOom(s: *State) error{OutOfMemory}!void {
+    defer s.oom = false;
+    if (s.oom) return error.OutOfMemory;
+}
+
 pub fn frame() Frame {
     const s = loaded();
     return .{ .width = s.frame_w, .height = s.frame_h, .rgb = s.rgb.items };
 }
 
-/// Interleaved stereo samples produced since the last drain. The slice is
-/// valid until the next `runFrame`.
 pub fn drainAudio() []const i16 {
     const s = loaded();
     const out = s.audio.items;
@@ -384,12 +289,10 @@ pub fn drainAudio() []const i16 {
     return out;
 }
 
-/// Sets the RetroPad state the core reads on `port` (below `max_ports`).
 pub fn setInput(port: u8, buttons: Buttons) void {
     loaded().buttons[port] = buttons;
 }
 
-/// A core memory region (`RETRO_MEMORY_*`), or null if the core has none.
 pub fn memory(id: c_uint) ?[]u8 {
     const s = loaded();
     const size = s.sym.retro_get_memory_size(id);
@@ -410,13 +313,10 @@ pub fn unserialize(buf: []const u8) error{UnserializeFailed}!void {
     if (!loaded().sym.retro_unserialize(buf.ptr, buf.len)) return error.UnserializeFailed;
 }
 
-/// The ROM's bytes as handed to the core, or null when the core loads the
-/// file itself (`need_fullpath`).
 pub fn romData() ?[]const u8 {
     return loaded().rom_data;
 }
 
-/// The ROM's path as given to `load`.
 pub fn romPath() []const u8 {
     return loaded().rom_path;
 }
@@ -434,20 +334,17 @@ pub fn pixelFormat() pixels.Format {
     return loaded().format;
 }
 
-/// Problems with `--option` overrides found at load, for the caller to report.
 pub fn optionWarnings() []const []const u8 {
     return loaded().options.warnings.items;
 }
 
 fn loaded() *State {
-    return &(state orelse unreachable);
+    return &state.?;
 }
 
 fn cstr(p: [*c]const u8) []const u8 {
     return if (p == null) "" else std.mem.span(p);
 }
-
-// ---- callbacks --------------------------------------------------------------
 
 const CmdName = struct {
     cmd: c_uint,
@@ -494,7 +391,6 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
             return true;
         },
         c.RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION => {
-            // 0: cores fall back to the legacy SET_VARIABLES format.
             const out: *c_uint = @ptrCast(@alignCast(data orelse return false));
             out.* = 0;
             return true;
@@ -514,7 +410,6 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
             return true;
         },
         c.RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE => {
-            // Options are fixed before load, so they never change.
             const out: *bool = @ptrCast(@alignCast(data orelse return false));
             out.* = false;
             return true;
@@ -527,7 +422,6 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
         },
         c.RETRO_ENVIRONMENT_SET_GEOMETRY => {
             const g: *const c.struct_retro_game_geometry = @ptrCast(@alignCast(data orelse return false));
-            // The max size stays as set by retro_get_system_av_info.
             s.av.geometry.base_width = g.base_width;
             s.av.geometry.base_height = g.base_height;
             s.av.geometry.aspect_ratio = g.aspect_ratio;
@@ -552,7 +446,6 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
             return false;
         },
         c.RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME => {
-            // Acknowledged but unused: `load` always needs content.
             _ = data orelse return false;
             return true;
         },
@@ -565,7 +458,6 @@ fn handleEnvironment(s: *State, cmd: c_uint, data: ?*anyopaque) error{OutOfMemor
 
 fn videoRefresh(data: ?*const anyopaque, width: c_uint, height: c_uint, pitch: usize) callconv(.c) void {
     const s = &(state orelse return);
-    // NULL is a dupe: the previous frame stays.
     const src_ptr = data orelse return;
     const w: usize = width;
     const h: usize = height;
@@ -584,7 +476,6 @@ fn videoRefresh(data: ?*const anyopaque, width: c_uint, height: c_uint, pitch: u
     s.frame_h = h;
 }
 
-/// A `SeenSet` key no environment command uses, for the bad-pitch warning.
 const bad_pitch_key: c_uint = 0xffff_ffff;
 
 fn audioSample(left: i16, right: i16) callconv(.c) void {
@@ -613,8 +504,6 @@ fn inputState(port: c_uint, device: c_uint, index: c_uint, id: c_uint) callconv(
     return @intFromBool(s.buttons[port][id]);
 }
 
-// ---- tests ------------------------------------------------------------------
-
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
 const testcore = @import("testcore_spec");
@@ -631,8 +520,6 @@ fn testConfig(options: []const env.Override) Config {
     };
 }
 
-/// Test-only: loads the test core (testdata/testcore.rom) with `options`,
-/// the ROM's directory as its system and save directory.
 pub fn loadTestCore(options: []const env.Override) !void {
     var diag: Diagnostic = .{};
     load(testing.allocator, testing.io, testConfig(options), &diag) catch |err| {
@@ -646,8 +533,6 @@ const Trace = struct {
     audio: [60]u64,
 };
 
-/// Runs frames `from`..`to` (1-based, inclusive) and hashes each frame's
-/// video and audio into `t`.
 fn runAndHash(t: *Trace, from: usize, to: usize) !void {
     for (from..to + 1) |i| {
         try runFrame();
@@ -665,7 +550,7 @@ fn pixel(f: Frame, x: usize, y: usize) [3]u8 {
     return f.rgb[(y * f.width + x) * 3 ..][0..3].*;
 }
 
-test "load errors: missing file, not a library, missing symbol" {
+test "load errors: missing file, not a library" {
     var diag: Diagnostic = .{};
     var cfg = testConfig(&.{});
 
@@ -678,18 +563,6 @@ test "load errors: missing file, not a library, missing symbol" {
     cfg.core_path = cfg.rom_path;
     try testing.expectError(error.CoreOpenFailed, load(testing.allocator, testing.io, cfg, &diag));
     try testing.expect(!isLoaded());
-
-    // A library missing one symbol (a fake lookup that lacks retro_serialize).
-    const Fake = struct {
-        fn dummy() callconv(.c) void {}
-        fn lookup(_: void, name: [:0]const u8) ?*anyopaque {
-            if (std.mem.eql(u8, name, "retro_serialize")) return null;
-            return @ptrCast(@constCast(&dummy));
-        }
-    };
-    var missing: []const u8 = "";
-    try testing.expectError(error.MissingSymbol, resolveSymbols({}, Fake.lookup, &missing));
-    try testing.expectEqualStrings("retro_serialize", missing);
 }
 
 test "the test core resolves and loads; system info" {
@@ -715,12 +588,38 @@ test "probe: the test core's info, a non-library, and load afterwards" {
     try testing.expectError(error.CoreOpenFailed, probe(testing.allocator, testing.io, cfg.rom_path, &diag));
     try testing.expect(std.mem.startsWith(u8, diag.message(), "cannot load core "));
 
-    // The probe left nothing behind: a normal load and run still work.
     try loadTestCore(&.{});
     defer unload();
     try runFrame();
     try testing.expectEqualStrings("temui test core", systemInfo().name);
     try testing.expectError(error.AlreadyLoaded, probe(testing.allocator, testing.io, cfg.core_path, &diag));
+}
+
+test "load: any failed allocation is reported and undone" {
+    const loadAndUnload = struct {
+        fn run(gpa: std.mem.Allocator, options: []const env.Override) !void {
+            var diag: Diagnostic = .{};
+            try load(gpa, testing.io, testConfig(options), &diag);
+            unload();
+        }
+    }.run;
+    const warned_about: []const env.Override = &.{.{ .key = testcore.pixel_format_key, .value = "cmyk" }};
+    for ([_][]const env.Override{ &.{}, warned_about }) |options| {
+        try testing.checkAllAllocationFailures(testing.allocator, loadAndUnload, .{options});
+    }
+    try testing.expect(!isLoaded());
+}
+
+test "a core can read the ROM's bytes after load" {
+    try loadTestCore(&.{});
+    defer unload();
+    try runFrame();
+    const rom_crc = std.hash.Crc32.hash(romData().?);
+    const f = frame();
+    for (0..32) |bit| {
+        const lit = pixel(f, bit * 8, testcore.content_crc_row)[0] == 255;
+        try testing.expectEqual(rom_crc >> @intCast(31 - bit) & 1 == 1, lit);
+    }
 }
 
 test "60 frames twice from a fresh load are identical" {
@@ -734,7 +633,6 @@ test "60 frames twice from a fresh load are identical" {
     unload();
     try testing.expectEqualSlices(u64, &a.video, &b.video);
     try testing.expectEqualSlices(u64, &a.audio, &b.audio);
-    // Frames differ from each other (the moving bar), so this isn't vacuous.
     try testing.expect(a.video[0] != a.video[1]);
 }
 
@@ -761,7 +659,6 @@ test "the test core's tone: a sine by default, silent samples with temui_test_to
         defer unload();
         try runFrame();
         const a = drainAudio();
-        // The same count either way, so audio pacing runs unchanged.
         try testing.expectEqual(testcore.audio_frames * 2, a.len);
         var peak: i16 = 0;
         for (a) |s| peak = @max(peak, s);
@@ -836,7 +733,6 @@ test "input: each port answers from its own state; past max_ports, nothing" {
 test "pixel formats via the option, including the 0RGB1555 default" {
     const cases = [_]struct { value: []const u8, format: pixels.Format, grey128: [3]u8 }{
         .{ .value = "xrgb8888", .format = .xrgb8888, .grey128 = .{ 128, 128, 128 } },
-        // 128 → 5 bits 16 → 132; 6 bits 32 → 130.
         .{ .value = "rgb565", .format = .rgb565, .grey128 = .{ 132, 130, 132 } },
         .{ .value = "0rgb1555", .format = .rgb1555, .grey128 = .{ 132, 132, 132 } },
     };
@@ -846,7 +742,6 @@ test "pixel formats via the option, including the 0RGB1555 default" {
         try testing.expectEqual(case.format, pixelFormat());
         try runFrame();
         _ = drainAudio();
-        // The grey gradient row: value = x.
         try testing.expectEqual(case.grey128, pixel(frame(), 128, 180));
         try testing.expectEqual([3]u8{ 255, 255, 255 }, pixel(frame(), 255, 180));
     }
@@ -888,7 +783,7 @@ test "core log lines reach the sink with their level" {
 test "unknown environment command: false, logged once; SET_HW_RENDER refused" {
     try loadTestCore(&.{});
     defer unload();
-    const lv = logs.quiet(); // the warnings below are expected
+    const lv = logs.quiet();
     defer logs.restore(lv);
 
     const s = &state.?;
@@ -901,7 +796,6 @@ test "unknown environment command: false, logged once; SET_HW_RENDER refused" {
     var hw: c.struct_retro_hw_render_callback = std.mem.zeroes(c.struct_retro_hw_render_callback);
     try testing.expect(!environment(c.RETRO_ENVIRONMENT_SET_HW_RENDER, &hw));
 
-    // A few of the implemented ones, through the same entry point.
     var dupe = false;
     try testing.expect(environment(c.RETRO_ENVIRONMENT_GET_CAN_DUPE, &dupe));
     try testing.expect(dupe);

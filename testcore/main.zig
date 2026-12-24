@@ -1,48 +1,3 @@
-//! temui's test core (D14): a tiny, deterministic libretro core used by every
-//! test that needs a core, so CI never downloads one. MIT, like temui.
-//! The sizes, option keys and SRAM layout below are declared in `spec.zig`,
-//! which tests import as `testcore_spec`.
-//!
-//! - Video: 256×224 at 60 fps in the pixel format chosen by the core option
-//!   `temui_test_pixel_format` (xrgb8888 | rgb565 | 0rgb1555). Integer math
-//!   only, so frames are byte-identical on every target.
-//! - Audio: a 440 Hz sine, 48 kHz stereo, 800 frames per video frame. With
-//!   the core option `temui_test_tone=off` (default on) the samples are
-//!   zero: the same rate and count, but inaudible, for tests that open a
-//!   real audio device.
-//! - Input: reads RetroPad ports 0 and 1; one indicator box per button of
-//!   port 0. When a port's buttons change it logs "temui test core: port N
-//!   buttons 0xMMMM" at debug level, so tests can wait for a press.
-//! - SRAM: 8 KiB; the frame counter (u32 LE) at 0, the input bitmasks (u16
-//!   LE) of port 0 at 4 and port 1 at 6. On the first frame after a load the
-//!   counter carries on from SRAM's (as a game reads its save), so a test can
-//!   see SRAM persist; with zeroed SRAM nothing changes. With the core option
-//!   `temui_test_sram=off` (default on) the core has no SRAM (size 0).
-//! - System RAM: 2 KiB, zero at load, which only the frontend writes. Byte 0
-//!   is XORed into one otherwise black pixel row (`spec.ram_row`), so a write
-//!   shows in the next frame.
-//! - Save states: `retro_serialize` holds the frame counter, seed, tone phase,
-//!   SRAM and system RAM. With the core option `temui_test_serialize=off` (default on)
-//!   `retro_serialize_size` is 0 and serializing and unserializing fail, as
-//!   in a core without save states.
-//! - Stdout: with the core option `temui_test_stdout_marker=on` (default off),
-//!   prints `spec.stdout_marker` with C stdio on load, as real cores do (D13). Off
-//!   by default: in-process tests share the test runner's stdout, its IPC.
-//! - Hang: with the core option `temui_test_hang_after=<frames>` (default 0,
-//!   off), `retro_run` sleeps forever once that many frames have run, so the
-//!   watchdog can be tested against a stuck core. It logs "temui test core:
-//!   hanging after N frames" first.
-//! - Stall: with the core option `temui_test_stall_after=<frames>` (default 0,
-//!   off), the `retro_run` after that many frames takes half a second, once,
-//!   so a test can act while the frontend is inside a frame. It logs "temui
-//!   test core: stalling after N frames" first.
-//! - Content: required; its CRC32 selects the colour-bar rotation and is shown
-//!   as a 32-bit strip.
-//!
-//! All game state is reset in `retro_init` and `retro_load_game`, never by
-//! static initialisers: `dlclose` may not unload the library (macOS), and
-//! tests load the core several times in one process.
-
 const std = @import("std");
 const c = @import("libretro");
 const spec = @import("spec.zig");
@@ -73,7 +28,6 @@ fn sleepForever() noreturn {
     while (true) sleepMs(100);
 }
 
-/// Phase step per sample in 2^32 units per cycle.
 const phase_step: u32 = @intCast((@as(u64, spec.tone_hz) << 32) / sample_rate);
 const sine_table: [spec.tone_table_len]i16 = blk: {
     var t: [spec.tone_table_len]i16 = undefined;
@@ -86,14 +40,11 @@ const sine_table: [spec.tone_table_len]i16 = blk: {
 
 const Format = enum { xrgb8888, rgb565, rgb1555 };
 
-// Layout (rows).
 const bars_end = 160;
-const seed_strip = .{ 160, 176 };
+const seed_strip = .{ spec.content_crc_row, spec.content_crc_row + 16 };
 const gradient = .{ 176, 192 };
 const boxes = .{ 200, 216 };
 
-/// Callbacks are set by the host through `retro_set_*` before they're used, on
-/// every load, so they live outside `Game`.
 var cb: struct {
     env: c.retro_environment_t = null,
     video: c.retro_video_refresh_t = null,
@@ -108,21 +59,16 @@ const Game = struct {
     loaded: bool = false,
     format: Format = .xrgb8888,
     seed: u32 = 0,
+    content: []const u8 = &.{},
     frame: u32 = 0,
-    /// 0: never hang.
     hang_after: u32 = 0,
-    /// 0: never stall.
     stall_after: u32 = 0,
-    /// `temui_test_tone=off`: zero samples.
     silent: bool = false,
-    /// `temui_test_sram=off`: no SRAM.
     no_sram: bool = false,
-    /// `temui_test_serialize=off`: no save states.
     no_serialize: bool = false,
-    /// No frame has run since the load: the next one reads SRAM's counter.
+    sigterm_in_next_serialize: bool = false,
     fresh: bool = false,
     phase: u32 = 0,
-    /// Each port's buttons on the last frame, to log changes.
     ports: [2]u16 = @splat(0),
     sram: [sram_size]u8 = @splat(0),
     ram: [ram_size]u8 = @splat(0),
@@ -145,8 +91,6 @@ fn log(level: c_int, comptime fmt: [*:0]const u8, args: anytype) void {
     @call(.auto, f, .{ @as(c.enum_retro_log_level, @intCast(level)), fmt } ++ args);
 }
 
-// ---- libretro API -----------------------------------------------------------
-
 export fn retro_api_version() c_uint {
     return c.RETRO_API_VERSION;
 }
@@ -161,7 +105,7 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
         .{ .key = stall_key, .value = "Take half a second over the frame after N frames (0 = never); 0|1|30|60|300" },
         .{ .key = tone_key, .value = "Play the 440 Hz tone (off: silent samples); on|off" },
         .{ .key = sram_key, .value = "Have SRAM (off: none); on|off" },
-        .{ .key = serialize_key, .value = "Support save states (off: none); on|off" },
+        .{ .key = serialize_key, .value = "Support save states (off: none, sigterm: yes, but the first save is sent a SIGTERM); on|off|sigterm" },
         .{ .key = null, .value = null },
     };
     _ = env(c.RETRO_ENVIRONMENT_SET_VARIABLES, @ptrCast(@constCast(&vars)));
@@ -240,6 +184,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     };
     const data = @as([*]const u8, @ptrCast(data_ptr))[0..gi.size];
     game.seed = std.hash.Crc32.hash(data);
+    game.content = data;
 
     if (optionValue(pixel_format_key)) |value| {
         game.format = if (std.mem.eql(u8, value, "rgb565"))
@@ -249,7 +194,6 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
         else
             .xrgb8888;
     }
-    // 0RGB1555 is the libretro default, so it is used without asking.
     switch (game.format) {
         .rgb1555 => {},
         .rgb565, .xrgb8888 => {
@@ -263,9 +207,11 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     if (optionIs(marker_key, "on")) _ = puts(spec.stdout_marker);
     if (optionValue(hang_key)) |v| game.hang_after = std.fmt.parseInt(u32, v, 10) catch 0;
     if (optionValue(stall_key)) |v| game.stall_after = std.fmt.parseInt(u32, v, 10) catch 0;
+    if (std.c.getenv(stall_key)) |v| game.stall_after = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
     game.silent = optionIs(tone_key, "off");
     game.no_sram = optionIs(sram_key, "off");
     game.no_serialize = optionIs(serialize_key, "off");
+    game.sigterm_in_next_serialize = optionIs(serialize_key, "sigterm");
     game.fresh = true;
     game.loaded = true;
     log(c.RETRO_LOG_INFO, "temui test core: loaded %u bytes, crc32 %08x, format %s\n", .{
@@ -276,7 +222,6 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     return true;
 }
 
-/// The frontend's value for option `key`, or null when it has none.
 fn optionValue(key: [*:0]const u8) ?[]const u8 {
     var v: c.struct_retro_variable = .{ .key = key, .value = null };
     if (!env(c.RETRO_ENVIRONMENT_GET_VARIABLE, &v)) return null;
@@ -303,15 +248,20 @@ export fn retro_get_region() c_uint {
     return c.RETRO_REGION_NTSC;
 }
 
+extern "c" fn atexit(hook: *const fn () callconv(.c) void) c_int;
+
+fn neverReturns() callconv(.c) void {
+    sleepForever();
+}
+
 export fn retro_run() void {
     if (!game.loaded) return;
     if (game.hang_after != 0 and game.frame >= game.hang_after) {
-        // Tests wait for this line before acting on the hang.
         log(c.RETRO_LOG_INFO, "temui test core: hanging after %u frames\n", .{game.frame});
+        if (@import("builtin").os.tag != .windows) _ = atexit(neverReturns);
         sleepForever();
     }
     if (game.stall_after != 0 and game.frame == game.stall_after) {
-        // As above. Under the second after which the watchdog steps in.
         log(c.RETRO_LOG_INFO, "temui test core: stalling after %u frames\n", .{game.frame});
         sleepMs(500);
     }
@@ -330,9 +280,9 @@ export fn retro_run() void {
     }
     const buttons = ports[0];
 
-    // The host loads SRAM (or a state) between the load and the first frame.
     if (game.fresh) {
         game.fresh = false;
+        game.seed = std.hash.Crc32.hash(game.content);
         if (game.frame == 0) game.frame = spec.sramFrames(&game.sram);
     }
     game.frame +%= 1;
@@ -359,6 +309,10 @@ export fn retro_serialize_size() usize {
 export fn retro_serialize(data: ?*anyopaque, size: usize) bool {
     if (game.no_serialize) return false;
     if (size < save_size) return false;
+    if (game.sigterm_in_next_serialize) {
+        game.sigterm_in_next_serialize = false;
+        if (@import("builtin").os.tag != .windows) _ = std.c.raise(.TERM);
+    }
     const out = @as([*]u8, @ptrCast(data orelse return false))[0..save_size];
     out[0] = save_version;
     std.mem.writeInt(u32, out[1..5], game.frame, .little);
@@ -407,11 +361,8 @@ export fn retro_get_memory_size(id: c_uint) usize {
     };
 }
 
-// ---- drawing ----------------------------------------------------------------
-
 const Rgb = struct { r: u8, g: u8, b: u8 };
 
-/// SMPTE-like bars: white, yellow, cyan, green, magenta, red, blue, black.
 const bar_colors = [8]Rgb{
     .{ .r = 255, .g = 255, .b = 255 }, .{ .r = 255, .g = 255, .b = 0 },
     .{ .r = 0, .g = 255, .b = 255 },   .{ .r = 0, .g = 255, .b = 0 },
@@ -421,13 +372,11 @@ const bar_colors = [8]Rgb{
 
 fn pixelAt(x: u32, y: u32, buttons: u16) Rgb {
     if (y < bars_end) {
-        // The moving bar: column (frame - 1) mod 256, inverted.
         const bar = bar_colors[((x / 32) + game.seed % 8) % 8];
         if (x == (game.frame -% 1) % width) return .{ .r = 255 - bar.r, .g = 255 - bar.g, .b = 255 - bar.b };
         return bar;
     }
     if (y >= seed_strip[0] and y < seed_strip[1]) {
-        // 32 cells of 8 px, most significant bit first: white = 1.
         const bit = (game.seed >> @intCast(31 - x / 8)) & 1;
         return if (bit == 1) .{ .r = 255, .g = 255, .b = 255 } else .{ .r = 0, .g = 0, .b = 0 };
     }
@@ -436,7 +385,6 @@ fn pixelAt(x: u32, y: u32, buttons: u16) Rgb {
         return .{ .r = v, .g = v, .b = v };
     }
     if (y >= boxes[0] and y < boxes[1]) {
-        // 16 boxes, 14 px wide with a 2 px gap.
         if (x % 16 >= 14) return .{ .r = 0, .g = 0, .b = 0 };
         const held = (buttons >> @intCast(x / 16)) & 1 == 1;
         return if (held) .{ .r = 255, .g = 255, .b = 255 } else .{ .r = 48, .g = 48, .b = 48 };
@@ -445,7 +393,6 @@ fn pixelAt(x: u32, y: u32, buttons: u16) Rgb {
     return .{ .r = 0, .g = 0, .b = 0 };
 }
 
-/// Draws the frame into `video_buf` in the current format; returns the pitch.
 fn drawFrame(buttons: u16) usize {
     const bpp: usize = if (game.format == .xrgb8888) 4 else 2;
     const pitch = width * bpp;

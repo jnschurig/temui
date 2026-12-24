@@ -1,6 +1,3 @@
-//! End-to-end tests for `temui core` against a tmp cores dir (and, from
-//! install on, a loopback server). Pins are written through `store`.
-
 const std = @import("std");
 const testing = std.testing;
 const logs = @import("../testing/logs.zig");
@@ -16,12 +13,8 @@ const ServedCore = @import("../testing/ServedCore.zig");
 const store_mod = @import("store.zig");
 const text = @import("text.zig");
 
-/// A signed platform whose libraries the host can load: dlopen ignores the
-/// extension, and Windows needs `.dll`.
 const signed_platform: catalog.Platform = if (builtin.os.tag == .windows) .windows_x86_64 else .linux_x86_64;
-/// The upstream build time the test server's `.sig` files carry (2026-11-27).
 const build_time: u64 = 1795737600;
-/// The test core, served under this core name.
 const test_core = "temui_test";
 
 const Harness = struct {
@@ -31,17 +24,13 @@ const Harness = struct {
     ctx: Context,
     cores_path: ?[:0]u8 = null,
     keys: [1]sig.Key = undefined,
-    /// The loopback buildbot, once `serve` runs.
     served: ServedCore = undefined,
     serving: bool = false,
-    /// Extra core names `serve` also serves the test core as.
     extra: [2][]const u8 = undefined,
     extra_len: usize = 0,
     log_level: std.log.Level = undefined,
 
-    /// `h` must not move after `init`.
     fn init(h: *Harness, with_dir: bool) void {
-        // The failure paths log warnings on purpose; keep the run quiet.
         h.* = .{
             .log_level = logs.quiet(),
             .tmp = testing.tmpDir(.{ .iterate = true }),
@@ -77,13 +66,10 @@ const Harness = struct {
         h.tmp.cleanup();
     }
 
-    /// Installs `core` with library bytes `lib` and a matching pin.
     fn install(h: *Harness, core: []const u8, lib: []const u8, version: []const u8) !void {
         try store_mod.installForTest(h.ctx.store().?, testing.allocator, core, lib, version);
     }
 
-    /// Starts the loopback server for `platform`, serving the test core
-    /// (zipped and signed with the test key) as `temui_test`.
     fn serve(h: *Harness, platform: catalog.Platform) !void {
         const gpa = testing.allocator;
         h.ctx.source.platform = platform;
@@ -97,7 +83,6 @@ const Harness = struct {
         h.ctx.source.base_url = h.served.url();
     }
 
-    /// Also serve the test core as `core` once `serve` runs.
     fn addCoreLater(h: *Harness, core: []const u8) !void {
         h.extra[h.extra_len] = core;
         h.extra_len += 1;
@@ -108,7 +93,6 @@ const Harness = struct {
         h.err.clearRetainingCapacity();
     }
 
-    /// Only the given files are in the cores dir (no temporary files).
     fn expectFiles(h: *Harness, want: []const []const u8) !void {
         const got = try store_mod.fileNamesForTest(h.ctx.store().?, testing.allocator);
         defer store_mod.Store.freeList(testing.allocator, got);
@@ -122,7 +106,6 @@ const Harness = struct {
     }
 };
 
-/// `got` is the exit status; on a mismatch the command's output is shown.
 fn expectCode(h: *Harness, want: u8, got: u8) !void {
     if (want == got) return;
     std.debug.print("exit {d}, want {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ got, want, h.out.written(), h.err.written() });
@@ -167,7 +150,6 @@ test "list: every status, aligned, version sanitized" {
     while (it.next()) |l| try lines.append(testing.allocator, l);
     try testing.expectEqual(5, lines.items.len);
 
-    // Sorted by name, after the header.
     try testing.expect(std.mem.startsWith(u8, lines.items[0], "core "));
     try testing.expect(std.mem.startsWith(u8, lines.items[1], "fceumm "));
     try testing.expect(std.mem.startsWith(u8, lines.items[2], "gambatte "));
@@ -178,7 +160,6 @@ test "list: every status, aligned, version sanitized" {
     try testing.expect(std.mem.endsWith(u8, lines.items[3], "  broken record"));
     try testing.expect(std.mem.endsWith(u8, lines.items[4], "  ok"));
 
-    // snes9x's row: systems, version, build date, verification, hash prefix.
     var want_hash: [32]u8 = undefined;
     Sha256.hash("snes lib", &want_hash, .{});
     const row = lines.items[4];
@@ -190,14 +171,11 @@ test "list: every status, aligned, version sanitized" {
     try expectContains(lines.items[2], " gb,gbc ");
     try expectContains(lines.items[1], " nes ");
 
-    // The escape is replaced, so nothing reaches the terminal raw.
     try testing.expect(std.mem.findScalar(u8, out, 0x1b) == null);
     try expectContains(lines.items[2], "v0.5.0?[2J");
 
-    // Columns line up: every row's status starts where the header's does.
     const col = std.mem.find(u8, lines.items[0], "status").?;
     for (lines.items[1..]) |l| try testing.expect(l[col - 1] == ' ' and l[col] != ' ');
-    // A broken record has no pin to show.
     try testing.expect(std.mem.find(u8, lines.items[3], "signed") == null);
 }
 
@@ -205,7 +183,6 @@ test "list: no network" {
     var h: Harness = undefined;
     h.init(true);
     defer h.deinit();
-    // The base URL points at a closed port; list never touches it.
     try h.install("snes9x", "lib", "1");
     try expectCode(&h, 0, try commands.list(&h.ctx));
 }
@@ -216,7 +193,6 @@ test "remove" {
     defer h.deinit();
     try h.install("snes9x", "a", "1");
     try h.install("gambatte", "b", "1");
-    // A system name removes its default core.
     try expectCode(&h, 0, try commands.remove(&h.ctx, &.{ "snes", "gambatte" }));
     try testing.expectEqualStrings("removed snes9x\nremoved gambatte\n", h.out.written());
     try testing.expect(!h.exists("snes9x.json") and !h.exists("snes9x_libretro.so"));
@@ -242,8 +218,6 @@ test "remove: no cores dir" {
     try expectCode(&h, 1, try commands.remove(&h.ctx, &.{"snes"}));
     try testing.expectEqualStrings("temui: snes9x is not installed\n", h.err.written());
 }
-
-// ---- install -----------------------------------------------------------
 
 fn libFile(h: *Harness, buf: *catalog.LibNameBuf) []const u8 {
     return h.served.libName(buf, test_core);
@@ -271,7 +245,6 @@ test "install: first install, then a no-op, even after upstream changes" {
     try testing.expectEqual(1, h.served.hits(test_core, "zip"));
     try testing.expectEqual(1, h.served.hits(test_core, "sig"));
 
-    // The pin record.
     {
         const p = try h.ctx.store().?.readPin(gpa, test_core);
         defer p.deinit();
@@ -288,13 +261,11 @@ test "install: first install, then a no-op, even after upstream changes" {
     try h.expectFiles(&.{ "temui_test.json", libFile(&h, &lbuf) });
     try testing.expectEqual(store_mod.Status.ok, try h.ctx.store().?.status(gpa, test_core));
 
-    // A second install is a no-op with no request.
     h.reset();
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{}));
     try testing.expectEqualStrings("temui_test is already installed (built 2026-11-27, signed)\n", h.out.written());
     try testing.expectEqual(2, h.served.totalHits());
 
-    // Upstream changes are ignored until `update`.
     h.served.route(test_core, "zip").response = .{ .ok = .{ .body = try h.served.zip(libFile(&h, &lbuf), "new bytes") } };
     h.reset();
     try expectCode(&h, 0, try commands.install(&h.ctx, &.{test_core}, .{}));
@@ -386,6 +357,27 @@ test "install: signature failures are fatal, even with --allow-unsigned" {
     }
 }
 
+test "install: a library is loaded only after its signature passes" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    var lbuf: catalog.LibNameBuf = undefined;
+    const lib = libFile(&h, &lbuf);
+    const unloadable = "not a library";
+    h.served.route(test_core, "zip").response.ok.body = try h.served.zip(lib, unloadable);
+
+    try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
+    try expectContains(h.err.written(), " does not match its signature (sha256 ");
+    try h.expectFiles(&.{});
+
+    h.reset();
+    h.served.route(test_core, "sig").response.ok.body = try h.served.signed(lib, unloadable, build_time);
+    try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
+    try expectContains(h.err.written(), "the post-install check failed: ");
+    try h.expectFiles(&.{});
+}
+
 test "install: a core the buildbot doesn't build, with the system's alternative" {
     var h: Harness = undefined;
     h.init(true);
@@ -421,7 +413,6 @@ test "install: a zip without the library, and an oversized library" {
     try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
     try expectContains(h.err.written(), " is larger than 1024 bytes; refusing\n");
     try h.expectFiles(&.{});
-    // The signature is never fetched for a library that failed to extract.
     try testing.expectEqual(0, h.served.hits(test_core, "sig"));
 }
 
@@ -477,8 +468,6 @@ test "printInstalled sanitizes the core's strings" {
     try commands.printInstalled(&w, "installed", "evil", info, null, null, @splat(0));
     try testing.expectEqualStrings("installed evil: Evil?]52;c;x? 1?[2J?, build date unknown, unsigned, sha256 000000000000\n", w.buffered());
 }
-
-// ---- update ------------------------------------------------------------
 
 const day = 24 * 60 * 60;
 
@@ -592,8 +581,6 @@ test "update: an error and an update together exit 1" {
     try expectContains(h.err.written(), "temui: temui_test2 is not available for ");
     try testing.expectEqual(hashOf(v2), try libHash(&h));
 
-    // --check too: the error wins over the available update. (It reads
-    // only the `.sig`, so that is what fails.)
     try h.served.setUpstream(test_core, try h.served.variant("v3"), build_time + 2 * day);
     h.served.route("temui_test2", "sig").response = .not_found;
     h.reset();
@@ -643,7 +630,6 @@ test "update repairs modified, missing and broken records" {
         } else {
             try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "temui_test.json", .data = "{" });
         }
-        // --check says so without changing anything.
         h.reset();
         try expectCode(&h, 10, try commands.update(&h.ctx, &.{test_core}, .{ .check = true }));
         const want = try testing.allocator.print("temui_test: {s}; temui core update temui_test would reinstall it\n", .{c[0]});

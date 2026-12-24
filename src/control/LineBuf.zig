@@ -1,22 +1,11 @@
-//! Splits a byte stream into the control protocol's lines: bytes are read
-//! into it as they come, and whole lines taken out.
-//!
-//!     const n = read(socket, try lines.space(gpa, chunk));
-//!     lines.filled(n);
-//!     while (try lines.next()) |line| …
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const LineBuf = @This();
 
-/// A buffer that grew past this for a long line is freed once empty.
 const keep_capacity = 256 * 1024;
 
-/// The longest line taken, its newline not counted.
 limit: usize,
-/// `buf.items[start..]` isn't taken yet, and has no newline before
-/// `searched`.
 buf: std.ArrayList(u8) = .empty,
 start: usize = 0,
 searched: usize = 0,
@@ -30,7 +19,6 @@ pub fn deinit(l: *LineBuf, gpa: Allocator) void {
     l.* = undefined;
 }
 
-/// Room for at least `min` more bytes. Lines `next` returned are gone.
 pub fn space(l: *LineBuf, gpa: Allocator, min: usize) Allocator.Error![]u8 {
     const left = l.pending();
     if (left == 0 and l.buf.capacity > keep_capacity) {
@@ -38,7 +26,6 @@ pub fn space(l: *LineBuf, gpa: Allocator, min: usize) Allocator.Error![]u8 {
         l.start = 0;
         l.searched = 0;
     } else if (l.start > 0 and l.buf.capacity - l.buf.items.len < min) {
-        // Only when out of room, so a line isn't moved for every read.
         @memmove(l.buf.items[0..left], l.buf.items[l.start..]);
         l.buf.items.len = left;
         l.searched -= l.start;
@@ -48,15 +35,11 @@ pub fn space(l: *LineBuf, gpa: Allocator, min: usize) Allocator.Error![]u8 {
     return l.buf.unusedCapacitySlice();
 }
 
-/// The first `n` bytes of `space` now hold data.
 pub fn filled(l: *LineBuf, n: usize) void {
     l.buf.items.len += n;
     std.debug.assert(l.buf.items.len <= l.buf.capacity);
 }
 
-/// The next whole line, without its newline; null until more is read. It
-/// stays valid until the next `space`. error.LineTooLong as soon as a line
-/// is past the limit, whole or not: there is no going on after it.
 pub fn next(l: *LineBuf) error{LineTooLong}!?[]const u8 {
     const items = l.buf.items;
     const end = std.mem.findScalarPos(u8, items, l.searched, '\n') orelse {
@@ -70,12 +53,9 @@ pub fn next(l: *LineBuf) error{LineTooLong}!?[]const u8 {
     return line;
 }
 
-/// Bytes held that no line returned so far covers.
 pub fn pending(l: *const LineBuf) usize {
     return l.buf.items.len - l.start;
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 
@@ -134,7 +114,6 @@ test "the limit: exactly it is fine, one more is not" {
         try expectLine(&l, "abcd");
         try testing.expectError(error.LineTooLong, l.next());
     }
-    // Before its newline comes.
     var l: LineBuf = .init(4);
     defer l.deinit(testing.allocator);
     try feed(&l, "a\nabcde");

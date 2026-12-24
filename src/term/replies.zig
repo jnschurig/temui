@@ -1,43 +1,22 @@
-//! Incremental parser for terminal replies on stdin. Feed one byte at a time;
-//! a completed sequence is returned as an `Event` whose slices point into the
-//! parser and stay valid until the next `feed`. Nothing is dropped silently:
-//! bytes outside a sequence come back as `.byte` events and unrecognised
-//! sequences as `.other`, so callers can log them (or act on `q`).
-//! Ported from `spikes/termbench/replies.zig`.
-
 const std = @import("std");
 
 pub const Kind = enum {
-    /// `CSI 0 n` — Device Status Report "OK"; our per-frame ack.
     dsr_ok,
-    /// `CSI ? … c` — Primary Device Attributes.
     da1,
-    /// `APC G … ST` — kitty graphics reply; `body` is after the `G`.
     kitty_graphics,
-    /// `CSI ? flags u` — kitty keyboard protocol flags.
     kitty_keyboard,
-    /// `DCS 1 $ r … ST` (valid) or `DCS 0 $ r … ST` (invalid); `body` after `$r`.
     decrqss,
-    /// `CSI 4 ; h ; w t` — text area size in pixels.
     text_area_px,
-    /// `CSI 6 ; h ; w t` — cell size in pixels.
     cell_px,
-    /// `DCS > | text ST` — XTVERSION; `body` is the text.
     xtversion,
-    /// A bare 0x03 byte (Ctrl-C in raw mode).
     ctrl_c,
-    /// Any other byte outside an escape sequence (typed input); `raw` and
-    /// `body` are that one byte.
     byte,
-    /// Any other complete sequence, including two-byte escapes.
     other,
 };
 
 pub const Event = struct {
     kind: Kind,
-    /// The whole sequence as received.
     raw: []const u8,
-    /// The interesting part (see `Kind`).
     body: []const u8,
 
     pub fn kittyOk(e: Event) bool {
@@ -49,7 +28,6 @@ pub const Event = struct {
         return e.raw.len > 2 and e.raw[2] == '1';
     }
 
-    /// For `text_area_px` / `cell_px`: {height, width}.
     pub fn dims(e: Event) ?[2]u32 {
         var it = std.mem.splitScalar(u8, e.body, ';');
         _ = it.next() orelse return null;
@@ -71,8 +49,6 @@ pub const Parser = struct {
     len: usize = 0,
     overflow: bool = false,
 
-    /// Whether the parser holds exactly one ESC and nothing after it: a
-    /// typed Esc, or the first byte of a sequence still on its way.
     pub fn pendingLoneEsc(p: *const Parser) bool {
         return p.state == .esc and p.len == 1;
     }
@@ -93,10 +69,10 @@ pub const Parser = struct {
                 p.push(b);
                 switch (b) {
                     '[' => p.state = .csi,
-                    'O' => p.state = .ss3, // SS3: one more byte (F1-F4, keypad)
+                    'O' => p.state = .ss3,
                     'P', '_', ']', 'X', '^' => p.state = .string,
-                    0x1b => p.start(b), // stay in .esc
-                    else => { // two-byte escape
+                    0x1b => p.start(b),
+                    else => {
                         p.state = .ground;
                         return .{ .kind = .other, .raw = p.buf[0..p.len], .body = p.buf[1..p.len] };
                     },
@@ -104,7 +80,7 @@ pub const Parser = struct {
                 return null;
             },
             .csi => {
-                if (b == 0x1b) { // aborted; restart
+                if (b == 0x1b) {
                     p.start(b);
                     p.state = .esc;
                     return null;
@@ -117,7 +93,7 @@ pub const Parser = struct {
                 return null;
             },
             .ss3 => {
-                if (b == 0x1b) { // aborted; restart
+                if (b == 0x1b) {
                     p.start(b);
                     p.state = .esc;
                     return null;
@@ -129,7 +105,7 @@ pub const Parser = struct {
             .string => {
                 if (b == 0x1b) {
                     p.state = .string_esc;
-                } else if (b == 0x07) { // BEL terminates OSC (and some APC)
+                } else if (b == 0x07) {
                     p.state = .ground;
                     return p.classifyString(p.len);
                 } else {
@@ -145,7 +121,6 @@ pub const Parser = struct {
                     p.state = .ground;
                     return p.classifyString(content_end);
                 }
-                // ESC not followed by '\': string aborted, new escape begins.
                 p.start(0x1b);
                 p.state = .esc;
                 return p.feed(b);
@@ -188,7 +163,6 @@ pub const Parser = struct {
         return e;
     }
 
-    /// `content_end` is the index where the string's content ends (before ST).
     fn classifyString(p: *Parser, content_end: usize) Event {
         const raw = p.buf[0..p.len];
         const content = p.buf[2..content_end];
@@ -209,13 +183,10 @@ pub const Parser = struct {
     }
 };
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 
 const Expect = struct { kind: Kind, body: []const u8 };
 
-/// Feeds `input` in chunks of `chunk` bytes and checks the events in order.
 fn expectEvents(input: []const u8, chunk: usize, want: []const Expect) !void {
     var p: Parser = .{};
     var got: usize = 0;
@@ -301,7 +272,7 @@ test "pendingLoneEsc" {
     _ = p.feed('A');
     try testing.expect(!p.pendingLoneEsc());
     _ = p.feed(0x1b);
-    _ = p.feed(0x1b); // ESC ESC: the second restarts, still one ESC held
+    _ = p.feed(0x1b);
     try testing.expect(p.pendingLoneEsc());
 }
 

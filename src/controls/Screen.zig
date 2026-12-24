@@ -1,22 +1,3 @@
-//! The controls screen's state machine (item 11): `keys.Input` in, `Effect`s
-//! out, in `Browser`'s style. A tree: the system list, then a system's view
-//! (controllers as tabs, a row per button), with the binding prompt, a
-//! confirmation, help or an error box over it.
-//!
-//! It edits the session's mappings in the `Store` it is given (pure: no
-//! I/O) and says which system changed (`changed`), so the host applies it
-//! to a running game and saves `controls.lua`.
-//!
-//! Layers, bottom to top (D15), each backed out of by Esc: the system list,
-//! the system view, then at most one overlay (the binding prompt, a
-//! confirmation, help, an error box). The leader closes the screen from
-//! every layer but the prompt, where it is a key like any other (refused as
-//! reserved). Ctrl-C closes the screen from every layer and is handed on,
-//! so it reaches the quit confirmation of the layer beneath.
-//!
-//! Keys are dispatched only through the tables (`common_keys`, `list_keys`,
-//! `view_keys`, `prompt_keys`, `help_keys`), which help is generated from.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const keys = @import("../term/keys.zig");
@@ -32,9 +13,6 @@ const log = std.log.scoped(.controls);
 
 const Screen = @This();
 
-const KeySpec = keytable.KeySpec;
-
-/// The reserved keys: none is bindable, and the leader closes the screen.
 pub const Config = keyname.Reserved;
 
 pub const not_saved_text = "--no-config: remaps here last only until temui quits";
@@ -43,20 +21,13 @@ pub const overridden_text = "config.lua overrides controls.lua";
 const chord_text = "chords can't be bound: press the key alone";
 
 pub const Effect = union(enum) {
-    /// Anything shown changed: redraw.
     redraw,
-    /// The system's mapping changed in the store: apply it to a running
-    /// game of the system, and save.
     changed: map.System,
-    /// The screen closed: return to where it was opened.
     closed,
-    /// Ctrl-C closed the screen: hand the key to the layer beneath.
     handoff: keys.Event,
 };
 
 pub const Effects = effects.Effects(Effect, 8);
-
-// ---- Key tables --------------------------------------------------------
 
 pub const Action = enum {
     down,
@@ -65,26 +36,19 @@ pub const Action = enum {
     page_up,
     first,
     last,
-    /// Into the selected system.
     open,
-    /// Up to the system list.
     parent,
     prev_tab,
     next_tab,
-    /// The binding prompt.
     bind,
     clear,
     add,
     remove,
     reset,
     help,
-    /// The leader: close the screen.
     close,
-    /// Esc: back out one layer.
     back,
-    /// Enter in the prompt: move a key bound elsewhere here.
     accept,
-    /// Ctrl-C: close, and hand it on.
     ctrl_c,
 };
 
@@ -93,12 +57,10 @@ pub const Binding = Keys.Binding;
 pub const HelpSection = Keys.HelpSection;
 pub const actionFor = Keys.actionFor;
 
-/// Keys every layer takes, ahead of its own table.
 pub const common_keys = [_]Binding{
     .{ .keys = &.{.{ .ctrl = 'c' }}, .label = "close, and quit (twice, or Enter at the prompt)", .action = .ctrl_c },
 };
 
-/// The system list.
 pub const list_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "up", .action = .up },
@@ -108,7 +70,6 @@ pub const list_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "close", .action = .back },
 };
 
-/// A system's view: controller tabs and button rows.
 pub const view_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "up", .action = .up },
@@ -125,13 +86,11 @@ pub const view_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .escape }}, .label = "the system list", .action = .back },
 };
 
-/// The binding prompt. Any other key is the one bound.
 pub const prompt_keys = [_]Binding{
     .{ .keys = &.{.{ .named = .enter }}, .label = "move a key bound elsewhere here (when asked)", .action = .accept },
     .{ .keys = &.{.{ .named = .escape }}, .label = "cancel", .action = .back },
 };
 
-/// The help box: it scrolls.
 pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = 'j' }, .{ .named = .down } }, .label = "scroll down", .action = .down },
     .{ .keys = &.{ .{ .char = 'k' }, .{ .named = .up } }, .label = "scroll up", .action = .up },
@@ -142,7 +101,6 @@ pub const help_keys = [_]Binding{
     .{ .keys = &.{ .{ .char = '?' }, .{ .named = .escape }, .{ .named = .enter } }, .label = "close help", .action = .back },
 };
 
-/// The help box's contents, in order.
 pub const help_sections = [_]HelpSection{
     .{ .title = "Systems", .bindings = &(list_keys ++ common_keys) },
     .{ .title = "Controllers", .bindings = &view_keys },
@@ -150,19 +108,15 @@ pub const help_sections = [_]HelpSection{
     .{ .title = "Help (?)", .bindings = &help_keys },
 };
 
-// ---- State -------------------------------------------------------------
-
 pub const Layer = enum { list, view };
 
 pub const Confirm = enum {
-    /// Remove the last controller, which has bindings.
     remove,
     reset,
 };
 
 pub const Prompt = struct {
     slot: map.Slot,
-    /// The key pressed is bound elsewhere in the system: Enter moves it.
     move: ?struct { key: keys.Key, from: map.Slot } = null,
 };
 
@@ -170,7 +124,6 @@ pub const Overlay = union(enum) {
     prompt: Prompt,
     confirm: Confirm,
     help,
-    /// `err_lines`; any key closes it.
     err,
 };
 
@@ -180,19 +133,12 @@ config: Config,
 store: *Store,
 is_open: bool = false,
 layer: Layer = .list,
-/// The selected system in the list, and the view's system.
 system: map.System = .snes,
-/// The view's controller (0-based).
 tab: u8 = 0,
-/// The view's button row, an index into `system.buttons()`.
 row: u8 = 0,
 overlay: ?Overlay = null,
-/// The help box's first line shown; the view clamps it.
 help_scroll: usize = 0,
-/// Rows a page of help scrolls.
 page_rows: usize = 1,
-/// A message for the status line (or the prompt's refusal), until the next
-/// key.
 msg: text.Message(256) = .{},
 err_buf: [1024]u8 = undefined,
 err_lines: [max_err_lines][]const u8 = undefined,
@@ -202,9 +148,6 @@ pub fn init(config: Config, store: *Store) Screen {
     return .{ .config = config, .store = store };
 }
 
-// ---- The host's calls --------------------------------------------------
-
-/// Opens the screen: at `at`'s view (over a game), else at the system list.
 pub fn open(s: *Screen, at: ?map.System, out: *Effects) void {
     s.is_open = true;
     s.overlay = null;
@@ -215,14 +158,13 @@ pub fn open(s: *Screen, at: ?map.System, out: *Effects) void {
     out.push(.redraw);
 }
 
-/// An error box with `lines` (copied, cut to fit); any key closes it.
 pub fn showError(s: *Screen, lines: []const []const u8, out: *Effects) void {
     var w: Writer = .fixed(&s.err_buf);
     var n: usize = 0;
     for (lines[0..@min(lines.len, max_err_lines)]) |l| {
         const start = w.end;
         const room = w.buffer.len - w.end;
-        w.writeAll(text.utf8Cut(l, room)) catch unreachable; // cut to fit
+        w.writeAll(text.utf8Cut(l, room)) catch unreachable;
         s.err_lines[n] = w.buffered()[start..];
         n += 1;
     }
@@ -231,17 +173,13 @@ pub fn showError(s: *Screen, lines: []const []const u8, out: *Effects) void {
     out.push(.redraw);
 }
 
-/// Help scrolls by `rows` a page.
 pub fn setPageRows(s: *Screen, rows: usize) void {
     s.page_rows = @max(rows, 1);
 }
 
-/// The help box shows `max + 1` positions: keeps the scroll in them.
 pub fn clampHelpScroll(s: *Screen, max: usize) void {
     s.help_scroll = @min(s.help_scroll, max);
 }
-
-// ---- What the view shows -----------------------------------------------
 
 pub fn mapping(s: *const Screen) *const map.Mapping {
     return s.store.mapping(s.system);
@@ -251,7 +189,6 @@ pub fn slot(s: *const Screen) map.Slot {
     return .{ .port = s.tab, .button = s.system.buttons()[s.row] };
 }
 
-/// The message until the next key: a refusal, a note.
 pub fn message(s: *const Screen) ?[]const u8 {
     return if (s.msg.len > 0) s.msg.message() else null;
 }
@@ -260,15 +197,12 @@ pub fn errLines(s: *const Screen) []const []const u8 {
     return s.err_lines[0..s.err_len];
 }
 
-/// The warning line: remaps won't be saved, or won't apply next start.
 pub fn warning(s: *const Screen) ?[]const u8 {
     if (s.store.path == null) return not_saved_text;
     if (!s.store.required) return not_required_text;
     return null;
 }
 
-/// The prompt box's first line: "Press a key for controller 1 A · Esc
-/// cancels", or the move question.
 pub fn writePrompt(s: *const Screen, w: *Writer) Writer.Error!void {
     const p = s.overlay.?.prompt;
     if (p.move) |m| {
@@ -283,7 +217,6 @@ pub fn writePrompt(s: *const Screen, w: *Writer) Writer.Error!void {
     try w.writeAll(" · Esc cancels");
 }
 
-/// The confirmation's question (`common.confirm_hint` follows it).
 pub fn writeConfirm(s: *const Screen, w: *Writer) Writer.Error!void {
     switch (s.overlay.?.confirm) {
         .remove => try w.print("Remove controller {d} and its bindings?", .{s.mapping().len}),
@@ -321,13 +254,10 @@ pub fn buttonLabel(b: map.Button) []const u8 {
     };
 }
 
-/// "controller 1 A".
 fn writeSlot(sl: map.Slot, w: *Writer) Writer.Error!void {
     try w.print("controller {d} {s}", .{ sl.port + 1, buttonLabel(sl.button) });
 }
 
-/// How a button row names its key: `l`, `;`, `Space`, `Enter`, `↑`, `F5`,
-/// `Left Shift`.
 pub fn writeKey(k: keys.Key, w: *Writer) Writer.Error!void {
     switch (k) {
         .char => |c| if (c == ' ')
@@ -340,7 +270,6 @@ pub fn writeKey(k: keys.Key, w: *Writer) Writer.Error!void {
     }
 }
 
-/// As `writeKey`, a single character in quotes, for messages: `"k"`.
 fn writeKeyQuoted(k: keys.Key, w: *Writer) Writer.Error!void {
     if (k == .char and k.char != ' ') {
         try w.writeByte('"');
@@ -349,8 +278,6 @@ fn writeKeyQuoted(k: keys.Key, w: *Writer) Writer.Error!void {
     }
     try writeKey(k, w);
 }
-
-// ---- Input -------------------------------------------------------------
 
 pub fn handle(s: *Screen, input: keys.Input, out: *Effects) void {
     if (!s.is_open) return;
@@ -381,11 +308,10 @@ pub fn handle(s: *Screen, input: keys.Input, out: *Effects) void {
         .err => return if (e.kind == .press) s.closeOverlay(out),
         .prompt => unreachable,
     };
-    const table: []const Binding = switch (s.layer) {
-        .list => &list_keys,
-        .view => &view_keys,
-    };
-    const a = actionFor(table, e) orelse return;
+    const a = switch (s.layer) {
+        .list => actionFor(&list_keys, e),
+        .view => actionFor(&view_keys, e),
+    } orelse return;
     if (e.kind == .repeat and !repeats(a)) return;
     s.run(a, out);
 }
@@ -435,7 +361,7 @@ fn run(s: *Screen, a: Action, out: *Effects) void {
             out.push(.redraw);
         },
         .close => s.close(out),
-        .page_down, .page_up, .first, .last, .accept, .ctrl_c => unreachable, // not in these tables
+        .page_down, .page_up, .first, .last, .accept, .ctrl_c => unreachable,
     }
 }
 
@@ -501,7 +427,6 @@ fn helpKey(s: *Screen, e: keys.Event, out: *Effects) void {
         .page_down => s.help_scroll +|= s.page_rows,
         .page_up => s.help_scroll -|= s.page_rows,
         .first => s.help_scroll = 0,
-        // The view clamps it to the last page.
         .last => s.help_scroll = std.math.maxInt(usize),
         .back => return s.closeOverlay(out),
         else => unreachable,
@@ -522,8 +447,6 @@ fn confirmKey(s: *Screen, c: Confirm, e: keys.Event, out: *Effects) void {
         .reset => s.resetNow(out),
     }
 }
-
-// ---- Edits -------------------------------------------------------------
 
 fn apply(s: *Screen, m: map.Mapping, out: *Effects) void {
     s.store.set(s.system, m);
@@ -587,10 +510,7 @@ fn resetNow(s: *Screen, out: *Effects) void {
     out.push(.redraw);
 }
 
-// ---- The binding prompt ------------------------------------------------
-
 fn promptKey(s: *Screen, e: keys.Event, out: *Effects) void {
-    // Repeats are of a key held into the prompt (the Enter that opened it).
     if (e.kind != .press) return;
     const p = &s.overlay.?.prompt;
     if (actionFor(&prompt_keys, e)) |a| switch (a) {
@@ -607,8 +527,6 @@ fn promptKey(s: *Screen, e: keys.Event, out: *Effects) void {
     s.capture(e, out);
 }
 
-/// A key pressed in the prompt: bound, refused with the reason, or asked
-/// about when it is bound elsewhere.
 fn capture(s: *Screen, e: keys.Event, out: *Effects) void {
     const p = &s.overlay.?.prompt;
     out.push(.redraw);
@@ -643,26 +561,21 @@ fn quoted(k: keys.Key) std.fmt.Alt(keys.Key, writeKeyQuoted) {
     return .{ .data = k };
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const ConfigFile = @import("../config/Config.zig");
 
-/// Test-only: a screen over an empty, required store. `View`'s tests embed it.
 pub const Harness = struct {
     cfg: ConfigFile = .{},
     store: Store = undefined,
     screen: Screen = undefined,
     out: Effects = .{},
 
-    /// Heap-allocated: the screen points into it.
     fn create(config: Config) !*Harness {
         const h = try testing.allocator.create(Harness);
         h.init(config);
         return h;
     }
 
-    /// Sets up `h` in place, where it will stay: the screen points into it.
     pub fn init(h: *Harness, config: Config) void {
         h.* = .{};
         h.store = .init(&h.cfg, "/nonexistent/controls.lua");
@@ -710,7 +623,6 @@ pub const Harness = struct {
         return w.buffered();
     }
 
-    /// Selects the row of button `b` in the view.
     fn selectRow(h: *Harness, b: map.Button) void {
         h.screen.row = @intCast(std.mem.findScalar(map.Button, h.screen.system.buttons(), b).?);
     }
@@ -730,7 +642,7 @@ test "opens at the system list or at a system; Esc backs out one layer, then clo
     try testing.expectEqual(map.System.nes, h.screen.system);
     _ = h.named(.down);
     _ = h.named(.down);
-    _ = h.named(.down); // stops at the last
+    _ = h.named(.down);
     try testing.expectEqual(map.System.retropad, h.screen.system);
     _ = h.char('k');
     _ = h.named(.up);
@@ -741,7 +653,6 @@ test "opens at the system list or at a system; Esc backs out one layer, then clo
         _ = h.press(e);
         try testing.expectEqual(Layer.view, h.screen.layer);
     }
-    // h and ← go up as Esc does.
     _ = h.char('h');
     try testing.expectEqual(Layer.list, h.screen.layer);
     _ = h.named(.right);
@@ -754,7 +665,6 @@ test "opens at the system list or at a system; Esc backs out one layer, then clo
     try testing.expect(has(h.named(.escape), .closed));
     try testing.expect(!h.screen.is_open);
 
-    // Over a game: at its system's view.
     h.openAt(.gb);
     try testing.expectEqual(Layer.view, h.screen.layer);
     try testing.expectEqual(map.System.gb, h.screen.system);
@@ -765,7 +675,6 @@ test "opens at the system list or at a system; Esc backs out one layer, then clo
     try testing.expectEqual(map.System.gb, h.screen.system);
     _ = h.named(.escape);
     try testing.expect(!h.screen.is_open);
-    // Closed, it takes nothing.
     try testing.expectEqual(0, h.char('j').len);
 }
 
@@ -786,20 +695,18 @@ test "view: rows and tabs move without wrapping; held keys repeat moves only" {
     try testing.expectEqual(0, h.screen.tab);
     _ = h.char('L');
     try testing.expectEqual(1, h.screen.tab);
-    _ = h.char('L'); // SNES has 2 controllers by default
+    _ = h.char('L');
     try testing.expectEqual(1, h.screen.tab);
     _ = h.press(.{ .key = .{ .named = .tab }, .mods = .{ .shift = true } });
     try testing.expectEqual(0, h.screen.tab);
     _ = h.named(.tab);
     try testing.expectEqual(1, h.screen.tab);
-    // Opening another system starts at its first row and controller.
     _ = h.named(.escape);
     _ = h.char('j');
     _ = h.named(.enter);
     try testing.expectEqual(map.System.nes, h.screen.system);
     try testing.expectEqual(0, h.screen.tab);
     try testing.expectEqual(0, h.screen.row);
-    // A held Enter doesn't open the prompt.
     _ = h.press(.{ .key = .{ .named = .enter }, .kind = .repeat });
     try testing.expectEqual(null, h.screen.overlay);
 }
@@ -811,12 +718,11 @@ test "prompt: a free key is bound, applied and saved" {
     h.selectRow(.a);
     _ = h.named(.enter);
     try testing.expectEqualStrings("Press a key for controller 1 A · Esc cancels", try h.promptText());
-    // The Enter's repeat and release don't bind it.
     _ = h.press(.{ .key = .{ .named = .enter }, .kind = .repeat });
     _ = h.press(.{ .key = .{ .named = .enter }, .kind = .release });
     try testing.expect(h.screen.overlay != null);
 
-    const fx = h.char('M'); // Shift ignored: binds m
+    const fx = h.char('M');
     try testing.expect(has(fx, .{ .changed = .snes }));
     try testing.expect(has(fx, .redraw));
     try testing.expectEqual(null, h.screen.overlay);
@@ -824,7 +730,6 @@ test "prompt: a free key is bound, applied and saved" {
     try testing.expectEqual(ConfigFile.ControlsFrom.@"controls.lua", h.store.get(.snes).source);
     try testing.expect(h.store.get(.snes).saved != null);
 
-    // A named key on controller 2, and Left Shift (bindable).
     _ = h.char('L');
     _ = h.named(.enter);
     _ = h.named(.up);
@@ -851,7 +756,6 @@ test "prompt: Esc cancels; the leader and ? are keys like any other" {
     _ = h.char(' ');
     try testing.expect(h.screen.is_open);
     try testing.expectEqualStrings("Space can't be bound: it is the leader", h.msg());
-    // `?` is bindable in the prompt.
     _ = h.char('?');
     try testing.expectEqual(null, h.screen.overlay);
     try testing.expect(h.get(0, .a).?.eql(.{ .char = '?' }));
@@ -865,7 +769,7 @@ test "prompt: refusals keep it waiting and say why" {
     _ = h.named(.enter);
     const cases = [_]struct { keys.Event, []const u8 }{
         .{ keys.Event.char(','), "\",\" can't be bound: it is the leader" },
-        .{ keys.Event.named(.escape), "" }, // Esc cancels; reopened below
+        .{ keys.Event.named(.escape), "" },
         .{ keys.Event.char('+'), "\"+\" can't be bound: it is a speed key" },
         .{ keys.Event.char('0'), "\"0\" can't be bound: it is a speed key" },
         .{ keys.Event.named(.tab), "Tab can't be bound: it is the mode key, as it arrives without the kitty keyboard protocol" },
@@ -883,7 +787,6 @@ test "prompt: refusals keep it waiting and say why" {
         try testing.expect(h.screen.overlay.? == .prompt);
         try testing.expectEqualStrings(c[1], h.msg());
     }
-    // The quick keys, as configured.
     var q = try Harness.create(.{ .quick_save = .{ .function = 5 }, .quick_load = .{ .ctrl = 'h' } });
     defer q.destroy();
     q.openAt(.snes);
@@ -894,7 +797,6 @@ test "prompt: refusals keep it waiting and say why" {
     _ = q.named(.backspace);
     try testing.expectEqualStrings("Backspace can't be bound: it is the quick-load key, as it arrives without the kitty keyboard protocol", q.msg());
 
-    // Space is free with a `,` leader; the refusal message goes.
     _ = h.char(' ');
     try testing.expectEqual(null, h.screen.overlay);
     try testing.expectEqual(null, h.screen.message());
@@ -905,7 +807,7 @@ test "prompt: a key bound elsewhere is moved after Enter, or left by Esc" {
     var h = try Harness.create(.{});
     defer h.destroy();
     h.openAt(.snes);
-    _ = h.char('L'); // controller 2
+    _ = h.char('L');
     h.selectRow(.a);
     _ = h.named(.enter);
     const fx = h.char('k');
@@ -918,7 +820,6 @@ test "prompt: a key bound elsewhere is moved after Enter, or left by Esc" {
 
     _ = h.named(.enter);
     _ = h.char('k');
-    // Another key replaces the question with its own outcome.
     _ = h.char('m');
     try testing.expect(h.get(1, .a).?.eql(.{ .char = 'm' }));
     try testing.expect(h.get(0, .b).?.eql(.{ .char = 'k' }));
@@ -929,7 +830,6 @@ test "prompt: a key bound elsewhere is moved after Enter, or left by Esc" {
     try testing.expect(h.get(1, .a).?.eql(.{ .char = 'k' }));
     try testing.expectEqual(null, h.get(0, .b));
 
-    // The key the button already has: nothing changes.
     _ = h.named(.enter);
     const same = h.char('k');
     try testing.expectEqual(null, h.screen.overlay);
@@ -959,7 +859,6 @@ test "a adds a controller up to the maximum, saying so" {
     const fx = h.char('a');
     try testing.expect(!has(fx, .{ .changed = .gb }));
     try testing.expectEqualStrings("Game Boy has at most 2 controllers", h.msg());
-    // The next key clears the message.
     try testing.expect(has(h.char('j'), .redraw));
     try testing.expectEqual(null, h.screen.message());
 }
@@ -984,7 +883,6 @@ test "d removes the last controller: at once when unbound, after a confirmation 
     var w: Writer = .fixed(&buf);
     try h.screen.writeConfirm(&w);
     try testing.expectEqualStrings("Remove controller 2 and its bindings?", w.buffered());
-    // Any other key cancels.
     try testing.expect(!has(h.char('y'), .{ .changed = .snes }));
     try testing.expectEqual(null, h.screen.overlay);
     try testing.expectEqual(2, h.screen.mapping().len);
@@ -1017,11 +915,10 @@ test "R resets after a confirmation, and says when config.lua sets the system" {
     _ = h.char('j');
     _ = h.named(.enter);
     _ = h.char('a');
-    _ = h.char('L'); // already at the last tab
+    _ = h.char('L');
     try testing.expectEqual(2, h.screen.tab);
     _ = h.char('R');
     _ = h.named(.enter);
-    // The tab is kept within the reset system's controllers.
     try testing.expectEqual(1, h.screen.tab);
     try testing.expectEqualStrings("config.lua sets NES itself: its value applies from the next start", h.msg());
 }
@@ -1047,10 +944,8 @@ test "the leader closes from every layer but the prompt" {
         try testing.expect(!h.screen.is_open);
         try testing.expectEqual(null, h.screen.overlay);
     }
-    // A held leader doesn't close.
     h.openAt(null);
     try testing.expect(!has(h.press(.{ .key = .{ .char = ' ' }, .kind = .repeat }), .closed));
-    // A configured leader.
     var g = try Harness.create(.{ .leader = .{ .function = 1 } });
     defer g.destroy();
     g.openAt(.snes);
@@ -1105,7 +1000,6 @@ test "help: ? opens it, it scrolls and closes" {
     try testing.expectEqual(9, h.screen.help_scroll);
     _ = h.char('g');
     try testing.expectEqual(0, h.screen.help_scroll);
-    // View keys don't act under help.
     _ = h.named(.backspace);
     try testing.expect(h.get(0, .up).?.eql(.{ .char = 'e' }));
     _ = h.named(.escape);
@@ -1118,7 +1012,6 @@ test "help: ? opens it, it scrolls and closes" {
 }
 
 test "help is generated from the tables" {
-    // Every view action has a line, and the leader is named as configured.
     var buf: [64]u8 = undefined;
     var w: Writer = .fixed(&buf);
     for (view_keys) |b| if (b.action == .close) try b.writeKeys(.{ .function = 2 }, &w);
@@ -1142,7 +1035,7 @@ test "an error box closes on any key" {
     try testing.expect(h.screen.errLines()[2].len < long.len);
     _ = h.char('j');
     try testing.expectEqual(null, h.screen.overlay);
-    try testing.expectEqual(0, h.screen.row); // the key only closed it
+    try testing.expectEqual(0, h.screen.row);
 }
 
 test "warnings: not saved, not required; none when both hold" {

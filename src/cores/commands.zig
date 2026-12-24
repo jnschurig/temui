@@ -1,8 +1,3 @@
-//! `temui core install|list|update|remove`. Each returns the exit status;
-//! results go to `ctx.out`, errors and notes to `ctx.err`, and everything is
-//! logged (D13). Strings from a pin record, a core or the network are
-//! printed through `text.sanitized`.
-
 const std = @import("std");
 const Writer = std.Io.Writer;
 const Context = @import("Context.zig");
@@ -20,8 +15,6 @@ const pin_mod = @import("pin.zig");
 const host = @import("../libretro/host.zig");
 const log_mod = @import("../log.zig");
 
-/// Failures are logged at warn: tests exercise them, and the test runner
-/// fails a test that logs an error.
 const log = std.log.scoped(.cores);
 
 pub const Flags = struct {
@@ -30,7 +23,6 @@ pub const Flags = struct {
     check: bool = false,
 };
 
-/// `name` as a system or core, or null after printing why it's neither.
 fn resolveName(ctx: *const Context, name: []const u8) !?catalog.Resolved {
     return catalog.resolveArg(name) catch {
         try ctx.err.print("temui: '{f}' is not a system (" ++ catalog.systems_text ++ ") or a core name (" ++ catalog.core_name_rule ++ ")\n", .{text.sanitized(name)});
@@ -39,15 +31,11 @@ fn resolveName(ctx: *const Context, name: []const u8) !?catalog.Resolved {
     };
 }
 
-// ---- list ------------------------------------------------------------
-
-/// The longest library version `list` prints, in cells.
 const max_version_cells = 32;
 
 const columns = [_][]const u8{ "core", "systems", "version", "built", "verified", "sha256", "status" };
 const Row = [columns.len]Cell;
 
-/// Every installed core with its status, hashing each library. No network.
 pub fn list(ctx: *const Context) !u8 {
     var arena_state: std.heap.ArenaAllocator = .init(ctx.gpa);
     defer arena_state.deinit();
@@ -69,7 +57,6 @@ pub fn list(ctx: *const Context) !u8 {
     for (names) |core| {
         const row = rowFor(arena, s, core) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // Removed while listing.
             error.NotInstalled => continue,
             else => blk: {
                 failed = true;
@@ -114,10 +101,6 @@ fn rowFor(arena: std.mem.Allocator, s: store_mod.Store, core: []const u8) !Row {
     return r;
 }
 
-// ---- remove ----------------------------------------------------------
-
-/// Deletes each named core's library and record. A name that isn't
-/// installed is an error but doesn't stop the rest.
 pub fn remove(ctx: *const Context, names: []const []const u8) !u8 {
     var failed = false;
     for (names) |name| {
@@ -156,26 +139,17 @@ fn notInstalled(ctx: *const Context, core: []const u8) !void {
     log.warn("{s} is not installed", .{core});
 }
 
-// ---- install ---------------------------------------------------------
-
-/// The failure was printed and logged; move on to the next name.
-const Reported = log_mod.Reported;
-
 pub const windows_aarch64_msg = "the libretro buildbot publishes no cores for windows-aarch64; download an ARM64 core yourself and pass --core <path>";
 pub const macos_note = "macOS cores are not signed by libretro; pinned by hash only";
 
-/// State shared by every name in one `install` or `update` run.
 const Run = struct {
     ctx: *const Context,
     store: Store,
     fetcher: *Fetcher,
     flags: Flags,
     unsigned_note_shown: bool = false,
-    /// `update --check` found something to update.
     available: bool = false,
 
-    /// Starts a run: refuses windows-aarch64 before any network access, and
-    /// sweeps temporary files left by a killed run.
     fn begin(ctx: *const Context) !?Store {
         if (ctx.source.platform.buildbotDir() == null) {
             try ctx.err.print("temui: {s}\n", .{windows_aarch64_msg});
@@ -193,7 +167,6 @@ const Run = struct {
         return s;
     }
 
-    /// Runs `one` for each name; 1 if any failed.
     fn each(r: *Run, names: []const []const u8, comptime one: fn (*Run, []const u8) anyerror!void) !u8 {
         var failed = false;
         for (names) |name| {
@@ -208,8 +181,6 @@ const Run = struct {
                     },
                 }
             };
-            // Keep the lines in order on a terminal: a name's notes and
-            // errors come before its result line.
             try r.ctx.err.flush();
             try r.ctx.out.flush();
         }
@@ -217,14 +188,11 @@ const Run = struct {
     }
 };
 
-/// A downloaded, verified and probed library, still under its temporary
-/// name until `commit` moves it into place; `deinit` deletes it otherwise.
 const Fetched = struct {
     lib: store_mod.Temp,
     committed: bool = false,
     hash: [32]u8,
     build_time: ?u64,
-    /// Null when unsigned.
     key_id: ?[8]u8,
     info: host.ProbeInfo,
     url: []u8,
@@ -236,9 +204,6 @@ const Fetched = struct {
     }
 };
 
-/// Downloads `core`'s zip, extracts the library to a temporary file,
-/// verifies its signature where the platform is signed, and runs the
-/// post-install check. Every failure is reported and leaves no files.
 fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     const ctx = r.ctx;
     const gpa = ctx.gpa;
@@ -248,101 +213,130 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     const zip_url = try gpa.print("{s}/{s}/latest/{s}.zip", .{ ctx.source.base_url, dir, lib_name });
     errdefer gpa.free(zip_url);
 
-    // 1. The zip, to a temporary file that is always deleted.
-    var zbuf: [@sizeOf(catalog.LibNameBuf) + ".zip".len]u8 = undefined;
-    const zip_name = std.mem.print(&zbuf, "{s}.zip", .{lib_name}) catch unreachable;
-    var zip_tmp = try r.store.createTemp(zip_name);
-    defer zip_tmp.discard();
-    log.info("downloading {f}", .{text.redacted(zip_url)});
-    const last_modified = blk: {
-        var wbuf: [64 * 1024]u8 = undefined;
-        var fw = zip_tmp.file.writer(ctx.io, &wbuf);
-        var diag: Fetcher.Diagnostic = .{};
-        const progress: ?Fetcher.Progress = if (ctx.counters) |c|
-            .{ .counters = c }
-        else if (ctx.stderr_tty)
-            .{ .line = .{ .out = ctx.err, .label = zip_name } }
-        else
-            null;
-        const res = r.fetcher.get(zip_url, &fw.interface, ctx.source.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            error.SinkFailed => return fw.err orelse err,
-            else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
-        };
-        if (res.status == .not_found) {
-            const alt: ?[]const u8 = if (system) |sys| sys.alternative() else null;
-            if (alt != null and !std.mem.eql(u8, alt.?, core))
-                return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.source.platform.name(), alt.? });
-            return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot", .{ core, ctx.source.platform.name() });
-        }
-        fw.interface.flush() catch return fw.err.?;
-        break :blk res.last_modified;
-    };
-    try zip_tmp.close();
+    var zip = try download(r, core, system, lib_name, zip_url);
+    defer zip.file.discard();
     try checkCanceled(ctx);
 
-    // 2. Only the entry named `lib_name`, to a temporary library.
-    var lib_tmp = try r.store.createTemp(lib_name);
-    errdefer lib_tmp.discard();
-    const ex = blk: {
-        const zip_file = try r.store.dir.openFile(ctx.io, zip_tmp.name(), .{});
-        defer zip_file.close(ctx.io);
-        var rbuf: [16 * 1024]u8 = undefined;
-        var zr = zip_file.reader(ctx.io, &rbuf);
-        var wbuf: [64 * 1024]u8 = undefined;
-        var lw = lib_tmp.file.writer(ctx.io, &wbuf);
-        break :blk extract.extractEntry(&zr, lib_name, &lw.interface, ctx.source.limits.lib_bytes) catch |err| switch (err) {
-            error.Canceled => return err,
-            error.WriteFailed => return lw.err orelse err,
-            error.EntryMissing => return log_mod.report(.cores, ctx.err, "{s}: {f} has no {s}", .{ core, text.redacted(zip_url), lib_name }),
-            error.TooLarge => return log_mod.report(.cores, ctx.err, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.source.limits.lib_bytes }),
-            else => return log_mod.report(.cores, ctx.err, "{s}: {f} is not a usable zip archive ({t})", .{ core, text.redacted(zip_url), err }),
-        };
-    };
-    log.info("extracted {s}: {d} bytes, sha256 {s}", .{ lib_name, ex.size, &pin_mod.hexHash(ex.sha256) });
-
+    var lib = try extractLib(r, core, lib_name, zip_url, zip);
+    errdefer lib.file.discard();
     try checkCanceled(ctx);
 
-    // 3. The signature, where the buildbot signs.
-    var build_time = last_modified;
-    var key_id: ?[8]u8 = null;
-    if (ctx.source.platform.signed()) {
-        var sig_buf: [max_sig_bytes]u8 = undefined;
-        if (try fetchSig(r, core, lib_name, &sig_buf)) |v| {
-            try verifySig(ctx, core, lib_name, v, ex.sha256);
-            key_id = v.key_id;
-            build_time = v.build_time;
-        }
-    } else if (!r.unsigned_note_shown) {
-        r.unsigned_note_shown = true;
-        try ctx.err.print("temui: note: {s}\n", .{macos_note});
-        log.info("{s}", .{macos_note});
-    }
-
-    // 4. The post-install check, only after the signature passed.
+    const trusted = try trust(r, core, lib_name, lib, zip.last_modified);
     try checkCanceled(ctx);
-    try lib_tmp.close();
-    const lib_path = try r.store.pathOf(gpa, lib_tmp.name());
-    defer gpa.free(lib_path);
-    var hd: host.Diagnostic = .{};
-    const info = host.probe(gpa, ctx.io, lib_path, &hd) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return log_mod.report(.cores, ctx.err, "{s}: the post-install check failed: {s}", .{ core, hd.message() }),
-    };
-    log.info("{s}: probed {f} {f}", .{ core, text.sanitized(info.library_name), text.sanitized(info.library_version) });
 
+    const info = try probe(r, core, trusted);
     return .{
-        .lib = lib_tmp,
-        .hash = ex.sha256,
-        .build_time = build_time,
-        .key_id = key_id,
+        .lib = trusted.file,
+        .hash = trusted.sha256,
+        .build_time = trusted.build_time,
+        .key_id = trusted.key_id,
         .info = info,
         .url = zip_url,
     };
 }
 
-/// `Canceled` once `ctx.source.fetch.cancel` is set (install on launch), between
-/// the stages a download already checks within.
+const Zip = struct {
+    file: store_mod.Temp,
+    last_modified: ?u64,
+};
+
+const UntrustedLib = struct {
+    file: store_mod.Temp,
+    sha256: [32]u8,
+};
+
+const TrustedLib = struct {
+    file: store_mod.Temp,
+    sha256: [32]u8,
+    build_time: ?u64,
+    key_id: ?[8]u8,
+};
+
+fn download(r: *Run, core: []const u8, system: ?catalog.System, lib_name: []const u8, url: []const u8) !Zip {
+    const ctx = r.ctx;
+    var name_buf: [@sizeOf(catalog.LibNameBuf) + ".zip".len]u8 = undefined;
+    const zip_name = std.mem.print(&name_buf, "{s}.zip", .{lib_name}) catch unreachable;
+    var file = try r.store.createTemp(zip_name);
+    errdefer file.discard();
+    log.info("downloading {f}", .{text.redacted(url)});
+
+    var wbuf: [64 * 1024]u8 = undefined;
+    var fw = file.file.writer(ctx.io, &wbuf);
+    var diag: Fetcher.Diagnostic = .{};
+    const progress: ?Fetcher.Progress = if (ctx.counters) |c|
+        .{ .counters = c }
+    else if (ctx.stderr_tty)
+        .{ .line = .{ .out = ctx.err, .label = zip_name } }
+    else
+        null;
+    const res = r.fetcher.get(url, &fw.interface, ctx.source.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        error.SinkFailed => return fw.err orelse err,
+        else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
+    };
+    if (res.status == .not_found) {
+        const alt: ?[]const u8 = if (system) |sys| sys.alternative() else null;
+        if (alt != null and !std.mem.eql(u8, alt.?, core))
+            return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.source.platform.name(), alt.? });
+        return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot", .{ core, ctx.source.platform.name() });
+    }
+    fw.interface.flush() catch return fw.err.?;
+    try file.close();
+    return .{ .file = file, .last_modified = res.last_modified };
+}
+
+fn extractLib(r: *Run, core: []const u8, lib_name: []const u8, zip_url: []const u8, zip: Zip) !UntrustedLib {
+    const ctx = r.ctx;
+    var file = try r.store.createTemp(lib_name);
+    errdefer file.discard();
+    const zip_file = try r.store.dir.openFile(ctx.io, zip.file.name(), .{});
+    defer zip_file.close(ctx.io);
+    var rbuf: [16 * 1024]u8 = undefined;
+    var zr = zip_file.reader(ctx.io, &rbuf);
+    var wbuf: [64 * 1024]u8 = undefined;
+    var lw = file.file.writer(ctx.io, &wbuf);
+    const ex = extract.extractEntry(&zr, lib_name, &lw.interface, ctx.source.limits.lib_bytes) catch |err| switch (err) {
+        error.Canceled => return err,
+        error.WriteFailed => return lw.err orelse err,
+        error.EntryMissing => return log_mod.report(.cores, ctx.err, "{s}: {f} has no {s}", .{ core, text.redacted(zip_url), lib_name }),
+        error.TooLarge => return log_mod.report(.cores, ctx.err, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.source.limits.lib_bytes }),
+        else => return log_mod.report(.cores, ctx.err, "{s}: {f} is not a usable zip archive ({t})", .{ core, text.redacted(zip_url), err }),
+    };
+    log.info("extracted {s}: {d} bytes, sha256 {s}", .{ lib_name, ex.size, &pin_mod.hexHash(ex.sha256) });
+    try file.close();
+    return .{ .file = file, .sha256 = ex.sha256 };
+}
+
+fn trust(r: *Run, core: []const u8, lib_name: []const u8, lib: UntrustedLib, last_modified: ?u64) !TrustedLib {
+    const ctx = r.ctx;
+    const unsigned: TrustedLib = .{ .file = lib.file, .sha256 = lib.sha256, .build_time = last_modified, .key_id = null };
+    if (!ctx.source.platform.signed()) {
+        if (!r.unsigned_note_shown) {
+            r.unsigned_note_shown = true;
+            try ctx.err.print("temui: note: {s}\n", .{macos_note});
+            log.info("{s}", .{macos_note});
+        }
+        return unsigned;
+    }
+    var sig_buf: [max_sig_bytes]u8 = undefined;
+    const v = try fetchSig(r, core, lib_name, &sig_buf) orelse return unsigned;
+    try verifySig(ctx, core, lib_name, v, lib.sha256);
+    return .{ .file = lib.file, .sha256 = lib.sha256, .build_time = v.build_time, .key_id = v.key_id };
+}
+
+fn probe(r: *Run, core: []const u8, lib: TrustedLib) !host.ProbeInfo {
+    const ctx = r.ctx;
+    const path = try r.store.pathOf(ctx.gpa, lib.file.name());
+    defer ctx.gpa.free(path);
+    var diag: host.Diagnostic = .{};
+    const info = host.probe(ctx.gpa, ctx.io, path, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return log_mod.report(.cores, ctx.err, "{s}: the post-install check failed: {s}", .{ core, diag.message() }),
+    };
+    log.info("{s}: probed {f} {f}", .{ core, text.sanitized(info.library_name), text.sanitized(info.library_version) });
+    return info;
+}
+
 fn checkCanceled(ctx: *const Context) error{Canceled}!void {
     const c = ctx.source.fetch.cancel orelse return;
     if (c.load(.acquire)) {
@@ -351,10 +345,9 @@ fn checkCanceled(ctx: *const Context) error{Canceled}!void {
     }
 }
 
-/// Verifies `v` against the library's hash, reporting each failure kind.
 fn verifySig(ctx: *const Context, core: []const u8, lib_name: []const u8, v: sig.Sig, lib_hash: [32]u8) !void {
     sig.verify(v, lib_name, lib_hash, ctx.source.keys) catch |err| return switch (err) {
-        error.Malformed => unreachable, // parse checked it
+        error.Malformed => unreachable,
         error.UnknownKey => log_mod.report(.cores, ctx.err, "{s}: {s}.sig is signed with an unknown key {s}; refusing", .{ core, lib_name, &std.fmt.bytesToHex(v.key_id, .lower) }),
         error.BadSignature => log_mod.report(.cores, ctx.err, "{s}: {s}.sig does not verify (bad signature); refusing", .{ core, lib_name }),
         error.WrongName => log_mod.report(.cores, ctx.err, "{s}: {s}.sig signs {f}, not {s}; refusing", .{ core, lib_name, text.sanitized(v.name), lib_name }),
@@ -365,12 +358,8 @@ fn verifySig(ctx: *const Context, core: []const u8, lib_name: []const u8, v: sig
     log.info("{s}: signature verified (key {s})", .{ core, &std.fmt.bytesToHex(v.key_id, .lower) });
 }
 
-/// A `.sig` is 139 bytes for snes9x; the format allows at most 376.
 const max_sig_bytes = 4096;
 
-/// The parsed `.sig` (its slices point into `buf`), or null when the
-/// buildbot has none and `--allow-unsigned` was given. A missing `.sig`
-/// without the flag, a network error or a malformed file is reported.
 fn fetchSig(r: *Run, core: []const u8, lib_name: []const u8, buf: *[max_sig_bytes]u8) !?sig.Sig {
     const ctx = r.ctx;
     const url = try ctx.gpa.print("{s}/{s}/latest/{s}.sig", .{ ctx.source.base_url, ctx.source.platform.buildbotDir().?, lib_name });
@@ -392,9 +381,6 @@ fn fetchSig(r: *Run, core: []const u8, lib_name: []const u8, buf: *[max_sig_byte
 }
 
 pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 {
-    // `install`, `update` and `installLaunchInner` each set up the run by
-    // hand: a `Fetcher` must not move, so no shared constructor can return
-    // one.
     const s = try Run.begin(ctx) orelse return 1;
     var fetcher: Fetcher = undefined;
     try fetcher.init(ctx.gpa, ctx.io, ctx.source.fetch);
@@ -403,12 +389,6 @@ pub fn install(ctx: *const Context, names: []const []const u8, flags: Flags) !u8
     return r.each(names, installOne);
 }
 
-/// Install on launch (the TUI): installs `core`, which `resolve` found
-/// missing, for `system`. One core, never `--allow-unsigned`. Set
-/// `ctx.source.fetch.cancel` to stop it between reads and stages (`Canceled`,
-/// leaving no files) and `ctx.counters` to follow the download. Every other
-/// failure is printed to `ctx.err` as a `temui: ` line, logged, and
-/// returned as `Reported`; the result line goes to `ctx.out`.
 pub fn installForLaunch(ctx: *const Context, core: []const u8, system: ?catalog.System) (error{ Reported, Canceled, OutOfMemory } || Writer.Error)!void {
     installLaunchInner(ctx, core, system) catch |err| switch (err) {
         error.Reported, error.Canceled, error.OutOfMemory, error.WriteFailed => |e| return e,
@@ -417,7 +397,6 @@ pub fn installForLaunch(ctx: *const Context, core: []const u8, system: ?catalog.
 }
 
 fn installLaunchInner(ctx: *const Context, core: []const u8, system: ?catalog.System) anyerror!void {
-    // Set up by hand, as in `install`.
     const s = try Run.begin(ctx) orelse return error.Reported;
     var fetcher: Fetcher = undefined;
     try fetcher.init(ctx.gpa, ctx.io, ctx.source.fetch);
@@ -460,12 +439,6 @@ fn installOne(r: *Run, name: []const u8) anyerror!void {
     try printInstalled(ctx.out, "installed", core, f.info, f.build_time, f.key_id, f.hash);
 }
 
-/// Renames the library into place, then writes the pin.
-///
-/// A crash between the two leaves one of two states, and both recover: a
-/// new library with no record is an orphan that the next install
-/// overwrites; a new library beside the old record reads as `modified`,
-/// which `core update` repairs.
 fn commit(r: *Run, core: []const u8, f: *Fetched) !void {
     const ctx = r.ctx;
     f.lib.commit() catch |err| return switch (err) {
@@ -492,7 +465,6 @@ fn commit(r: *Run, core: []const u8, f: *Fetched) !void {
     log.info("{s}: pinned sha256 {s}", .{ core, &hash_hex });
 }
 
-/// `built 2026-11-27`, or `build date unknown`.
 const BuiltOnly = struct {
     t: ?u64,
     pub fn format(b: BuiltOnly, w: *Writer) Writer.Error!void {
@@ -504,7 +476,6 @@ fn builtOnly(t: ?u64) BuiltOnly {
     return .{ .t = t };
 }
 
-/// `built 2026-11-27, signed`, or `build date unknown, unsigned`.
 const BuiltSummary = struct {
     build_time: ?u64,
     signed: bool,
@@ -518,8 +489,6 @@ fn builtSummary(build_time: ?u64, signed: bool) BuiltSummary {
     return .{ .build_time = build_time, .signed = signed };
 }
 
-/// `installed snes9x: Snes9x 1.63, built 2026-11-27, signed (key d28989b6…), sha256 3fa1c2d4e5f6`.
-/// The core's strings are sanitized.
 pub fn printInstalled(w: *Writer, verb: []const u8, core: []const u8, info: host.ProbeInfo, build_time: ?u64, key_id: ?[8]u8, hash: [32]u8) !void {
     try w.print("{s} {s}: {f} {f}, {f}, ", .{ verb, core, text.sanitized(info.library_name), text.sanitized(info.library_version), builtOnly(build_time) });
     if (key_id) |k| {
@@ -528,11 +497,6 @@ pub fn printInstalled(w: *Writer, verb: []const u8, core: []const u8, info: host
     try w.print(", sha256 {s}\n", .{&text.hexPrefix(hash)});
 }
 
-// ---- update ----------------------------------------------------------
-
-/// Replaces pinned cores with the buildbot's latest. No names means every
-/// installed core. With `--check` nothing is replaced, and the status is 10
-/// when an update is available (1 still wins if any core failed).
 pub fn update(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 {
     const s = try Run.begin(ctx) orelse return 1;
     var arena_state: std.heap.ArenaAllocator = .init(ctx.gpa);
@@ -542,7 +506,6 @@ pub fn update(ctx: *const Context, names: []const []const u8, flags: Flags) !u8 
         try ctx.out.writeAll("No cores installed. To install one: temui core install snes\n");
         return 0;
     }
-    // Set up by hand, as in `install`, after the targets are listed.
     var fetcher: Fetcher = undefined;
     try fetcher.init(ctx.gpa, ctx.io, ctx.source.fetch);
     defer fetcher.deinit();
@@ -570,8 +533,6 @@ fn updateOne(r: *Run, name: []const u8) anyerror!void {
             r.available = true;
             return;
         }
-        // Where the pin was signed, the `.sig` alone says whether there is
-        // something new.
         if (ctx.source.platform.signed() and old.?.verification == .signed) {
             if (try checkBySig(r, core, old.?)) return;
         }
@@ -597,16 +558,12 @@ fn updateOne(r: *Run, name: []const u8) anyerror!void {
     log.info("updated {s}: {f}", .{ core, t });
 }
 
-/// `update --check` from the `.sig` alone: verifies it and compares its
-/// hash and build time with the pin. False when the buildbot has no `.sig`
-/// and `--allow-unsigned` was given, so the caller downloads instead.
 fn checkBySig(r: *Run, core: []const u8, old: pin_mod.Pin) !bool {
     const ctx = r.ctx;
     var lbuf: catalog.LibNameBuf = undefined;
     const lib_name = r.store.libName(&lbuf, core);
     var sig_buf: [max_sig_bytes]u8 = undefined;
     const v = try fetchSig(r, core, lib_name, &sig_buf) orelse return false;
-    // There is no new library to hash: check the signature and name only.
     try verifySig(ctx, core, lib_name, v, v.hash);
     if (std.mem.eql(u8, &v.hash, &old.hash())) {
         try ctx.out.print("{s} is up to date ({f})\n", .{ core, builtOnly(v.build_time) });
@@ -619,8 +576,6 @@ fn checkBySig(r: *Run, core: []const u8, old: pin_mod.Pin) !bool {
     return true;
 }
 
-/// Refuses a signed build older than the pinned one, unless
-/// `--allow-downgrade`. A pin without a build time can't be compared.
 fn refuseDowngrade(r: *Run, core: []const u8, old: pin_mod.Pin, new_time: ?u64) !void {
     if (r.flags.allow_downgrade) return;
     const pinned = old.build_time orelse return;
@@ -631,7 +586,6 @@ fn refuseDowngrade(r: *Run, core: []const u8, old: pin_mod.Pin, new_time: ?u64) 
     });
 }
 
-/// `2026-11-20 3fa1c2d4e5f6 → 2026-11-27 8bb521a0b1c2`, naming a repair.
 const Transition = struct {
     old: ?pin_mod.Pin,
     status: store_mod.Status,

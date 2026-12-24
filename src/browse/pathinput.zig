@@ -1,13 +1,3 @@
-//! The path prompt's text handling (`:`): expanding what was typed into a
-//! logical path, Tab completion of the last component, cycling through
-//! several candidates and Ctrl-W.
-//!
-//! Completion is split in two so no directory is read on the main loop:
-//! `completionDir` names the directory to read, the app reads it through
-//! the `Reader` (with `include_hidden`), and `complete` matches the typed
-//! prefix against that `Listing`. Enter is read through the `Reader` too
-//! (see `Browser`). Everything here is pure and parametrized by OS.
-
 const std = @import("std");
 const term_text = @import("../term/text.zig");
 const Allocator = std.mem.Allocator;
@@ -15,17 +5,12 @@ const Os = std.Target.Os.Tag;
 const path = @import("../fs/path.zig");
 const Listing = @import("Listing.zig");
 
-/// The logical path `text` names: `~` expanded, resolved against
-/// `current_dir` (normalized, absolute), then normalized. Empty text is
-/// `current_dir`. Allocated with `gpa`.
 pub fn expand(gpa: Allocator, text: []const u8, current_dir: []const u8, home: ?[]const u8, os: Os) Allocator.Error![]u8 {
     const home_expanded = try path.expandHome(gpa, text, home, os);
     defer gpa.free(home_expanded);
     return path.join(gpa, current_dir, home_expanded, os);
 }
 
-/// Where the last component of `text` starts: after its last separator, or
-/// after a bare drive letter (`C:`) on Windows.
 fn componentStart(text: []const u8, os: Os) usize {
     var i = text.len;
     while (i > 0) : (i -= 1) {
@@ -36,15 +21,10 @@ fn componentStart(text: []const u8, os: Os) usize {
 }
 
 pub const CompletionDir = struct {
-    /// The directory to read (normalized, absolute; owned).
     dir: []u8,
-    /// The typed part of the last component, a slice of the text.
     prefix: []const u8,
 };
 
-/// The directory whose entries complete `text`'s last component, and the
-/// prefix typed so far. `~` and `~user` with no separator are a prefix, not
-/// a directory: only `~/` names the home directory.
 pub fn completionDir(gpa: Allocator, text: []const u8, current_dir: []const u8, home: ?[]const u8, os: Os) Allocator.Error!CompletionDir {
     const start = componentStart(text, os);
     const dir = if (start == 0) try gpa.dupe(u8, current_dir) else try expand(gpa, text[0..start], current_dir, home, os);
@@ -56,13 +36,9 @@ pub const Candidate = struct {
     is_dir: bool,
 };
 
-/// The result of one Tab: the new prompt text and the matching entries
-/// (several when the match isn't unique; none when nothing matches, and the
-/// text is then unchanged). Owns its memory.
 pub const Completion = struct {
     arena: std.heap.ArenaAllocator,
     text: []const u8,
-    /// The text before the completed component, kept as typed.
     head: []const u8,
     candidates: []const Candidate,
     os: Os,
@@ -72,8 +48,6 @@ pub const Completion = struct {
         c.* = undefined;
     }
 
-    /// The text that picks candidate `i`: the head, its name, and a
-    /// separator for a directory. Allocated with `gpa`.
     fn candidateText(c: *const Completion, gpa: Allocator, i: usize) Allocator.Error![]u8 {
         const cand = c.candidates[i];
         const sep: []const u8 = if (cand.is_dir) &.{path.separator(c.os)} else "";
@@ -90,8 +64,6 @@ fn sameByte(a: u8, b: u8, os: Os) bool {
     return if (os == .windows) std.ascii.toLower(a) == std.ascii.toLower(b) else a == b;
 }
 
-/// The length of the prefix all `cands` share, never splitting a UTF-8
-/// sequence. Case-insensitive (ASCII) on Windows.
 fn commonPrefixLen(cands: []const Candidate, os: Os) usize {
     const first = cands[0].name;
     var n = first.len;
@@ -103,11 +75,6 @@ fn commonPrefixLen(cands: []const Candidate, os: Os) usize {
     return term_text.utf8Cut(first, n).len;
 }
 
-/// Completes `text`, whose last component is `prefix` (from
-/// `completionDir`), against `listing`, read with `include_hidden`. The
-/// listing holds only directories and ROM files, so those are the only
-/// candidates. Hidden entries are offered only when `prefix` starts with
-/// `.`. Prefix matching is case-sensitive, except on Windows.
 pub fn complete(gpa: Allocator, text: []const u8, prefix: []const u8, listing: *const Listing, os: Os) Allocator.Error!Completion {
     std.debug.assert(std.mem.endsWith(u8, text, prefix));
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -127,8 +94,6 @@ pub fn complete(gpa: Allocator, text: []const u8, prefix: []const u8, listing: *
     if (cands.items.len == 1) {
         c.text = try c.candidateText(a, 0);
     } else if (cands.items.len > 1) {
-        // A common prefix no longer than the typed one adds nothing; keep
-        // the typed text then, rather than recasing it (Windows).
         const n = commonPrefixLen(cands.items, os);
         if (n > prefix.len) c.text = try std.mem.concat(a, u8, &.{ head, cands.items[0].name[0..n] });
     }
@@ -137,13 +102,9 @@ pub fn complete(gpa: Allocator, text: []const u8, prefix: []const u8, listing: *
     return c;
 }
 
-/// Repeated Tab and Shift-Tab over a completion's candidates. Holds the
-/// `Completion`; the first Tab picks the first candidate, the first
-/// Shift-Tab the last, and both wrap.
 pub const Cycle = struct {
     completion: Completion,
     index: ?usize = null,
-    /// The text last produced, owned; the prompt text it belongs to.
     shown: ?[]u8 = null,
 
     pub fn init(completion: Completion) Cycle {
@@ -157,8 +118,6 @@ pub const Cycle = struct {
         c.* = undefined;
     }
 
-    /// Whether `text` is still the completion's or the cycle's own output,
-    /// so a Tab continues the cycle rather than starting a new completion.
     pub fn continues(c: *const Cycle, text: []const u8) bool {
         const own = c.shown orelse c.completion.text;
         return std.mem.eql(u8, own, text);
@@ -166,8 +125,6 @@ pub const Cycle = struct {
 
     pub const Direction = enum { forward, back };
 
-    /// Moves to the next or previous candidate and returns its text, valid
-    /// until the next `step` or `deinit`.
     pub fn step(c: *Cycle, gpa: Allocator, dir: Direction) Allocator.Error![]const u8 {
         const n = c.completion.candidates.len;
         const i: usize = if (c.index) |cur| switch (dir) {
@@ -185,16 +142,11 @@ pub const Cycle = struct {
     }
 };
 
-/// Ctrl-W: the length `text` keeps after deleting back to the previous
-/// separator. Trailing separators go with the component before them, so
-/// `/a/b/` and `/a/b` both become `/a/`.
 pub fn deleteWord(text: []const u8, os: Os) usize {
     var end = text.len;
     while (end > 0 and path.isSeparator(text[end - 1], os)) end -= 1;
     return componentStart(text[0..end], os);
 }
-
-// ---- Tests -------------------------------------------------------------
 
 const testing = std.testing;
 const builtin = @import("builtin");
@@ -264,8 +216,6 @@ fn sub(t: *const Tree, rel: []const u8) ![]u8 {
     return path.join(testing.allocator, t.path, rel, native);
 }
 
-/// Tab on `text`, typed with the tree as the current directory, read the
-/// way the app reads completion directories.
 fn tab(t: *const Tree, text: []const u8, home: ?[]const u8) !Completion {
     const cd = try completionDir(testing.allocator, text, t.path, home, native);
     defer testing.allocator.free(cd.dir);
@@ -294,9 +244,7 @@ test "unique dir, unique file, common prefix and no match" {
     try expectTab(&t, "Z", "Zelda.nes", &.{"Zelda.nes"});
     try expectTab(&t, "M", "Mario ", &.{ "Mario Kart.sfc", "Mario World.sfc" });
     try expectTab(&t, "q", "q", &.{});
-    // The empty prefix offers everything visible.
     try expectTab(&t, "", "", &.{ "gb", "snes", "Mario Kart.sfc", "Mario World.sfc", "Zelda.nes" });
-    // Into a subdirectory, keeping what was typed before the component.
     try expectTab(&t, "gb" ++ sep_str ++ "T", "gb" ++ sep_str ++ "Tetris.gb", &.{"Tetris.gb"});
     try expectTab(&t, "gb" ++ sep_str, "gb" ++ sep_str, &.{ "Pokemon", "Tetris.gb" });
 }
@@ -304,7 +252,6 @@ test "unique dir, unique file, common prefix and no match" {
 test "a completion keeps a UTF-8 sequence whole" {
     var t: Tree = try .init();
     defer t.deinit();
-    // é is C3 A9, è is C3 A8: they share their first byte.
     try t.files(&.{ "caf\xc3\xa9.gb", "caf\xc3\xa8.gb" });
     try expectTab(&t, "c", "caf", &.{ "caf\xc3\xa8.gb", "caf\xc3\xa9.gb" });
 }
@@ -337,7 +284,6 @@ test "relative to the current dir, and ~" {
     const home = try sub(&t, "home");
     defer testing.allocator.free(home);
 
-    // `../h` from `cur` reads the tree's root.
     const rel = ".." ++ sep_str ++ "h";
     const cd = try completionDir(testing.allocator, rel, cur, null, native);
     defer testing.allocator.free(cd.dir);

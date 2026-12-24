@@ -1,23 +1,9 @@
-//! The play loop's viewer (D5, D7, D8, D13): draws the engine's latest
-//! frame through the `Renderer`, at most `present_fps` times a second, in
-//! the window minus its bottom row, which holds the status line. Over the
-//! image it draws the layers `Modes` asks for: the leader menu (anchored at
-//! the bottom of the image box) and then the centered box. In TUI mode the
-//! picture is drawn dimmed, so it reads as not being controlled; in game
-//! mode at full brightness. It knows nothing of the libretro host: the loop
-//! hands it a `Source` each iteration.
-//!
-//! Everything for one update goes into one buffer and reaches the terminal
-//! in one write, which is timed and counted in `Stats` (bytes and write
-//! time), so a slow terminal shows up in the stats.
-
 const std = @import("std");
 const time = @import("../time.zig");
 const caps = @import("../term/caps.zig");
 const text = @import("../term/text.zig");
 const Renderer = @import("../render/Renderer.zig");
 const sgr = @import("../render/sgr.zig");
-const Engine = @import("Engine.zig");
 const Modes = @import("Modes.zig");
 const common = @import("../ui/common.zig");
 const Stats = @import("Stats.zig");
@@ -32,19 +18,12 @@ const Viewer = @This();
 const Rect = Renderer.Rect;
 const log = std.log.scoped(.play);
 
-/// The status line's text is checked at most this often (and at once when
-/// the layers change).
 const status_period_ns: i96 = 250 * std.time.ns_per_ms;
 
-/// TUI mode draws the picture at this brightness, out of 256 (about 40 %).
 const dim_level = 102;
 
-/// Under the browser's panel the dimmed picture is darker still: this, out
-/// of 256, of it (about 14 % overall).
 const panel_dim_level = 92;
 
-/// Where finished updates go: the terminal (`session.writeOut`) in play,
-/// a buffer in tests.
 pub const Output = struct {
     ctx: ?*anyopaque = null,
     writeFn: *const fn (?*anyopaque, []const u8) error{WriteFailed}!void,
@@ -55,77 +34,57 @@ pub const Output = struct {
 };
 
 pub const Config = struct {
-    /// Present at most this many times a second (> 0).
     present_fps: f64,
-    /// Start with the detailed stats in the status line.
     detailed_stats: bool = false,
-    /// The window, in cells.
     window: caps.WinSize,
-    /// `status_line.game`.
     layout: statusline.Layout = statusline.default_layout,
-    /// `status_line.icons`, resolved.
     icons: statusline.Icons = .ascii,
 };
 
-/// What the viewer reads from the engine and `Modes` each update.
 pub const Source = struct {
     frame: Renderer.Frame,
-    /// Increments for every frame the engine runs.
     seq: u64,
-    /// The core's display aspect, or null for the frame's own.
     aspect: ?f32,
-    /// The engine ran everything due in its last tick (not catching up).
     on_schedule: bool,
-    /// For the stats in the status line.
     status: stats_line.State,
-    /// The mode and the layers to draw.
     view: Modes.View,
-    /// The status line's game information, e.g. `Super Metroid · Snes9x 1.63`.
     game: []const u8 = "",
-    /// For the audio menu's header and the status line's audio item.
     audio: AudioStatus = .{ .on = .{ .volume = 100, .muted = false } },
-    /// The slots, for the state menus.
     slots: *const [9]States.Slot = &no_slots,
 };
 
 const no_slots: [9]States.Slot = @splat(.empty);
 
 pub const AudioStatus = union(enum) {
-    /// No output: why (`--no-audio`, no device, the device stopped).
     none: []const u8,
     on: statusline.Volume,
 };
 
-/// One box on screen: where, and what it says. The menu's lines are
-/// rebuilt in the same buffers each update, so the content is compared by
-/// a hash taken when the layer is placed.
 const Layer = struct {
     rect: Rect,
     lines: []const []const u8,
     hash: u64,
-    /// The faint lines (`boxes.drawDimmed`).
-    dim: u64 = 0,
+    faint: boxes.LineSet = .empty,
 
-    fn init(rect: Rect, lines: []const []const u8, faint: u64) Layer {
+    fn init(rect: Rect, lines: []const []const u8, faint: boxes.LineSet) Layer {
         var h: std.hash.Wyhash = .init(0);
         for (lines) |line| {
             h.update(line);
             h.update("\n");
         }
-        return .{ .rect = rect, .lines = lines, .hash = h.final(), .dim = faint };
+        return .{ .rect = rect, .lines = lines, .hash = h.final(), .faint = faint };
     }
 
     fn eql(a: ?Layer, b: ?Layer) bool {
         const x = a orelse return b == null;
         const y = b orelse return false;
-        return std.meta.eql(x.rect, y.rect) and x.lines.len == y.lines.len and x.hash == y.hash and x.dim == y.dim;
+        return std.meta.eql(x.rect, y.rect) and x.lines.len == y.lines.len and x.hash == y.hash and x.faint.eql(y.faint);
     }
 };
 
 const Layers = struct {
     menu: ?Layer = null,
     box: ?Layer = null,
-    /// A box with no room to be drawn: its text goes on the status line.
     overflow: []const []const u8 = &.{},
 
     fn eql(a: Layers, b: Layers) bool {
@@ -133,7 +92,6 @@ const Layers = struct {
             a.overflow.ptr == b.overflow.ptr and a.overflow.len == b.overflow.len;
     }
 
-    /// The rects the renderer keeps clear, bottom layer first.
     fn rects(l: *const Layers, buf: *[2]Rect) []const Rect {
         var n: usize = 0;
         if (l.menu) |m| {
@@ -149,47 +107,39 @@ const Layers = struct {
 };
 
 const menu_line_len = 48;
+comptime {
+    for (Modes.all_items ++ Modes.framerate_items ++ Modes.audio_items ++ Modes.state_items ++ Modes.quit_items_browser) |item| {
+        std.debug.assert("k  ".len + item.label.len <= menu_line_len);
+    }
+}
 const menu_header_len = 160;
 
 gpa: std.mem.Allocator,
 renderer: Renderer,
 clock: time.Clock,
 output: Output,
-/// Box and status colours: reverse video where the terminal may lack 256
-/// colours.
 basic_color: bool,
-/// The image's part of the window.
 rect: Rect,
-/// The status line's row, or null when the window is under 2 rows.
 status_row: ?u32,
 window_cols: u32,
 cell_px: caps.CellPx,
 period_ns: i96,
 next_present_ns: i96,
-/// `Source.seq` at the last present.
 presented_seq: u64 = 0,
-/// Present on the next update whatever the rate (resize, step).
 force: bool = true,
 detailed_stats: bool,
 status_layout: statusline.Layout,
 icons: statusline.Icons,
 status_buf: [statusline.max_len]u8 = undefined,
 status_len: usize = 0,
-/// Nothing drawn yet (or the screen was cleared): draw even if unchanged.
 status_stale: bool = true,
 next_status_ns: i96 = 0,
-/// The layers on screen; null after a clear, so they're drawn again.
 drawn: ?Layers = null,
 menu_text: [Modes.max_menu_items][menu_line_len]u8 = undefined,
-/// One more than the items: a menu's header.
 menu_lines: [Modes.max_menu_items + 1][]const u8,
 menu_header: [menu_header_len]u8 = undefined,
-/// What the last present cost: encoding plus writing (0 before the first).
 present_cost_ns: i96 = 0,
-/// Whether the picture on screen is dimmed (TUI mode); null before the
-/// first present.
 dimmed: ?bool = null,
-/// The dimmed copy of the frame being presented.
 dim_buf: std.ArrayList(u8) = .empty,
 buf: std.Io.Writer.Allocating,
 
@@ -219,20 +169,14 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: time
 
 const MenuText = struct {
     lines: []const []const u8,
-    /// The faint lines: the load menu's empty slots.
-    dim: u64 = 0,
+    faint: boxes.LineSet = .empty,
 };
 
-/// The lines for the menu `view` shows: `p  pause / resume`, after the
-/// audio menu's header (`volume 80 %`, `volume 80 % · muted`, `no audio:
-/// <why>`), the state menu's (`save state`), whose slots show their times
-/// (`3  12-10 14:02`, `3  empty`), or the view's `menu_title`. Done once `v` is at its final
-/// address, since the slices point into it.
 fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
     const items = view.menu.?;
     std.debug.assert(items.len < v.menu_lines.len);
     var n: usize = 0;
-    var faint: u64 = 0;
+    var faint: boxes.LineSet = .empty;
     if (view.audio_menu) {
         v.menu_lines[0] = audioHeader(&v.menu_header, src.audio);
         n = 1;
@@ -250,15 +194,14 @@ fn menuLines(v: *Viewer, view: Modes.View, src: Source) MenuText {
         const buf = &v.menu_text[i];
         v.menu_lines[n] = if (view.state_menu != null and item.action == .slot) blk: {
             const slot = src.slots[item.key - '1'];
-            if (slot == .empty and view.state_menu == .load) faint |= @as(u64, 1) << @intCast(n);
+            if (slot == .empty and view.state_menu == .load) faint.set(n);
             break :blk slotLine(buf, item.key, slot);
-        } else std.mem.print(buf, "{c}  {s}", .{ item.key, item.label }) catch unreachable; // labels are short
+        } else std.mem.print(buf, "{c}  {s}", .{ item.key, item.label }) catch unreachable;
         n += 1;
     }
-    return .{ .lines = v.menu_lines[0..n], .dim = faint };
+    return .{ .lines = v.menu_lines[0..n], .faint = faint };
 }
 
-/// `3  12-10 14:02`, `3  empty`, `3  unreadable`.
 fn slotLine(buf: *[menu_line_len]u8, key: u8, slot: States.Slot) []const u8 {
     var tb: localtime.Buf = undefined;
     const what = switch (slot) {
@@ -266,13 +209,12 @@ fn slotLine(buf: *[menu_line_len]u8, key: u8, slot: States.Slot) []const u8 {
         .unreadable => "unreadable",
         .saved => |t| localtime.format(&tb, t),
     };
-    return std.mem.print(buf, "{c}  {s}", .{ key, what }) catch unreachable; // short
+    return std.mem.print(buf, "{c}  {s}", .{ key, what }) catch unreachable;
 }
 
 fn audioHeader(buf: *[menu_header_len]u8, a: AudioStatus) []const u8 {
     return switch (a) {
         .on => |s| std.mem.print(buf, "volume {d} %{s}", .{ s.volume, if (s.muted) " · muted" else "" }) catch unreachable,
-        // A long reason is cut; the box truncates to the screen anyway.
         .none => |why| blk: {
             const prefix = "no audio: ";
             const cut = text.utf8Cut(why, buf.len - prefix.len);
@@ -283,8 +225,6 @@ fn audioHeader(buf: *[menu_header_len]u8, a: AudioStatus) []const u8 {
     };
 }
 
-/// Removes what was drawn (kitty images, the frame's cells, the boxes and
-/// the status line), then frees memory. Call before the session is restored.
 pub fn deinit(v: *Viewer, stats: *Stats) void {
     v.buf.clearRetainingCapacity();
     const w = &v.buf.writer;
@@ -304,9 +244,6 @@ pub fn deinit(v: *Viewer, stats: *Stats) void {
     v.* = undefined;
 }
 
-/// The image gets the window minus its bottom row, which the status line
-/// keeps for good, so nothing ever refits the image. Below 2 rows there is
-/// no status line.
 fn setWindow(v: *Viewer, ws: caps.WinSize) void {
     v.window_cols = ws.cols;
     if (ws.rows >= 2) {
@@ -318,11 +255,6 @@ fn setWindow(v: *Viewer, ws: caps.WinSize) void {
     }
 }
 
-/// The present rule, pure for testing: a new frame once the present
-/// deadline has passed; or a forced repaint. While emulation is catching
-/// up, presenting waits for it, but at most one more period: a core that
-/// can't keep up is behind for good, and must still be shown (at half
-/// the present rate, since `nextPresent` then restarts the period).
 fn shouldPresent(p: struct {
     now: i96,
     next_present_ns: i96,
@@ -336,16 +268,11 @@ fn shouldPresent(p: struct {
     return p.on_schedule or p.now - p.next_present_ns >= p.period_ns;
 }
 
-/// The next present deadline after presenting at `now`: one period on from
-/// the last deadline, so the rate doesn't drift with wake-up jitter, but
-/// never a burst to make up for a long gap.
 pub fn nextPresent(next_ns: i96, now: i96, period_ns: i96) i96 {
     if (now - next_ns >= period_ns) return now + period_ns;
     return next_ns + period_ns;
 }
 
-/// When the viewer next needs an update, or null when only the engine (a
-/// new frame) or input can make it need one.
 pub fn nextDeadline(v: *const Viewer, src_seq: u64, now: i96) ?i96 {
     if (v.force) return now;
     return time.earliest(
@@ -354,19 +281,15 @@ pub fn nextDeadline(v: *const Viewer, src_seq: u64, now: i96) ?i96 {
     );
 }
 
-/// Repaints everything on the next update (e.g. after a step).
 pub fn forcePresent(v: *Viewer) void {
     v.force = true;
 }
 
-/// Shows or hides the detailed stats in the status line.
 pub fn toggleStats(v: *Viewer) void {
     v.detailed_stats = !v.detailed_stats;
     v.next_status_ns = 0;
 }
 
-/// Refreshes the status line on the next update (the speed, pause state
-/// or layers changed).
 pub fn statusChanged(v: *Viewer) void {
     v.next_status_ns = 0;
 }
@@ -375,9 +298,6 @@ fn statsShown(v: *const Viewer) bool {
     return v.detailed_stats;
 }
 
-/// The window changed size: clear the screen and everything drawn, take the
-/// new size (and cell size, when the terminal reports pixels) and repaint
-/// on the next update. A null size keeps the old one.
 pub fn resize(v: *Viewer, ws: ?caps.WinSize, stats: *Stats) !void {
     v.buf.clearRetainingCapacity();
     const w = &v.buf.writer;
@@ -397,26 +317,22 @@ pub fn resize(v: *Viewer, ws: ?caps.WinSize, stats: *Stats) !void {
     try v.flush(stats);
 }
 
-/// Where the layers go over `image` (the fitted image box).
 fn place(v: *Viewer, src: Source, image: Rect) Layers {
     const view = src.view;
     var l: Layers = .{};
     if (view.menu != null) {
         const m = v.menuLines(view, src);
-        if (boxes.layout(m.lines, .bottom, image)) |r| l.menu = .init(r, m.lines, m.dim);
+        if (boxes.layout(m.lines, .bottom, image)) |r| l.menu = .init(r, m.lines, m.faint);
     }
     if (view.box) |b| {
-        if (boxes.layout(b.lines, .center, image)) |r| l.box = .init(r, b.lines, 0) else l.overflow = b.lines;
+        if (boxes.layout(b.lines, .center, image)) |r| l.box = .init(r, b.lines, .empty) else l.overflow = b.lines;
     }
     return l;
 }
 
-/// Presents, redraws the layers and refreshes the status line, each when
-/// due. Writes nothing when none is.
 pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
     const new_frame = src.seq != v.presented_seq;
     const dim_wanted = src.view.mode == .tui;
-    // A mode switch redraws the picture, even a paused one.
     const dim_changed = if (v.dimmed) |d| d != dim_wanted else false;
     var present = shouldPresent(.{
         .now = now,
@@ -441,12 +357,8 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
         const old_rects = d.rects(&old_buf);
         if (!rectsEql(old_rects, want_rects)) {
             if (v.renderer.backend() == .kitty) {
-                // The image shows through blank cells; the boxes still
-                // open are drawn again below.
                 for (old_rects) |r| try sgr.clearRect(w, r);
             } else {
-                // The renderer repaints the cells no longer covered (and
-                // learns the new ones) on a present.
                 present = true;
             }
         }
@@ -457,7 +369,6 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
         const frame = if (dim_wanted) try v.dimmedFrame(src.frame) else src.frame;
         try v.renderer.present(w, frame, v.rect, .{ .aspect = src.aspect, .occlude = want_rects });
         v.dimmed = dim_wanted;
-        // A window too small for the picture draws nothing: not a present.
         if (!image.isEmpty()) {
             const t1 = v.clock.now();
             stats.encoded(t1, @intCast(@max(t1 - t0, 0)));
@@ -468,7 +379,7 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
         v.force = false;
     }
     if (layers_changed) {
-        if (want.menu) |m| try boxes.drawDimmed(w, m.rect, m.lines, v.basic_color, m.dim);
+        if (want.menu) |m| try boxes.drawDimmed(w, m.rect, m.lines, v.basic_color, m.faint);
         if (want.box) |b| try boxes.draw(w, b.rect, b.lines, v.basic_color);
         if (want.menu != null or want.box != null)
             log.debug("layers: menu {any}, box {any}", .{ want.menu != null, want.box != null });
@@ -479,11 +390,6 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
     if (present) v.present_cost_ns = @max(v.clock.now() - t0, 0);
 }
 
-/// Clears the screen, then draws `frame`, dimmed, as the backdrop of the
-/// panel the browser draws over a paused game, in `ws` (null: the window
-/// as it was). Under `panel` it is darker still: kitty shows that through
-/// the panel's blank cells, and half-block and ASCII leave the panel's
-/// cells alone for the browser to draw. No layers and no status line.
 pub fn backdrop(v: *Viewer, frame: Renderer.Frame, aspect: ?f32, panel: Rect, ws: ?caps.WinSize, stats: *Stats) !void {
     try v.resize(ws, stats);
     if (frame.isEmpty()) return;
@@ -496,8 +402,6 @@ pub fn backdrop(v: *Viewer, frame: Renderer.Frame, aspect: ?f32, panel: Rect, ws
     try v.flush(stats);
 }
 
-/// Scales the pixels of `rgb` (`width`×`height`, drawn in the cells
-/// `image`) that lie under the cells `panel` by `panel_dim_level`/256.
 fn darkenUnder(rgb: []u8, width: usize, height: usize, image: Rect, panel: Rect) void {
     if (image.isEmpty() or width == 0 or height == 0) return;
     const c0: usize = @max(panel.col, image.col);
@@ -516,19 +420,16 @@ fn darkenUnder(rgb: []u8, width: usize, height: usize, image: Rect, panel: Rect)
     }
 }
 
-/// `f` at `dim_level` brightness, in `dim_buf` until the next call.
 fn dimmedFrame(v: *Viewer, f: Renderer.Frame) !Renderer.Frame {
     try v.dim_buf.resize(v.gpa, f.rgb.len);
     dim(v.dim_buf.items, f.rgb);
     return .{ .width = f.width, .height = f.height, .rgb = v.dim_buf.items };
 }
 
-/// Each byte of `src` scaled to `dim_level`/256, into `dst` (same length).
 fn dim(dst: []u8, src: []const u8) void {
     for (dst, src) |*d, x| d.* = @intCast((@as(u16, x) * dim_level) >> 8);
 }
 
-/// Rewrites the status line when its text changed.
 fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []const u8, now: i96) !void {
     const row = v.status_row.?;
     v.next_status_ns = now + status_period_ns;
@@ -549,8 +450,6 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
         .icons = v.icons,
     }, v.status_layout, v.window_cols);
     const line = row_text.text;
-    // The alert's and the strike's places follow from the text (`mute`
-    // vs `vol`), so comparing the text is enough.
     if (!v.status_stale and std.mem.eql(u8, line, v.status_buf[0..v.status_len])) return;
     @memcpy(v.status_buf[0..line.len], line);
     v.status_len = line.len;
@@ -564,7 +463,6 @@ fn rectsEql(a: []const Rect, b: []const Rect) bool {
     return true;
 }
 
-/// Writes the buffer to the terminal in one go, timed.
 fn flush(v: *Viewer, stats: *Stats) !void {
     const bytes = v.buf.written();
     if (bytes.len == 0) return;
@@ -573,8 +471,6 @@ fn flush(v: *Viewer, stats: *Stats) !void {
     const t1 = v.clock.now();
     stats.wrote(t1, bytes.len, @intCast(@max(t1 - t0, 0)));
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 const ms = std.time.ns_per_ms;
@@ -586,22 +482,16 @@ test "present rule" {
         }
     };
     try testing.expect(P.at(100, true, true, false));
-    // Before the deadline.
     try testing.expect(!P.at(99, true, true, false));
-    // No new frame: never re-send an unchanged one.
     try testing.expect(!P.at(500, false, true, false));
-    // Catching up: wait for emulation, but at most one more period.
     try testing.expect(!P.at(100, true, false, false));
     try testing.expect(!P.at(149, true, false, false));
     try testing.expect(P.at(150, true, false, false));
     try testing.expect(!P.at(500, false, false, false));
-    // Forced (resize, overlay toggle, step): always, even mid-period.
     try testing.expect(P.at(0, false, false, true));
 }
 
 test "a core that can't keep up is still presented" {
-    // Behind for good: on_schedule never comes back. Presents still come,
-    // one every two periods, not one per re-base.
     const period: i96 = 16 * ms;
     var next: i96 = period;
     var n: usize = 0;
@@ -617,24 +507,18 @@ test "a core that can't keep up is still presented" {
 
 test "present deadlines don't drift or burst" {
     const p: i96 = 16 * ms;
-    // Presented a little late: the next deadline stays on the grid.
     try testing.expectEqual(32 * ms, nextPresent(16 * ms, 17 * ms, p));
-    // A long gap (paused): restart from now instead of a burst.
     try testing.expectEqual(1000 * ms + p, nextPresent(16 * ms, 1000 * ms, p));
 }
 
 const TestScreen = @import("../testing/TestScreen.zig");
 
-/// A viewer over the ASCII backend writing to a buffer and a screen model,
-/// with a fake clock.
 const Harness = struct {
     out: std.ArrayList(u8) = .empty,
     snap: std.ArrayList(u8) = .empty,
     screen: TestScreen = .init(80, 24),
-    /// The window's width, for `row`.
     cols: u32 = 40,
     t: i96 = 0,
-    /// Added to `t` after every read, so timed work takes time.
     tick: i96 = 0,
     stats: Stats = .init(0),
 
@@ -667,8 +551,6 @@ const Harness = struct {
         });
     }
 
-    /// What was written since the last call. Copied, since clearing `out`
-    /// poisons its old bytes in debug builds.
     fn take(h: *Harness) []u8 {
         h.snap.clearRetainingCapacity();
         h.snap.appendSlice(testing.allocator, h.out.items) catch @panic("OOM");
@@ -676,7 +558,6 @@ const Harness = struct {
         return h.snap.items;
     }
 
-    /// Screen row `r` as text, the window's width of it.
     fn row(h: *const Harness, buf: []u8, r: u32) []const u8 {
         return h.screen.span(buf, r, 1, h.cols);
     }
@@ -723,22 +604,17 @@ test "the first update presents; an unchanged frame is not re-sent" {
     try v.update(testSource(1), &h.stats, 0);
     try testing.expect(h.take().len > 0);
     try testing.expectEqual(1, h.stats.totals.presented);
-    // Same frame, past the deadline but before the status check: nothing.
     try v.update(testSource(1), &h.stats, 100 * ms);
     try testing.expectEqual(0, h.take().len);
-    // New frame within the period: wait for the deadline.
     try v.update(testSource(2), &h.stats, 5 * ms);
     try testing.expectEqual(0, h.take().len);
     try testing.expectEqual(@as(?i96, v.next_present_ns), v.nextDeadline(2, 5 * ms));
     try v.update(testSource(2), &h.stats, 17 * ms);
     try testing.expectEqual(2, h.stats.totals.presented);
-    // Every byte written is counted.
     try testing.expect(h.stats.totals.bytes > 0);
 }
 
 test "darkenUnder darkens only the pixels under the panel" {
-    // A 4×2 frame drawn in 4×2 cells at (1,1); the panel covers cells
-    // (2..3, 1).
     var rgb: [4 * 2 * 3]u8 = @splat(200);
     darkenUnder(&rgb, 4, 2, .{ .col = 1, .row = 1, .cols = 4, .rows = 2 }, .{ .col = 2, .row = 1, .cols = 2, .rows = 1 });
     const d: u8 = (200 * panel_dim_level) >> 8;
@@ -747,7 +623,6 @@ test "darkenUnder darkens only the pixels under the panel" {
         try testing.expectEqual(want, rgb[x * 3]);
         try testing.expectEqual(@as(u8, 200), rgb[(4 + x) * 3]);
     }
-    // A panel off the image changes nothing.
     var rgb2: [4 * 2 * 3]u8 = @splat(200);
     darkenUnder(&rgb2, 4, 2, .{ .col = 1, .row = 1, .cols = 4, .rows = 2 }, .{ .col = 9, .row = 9, .cols = 2, .rows = 2 });
     try testing.expectEqualSlices(u8, &@as([24]u8, @splat(200)), &rgb2);
@@ -759,11 +634,12 @@ test "the backdrop presents the dimmed frame and leaves the panel's cells alone"
     var v = try h.viewer(false);
     defer v.deinit(&h.stats);
     const panel: Rect = .{ .col = 10, .row = 3, .cols = 20, .rows = 5 };
-    try v.backdrop(testSource(1).frame, null, panel, null, &h.stats);
+    const white: [test_rgb.len]u8 = @splat(255);
+    const frame: Renderer.Frame = .{ .width = 8, .height = 6, .rgb = &white };
+    try v.backdrop(frame, null, panel, null, &h.stats);
     try testing.expect(h.take().len > 0);
     try testing.expectEqual(@as(?bool, true), v.dimmed);
-    const image = v.renderer.fitted(testSource(1).frame, v.rect, null);
-    // A cell of the image outside the panel is drawn; one inside isn't.
+    const image = v.renderer.fitted(frame, v.rect, null);
     try testing.expect(h.screen.at(image.row, image.col).cp != ' ');
     try testing.expectEqual(@as(u21, ' '), h.screen.at(panel.row + 1, panel.col + 1).cp);
 }
@@ -784,17 +660,14 @@ test "TUI mode dims the picture, game mode restores it; a switch redraws a pause
     _ = h.take();
     try testing.expectEqual(@as(?bool, false), v.dimmed);
     const bright = h.screen.at(5, 20);
-    // The same frame (paused), now in TUI mode: presented again, dimmed.
     try v.update(viewSource(1, tui_view), &h.stats, 1 * ms);
     try testing.expect(h.take().len > 0);
     try testing.expectEqual(2, h.stats.totals.presented);
     try testing.expectEqual(@as(?bool, true), v.dimmed);
     const dimmed = h.screen.at(5, 20);
     try testing.expect(!std.meta.eql(bright, dimmed));
-    // Nothing changed: nothing re-sent.
     try v.update(viewSource(1, tui_view), &h.stats, 2 * ms);
     try testing.expectEqual(2, h.stats.totals.presented);
-    // Back to game mode: full brightness again.
     try v.update(testSource(1), &h.stats, 3 * ms);
     try testing.expectEqual(3, h.stats.totals.presented);
     try testing.expectEqual(@as(?bool, false), v.dimmed);
@@ -804,7 +677,6 @@ test "TUI mode dims the picture, game mode restores it; a switch redraws a pause
 test "the bottom row is the status line's" {
     var h: Harness = .{};
     defer h.deinit();
-    // Wide enough for the game's name beside the audio item and the stats.
     var v = try h.viewerSized(false, 70, 12);
     defer v.deinit(&h.stats);
     try v.update(testSource(1), &h.stats, 0);
@@ -842,11 +714,9 @@ test "the status line is rewritten only when its text changes" {
     _ = h.take();
     try testing.expectEqual(@as(?i96, status_period_ns), v.nextDeadline(1, 1));
 
-    // Due, but the same text: nothing written.
     try v.update(testSource(1), &h.stats, status_period_ns);
     try testing.expectEqual(0, h.take().len);
 
-    // Changed: rewritten on the next check, with no present.
     var src = testSource(1);
     src.status.rates.emulated_fps = 59;
     try v.update(src, &h.stats, status_period_ns + 1);
@@ -855,13 +725,11 @@ test "the status line is rewritten only when its text changes" {
     try testing.expect(contains(h.take(), "59.0 fps"));
     try testing.expectEqual(1, h.stats.totals.presented);
 
-    // `statusChanged` checks at once.
     src.status.paused = true;
     v.statusChanged();
     try v.update(src, &h.stats, 2 * status_period_ns + 1);
     try testing.expect(contains(h.take(), "paused"));
 
-    // A pause held into game mode (`p`) says so.
     src.view.held_pause = true;
     v.statusChanged();
     try v.update(src, &h.stats, 2 * status_period_ns + 2);
@@ -884,8 +752,6 @@ test "detailed stats toggle in the status line" {
     try testing.expectEqual(1, h.stats.totals.presented);
 }
 
-/// Tall enough for the leader menu (13 items and its border) over the
-/// image, above the status line.
 const menu_rows = 16;
 
 test "the menu is drawn, then closed with its cells repainted" {
@@ -903,7 +769,6 @@ test "the menu is drawn, then closed with its cells repainted" {
     try v.update(viewSource(1, menu_view), &h.stats, 1);
     const m = v.drawn.?.menu.?.rect;
     const image = v.renderer.fitted(testSource(1).frame, v.rect, null);
-    // Anchored at the bottom of the image box.
     try testing.expectEqual(image.row + image.rows, m.row + m.rows);
     try testing.expectEqual('┌', h.screen.at(m.row, m.col).cp);
     var buf: [512]u8 = undefined;
@@ -966,12 +831,10 @@ test "the audio menu: its header, redrawn when the volume changes; the reason wi
     try testing.expect(contains(h.row(&buf, m.rect.row + 2), "m  mute / unmute"));
     try testing.expect(contains(h.row(&buf, m.rect.row + 4), "j  volume down (or ↓)"));
 
-    // Same frame, same layers: nothing to write.
     _ = h.take();
     try v.update(src, &h.stats, 1);
     try testing.expectEqual(0, h.take().len);
 
-    // The header changes in the same line buffers: redrawn.
     src.audio = .{ .on = .{ .volume = 80, .muted = true } };
     try v.update(src, &h.stats, 2);
     try testing.expect(contains(h.row(&buf, v.drawn.?.menu.?.rect.row + 1), "volume 80 % · muted"));
@@ -982,7 +845,6 @@ test "the audio menu: its header, redrawn when the volume changes; the reason wi
     try testing.expect(contains(h.row(&buf, v.drawn.?.menu.?.rect.row + 1), "no audio: no audio device"));
     try testing.expect(contains(h.row(&buf, 12), "no audio"));
 
-    // The leader menu has no header.
     try v.update(viewSource(1, menu_view), &h.stats, 4);
     try testing.expectEqual(Modes.menu_items.len, v.drawn.?.menu.?.lines.len);
 }
@@ -1006,7 +868,6 @@ test "a centered box over the menu; new frames keep clear of both" {
     var buf: [512]u8 = undefined;
     try testing.expect(contains(h.row(&buf, b.row + 1), "│ Quit? Enter or q to confirm, any ot… │"));
 
-    // A new frame: the renderer leaves both boxes alone.
     try v.update(viewSource(2, both), &h.stats, 17 * ms);
     try testing.expectEqual(2, h.stats.totals.presented);
     try testing.expectEqual('┌', h.screen.at(m.row, m.col).cp);
@@ -1014,13 +875,11 @@ test "a centered box over the menu; new frames keep clear of both" {
     try testing.expect(contains(h.row(&buf, b.row + 1), "Quit?"));
     try testing.expect(contains(h.row(&buf, m.row + m.rows - 2), "q  quit"));
 
-    // The box closes: the menu shows whole again.
     try v.update(viewSource(2, menu_view), &h.stats, 18 * ms);
     for (m.row..m.row + m.rows) |r| try testing.expect(h.screen.at(@intCast(r), m.col).bg);
     try testing.expect(contains(h.row(&buf, m.row + 1), "p  pause / resume"));
     try testing.expect(contains(h.row(&buf, m.row + 6), "c  controls"));
 
-    // Both close: no stale cells.
     try v.update(viewSource(2, tui_view), &h.stats, 19 * ms);
     try TestScreen.expectSame(&ref.screen, &h.screen, 40, menu_rows);
 }
@@ -1058,7 +917,6 @@ test "a window too small for a box puts its text on the status line" {
     var view = tui_view;
     view.box = quit_box;
     try v.update(viewSource(1, view), &h.stats, 0);
-    // A 3-row window: the image box is too short for a box.
     try testing.expectEqual(null, v.drawn.?.box);
     var buf: [512]u8 = undefined;
     try testing.expect(std.mem.startsWith(u8, h.row(&buf, 4), " TUI  Quit? Enter or q to confirm, any other key cancels"));
@@ -1077,10 +935,8 @@ test "resize clears and repaints into the new window; too small draws nothing" {
     try testing.expectEqual(null, v.status_row);
     try v.update(testSource(1), &h.stats, 1);
     _ = h.take();
-    // Nothing drawn, so nothing counted as presented.
     try testing.expectEqual(1, h.stats.totals.presented);
 
-    // One row: no status line, the image gets it.
     try v.resize(.{ .cols = 30, .rows = 1, .px_w = 0, .px_h = 0 }, &h.stats);
     try testing.expectEqual(null, v.status_row);
     try testing.expectEqual(1, v.rect.rows);
@@ -1102,13 +958,10 @@ test "a present records its encode time and its whole cost" {
     try testing.expectEqual(@as(i96, 0), v.present_cost_ns);
 
     try v.update(testSource(1), &h.stats, h.t);
-    // Clock reads: before encoding, after it, before and after the write,
-    // and the cost; each read moves it on by 1 ms.
     try testing.expectEqual(@as(u64, 1 * ms), h.stats.totals.encode_ns);
     try testing.expectEqual(@as(u64, 1 * ms), h.stats.totals.write_ns);
     try testing.expectEqual(@as(i96, 4 * ms), v.present_cost_ns);
 
-    // Nothing to present: the cost of the last present is kept.
     _ = h.take();
     try v.update(testSource(1), &h.stats, h.t);
     try testing.expectEqualStrings("", h.take());
@@ -1137,20 +990,19 @@ test "the state menus: a header, each slot's time or empty, empty slots faint in
     try testing.expectEqualStrings(try std.mem.print(&want, "3  {s}", .{localtime.format(&tb, t)}), m.lines[3]);
     try testing.expectEqualStrings("5  unreadable", m.lines[5]);
     try testing.expectEqualStrings("e  named states…", m.lines[10]);
-    // Faint: the empty slots only.
-    try testing.expectEqual(@as(u64, 0b11_1101_0110), m.dim);
+    for (slots, 1..) |slot, line| try testing.expectEqual(slot == .empty, m.faint.isSet(line));
+    try testing.expectEqual(7, m.faint.count());
     const out = h.take();
     try testing.expect(contains(out, "\x1b[2m1  empty"));
     try testing.expect(!contains(out, "\x1b[2m3  "));
     var buf: [512]u8 = undefined;
     try testing.expect(contains(h.row(&buf, m.rect.row + 1), "load state"));
 
-    // The save menu: nothing faint, and its own header.
     load_view.state_menu = .save;
     src = viewSource(1, load_view);
     src.slots = &slots;
     try v.update(src, &h.stats, 1);
     try testing.expectEqualStrings("save state", v.drawn.?.menu.?.lines[0]);
-    try testing.expectEqual(@as(u64, 0), v.drawn.?.menu.?.dim);
+    try testing.expectEqual(0, v.drawn.?.menu.?.faint.count());
     try testing.expect(!contains(h.take(), "\x1b[2m"));
 }

@@ -1,59 +1,37 @@
-//! Terminal capabilities and backend selection (D7). `Capabilities` is a
-//! plain value filled by detection (`detect.zig`). Config can force the
-//! backend for every terminal or per terminal name (`video.renderer`,
-//! `config/schema.zig`); the caller resolves that to the `override` it
-//! passes to `select`. `select` is pure: the same capabilities, override and
-//! OS always give the same `Choice`.
-
 const std = @import("std");
 const replies = @import("replies.zig");
 
 pub const Backend = enum { kitty, halfblock, ascii };
 
-/// Kitty graphics transports (D7). Raw inline RGB/RGBA is never used.
 pub const Transport = enum { shm, file, zlib };
 
 pub const AsciiColor = enum { truecolor, ansi256, none };
 
 pub const CellPx = struct { w: u32, h: u32 };
 
-/// Used when neither `CSI 16 t` nor `TIOCGWINSZ` gives a cell size: only the
-/// 1:2 ratio matters for layout.
 pub const assumed_cell_px: CellPx = .{ .w = 10, .h = 20 };
 
 pub const WinSize = struct {
     cols: u32,
     rows: u32,
-    /// Zero when the terminal doesn't report pixels.
     px_w: u32 = 0,
     px_h: u32 = 0,
 };
 
-/// What the terminal told us. Strings point into memory owned by whoever
-/// filled the struct (detection uses an arena).
 pub const Capabilities = struct {
-    /// stdin and stdout are both terminals; false skips detection entirely.
     is_tty: bool = false,
-    /// The terminal answered the DA1 sentinel (it is alive and talking).
     da1: bool = false,
-    /// XTVERSION text, e.g. `ghostty 1.4.0`, `kitty(0.39.1)`.
     xtversion: ?[]const u8 = null,
     term: ?[]const u8 = null,
     term_program: ?[]const u8 = null,
     colorterm: ?[]const u8 = null,
-    /// The kitty graphics `a=q` query answered OK.
     kitty_graphics: bool = false,
     kitty_keyboard_flags: ?u32 = null,
-    /// DECRQSS echoed back a truecolor SGR.
     truecolor_decrqss: bool = false,
-    /// `CSI 16 t` reply.
     cell_px_reply: ?CellPx = null,
-    /// `TIOCGWINSZ`.
     winsize: ?WinSize = null,
-    /// Kitty transports whose 1×1 probe answered OK.
     transports_ok: std.EnumSet(Transport) = .empty,
 
-    /// XTVERSION's first word (`kitty(0.39.1)` → `kitty`), else null.
     pub fn terminalName(c: Capabilities) ?[]const u8 {
         const v = c.xtversion orelse return null;
         var it = std.mem.tokenizeAny(u8, v, " (");
@@ -68,7 +46,6 @@ pub const Capabilities = struct {
 
     pub const CellPxSource = enum { reply, winsize, assumed };
 
-    /// `CSI 16 t`, else `TIOCGWINSZ` pixels ÷ cells, else 1:2.
     pub fn cellPx(c: Capabilities) struct { px: CellPx, source: CellPxSource } {
         if (c.cell_px_reply) |px| if (px.w > 0 and px.h > 0) return .{ .px = px, .source = .reply };
         if (c.winsize) |ws| if (ws.cols > 0 and ws.rows > 0 and ws.px_w >= ws.cols and ws.px_h >= ws.rows)
@@ -76,8 +53,6 @@ pub const Capabilities = struct {
         return .{ .px = assumed_cell_px, .source = .assumed };
     }
 
-    /// Folds one parsed reply into the capabilities. XTVERSION text is
-    /// copied with `arena`, since the event's slices die on the next feed.
     pub fn record(c: *Capabilities, arena: std.mem.Allocator, e: replies.Event) !void {
         switch (e.kind) {
             .da1 => c.da1 = true,
@@ -94,7 +69,6 @@ pub const Capabilities = struct {
     }
 };
 
-/// An ordered list of up to three transports.
 pub const Order = struct {
     buf: [3]Transport = undefined,
     len: u8 = 0,
@@ -109,7 +83,6 @@ pub const Order = struct {
         return o.buf[0..o.len];
     }
 
-    /// Serialises as a JSON array of transport names.
     pub fn jsonStringify(o: Order, jw: anytype) !void {
         try jw.write(o.buf[0..o.len]);
     }
@@ -124,34 +97,16 @@ pub const Order = struct {
     }
 };
 
-/// The terminal's transport preference, keyed by XTVERSION's first word
-/// (D7, spike 02): Rex prefers inline zlib; everyone else local-first.
 fn preferenceOrder(name: ?[]const u8) [3]Transport {
     if (name) |n| if (std.ascii.eqlIgnoreCase(n, "rex")) return .{ .zlib, .shm, .file };
     return .{ .shm, .file, .zlib };
 }
 
-/// Kitty z-index just below cells with a non-default background
-/// (< -1,073,741,824 in the protocol): an overlay's background box covers
-/// the image while the default-background cells around it don't.
 pub const default_overlay_z: i32 = -1_073_741_825;
-
-/// Terminals known not to honour `default_overlay_z` (XTVERSION's first
-/// word); they get z = -1, glyphs over the image with no background box.
-/// Empty until one is found (roadmap 05, step 10).
-const no_overlay_z = [_][]const u8{};
-
-/// The z-index for kitty images when temui draws an overlay over them.
-fn overlayZ(name: ?[]const u8) i32 {
-    if (name) |n| for (no_overlay_z) |t| if (std.ascii.eqlIgnoreCase(n, t)) return -1;
-    return default_overlay_z;
-}
 
 pub const Choice = struct {
     backend: Backend,
-    /// Kitty only: transports to try in order; inline zlib is always present.
     transports: Order = .{},
-    /// Kitty only: placement z-index (0: the protocol default, no `z=`).
     kitty_z: i32 = 0,
     ascii_color: AsciiColor,
     cell_px: CellPx,
@@ -163,8 +118,6 @@ pub fn osOf(tag: std.Target.Os.Tag) Os {
     return if (tag == .windows) .windows else .posix;
 }
 
-/// Picks the backend (auto, or `override`), the kitty transport order and the
-/// ASCII colour mode.
 pub fn select(c: Capabilities, override: ?Backend, os: Os) Choice {
     const ascii_color: AsciiColor = if (!c.is_tty)
         .none
@@ -194,17 +147,13 @@ pub fn select(c: Capabilities, override: ?Backend, os: Os) Choice {
             }
         }
         if (!choice.transports.contains(.zlib)) choice.transports.append(.zlib);
-        choice.kitty_z = overlayZ(c.terminalName());
+        choice.kitty_z = default_overlay_z;
     }
     return choice;
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 
-/// Builds capabilities as detection would: env and tty state, then every
-/// reply fed through the parser, then the probed transports.
 fn fromReplies(arena: std.mem.Allocator, base: Capabilities, bytes: []const u8, ok: []const Transport) !Capabilities {
     var c = base;
     var p: replies.Parser = .{};
@@ -217,11 +166,8 @@ fn expectOrder(want: []const Transport, got: Choice) !void {
     try testing.expectEqualSlices(Transport, want, got.transports.slice());
 }
 
-// Recorded in spike 02 (docs/spikes/02-terminal-graphics.md, "Detection").
 const rex_replies = "\x1b_Gi=31;OK\x1b\\\x1b[?0u\x1bP1$r0;48:2::1:2:3m\x1b\\\x1b[4;1972;3375t\x1b[6;29;15t\x1bP>|rex 0.1.0-preview.19\x1b\\\x1b[?62;22c";
 const ghostty_replies = "\x1b_Gi=31;OK\x1b\\\x1b[?0u\x1bP1$r0;48:2::1:2:3m\x1b\\\x1b[4;2080;3430t\x1b[6;32;14t\x1bP>|ghostty 1.4.0\x1b\\\x1b[?62;22;52c";
-// Not recorded here (not installed on the dev machine): representative
-// replies from each terminal's documented behaviour.
 const kitty_replies = "\x1b_Gi=31;OK\x1b\\\x1b[?0u\x1bP1$r0;48:2:1:2:3m\x1b\\\x1b[4;1200;1600t\x1b[6;20;10t\x1bP>|kitty(0.39.1)\x1b\\\x1b[?62;c";
 const wezterm_replies = "\x1b_Gi=31;OK\x1b\\\x1b[?0u\x1bP1$r48:2::1:2:3m\x1b\\\x1b[4;1200;1600t\x1b[6;20;10t\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\\x1b[?65;4;6;18;22c";
 const tmux_replies = "\x1bP>|tmux 3.5a\x1b\\\x1b[?1;2;4c";
@@ -366,15 +312,12 @@ test "not a tty: auto is ASCII without colour, overrides still honoured" {
 
 test "cell size fallbacks" {
     try testing.expectEqual(Capabilities.CellPxSource.reply, (Capabilities{ .cell_px_reply = .{ .w = 9, .h = 18 } }).cellPx().source);
-    // Zero pixel sizes from TIOCGWINSZ (common over some PTYs) fall through.
     const no_px: Capabilities = .{ .winsize = .{ .cols = 80, .rows = 24 } };
     try testing.expectEqual(Capabilities.CellPxSource.assumed, no_px.cellPx().source);
     try testing.expectEqual(assumed_cell_px, no_px.cellPx().px);
 }
 
 test "overlay z-index" {
-    try testing.expectEqual(default_overlay_z, overlayZ("ghostty"));
-    try testing.expectEqual(default_overlay_z, overlayZ(null));
     try testing.expect(default_overlay_z < -1_073_741_824);
     try testing.expectEqual(default_overlay_z, select(.{ .is_tty = true }, .kitty, .posix).kitty_z);
 }

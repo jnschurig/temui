@@ -1,8 +1,3 @@
-//! Test-only helpers for renderer goldens: the fixed input (test-core frame
-//! 60, an 80×24 rect of 10×20 px cells), byte comparison against
-//! `testdata/golden/render-*`, and `-Dupdate-goldens` to rewrite them.
-//! See `testdata/golden/README.md`.
-
 const std = @import("std");
 const testing = std.testing;
 const testcore = @import("testcore_spec");
@@ -14,8 +9,6 @@ const ppm = @import("../ppm.zig");
 pub const cell_px: CellPx = .{ .w = 10, .h = 20 };
 pub const rect: layout.Rect = .{ .col = 1, .row = 1, .cols = 80, .rows = 24 };
 
-/// Frame 60 of the test core in XRGB8888, from the committed PPM golden.
-/// Caller frees `rgb`.
 pub fn loadFrame60(gpa: std.mem.Allocator) !layout.Frame {
     const data = try std.Io.Dir.cwd().readFileAlloc(testing.io, test_options.golden_xrgb8888, gpa, .limited(1 << 20));
     errdefer gpa.free(data);
@@ -28,9 +21,6 @@ pub fn loadFrame60(gpa: std.mem.Allocator) !layout.Frame {
     return .{ .width = w, .height = h, .rgb = rgb };
 }
 
-/// Compares `got` with `testdata/golden/<name>`. With `-Dupdate-goldens`, a
-/// missing or different golden is rewritten and the test still fails, so an
-/// update can never pass silently.
 pub fn check(name: []const u8, got: []const u8) !void {
     const gpa = testing.allocator;
     const path = try std.Io.Dir.path.join(gpa, &.{ test_options.golden_dir, name });
@@ -58,19 +48,13 @@ pub fn check(name: []const u8, got: []const u8) !void {
 }
 
 pub const Scan = struct {
-    /// Printed characters (escape sequences excluded).
     glyphs: usize = 0,
-    /// CUP sequences.
     cups: usize = 0,
-    /// The column every CUP moved to, or null if they differ (or none).
     only_col: ?u32 = null,
 };
 
-/// One step through a cell backend's output: a printed glyph, a CUP move,
-/// or another escape sequence (which prints nothing).
 const Item = union(enum) { glyph, cup: struct { row: u32, col: u32 }, other };
 
-/// Walks `out` one glyph or escape sequence at a time.
 const Walker = struct {
     out: []const u8,
     i: usize = 0,
@@ -95,7 +79,6 @@ const Walker = struct {
     }
 };
 
-/// Counts glyphs and cursor moves in a cell backend's output.
 pub fn scan(out: []const u8) !Scan {
     var s: Scan = .{};
     var mixed = false;
@@ -112,9 +95,6 @@ pub fn scan(out: []const u8) !Scan {
     return s;
 }
 
-/// The cells of an 80×24 screen that `out` printed a glyph into (CUP moves,
-/// each glyph advances one column; other escapes, including ECH, print
-/// nothing).
 pub fn cells(out: []const u8) ![24][80]bool {
     var set: [24][80]bool = @splat(@splat(false));
     var row: u32 = 1;

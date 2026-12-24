@@ -1,6 +1,3 @@
-//! `temui config path|check [<file>]|init`. Needs no terminal: `check`
-//! runs the file and validates it as startup would.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -19,13 +16,9 @@ pub const Options = struct {
     os: Os = builtin.os.tag,
     env: dirs.Env,
     budget: Io.Duration = .fromSeconds(1),
-    /// `init`'s question when files exist: true replaces them. Null: no
-    /// terminal to ask on (stdin and stderr), so init refuses unless
-    /// `--force`.
     confirm: ?*const fn (io: Io, question: []const u8) bool = null,
 };
 
-/// Runs the subcommand: the exit status.
 pub fn run(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Options, o: Options, out: *Writer, err: *Writer) !u8 {
     const c = opts.config;
     const explicit = if (c.sub == .check) c.file orelse opts.config_path else opts.config_path;
@@ -41,8 +34,6 @@ pub fn run(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Options, o
     };
 }
 
-/// Prints the path alone on stdout (for `$EDITOR "$(temui config path)"`),
-/// and a note on stderr when there is no file there.
 fn path(io: Io, arena: Allocator, lopts: load.Options, out: *Writer, err: *Writer) !u8 {
     const p = try load.resolvePath(arena, lopts) orelse return noHome(err);
     try out.print("{s}\n", .{p});
@@ -58,9 +49,6 @@ fn noHome(err: *Writer) !u8 {
     return 1;
 }
 
-/// Runs and validates the file, and `controls.lua` beside it, as startup
-/// would: errors, warnings and the file's output on stdout; exit 1 on
-/// errors.
 fn check(io: Io, gpa: Allocator, arena: Allocator, lopts: load.Options, out: *Writer, err: *Writer) !u8 {
     const l = switch (try load.load(io, arena, lopts)) {
         .defaults => |why| switch (why) {
@@ -69,7 +57,7 @@ fn check(io: Io, gpa: Allocator, arena: Allocator, lopts: load.Options, out: *Wr
                 return 0;
             },
             .no_home => return noHome(err),
-            .skipped => unreachable, // `config` refuses --no-config
+            .skipped => unreachable,
         },
         .failed => |f| {
             try writeOutput(out, f.output);
@@ -88,7 +76,6 @@ fn check(io: Io, gpa: Allocator, arena: Allocator, lopts: load.Options, out: *Wr
     const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), .{ .home = dirs.homeDir(lopts.os, lopts.env), .os = lopts.os });
     for (report.warnings) |w| try out.print("warning: {s}\n", .{w});
     for (report.errors) |e| try out.print("error: {s}\n", .{e});
-    // The files checked: the config and controls.lua, when each exists.
     const checked = if (l.builtin) "" else l.path;
     const controls = if (l.controls != null) l.controls_path.? else "";
     const sep = if (checked.len > 0 and controls.len > 0) " and " else "";
@@ -109,9 +96,6 @@ fn writeOutput(out: *Writer, output: []const u8) !void {
     while (lines.next()) |line| try out.print("output: {s}\n", .{line});
 }
 
-/// Writes both templates, `config.lua` and `controls.lua` beside it,
-/// creating the directory. Existing files are replaced only when the user
-/// says so (or `--force`), each renamed to a free backup first.
 fn init(io: Io, arena: Allocator, lopts: load.Options, force: bool, confirm: ?*const fn (Io, []const u8) bool, out: *Writer, err: *Writer) !u8 {
     const p = try load.resolvePath(arena, lopts) orelse return noHome(err);
     const dir = Io.Dir.path.dirname(p);
@@ -159,33 +143,48 @@ fn init(io: Io, arena: Allocator, lopts: load.Options, force: bool, confirm: ?*c
         try err.print("temui: cannot create {s}: {t}\n", .{ d, e });
         return 1;
     };
-    // One file at a time, backed up then written, and its backup put back
-    // if the write fails: a failure never leaves a file moved aside with
-    // nothing in its place.
     for (files, datas) |f, data| {
         const was = for (existing.items) |x| {
             if (std.mem.eql(u8, x, f)) break true;
         } else false;
-        const bak: ?[]const u8 = if (was) backup(io, arena, f) catch |e| {
-            try err.print("temui: cannot back up {s}: {t}\n", .{ f, e });
-            return 1;
-        } else null;
-        cwd.writeFile(io, .{ .sub_path = f, .data = data, .flags = .{ .exclusive = true } }) catch |e| {
-            try err.print("temui: cannot write {s}: {t}\n", .{ f, e });
-            if (bak) |b| cwd.renamePreserve(b, cwd, f, io) catch |re| {
-                try err.print("temui: cannot put {s} back from {s}: {t}\n", .{ f, b, re });
-            };
-            return 1;
-        };
-        if (bak) |b| try out.print("backed up {s} to {s}\n", .{ f, b });
+        if (was) {
+            const bak = try replaceKeepingBackup(io, arena, f, data, err) orelse return 1;
+            try out.print("backed up {s} to {s}\n", .{ f, bak });
+        } else if (!try writeNew(io, f, data, err)) return 1;
         try out.print("wrote {s}\n", .{f});
     }
     return 0;
 }
 
-/// Renames `path` to the first free `path.bak`, `path.1.bak`, `path.2.bak`…
-/// and returns that name. The rename never replaces a file, so a backup is
-/// never overwritten.
+fn replaceKeepingBackup(io: Io, arena: Allocator, file: []const u8, data: []const u8, err: *Writer) !?[]const u8 {
+    const bak = backup(io, arena, file) catch |e| {
+        try err.print("temui: cannot back up {s}: {t}\n", .{ file, e });
+        return null;
+    };
+    if (try writeNew(io, file, data, err)) return bak;
+    const cwd = Io.Dir.cwd();
+    cwd.renamePreserve(bak, cwd, file, io) catch |e| {
+        try err.print("temui: cannot put {s} back from {s}: {t}\n", .{ file, bak, e });
+    };
+    return null;
+}
+
+fn writeNew(io: Io, file: []const u8, data: []const u8, err: *Writer) !bool {
+    createWhole(io, file, data) catch |e| {
+        try err.print("temui: cannot write {s}: {t}\n", .{ file, e });
+        return false;
+    };
+    return true;
+}
+
+fn createWhole(io: Io, file: []const u8, data: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    const created = try cwd.createFile(io, file, .{ .exclusive = true });
+    errdefer cwd.deleteFile(io, file) catch {};
+    defer created.close(io);
+    try created.writeStreamingAll(io, data);
+}
+
 fn backup(io: Io, arena: Allocator, file: []const u8) ![]const u8 {
     const cwd = Io.Dir.cwd();
     var n: usize = 0;
@@ -202,8 +201,6 @@ fn backup(io: Io, arena: Allocator, file: []const u8) ![]const u8 {
     }
 }
 
-/// The commented `config.lua` template: every key at its default,
-/// commented out. Generated from `schema.keys`, so it can't drift.
 pub fn template(w: *Writer) Writer.Error!void {
     try w.writeAll(
         \\-- temui config: a Lua file that returns a table. temui reads it when it
@@ -230,7 +227,6 @@ pub fn template(w: *Writer) Writer.Error!void {
     );
     const defaults: Config = .{};
     for (schema.sections) |sec| {
-        // Set above, from controls.lua.
         if (std.mem.eql(u8, sec, "controls")) continue;
         try w.writeByte('\n');
         try w.print("  {s} = {{\n", .{sec});
@@ -250,14 +246,9 @@ pub fn template(w: *Writer) Writer.Error!void {
     try w.writeAll("}\n");
 }
 
-// ---- Tests --------------------------------------------------------------------
-
 const testing = std.testing;
-const lua = @import("lua.zig");
 const map = @import("../controls/map.zig");
 
-/// `source` as `config.lua`, with `require "controls"` as at startup
-/// without a `controls.lua`; fails unless it validates cleanly.
 fn validates(source: []const u8) !schema.Checked {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -309,7 +300,6 @@ test "the template is valid as written and with every key uncommented, and chang
     var as_is = try validates(t);
     as_is.deinit();
 
-    // Uncomment the `-- name = value,` lines (not the doc lines).
     var un: std.ArrayList(u8) = .empty;
     defer un.deinit(testing.allocator);
     var lines = std.mem.splitScalar(u8, t, '\n');
@@ -323,7 +313,6 @@ test "the template is valid as written and with every key uncommented, and chang
         } else try un.appendSlice(testing.allocator, line);
         try un.append(testing.allocator, '\n');
     }
-    // Every key but `controls.*`, which the template sets from controls.lua.
     try testing.expectEqual(schema.keys.len - std.enums.values(map.System).len, uncommented);
     var checked = try validates(un.items);
     defer checked.deinit();
@@ -386,7 +375,6 @@ test "config path, init, check" {
     try testing.expectEqual(0, try t.cmd(&.{ "config", "path" }));
     try testing.expectEqualStrings("", t.err.written());
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
-    // Both files, ok, and no "doesn't require controls" note.
     try testing.expectEqualStrings(try t.d.a().print("{s} and {s}: ok\n", .{ p, cp }), t.out.written());
 }
 
@@ -408,26 +396,21 @@ test "config init: existing files are refused, or asked about, or forced; backup
     const cp = try Io.Dir.path.join(a, &.{ Io.Dir.path.dirname(p).?, "controls.lua" });
     try t.d.write("temui/controls.lua", "-- mine\nreturn {}");
 
-    // No terminal: refused, naming the file, and nothing changes.
     try testing.expectEqual(1, try t.cmd(&.{ "config", "init" }));
     try testing.expectEqualStrings(try a.print("{s} already exists\ntemui: nothing written; --force replaces it (keeping a backup)\n", .{cp}), t.err.written());
     try testing.expectEqualStrings("", t.out.written());
     try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua"));
 
-    // Asked, and anything but yes: nothing changes.
     try testing.expectEqual(1, try t.cmdAsking(&.{ "config", "init" }, no));
     try testing.expectEqualStrings(try a.print("{s} already exists\nReplace it? Each is kept as a backup first. [y/N] ", .{cp}), asked.?);
     try testing.expectEqualStrings("temui: nothing written\n", t.err.written());
     try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua"));
 
-    // Yes: the existing one is backed up, the missing one simply written.
     try testing.expectEqual(0, try t.cmdAsking(&.{ "config", "init" }, yes));
     try testing.expectEqualStrings(try a.print("wrote {s}\nbacked up {s} to {s}.bak\nwrote {s}\n", .{ p, cp, cp, cp }), t.out.written());
     try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/controls.lua.bak"));
     try testing.expect(std.mem.startsWith(u8, try t.d.read("temui/controls.lua"), controls_file.header));
 
-    // Both exist now: asked about both; --force doesn't ask, and the next
-    // backups are numbered (.bak exists for controls.lua).
     asked = null;
     try testing.expectEqual(1, try t.cmdAsking(&.{ "config", "init" }, no));
     try testing.expect(std.mem.endsWith(u8, asked.?, "Replace them? Each is kept as a backup first. [y/N] "));
@@ -449,7 +432,6 @@ test "config check: controls.lua, alone and required" {
     const p = try t.d.configPath();
     const cp = try Io.Dir.path.join(a, &.{ t.d.path, "temui", "controls.lua" });
     try t.d.write("temui/controls.lua", "return { gb = { { keys = { x = 'm' } } } }");
-    // No config.lua: the built-in config requires it; its error is reported once.
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
     try testing.expectEqualStrings(try a.print(
         \\{s}: no file; built-in defaults apply
@@ -457,7 +439,6 @@ test "config check: controls.lua, alone and required" {
         \\{s}: 1 error
         \\
     , .{ p, cp }), t.out.written());
-    // A config that requires it: the same, once.
     try t.d.write("temui/config.lua", "return { controls = require 'controls' }");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check" }));
     try testing.expectEqualStrings(try a.print(
@@ -465,7 +446,6 @@ test "config check: controls.lua, alone and required" {
         \\{s} and {s}: 1 error
         \\
     , .{ p, cp }), t.out.written());
-    // Fixed: ok, and one that doesn't require it gets a note.
     try t.d.write("temui/controls.lua", "return { gb = { { keys = { a = 'm' } } } }");
     try testing.expectEqual(0, try t.cmd(&.{ "config", "check" }));
     try testing.expectEqualStrings(try a.print("{s} and {s}: ok\n", .{ p, cp }), t.out.written());
@@ -490,13 +470,66 @@ test "config check: output, warnings and errors; a file argument" {
 
     try t.d.write("b.lua", "return {\n x = }");
     const b = try t.d.sub("b.lua");
-    // --config names the file too.
     try testing.expectEqual(1, try t.cmd(&.{ "--config", b, "config", "check" }));
     try testing.expect(std.mem.startsWith(u8, t.out.written(), "error: b.lua:2: "));
 
     const missing = try t.d.sub("nope.lua");
     try testing.expectEqual(1, try t.cmd(&.{ "config", "check", missing }));
     try testing.expect(std.mem.endsWith(u8, t.out.written(), ": failed\n"));
+}
+
+fn refuseToCreate(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+    return error.NoSpaceLeft;
+}
+
+test "config init: a file that can't be written is put back from its backup" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const p = try t.d.configPath();
+    try t.d.write("temui/config.lua", "-- mine\nreturn {}");
+    var vtable = testing.io.vtable.*;
+    vtable.dirCreateFile = refuseToCreate;
+    const full_disk: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    try testing.expectEqual(null, try replaceKeepingBackup(full_disk, t.d.a(), p, "new", &t.err.writer));
+    try testing.expectEqualStrings(try t.d.a().print("temui: cannot write {s}: NoSpaceLeft\n", .{p}), t.err.written());
+    try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/config.lua"));
+    try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua.bak"));
+}
+
+fn runOutOfSpace(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+    const room = 3;
+    var partial = operation;
+    switch (partial) {
+        .file_write_streaming => |*write| {
+            if (write.data[0].len <= room) return .{ .file_write_streaming = error.NoSpaceLeft };
+            write.data = &.{write.data[0][0..room]};
+            return testing.io.vtable.operate(userdata, partial);
+        },
+        else => return testing.io.vtable.operate(userdata, operation),
+    }
+}
+
+test "config init: a file that is only partly written is replaced by its backup" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const p = try t.d.configPath();
+    try t.d.write("temui/config.lua", "-- mine\nreturn {}");
+    var vtable = testing.io.vtable.*;
+    vtable.operate = runOutOfSpace;
+    const filling_disk: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    try testing.expectEqual(null, try replaceKeepingBackup(filling_disk, t.d.a(), p, "new file", &t.err.writer));
+    try testing.expectEqualStrings(try t.d.a().print("temui: cannot write {s}: NoSpaceLeft\n", .{p}), t.err.written());
+    try testing.expectEqualStrings("-- mine\nreturn {}", try t.d.read("temui/config.lua"));
+    try testing.expectError(error.FileNotFound, t.d.read("temui/config.lua.bak"));
+}
+
+test "config init: a file that another program just made is left alone" {
+    var t: Tmp = try .init();
+    defer t.deinit();
+    const p = try t.d.configPath();
+    try t.d.write("temui/config.lua", "-- theirs");
+    try testing.expectEqual(false, try writeNew(testing.io, p, "new file", &t.err.writer));
+    try testing.expectEqualStrings("-- theirs", try t.d.read("temui/config.lua"));
 }
 
 test "config init writes where --config says" {

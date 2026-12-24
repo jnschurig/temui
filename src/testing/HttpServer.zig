@@ -1,8 +1,3 @@
-//! A test-only HTTP server on `127.0.0.1:0`, run in the test's `Io`. Each
-//! connection gets its own task so a pooled keep-alive connection can't block
-//! a new one. Routes are looked up by exact path; the test owns the route
-//! table and may change it between requests.
-
 const std = @import("std");
 const Io = std.Io;
 const http = std.http;
@@ -10,12 +5,8 @@ const http = std.http;
 pub const Response = union(enum) {
     ok: Ok,
     not_found,
-    /// 302 with this `Location`.
     redirect: []const u8,
-    /// Declares `body.len` bytes, sends the first `after` of them, then
-    /// stalls until the server shuts down.
     stall: struct { body: []const u8, after: usize },
-    /// Any status with a custom reason phrase and an empty body.
     status: struct { code: u10, reason: []const u8 },
 
     pub const Ok = struct {
@@ -38,7 +29,6 @@ group: Io.Group = .init,
 routes: []Route,
 port: u16,
 
-/// Starts listening and serving. `s` must not move until `deinit`.
 pub fn start(s: *Server, io: Io, routes: []Route) !void {
     const addr: Io.net.IpAddress = try .parseIp4("127.0.0.1", 0);
     var listener = try addr.listen(io, .{ .reuse_address = true });
@@ -52,18 +42,15 @@ pub fn start(s: *Server, io: Io, routes: []Route) !void {
     try s.group.concurrent(io, acceptLoop, .{s});
 }
 
-/// Cancels every task (including stalled responses) and closes the socket.
 pub fn deinit(s: *Server) void {
     s.group.cancel(s.io);
     s.listener.deinit(s.io);
 }
 
-/// `http://127.0.0.1:<port><path>`.
 pub fn url(s: *const Server, buf: []u8, path: []const u8) []const u8 {
     return std.mem.print(buf, "http://127.0.0.1:{d}{s}", .{ s.port, path }) catch unreachable;
 }
 
-/// How many requests `path` has received (0 for an unknown path).
 pub fn hits(s: *const Server, path: []const u8) u32 {
     const r = s.find(path) orelse return 0;
     return r.hits.load(.acquire);
@@ -132,7 +119,6 @@ fn respond(s: *Server, req: *http.Server.Request) !void {
             var body = try req.respondStreaming(&.{}, .{ .content_length = st.body.len });
             try body.writer.writeAll(st.body[0..st.after]);
             try body.flush();
-            // Hold the connection open, sending nothing, until canceled.
             try s.io.sleep(.fromSeconds(3600), .awake);
         },
     }

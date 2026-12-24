@@ -1,16 +1,3 @@
-//! Windows console `KEY_EVENT` records → `keys.Event` (item 06). Pure, so
-//! it compiles and is tested on every OS; `events.zig` feeds it the records
-//! that `ReadConsoleInputW` returns once `ENABLE_VIRTUAL_TERMINAL_INPUT` is
-//! off.
-//!
-//! The key comes from the virtual-key code: letters from VK_A–Z, named keys
-//! from their VKs, and digits and punctuation from the layout's unshifted
-//! character (`MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR)`, injected so tests use
-//! a table), so `;` is found whatever VK the layout gives it. Left and right
-//! Shift come from the scan code, right Ctrl and Alt from the enhanced-key
-//! flag. A key-down for a key already down is a repeat; a key-up is a
-//! release.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const keys = @import("keys.zig");
@@ -20,7 +7,6 @@ const Key = keys.Key;
 const Mods = keys.Mods;
 const Named = keys.Named;
 
-/// `KEY_EVENT_RECORD`, with `BOOL` as its `int`.
 pub const KeyEventRecord = extern struct {
     bKeyDown: i32,
     wRepeatCount: u16,
@@ -34,14 +20,11 @@ pub const KEY_EVENT: u16 = 0x0001;
 pub const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
 pub const FOCUS_EVENT: u16 = 0x0010;
 
-/// `INPUT_RECORD`.
 pub const InputRecord = extern struct {
     EventType: u16,
     Event: extern union {
         key: KeyEventRecord,
-        /// `FOCUS_EVENT_RECORD.bSetFocus`.
         focus: i32,
-        /// Mouse, window size and menu records; only the type matters.
         other: [16]u8,
     },
 
@@ -59,10 +42,8 @@ comptime {
     std.debug.assert(@sizeOf(InputRecord) == 20);
 }
 
-/// The layout's unshifted character for a virtual-key code, or 0.
 pub const VkToChar = *const fn (vk: u16) u21;
 
-/// Which keys are down, by `downIndex`.
 pub const DownSet = std.bit_set.Static(256);
 
 const RIGHT_ALT_PRESSED: u32 = 0x0001;
@@ -89,9 +70,6 @@ const VK_OEM_6 = 0xDD;
 
 const scan_right_shift = 0x36;
 
-/// The event for one record, or null for a key temui doesn't model. A
-/// record with `wRepeatCount` > 1 stands for that many events: the caller
-/// emits the rest as repeats.
 pub fn translate(rec: KeyEventRecord, down: *DownSet, vkToChar: VkToChar) ?Event {
     const key = vkKey(rec, vkToChar) orelse return null;
     const st = rec.dwControlKeyState;
@@ -119,8 +97,6 @@ pub fn translate(rec: KeyEventRecord, down: *DownSet, vkToChar: VkToChar) ?Event
     return ev;
 }
 
-/// The down-set slot: the VK, with the generic Shift/Ctrl/Alt VKs split
-/// into left and right (VK_LSHIFT…VK_RMENU).
 fn downIndex(rec: KeyEventRecord) usize {
     const enhanced = rec.dwControlKeyState & ENHANCED_KEY != 0;
     return switch (rec.wVirtualKeyCode) {
@@ -168,7 +144,6 @@ fn vkKey(rec: KeyEventRecord, vkToChar: VkToChar) ?Key {
     const c: u21 = switch (vk) {
         VK_SPACE => ' ',
         'A'...'Z' => vk + ('a' - 'A'),
-        // Numpad.
         0x60...0x69 => '0' + @as(u21, vk - 0x60),
         0x6A => '*',
         0x6B => '+',
@@ -176,7 +151,6 @@ fn vkKey(rec: KeyEventRecord, vkToChar: VkToChar) ?Key {
         0x6D => '-',
         0x6E => '.',
         0x6F => '/',
-        // Digits and OEM punctuation: the layout decides.
         '0'...'9', 0xBA...0xC0, 0xDB...0xDF, 0xE2 => keys.lower(vkToChar(vk)),
         else => 0,
     };
@@ -184,8 +158,6 @@ fn vkKey(rec: KeyEventRecord, vkToChar: VkToChar) ?Key {
     return .{ .char = c };
 }
 
-/// The production `VkToChar`: `MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR)`. The
-/// high bit marks a dead key; its base character is still the key's.
 pub const systemVkToChar: VkToChar = if (builtin.os.tag == .windows) &struct {
     extern "user32" fn MapVirtualKeyW(code: u32, map_type: u32) callconv(.winapi) u32;
     fn f(vk: u16) u21 {
@@ -195,8 +167,6 @@ pub const systemVkToChar: VkToChar = if (builtin.os.tag == .windows) &struct {
     }
 }.f else &usTable;
 
-/// A US layout, for tests (and a fallback off Windows, where nothing calls
-/// it).
 pub fn usTable(vk: u16) u21 {
     return switch (vk) {
         '0'...'9' => vk,
@@ -214,8 +184,6 @@ pub fn usTable(vk: u16) u21 {
         else => 0,
     };
 }
-
-// ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
@@ -241,7 +209,6 @@ test "press, repeat, release" {
     try expectEvent(.{ .key = .{ .char = 'e' }, .kind = .repeat }, translate(testRecord(true, 'E', 'e', 0), &d, usTable));
     try expectEvent(.{ .key = .{ .char = 'e' }, .kind = .release }, translate(testRecord(false, 'E', 'e', 0), &d, usTable));
     try expectEvent(.{ .key = .{ .char = 'e' } }, translate(testRecord(true, 'E', 'e', 0), &d, usTable));
-    // A release for a key never seen down is still a release.
     try expectEvent(.{ .key = .{ .char = 'k' }, .kind = .release }, translate(testRecord(false, 'K', 'k', 0), &d, usTable));
 }
 
@@ -254,14 +221,12 @@ test "shift, ctrl, alt and layout characters" {
     try expectEvent(.{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } }, translate(testRecord(true, VK_OEM_6, 0x1d, LEFT_CTRL_PRESSED), &d, usTable));
     try expectEvent(.{ .key = .{ .char = 'c' }, .mods = .{ .ctrl = true } }, translate(testRecord(true, 'C', 0x03, RIGHT_CTRL_PRESSED), &d, usTable));
     try expectEvent(.{ .key = .{ .char = 'e' }, .mods = .{ .alt = true } }, translate(testRecord(true, 'E', 'e', LEFT_ALT_PRESSED), &d, usTable));
-    // A non-US layout: the VK the layout gives `;` is found by its char.
     const de = struct {
         fn f(vk: u16) u21 {
             return if (vk == 0xBC) ';' else 0;
         }
     }.f;
     try expectEvent(.{ .key = .{ .char = ';' } }, translate(testRecord(true, 0xBC, ';', 0), &d, de));
-    // A VK the layout has no character for is dropped.
     try testing.expectEqual(@as(?Event, null), translate(testRecord(true, 0xE2, 0, 0), &d, usTable));
 }
 
@@ -275,7 +240,6 @@ test "named keys, numpad and modifier keys" {
     try expectEvent(.char('7'), translate(testRecord(true, 0x67, '7', 0), &d, usTable));
     try expectEvent(.char(' '), translate(testRecord(true, VK_SPACE, ' ', 0), &d, usTable));
 
-    // Left and right Shift by scan code, each tracked on its own.
     var l = testRecord(true, VK_SHIFT, 0, SHIFT_PRESSED);
     l.wVirtualScanCode = 0x2A;
     var r = testRecord(true, VK_SHIFT, 0, SHIFT_PRESSED);
@@ -283,10 +247,8 @@ test "named keys, numpad and modifier keys" {
     try expectEvent(.{ .key = .{ .named = .left_shift }, .mods = .{ .shift = true } }, translate(l, &d, usTable));
     try expectEvent(.{ .key = .{ .named = .right_shift }, .mods = .{ .shift = true } }, translate(r, &d, usTable));
     try expectEvent(.{ .key = .{ .named = .left_shift }, .mods = .{ .shift = true }, .kind = .repeat }, translate(l, &d, usTable));
-    // Right Ctrl and Alt by the enhanced flag.
     try expectEvent(.{ .key = .{ .named = .right_ctrl }, .mods = .{ .ctrl = true } }, translate(testRecord(true, VK_CONTROL, 0, RIGHT_CTRL_PRESSED | ENHANCED_KEY), &d, usTable));
     try expectEvent(.{ .key = .{ .named = .left_alt }, .mods = .{ .alt = true } }, translate(testRecord(true, VK_MENU, 0, LEFT_ALT_PRESSED), &d, usTable));
-    // Unmodelled VKs (e.g. VK_PAUSE) are dropped.
     try testing.expectEqual(@as(?Event, null), translate(testRecord(true, 0x13, 0, 0), &d, usTable));
 }
 
@@ -343,12 +305,9 @@ test "every input path gives the same events for the same physical action" {
             cn += 1;
         };
 
-        // Kitty and console input see the same thing exactly.
         try testing.expectEqual(kn, cn);
         for (kitty_buf[0..kn], console_buf[0..cn]) |k, c| try expectEvent(k, c);
 
-        // Legacy sees only presses, and can't tell Shift for punctuation:
-        // compare what the key types, its chord modifiers and named keys.
         var presses: usize = 0;
         for (kitty_buf[0..kn]) |k| {
             if (k.kind == .release) continue;
@@ -370,7 +329,5 @@ test "every input path gives the same events for the same physical action" {
 
 test "Windows: the system VK-to-char mapping is wired up" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
-    // VK_A is the key giving `a` in every layout; MapVirtualKeyW reports it
-    // uppercase, and `vkKey` lowercases.
     try testing.expectEqual(@as(u21, 'A'), systemVkToChar('A'));
 }

@@ -1,10 +1,3 @@
-//! In-process end-to-end input test (item 06): scripted `keys.Input`s go
-//! through `Modes` into the `Engine` and the test core, which records the
-//! buttons it saw on each frame at SRAM offsets 4 (port 0) and 6 (port 1).
-//! No terminal involved.
-//! The engine is paused and stepped, one frame per `frame` call, so the
-//! frames line up with the fake clock exactly.
-
 const std = @import("std");
 const time = @import("../time.zig");
 const testing = std.testing;
@@ -33,8 +26,6 @@ const Rig = struct {
     fn initWith(r: *Rig, path: Modes.Path, mapping: ?*const map.Mapping) void {
         r.* = .{ .engine = undefined, .modes = undefined };
         r.engine = .init(r.fc.clock(), .{ .paused = true });
-        // Held paused, as `--paused`: the engine stays paused through mode
-        // switches, and `frame` steps it.
         r.modes = .init(.{ .path = path, .paused = true });
         if (mapping) |m| r.modes.config.mapping = m;
     }
@@ -56,8 +47,6 @@ const Rig = struct {
         r.input(.{ .key = e });
     }
 
-    /// Advances the clock by `dt_ms`, runs one frame and returns the
-    /// buttons the core saw on it.
     fn frame(r: *Rig, dt_ms: i96) !u16 {
         r.fc.t += dt_ms * ms;
         r.modes.tick(r.fc.t, &r.fx);
@@ -83,7 +72,6 @@ test "kitty: press, hold, release; a mode switch releases; a key held through th
     try testing.expectEqual(0, try r.frame(16));
     r.key(keys.Event.char('e'));
     try testing.expectEqual(up, try r.frame(16));
-    // Held with no further events: still down.
     try testing.expectEqual(up, try r.frame(16));
     r.key(kind('e', .repeat));
     r.key(keys.Event.char('l'));
@@ -93,7 +81,6 @@ test "kitty: press, hold, release; a mode switch releases; a key held through th
     r.key(kind('l', .release));
     try testing.expectEqual(0, try r.frame(16));
 
-    // Esc to TUI mode while holding `e`: everything released at once.
     r.key(keys.Event.char('e'));
     try testing.expectEqual(up, try r.frame(16));
     r.key(keys.Event.named(.escape));
@@ -101,7 +88,6 @@ test "kitty: press, hold, release; a mode switch releases; a key held through th
     var esc_up = keys.Event.named(.escape);
     esc_up.kind = .release;
     r.key(esc_up);
-    // Back to the game with `i`, `e` still physically held.
     r.key(keys.Event.char('i'));
     r.key(kind('i', .release));
     try testing.expectEqual(.game, r.modes.view().mode);
@@ -109,7 +95,6 @@ test "kitty: press, hold, release; a mode switch releases; a key held through th
     try testing.expectEqual(0, try r.frame(16));
     r.key(kind('e', .release));
     try testing.expectEqual(0, try r.frame(16));
-    // Pressed again: it counts.
     r.key(keys.Event.char('e'));
     try testing.expectEqual(up, try r.frame(16));
 }
@@ -120,24 +105,20 @@ test "legacy: the fixed hold: a tap lasts 100 ms, a resent key stays down, Ctrl-
     var r: Rig = undefined;
     r.init(.legacy);
 
-    // A tap: down on the next frame, up once 100 ms have passed.
     r.key(keys.Event.char('e'));
-    for (0..6) |_| try testing.expectEqual(up, try r.frame(16)); // 96 ms
-    try testing.expectEqual(0, try r.frame(4)); // 100 ms
+    for (0..6) |_| try testing.expectEqual(up, try r.frame(16));
+    try testing.expectEqual(0, try r.frame(4));
     try testing.expectEqual(0, try r.frame(16));
 
-    // A hold: resent every 33 ms, continuously down.
     r.key(keys.Event.char('e'));
     for (0..20) |_| {
         try testing.expectEqual(up, try r.frame(16));
         try testing.expectEqual(up, try r.frame(17));
         r.key(keys.Event.char('e'));
     }
-    // Let go: released 100 ms after the last press.
     try testing.expectEqual(up, try r.frame(99));
     try testing.expectEqual(0, try r.frame(1));
 
-    // The mode key releases a held key at once.
     r.key(keys.Event.char('e'));
     try testing.expectEqual(up, try r.frame(16));
     r.key(.{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } });
@@ -148,7 +129,6 @@ test "legacy: the fixed hold: a tap lasts 100 ms, a resent key stays down, Ctrl-
 test "disabled: game keys never reach the core" {
     try host.loadTestCore(&.{});
     defer host.unload();
-    // Disabling game input logs at warn level.
     const lv = logs.quiet();
     defer logs.restore(lv);
     var r: Rig = undefined;
@@ -158,7 +138,6 @@ test "disabled: game keys never reach the core" {
         r.key(keys.Event.char(c));
         try testing.expectEqual(0, try r.frame(16));
     }
-    // The ways into game mode don't open it.
     r.key(keys.Event.char('i'));
     r.key(keys.Event.named(.enter));
     r.key(.{ .key = .{ .char = ']' }, .mods = .{ .ctrl = true } });
@@ -197,7 +176,6 @@ test "kitty, paused in game mode: `.` steps one frame with the held buttons, and
     r.key(keys.Event.char('.'));
     try testing.expectEqual(1, try r.engine.tick(r.fc.t, Engine.no_budget));
     try testing.expectEqual(up, Engine.coreButtons(0));
-    // A repeat steps once more; nothing ran in between.
     try testing.expectEqual(0, try r.engine.tick(r.fc.t, Engine.no_budget));
     r.key(kind('.', .repeat));
     try testing.expectEqual(1, try r.engine.tick(r.fc.t, Engine.no_budget));
