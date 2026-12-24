@@ -5,6 +5,7 @@ const dirs = @import("../fs/dirs.zig");
 const state = @import("../state.zig");
 const pty = @import("../testing/pty.zig");
 const Instances = @import("../testing/Instances.zig");
+const testcore = @import("testcore_spec");
 
 const Step = pty.Step;
 const read_done = "info(app): read ";
@@ -17,6 +18,7 @@ const Tree = struct {
     log_path: [:0]u8,
     env: [5][:0]u8,
     in: Instances,
+    stall: [:0]const u8 = testcore.stall_key ++ "=0",
 
     fn init(gpa: std.mem.Allocator) !Tree {
         var tmp = testing.tmpDir(.{});
@@ -103,7 +105,7 @@ const Tree = struct {
         var args: [base.len + 2][:0]const u8 = undefined;
         @memcpy(args[0..extra.len], extra);
         @memcpy(args[extra.len..][0..base.len], &base);
-        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3], t.env[4] };
+        const env = [_][:0]const u8{ t.env[0], t.env[1], t.env[2], t.env[3], t.env[4], t.stall };
         return pty.runTemui(gpa, .{ .args = args[0 .. extra.len + base.len], .log_path = t.log_path, .env = &env, .cwd = t.roms }, script);
     }
 
@@ -430,6 +432,23 @@ test "browser: its own leader menu has no save or load items; quitting from it s
     if (std.mem.find(u8, r.log_text, "_menu opened") != null) return error.StateMenuOpened;
     if (std.mem.find(u8, r.out.items, "save state") != null) return error.SaveItemShown;
     try expectContains(r.log_text, "info(saves): wrote states/nes/mario/resume.state (");
+    try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
+    try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
+}
+
+test "browser: a draw that fails because the terminal is gone, before any SIGHUP, still writes both saves" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var t: Tree = try .init(gpa);
+    defer t.deinit(gpa);
+    t.stall = testcore.stall_key ++ "=30";
+
+    var r = try t.runWithCore(gpa, &.{
+        .{ .bytes = "jj", .log = read_done },
+        .{ .bytes = "\r", .log = "debug(app): input: \"jj\"" },
+        .{ .bytes = "", .log = "temui test core: stalling after 30 frames", .hangup = .without_sighup },
+    });
+    defer r.deinit(gpa);
     try testing.expect(try t.savesHas(gpa, "states/nes/mario/resume.state"));
     try testing.expect(try t.savesHas(gpa, "saves/nes/mario.srm"));
 }

@@ -91,8 +91,7 @@ fn digits(s: []const u8) ?u64 {
     return v;
 }
 
-/// Days since 1970-01-01 for a proleptic Gregorian date (year >= 1970).
-/// Howard Hinnant's `days_from_civil`.
+// https://howardhinnant.github.io/date_algorithms.html#days_from_civil
 fn daysFromCivil(year: u64, month: u64, day: u64) u64 {
     const y = if (month <= 2) year - 1 else year;
     const era = y / 400;

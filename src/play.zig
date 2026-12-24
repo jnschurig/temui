@@ -94,8 +94,6 @@ pub fn run(
     var s: Session = .{ .modes = undefined, .store = &store, .term = &term, .diag = diag };
     const game = try s.startGame(gpa, io, cfg, diag);
     defer s.stopGame();
-    // Runs before the teardown above: nothing below may race the thread.
-    defer term.watchdog.stop();
     try remember(gpa, io, env, &store, p.rom, p.core);
 
     const clock = game.clock();

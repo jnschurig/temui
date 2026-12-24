@@ -83,6 +83,7 @@ pub fn startGame(s: *Session, gpa: std.mem.Allocator, io: std.Io, cfg: Game.Conf
 }
 
 pub fn stopGame(s: *Session) void {
+    s.term.watchdog.stop();
     s.game.?.stop();
     s.game = null;
 }

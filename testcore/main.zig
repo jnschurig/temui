@@ -120,6 +120,7 @@ const Game = struct {
     no_sram: bool = false,
     /// `temui_test_serialize=off`: no save states.
     no_serialize: bool = false,
+    sigterm_in_next_serialize: bool = false,
     /// No frame has run since the load: the next one reads SRAM's counter.
     fresh: bool = false,
     phase: u32 = 0,
@@ -162,7 +163,7 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
         .{ .key = stall_key, .value = "Take half a second over the frame after N frames (0 = never); 0|1|30|60|300" },
         .{ .key = tone_key, .value = "Play the 440 Hz tone (off: silent samples); on|off" },
         .{ .key = sram_key, .value = "Have SRAM (off: none); on|off" },
-        .{ .key = serialize_key, .value = "Support save states (off: none); on|off" },
+        .{ .key = serialize_key, .value = "Support save states (off: none, sigterm: yes, but the first save is sent a SIGTERM); on|off|sigterm" },
         .{ .key = null, .value = null },
     };
     _ = env(c.RETRO_ENVIRONMENT_SET_VARIABLES, @ptrCast(@constCast(&vars)));
@@ -265,9 +266,11 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     if (optionIs(marker_key, "on")) _ = puts(spec.stdout_marker);
     if (optionValue(hang_key)) |v| game.hang_after = std.fmt.parseInt(u32, v, 10) catch 0;
     if (optionValue(stall_key)) |v| game.stall_after = std.fmt.parseInt(u32, v, 10) catch 0;
+    if (std.c.getenv(stall_key)) |v| game.stall_after = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
     game.silent = optionIs(tone_key, "off");
     game.no_sram = optionIs(sram_key, "off");
     game.no_serialize = optionIs(serialize_key, "off");
+    game.sigterm_in_next_serialize = optionIs(serialize_key, "sigterm");
     game.fresh = true;
     game.loaded = true;
     log(c.RETRO_LOG_INFO, "temui test core: loaded %u bytes, crc32 %08x, format %s\n", .{
@@ -369,6 +372,10 @@ export fn retro_serialize_size() usize {
 export fn retro_serialize(data: ?*anyopaque, size: usize) bool {
     if (game.no_serialize) return false;
     if (size < save_size) return false;
+    if (game.sigterm_in_next_serialize) {
+        game.sigterm_in_next_serialize = false;
+        if (@import("builtin").os.tag != .windows) _ = std.c.raise(.TERM);
+    }
     const out = @as([*]u8, @ptrCast(data orelse return false))[0..save_size];
     out[0] = save_version;
     std.mem.writeInt(u32, out[1..5], game.frame, .little);

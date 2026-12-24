@@ -345,6 +345,61 @@ test "managed mode rolls at the cap and prunes" {
     try testing.expect(std.mem.find(u8, content, "dropped") == null);
 }
 
+test "a roll logs what its prune deleted, though the lock is held" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var l: Logger = undefined;
+    try l.openManaged(testing.allocator, testing.io, .debug, .{
+        .dir = tmp.dir,
+        .name = .{ .start = 1795473946, .pid = 42 },
+        .roll_bytes = 50,
+        .limits = .{ .max_files = 1 },
+    });
+    defer l.close();
+    l.log(.info, .t, "long enough to roll at once", .{});
+
+    var names: [4]log_files.Name = undefined;
+    const got = try listLogs(tmp.dir, &names);
+    try testing.expectEqual(1, got.len);
+    var buf: [log_files.Name.max_len]u8 = undefined;
+    const content = try tmp.dir.readFileAlloc(testing.io, got[0].format(&buf), testing.allocator, .unlimited);
+    defer testing.allocator.free(content);
+    try testing.expect(std.mem.endsWith(u8, content, " debug(log): pruned log directory: 1 deleted, 0 skipped\n"));
+}
+
+test "lines logged from several threads at once stay whole" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var l: Logger = undefined;
+    try l.openExplicit(testing.io, .info, tmp.dir, "x.log");
+    const lines_each = 500;
+    const Writer = struct {
+        fn run(logger: *Logger, id: usize) void {
+            for (0..lines_each) |i| logger.log(.info, .t, "thread {d} line {d} end", .{ id, i });
+        }
+    };
+    {
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        while (started < threads.len) : (started += 1) threads[started] = try .spawn(.{}, Writer.run, .{ &l, started });
+    }
+    l.close();
+
+    const content = try tmp.dir.readFileAlloc(testing.io, "x.log", testing.allocator, .unlimited);
+    defer testing.allocator.free(content);
+    var next: [4]usize = @splat(0);
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, content, "\n"), '\n');
+    while (it.next()) |line| {
+        const at = std.mem.find(u8, line, " info(t): thread ") orelse return error.BrokenLine;
+        const id = line[at + " info(t): thread ".len] - '0';
+        var want: [64]u8 = undefined;
+        try testing.expectEqualStrings(try std.mem.print(&want, "thread {d} line {d} end", .{ id, next[id] }), line[at + " info(t): ".len ..]);
+        next[id] += 1;
+    }
+    try testing.expectEqual([4]usize{ lines_each, lines_each, lines_each, lines_each }, next);
+}
+
 test "managed mode skips an existing name" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

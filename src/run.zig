@@ -727,3 +727,45 @@ test "SIGINT and SIGTERM end a run gracefully: saved, unregistered, and the stat
         try in.expectNoFiles();
     }
 }
+
+test "a client that sees the end of a run finds its saves written" {
+    var d: RomDir = try .init();
+    defer d.deinit();
+    const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(persist);
+    var opts = testRun(3);
+    opts.rom = d.rom;
+    opts.persist_dir = persist;
+    opts.paused = true;
+    const S = struct {
+        var dir: std.Io.Dir = undefined;
+        fn script(c: *Client) !void {
+            try c.ask("{\"id\":1,\"cmd\":\"attach\",\"fps\":1}", "{\"id\":1,\"ok\":true,\"result\":{\"fps\":1,\"viewers\":1}}");
+            try c.send("{\"id\":2,\"cmd\":\"step\",\"n\":3}\n");
+            try c.expectLast("\"event\":\"exit\",\"reason\":\"frame_limit\"");
+            try dir.access(testing.io, "p/states/other/game/resume.state", .{});
+            try dir.access(testing.io, "p/saves/other/game.srm", .{});
+        }
+    };
+    S.dir = d.tmp.dir;
+    var cap: Captured = .{};
+    try runWith(&cap, &opts, S.script);
+}
+
+test "a signal that comes while a run saves at its end doesn't cut the saving short" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var d: RomDir = try .init();
+    defer d.deinit();
+    var in: Instances = try .init();
+    defer in.deinit();
+    const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(persist);
+    var child = try in.spawn(&.{ "run", "--headless", "--rom", d.rom, "--persist", persist, "--frames", "5", "--option", testcore.serialize_key ++ "=sigterm" });
+    defer child.kill(testing.io);
+    try testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try child.wait(testing.io));
+    const sram = try d.sram();
+    defer testing.allocator.free(sram);
+    try testing.expectEqual(5, testcore.sramFrames(sram));
+    try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
+    try in.expectNoFiles();
+}

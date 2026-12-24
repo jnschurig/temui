@@ -615,9 +615,6 @@ const App = struct {
     fn stopGame(a: *App) void {
         const l = a.loaded orelse return;
         log.info("stopping {f}", .{text.escaped(l.rom)});
-        // Nothing below may race the thread (as `play`); the loop arms it
-        // again.
-        a.sess.term.watchdog.stop();
         a.sess.stopGame();
         a.browser.clearLoaded();
         a.sess.modes.config.game_name = "";
