@@ -22,13 +22,12 @@ const proto = @import("proto.zig");
 const frame_shm = @import("frame_shm.zig");
 const InputQueue = @import("InputQueue.zig");
 const Server = @import("Server.zig");
+const Watch = @import("Watch.zig");
 const term_text = @import("../term/text.zig");
 
 const log = std.log.scoped(.control);
 
 const Instance = @This();
-
-const farewell_patience: Io.Duration = .fromMilliseconds(500);
 
 pub const Config = struct {
     kind: registry.Kind,
@@ -60,6 +59,11 @@ const Save = struct {
     frame: u64,
 };
 
+const Watching = struct {
+    from: Server.Ref,
+    watch: Watch,
+};
+
 const inline_overhead = 1024;
 
 pinned: Pinned = .{},
@@ -78,10 +82,12 @@ shm: ?frame_shm.Writer,
 queue: InputQueue = .{},
 steps: [Server.max_clients]?Step = @splat(null),
 state_saves: [Server.max_clients]?Save = @splat(null),
+watches: [Server.max_clients]?Watching = @splat(null),
 last_token: GameSaves.Token = 0,
 shown: u64 = 0,
 published: ?struct { seq: u64, at: proto.ShmFrame } = null,
 publish_failed: bool = false,
+farewell_patience: Io.Duration = .fromMilliseconds(500),
 covered: bool = false,
 started_ns: i96,
 now: i96,
@@ -184,7 +190,11 @@ pub fn stop(i: *Instance, why: proto.ExitReason) void {
     i.settleSteps(.exiting);
     i.saves.settle();
     i.settleSaves();
-    i.server.farewell(i.io, .{ .reason = why, .frame = i.engine.frame_number }, farewell_patience);
+    for (0..i.watches.len) |slot| {
+        if (i.watches[slot]) |*w| if (w.watch.skipped > 0) i.server.queueLastRam(w.from, .{ .ram = i.sampled(&w.watch) });
+        i.endWatch(slot);
+    }
+    i.server.farewell(i.io, .{ .reason = why, .frame = i.engine.frame_number }, i.farewell_patience);
     i.engine.queue = null;
     i.engine.socket_input = @splat(@splat(false));
     if (i.shm) |*s| s.close();
@@ -207,6 +217,7 @@ pub fn tick(i: *Instance, now: i96) void {
     i.pinned.assertNotMoved();
     i.settleSteps(.running);
     i.settleSaves();
+    i.settleWatches();
     i.sendFrames(now);
     i.server.flushRam();
 }
@@ -259,6 +270,70 @@ fn settleSaves(i: *Instance) void {
             i.server.finish(s.from, refuse(.io_error, message));
         } else i.server.finish(s.from, .{ .ok = .{ .save_state = .{ .path = s.path, .frame = s.frame } } });
     }
+}
+
+fn afterFrame(ctx: *anyopaque, _: u64) void {
+    const i: *Instance = @ptrCast(@alignCast(ctx));
+    for (&i.watches, 0..) |*slot, n| if (slot.*) |*w| {
+        const event = i.sampled(&w.watch);
+        if (w.watch.due() and i.queueRam(n, event) == .dropped) w.watch.skipped += 1;
+    };
+}
+
+fn settleWatches(i: *Instance) void {
+    const e = i.engine;
+    const idle = e.limitReached() or (e.paused() and e.pacer.step_credit == 0);
+    for (&i.watches, 0..) |*slot, n| if (slot.*) |*w| {
+        if (!i.server.watching(w.from)) {
+            i.endWatch(n);
+        } else if (idle and w.watch.skipped > 0) _ = i.queueRam(n, i.sampled(&w.watch));
+    };
+}
+
+fn queueRam(i: *Instance, slot: usize, event: proto.Ram) Server.RamQueued {
+    const w = &i.watches[slot].?;
+    const queued = i.server.queueRam(w.from, .{ .ram = event });
+    switch (queued) {
+        .queued => w.watch.sent(),
+        .dropped => {},
+        .not_watching => i.endWatch(slot),
+    }
+    return queued;
+}
+
+fn sampled(i: *const Instance, w: *Watch) proto.Ram {
+    return .{ .frame = i.engine.frame_number, .skipped = w.skipped, .data = w.sample(i.memory) };
+}
+
+fn startWatch(i: *Instance, arena: Allocator, from: Server.Ref, a: proto.WatchRam) Allocator.Error!Server.Answer {
+    const places = try arena.alloc(Watch.Place, a.reads.len);
+    for (places, a.reads, 0..) |*p, x, n| {
+        if (try i.ramProblem(arena, x.space, x.addr, x.len, .read)) |f| return refuseEntry(arena, "reads", n, f);
+        p.* = .{ .space = spaceOf(x.space).?, .addr = x.addr, .len = @intCast(x.len) };
+    }
+    var new: Watch = try .init(i.gpa, places, a.on_change);
+    errdefer new.deinit(i.gpa);
+    const data = try arena.dupe(?proto.Bytes, new.sample(i.memory));
+    new.sent();
+    new.skipped = i.endWatchOf(from);
+    i.watches[from.slot] = .{ .from = from, .watch = new };
+    i.server.watch(from);
+    i.engine.after_frame = .{ .ctx = i, .run = afterFrame };
+    return .{ .ok = .{ .watch_ram = .{ .frame = i.engine.frame_number, .data = data } } };
+}
+
+fn endWatchOf(i: *Instance, from: Server.Ref) u64 {
+    const w = if (i.watches[from.slot]) |*w| w else return 0;
+    const skipped = if (w.from.number == from.number) w.watch.skipped else 0;
+    i.endWatch(from.slot);
+    return skipped;
+}
+
+fn endWatch(i: *Instance, slot: usize) void {
+    if (i.watches[slot]) |*w| w.watch.deinit(i.gpa) else return;
+    i.watches[slot] = null;
+    for (i.watches) |w| if (w != null) return;
+    i.engine.after_frame = null;
 }
 
 fn sendFrames(i: *Instance, now: i96) void {
@@ -332,6 +407,11 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             return .{ .ok = .{ .write_ram = i.at() } };
         },
         .batch_ram => |a| return i.batch(arena, a),
+        .watch_ram => |a| return i.startWatch(arena, from, a),
+        .unwatch_ram => {
+            i.server.unwatch(from);
+            return .{ .ok = .{ .unwatch_ram = .{ .frame = e.frame_number, .skipped = i.endWatchOf(from) } } };
+        },
         .grab_frame => |a| return i.grab(arena, a.transport),
         .attach => |a| {
             if (i.shm == null) return refuse(.unsupported, no_shm_text);
@@ -566,6 +646,8 @@ const time = @import("../time.zig");
 const logs = @import("../testing/logs.zig");
 const tmp_mod = @import("../testing/tmp.zig");
 const testcore = @import("testcore_spec");
+const wait = @import("../testing/wait.zig");
+const rep = @import("../testing/strings.zig").rep;
 const Client = @import("../testing/ControlClient.zig");
 const ms = std.time.ns_per_ms;
 
@@ -582,6 +664,7 @@ const Fixture = struct {
     changes: std.ArrayList(Change) = .empty,
     kills: u32 = 0,
     ticking: bool = true,
+    budget: u64 = 4 * ms,
     system: layout.System = undefined,
 
     const Options = struct {
@@ -655,7 +738,7 @@ const Fixture = struct {
         const f: *Fixture = @ptrCast(@alignCast(ctx));
         f.i.service(f.fc.t);
         f.saves.tick(f.fc.t);
-        if (f.ticking) _ = try f.engine.tick(f.fc.t, 4 * ms);
+        if (f.ticking) _ = try f.engine.tick(f.fc.t, f.budget);
         f.i.tick(f.fc.t);
     }
 
@@ -681,7 +764,7 @@ const Fixture = struct {
         const before = f.engine.frame_number;
         try c.send(request);
         try c.send("\n");
-        const d: @import("../testing/wait.zig").Deadline = .start(testing.io, "the step to begin");
+        const d: wait.Deadline = .start(testing.io, "the step to begin");
         while (f.engine.frame_number == before) {
             try turn(f);
             if (f.engine.frame_number == before) try d.tick();
@@ -1053,7 +1136,7 @@ test "a save's client may leave before it is written, and is answered though the
             fx.i.service(fx.fc.t);
         }
     };
-    const d: @import("../testing/wait.zig").Deadline = .start(testing.io, "the saves to be asked for");
+    const d: wait.Deadline = .start(testing.io, "the saves to be asked for");
     var a = try f.client();
     f.loop.turnFn = Late.turn;
     try a.send("{\"id\":1,\"cmd\":\"save_state\",\"slot\":1}\n");
@@ -1088,7 +1171,7 @@ test "a save's result is not taken for that of the client that has its slot now"
         }
 
         fn untilAsked(fx: *Fixture, token: GameSaves.Token) !void {
-            const d: @import("../testing/wait.zig").Deadline = .start(testing.io, "the save to be asked for");
+            const d: wait.Deadline = .start(testing.io, "the save to be asked for");
             while (fx.i.last_token < token) {
                 try fx.loop.turn();
                 if (fx.i.last_token < token) try d.tick();
@@ -1249,6 +1332,375 @@ test "batch_ram: compares, then reads, then writes, or does nothing" {
         .{ "\"expect\":[" ++ good ++ ",{\"space\":\"rtc\",\"addr\":0,\"data\":\"\"}]", "\"code\":\"unsupported\",\"message\":\"'expect'[1]: there is no memory space 'rtc' here\"" },
     }) |case| try f.askf(&c, "{s}{s}}}", .{ batch_cmd, case[0] }, case[1]);
     try testing.expectEqualSlices(u8, "\x01\x09\x08\x05", ram[0..4]);
+}
+
+const small_watch = "\"cmd\":\"watch_ram\",\"reads\":[{\"space\":\"save_ram\",\"addr\":0,\"len\":4},{\"space\":\"system_ram\",\"addr\":0,\"len\":1}]";
+const big_watch = "\"cmd\":\"watch_ram\",\"reads\":[{\"space\":\"save_ram\",\"addr\":0,\"len\":4}" ++
+    rep(",{\"space\":\"system_ram\",\"addr\":0,\"len\":2048}", 30) ++ "]";
+
+const RamReader = struct {
+    c: *Client,
+    arena: std.heap.ArenaAllocator = .init(testing.allocator),
+    frame: u64 = 0,
+
+    fn deinit(r: *RamReader) void {
+        r.arena.deinit();
+    }
+
+    fn message(r: *RamReader) !proto.Message {
+        _ = r.arena.reset(.retain_capacity);
+        const l = try r.c.line() orelse return error.Disconnected;
+        return proto.parseMessage(r.arena.allocator(), try r.arena.allocator().dupe(u8, l));
+    }
+
+    fn event(r: *RamReader) !proto.Ram {
+        const m = try r.message();
+        if (m != .event or m.event != .ram) return error.NotRam;
+        return m.event.ram;
+    }
+
+    fn next(r: *RamReader) !proto.Ram {
+        const e = try r.event();
+        r.frame += 1 + e.skipped;
+        try testing.expectEqual(r.frame, e.frame);
+        try testing.expectEqual(e.frame, testcore.sramFrames(e.data[0].?.bytes));
+        return e;
+    }
+
+    fn untilSkipped(r: *RamReader) !proto.Ram {
+        while (true) {
+            const e = try r.event();
+            if (e.skipped > 0) return e;
+            r.frame += 1;
+            try testing.expectEqual(r.frame, e.frame);
+        }
+    }
+};
+
+fn watchOf(f: *Fixture) *Watch {
+    return &f.i.watches[0].?.watch;
+}
+
+fn runIntoGap(f: *Fixture) !void {
+    const d: wait.Deadline = .start(testing.io, "a dropped event");
+    while (watchOf(f).skipped < 5) {
+        if (f.engine.paused()) f.engine.apply(.step, f.fc.t);
+        try Fixture.turn(f);
+        if (d.expired()) return error.TestTimeout;
+    }
+}
+
+test "watch_ram: the values now, then those of every frame, before the step's reply" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    f.budget = Engine.no_budget;
+    var c = try f.client();
+    defer c.close();
+    try c.ask("{\"id\":1,\"cmd\":\"step\",\"n\":2}", "{\"id\":1,\"ok\":true,\"result\":{\"frame\":2}}");
+    try c.ask("{\"id\":2," ++ small_watch ++ "}", "{\"id\":2,\"ok\":true,\"result\":{\"frame\":2,\"data\":[\"AgAAAA==\",\"AA==\"]}}");
+    try testing.expectEqual(0, f.i.server.viewers());
+
+    var r: RamReader = .{ .c = &c, .frame = 2 };
+    defer r.deinit();
+    try c.send("{\"id\":3,\"cmd\":\"step\",\"n\":300}\n");
+    for (0..300) |_| try testing.expectEqual(0, (try r.next()).skipped);
+    try c.expect("{\"id\":3,\"ok\":true,\"result\":{\"frame\":302}}");
+
+    try f.askf(&c, "{{\"id\":4,\"cmd\":\"write_ram\",\"space\":\"system_ram\",\"addr\":0,\"data\":\"Bw==\"}}", .{}, "{\"id\":4,\"ok\":true");
+    try c.send("{\"id\":5,\"cmd\":\"step\",\"n\":1}\n");
+    try testing.expectEqualStrings("\x07", (try r.next()).data[1].?.bytes);
+    try c.expect("{\"id\":5,");
+
+    f.budget = 16 * ms;
+    f.engine.apply(.{ .set_speed = .max }, f.fc.t);
+    f.engine.apply(.@"resume", f.fc.t);
+    for (0..500) |_| try testing.expectEqual(0, (try r.next()).skipped);
+}
+
+test "watch_ram: a client that is behind misses events, never silently, while the game runs" {
+    var f: Fixture = undefined;
+    try f.init(.{ .paused = false });
+    defer f.deinit();
+    f.engine.apply(.{ .set_speed = .max }, f.fc.t);
+    f.ticking = false;
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,{s}}}", .{big_watch}, "\"ok\":true,\"result\":{\"frame\":0,");
+    f.ticking = true;
+    try runIntoGap(&f);
+    var r: RamReader = .{ .c = &c };
+    defer r.deinit();
+    while ((try r.next()).skipped == 0) {}
+}
+
+test "watch_ram: a gap that no frame follows ends with one more event" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,{s}}}", .{big_watch}, "\"ok\":true");
+    var r: RamReader = .{ .c = &c };
+    defer r.deinit();
+
+    try runIntoGap(&f);
+    const ram = host.memory(lr.RETRO_MEMORY_SYSTEM_RAM).?;
+    ram[0] = 0x55;
+    const paused_at = f.engine.frame_number;
+    var last = try r.untilSkipped();
+    try testing.expectEqual(paused_at, last.frame);
+    try testing.expectEqual(paused_at, r.frame + last.skipped);
+    try testing.expectEqual(0x55, last.data[1].?.bytes[0]);
+    try testing.expectEqual(0, watchOf(&f).skipped);
+
+    r.frame = paused_at;
+    try c.send("{\"id\":2,\"cmd\":\"step\",\"n\":100}\n");
+    const d: wait.Deadline = .start(testing.io, "the step to end");
+    while (f.engine.frame_number < paused_at + 100) {
+        try Fixture.turn(&f);
+        if (d.expired()) return error.TestTimeout;
+    }
+    try testing.expect(watchOf(&f).skipped > 0);
+    while (true) switch (try r.message()) {
+        .reply => |reply| {
+            try testing.expect(reply.outcome == .ok);
+            break;
+        },
+        .event => |e| {
+            r.frame += 1;
+            try testing.expectEqual(r.frame, e.ram.frame);
+            try testing.expectEqual(0, e.ram.skipped);
+        },
+        .unknown_event => return error.UnknownEvent,
+    };
+    last = try r.event();
+    try testing.expectEqual(paused_at + 100, last.frame);
+    try testing.expectEqual(last.frame, r.frame + last.skipped);
+    try testing.expectEqual(0, watchOf(&f).skipped);
+}
+
+test "watch_ram: a gap at exit ends before the exit event" {
+    const Rest = struct {
+        r: *RamReader,
+        last: u64 = 0,
+        skipped: u64 = 0,
+        exited: ?proto.Exit = null,
+        err: ?anyerror = null,
+
+        fn run(x: *@This()) void {
+            x.read() catch |err| {
+                x.err = err;
+            };
+        }
+
+        fn read(x: *@This()) !void {
+            const e = try x.r.untilSkipped();
+            x.last = e.frame;
+            x.skipped = e.skipped;
+            x.exited = (try x.r.message()).event.exit;
+            try x.r.c.expectClosed();
+        }
+    };
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    f.i.farewell_patience = wait.default_timeout;
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,{s}}}", .{big_watch}, "\"ok\":true");
+    try runIntoGap(&f);
+    const end = f.engine.frame_number;
+
+    var r: RamReader = .{ .c = &c };
+    defer r.deinit();
+    const gone: Client.Loop = .{ .server = null, .ctx = undefined, .turnFn = undefined };
+    c.loop = &gone;
+    var rest: Rest = .{ .r = &r };
+    const thread: std.Thread = try .spawn(.{}, Rest.run, .{&rest});
+    f.stop(.kill);
+    thread.join();
+    if (rest.err) |err| return err;
+    try testing.expectEqual(end, rest.last);
+    try testing.expectEqual(end, r.frame + rest.skipped);
+    try testing.expectEqual(proto.Exit{ .reason = .kill, .frame = end }, rest.exited.?);
+    try testing.expectEqual(null, f.engine.after_frame);
+}
+
+test "watch_ram: a large reply on the connection drops nothing" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,{s}}}", .{small_watch}, "\"ok\":true");
+    try c.send("{\"id\":2,\"cmd\":\"batch_ram\",\"reads\":[" ++ comptime rep("{\"space\":\"save_ram\",\"addr\":0,\"len\":8192},", 127) ++
+        "{\"space\":\"save_ram\",\"addr\":0,\"len\":8192}]}\n");
+    const d: wait.Deadline = .start(testing.io, "the batch to be answered");
+    while (f.i.server.clients[0].?.out.items.len <= Server.max_ram_waiting) {
+        try Fixture.turn(&f);
+        if (d.expired()) return error.TestTimeout;
+    }
+    f.engine.apply(.{ .step_n = 200 }, f.fc.t);
+    while (f.engine.frame_number < 200) try Fixture.turn(&f);
+    try c.expect("{\"id\":2,\"ok\":true");
+    var r: RamReader = .{ .c = &c };
+    defer r.deinit();
+    for (0..200) |_| try testing.expectEqual(0, (try r.next()).skipped);
+}
+
+test "watch_ram on_change: only frames that change something, and the one after a gap" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    const ram = host.memory(lr.RETRO_MEMORY_SYSTEM_RAM).?;
+    const reads = comptime rep("{\"space\":\"system_ram\",\"addr\":0,\"len\":2048},", 30) ++ "{\"space\":\"system_ram\",\"addr\":0,\"len\":1}";
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"watch_ram\",\"reads\":[{s}],\"on_change\":true}}", .{reads}, "\"ok\":true");
+    try f.askf(&c, "{{\"id\":2,\"cmd\":\"step\",\"n\":5}}", .{}, "{\"id\":2,\"ok\":true,\"result\":{\"frame\":5}}");
+
+    var r: RamReader = .{ .c = &c, .frame = 5 };
+    defer r.deinit();
+    const d: wait.Deadline = .start(testing.io, "a dropped event");
+    while (watchOf(&f).skipped == 0) {
+        ram[0] +%= 1;
+        f.engine.apply(.step, f.fc.t);
+        try Fixture.turn(&f);
+        if (d.expired()) return error.TestTimeout;
+    }
+    ram[0] -%= 1;
+    const sent_last = ram[0];
+    try testing.expectEqual(sent_last, watchOf(&f).last.bytes[0]);
+    f.engine.apply(.{ .set_speed = .max }, f.fc.t);
+    f.engine.apply(.@"resume", f.fc.t);
+    const after = try r.untilSkipped();
+    try testing.expectEqual(r.frame + 1 + after.skipped, after.frame);
+    try testing.expectEqual(sent_last, after.data[30].?.bytes[0]);
+
+    f.engine.apply(.pause, f.fc.t);
+    try testing.expectEqual(0, watchOf(&f).skipped);
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"step\",\"n\":5}}", .{}, "{\"id\":3,\"ok\":true");
+    ram[0] +%= 1;
+    try f.askf(&c, "{{\"id\":4,\"cmd\":\"step\",\"n\":5}}", .{}, "{\"event\":\"ram\"");
+    try c.expect("{\"id\":4,\"ok\":true");
+}
+
+test "watch_ram: replaced by a good one only, and ended" {
+    var f: Fixture = undefined;
+    try f.init(.{ .system = .nes });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    const watch_ram = "{{\"id\":1,\"cmd\":\"watch_ram\",\"reads\":[{{\"space\":\"save_ram\",\"addr\":0,\"len\":1}},{s}]}}";
+    const step_one = "{\"id\":2,\"cmd\":\"step\",\"n\":1}";
+    try f.askf(&c, watch_ram, .{"{\"space\":\"system_ram\",\"addr\":0,\"len\":1}"}, "\"ok\":true");
+    for ([_][2][]const u8{
+        .{ "{\"space\":\"bus\",\"addr\":8191,\"len\":2}", "\"code\":\"unmapped\",\"message\":\"'reads'[1]: nothing is mapped at 0x2000 in bus\"" },
+        .{ "{\"space\":\"system_ram\",\"addr\":2048,\"len\":1}", "\"code\":\"out_of_range\",\"message\":\"'reads'[1]: " },
+        .{ "{\"space\":\"rtc\",\"addr\":0,\"len\":1}", "\"code\":\"unsupported\",\"message\":\"'reads'[1]: " },
+        .{ "{\"space\":\"bus\",\"addr\":0,\"len\":0}", "\"code\":\"invalid_request\",\"message\":\"'reads'[1]: " },
+    }) |bad| try f.askf(&c, watch_ram, .{bad[0]}, bad[1]);
+    try c.ask(step_one, "{\"event\":\"ram\",\"frame\":1,\"skipped\":0,\"data\":[\"AQ==\",\"AA==\"]}");
+    try c.expect("{\"id\":2,");
+
+    try f.askf(&c, watch_ram, .{"{\"space\":\"rom\",\"addr\":0,\"len\":3}"}, "\"ok\":true");
+    try c.send(step_one ++ "\n");
+    var r: RamReader = .{ .c = &c, .frame = 1 };
+    defer r.deinit();
+    const e = try r.event();
+    try testing.expectEqual(2, e.data.len);
+    try testing.expectEqualStrings(host.rom().?[0..3], e.data[1].?.bytes);
+    try c.expect("{\"id\":2,");
+
+    for (0..2) |_| try c.ask("{\"id\":3,\"cmd\":\"unwatch_ram\"}", "{\"id\":3,\"ok\":true,\"result\":{\"frame\":2,\"skipped\":0}}");
+    try testing.expectEqual(null, f.engine.after_frame);
+    try c.ask(step_one, "{\"id\":2,\"ok\":true,\"result\":{\"frame\":3}}");
+}
+
+test "watch_ram: the count of dropped events outlives a replaced watch, and unwatch_ram says it" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    const d: wait.Deadline = .start(testing.io, "the requests to be handled");
+    for ([_]bool{ true, false }) |replace| {
+        try f.askf(&c, "{{\"id\":1,{s}}}", .{big_watch}, "\"ok\":true");
+        const from = f.engine.frame_number;
+        try runIntoGap(&f);
+        const gap = watchOf(&f).skipped;
+        if (replace) {
+            try c.send("{\"id\":2," ++ small_watch ++ "}\n");
+            while (watchOf(&f).places.len != 2) {
+                try Fixture.turn(&f);
+                if (d.expired()) return error.TestTimeout;
+            }
+        } else {
+            try c.send("{\"id\":2,\"cmd\":\"unwatch_ram\"}\n");
+            while (f.engine.after_frame != null) {
+                try Fixture.turn(&f);
+                if (d.expired()) return error.TestTimeout;
+            }
+        }
+        for (from..f.engine.frame_number - gap) |_| try c.expect("\"skipped\":0,");
+        if (replace) {
+            try c.expect("{\"id\":2,\"ok\":true");
+            var r: RamReader = .{ .c = &c };
+            defer r.deinit();
+            const e = try r.event();
+            try testing.expectEqual(gap, e.skipped);
+            try testing.expectEqual(2, e.data.len);
+        } else {
+            var buf: [64]u8 = undefined;
+            try c.expect(try std.mem.print(&buf, "\"skipped\":{d}}}}}", .{gap}));
+        }
+    }
+}
+
+test "watch_ram: a place that is gone is null, and the others go on" {
+    var f: Fixture = undefined;
+    try f.init(.{ .system = .other, .core = &.{.{ .key = testcore.memory_map_key, .value = "on" }} });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"watch_ram\",\"reads\":[{{\"space\":\"bus\",\"addr\":0,\"len\":1}},{{\"space\":\"system_ram\",\"addr\":0,\"len\":1}}],\"on_change\":true}}", .{}, "\"data\":[\"AA==\",\"AA==\"]");
+    const ram = host.memory(lr.RETRO_MEMORY_SYSTEM_RAM).?;
+    const step_two = "{\"id\":2,\"cmd\":\"step\",\"n\":2}";
+    try host.sendTestMap(&.{.{ .ptr = ram.ptr, .start = 0x100, .len = 0x100 }});
+    try c.ask(step_two, "{\"event\":\"ram\",\"frame\":1,\"skipped\":0,\"data\":[null,\"AA==\"]}");
+    try c.expect("{\"id\":2,");
+    try host.sendTestMap(&.{.{ .ptr = ram.ptr, .len = 0x100 }});
+    try c.ask(step_two, "{\"event\":\"ram\",\"frame\":3,\"skipped\":0,\"data\":[\"AA==\",\"AA==\"]}");
+    try c.expect("{\"id\":2,");
+}
+
+test "watch_ram: no viewer, but told of the exit; a client that leaves takes its watch along" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    var a = try f.client();
+    try f.askf(&a, "{{\"id\":1,{s}}}", .{small_watch}, "\"ok\":true");
+    var b = try f.client();
+    defer b.close();
+    try f.askf(&b, "{{\"id\":1,{s}}}", .{small_watch}, "\"ok\":true");
+    a.close();
+    const d: wait.Deadline = .start(testing.io, "the watch to end");
+    while (f.i.watches[0] != null) {
+        try Fixture.turn(&f);
+        if (f.i.watches[0] != null) try d.tick();
+    }
+    try b.send("{\"id\":2,\"cmd\":\"step\",\"n\":1}\n");
+    try b.expect("{\"event\":\"ram\",\"frame\":1,");
+    try b.expect("{\"id\":2,");
+
+    var k = try f.client();
+    defer k.close();
+    try testing.expectEqual(0, f.i.watches[1].?.watch.skipped);
+    try k.ask("{\"id\":3,\"cmd\":\"kill\"}", "{\"id\":3,\"ok\":true,\"result\":{\"frame\":1}}");
+    f.stop(.kill);
+    try b.expect("{\"event\":\"exit\",\"reason\":\"kill\",\"frame\":1}");
+    try b.expectClosed();
 }
 
 test "grab_frame: the latest frame, the same over both transports" {

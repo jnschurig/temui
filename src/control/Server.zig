@@ -413,6 +413,14 @@ pub fn queueRam(s: *Server, ref: Ref, event: proto.Event) RamQueued {
         if (cl.dead) return .not_watching;
         if (cl.ram.waiting > max_ram_waiting) return .dropped;
     }
+    return s.appendRam(cl, event);
+}
+
+pub fn queueLastRam(s: *Server, ref: Ref, event: proto.Event) void {
+    if (s.watching(ref)) _ = s.appendRam(s.find(ref).?, event);
+}
+
+fn appendRam(s: *Server, cl: *Client, event: proto.Event) RamQueued {
     const start = cl.queuedEnd();
     var w = s.output(cl);
     const written = proto.writeEvent(&w.writer, event);
@@ -519,6 +527,7 @@ fn queued(s: *Server, cl: *Client, w: *Io.Writer.Allocating, written: Io.Writer.
     cl.out = w.toArrayList();
     written catch return outOfMemory(cl);
     cl.flush(s.gpa);
+    if (cl.dead) return;
     if (cl.unsent().len - cl.ram.waiting > proto.max_output) {
         log.warn("client {d} doesn't read its replies: disconnecting it", .{cl.number});
         cl.dead = true;
@@ -1170,6 +1179,18 @@ test "a watch ends when the client stops sending, or is being disconnected" {
     try testing.expect(!f.server.watching(half));
     try h.expect("\"frame\":2,");
     try h.expectClosed();
+}
+
+test "farewell: a watcher that is gone with events waiting is no trouble" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    const ref = f.watch(&a);
+    while (f.server.queueRam(ref, .{ .frame = testFrame(1) }) == .queued) {}
+    a.close();
+    f.server.farewell(testing.io, .{ .reason = .kill, .frame = 1 }, wait.default_timeout);
+    try testing.expect(f.find(a.number).?.dead);
 }
 
 test "farewell: attached clients hear why, all get what they are owed, then the end" {

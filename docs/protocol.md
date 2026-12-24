@@ -45,9 +45,9 @@ Both ways, one JSON object per line, in UTF-8, ended by `\n`.
 
 - A request line is at most 4 MiB. A longer one gets `line_too_long`, and the instance closes the connection.
 - Reply lines can be longer than that, up to 8 MiB.
-- A client that doesn't read is disconnected once 8 MiB of output are waiting for it. It never slows the game down.
+- A client that doesn't read is disconnected once 8 MiB of output are waiting for it, not counting [`ram` events](#watch_ram), which are dropped instead. It never slows the game down.
 - Up to 16 clients can be connected at once. One more gets `too_many_clients`, and is disconnected.
-- A client may shut down its sending side and still read: it gets the replies to everything it sent, then the connection closes. It stops being a [viewer](#attach) at that moment, though, so keep the sending side open to receive events.
+- A client may shut down its sending side and still read: it gets the replies to everything it sent, then the connection closes. It stops being a [viewer](#attach) at that moment, though, and its [watch](#watch_ram) ends, so keep the sending side open to receive events.
 
 ## Handshake
 
@@ -88,7 +88,7 @@ Opens the connection. `client`, optional, is a name for the instance's log.
 
 ```json
 {"id":1,"cmd":"hello","protocol":1,"client":"my-bot"}
-{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
 ```
 
 | Result field | |
@@ -309,6 +309,37 @@ Compares, reads and writes several places at once, between the same two frames. 
 - At least one entry is needed, and at most 256 in the three lists together, with at most 1 MiB of bytes; otherwise it is `invalid_request`.
 - Any entry that `read_ram` or `write_ram` would refuse refuses the whole command, with the same code. The message starts with the entry, such as `'writes'[2]`, counted from 0. Nothing is written then.
 
+### `watch_ram`
+
+Sends the bytes of chosen places to this connection after every frame the game runs, as [`ram` events](#ram), without further requests. It needs neither [`attach`](#attach) nor shared memory, and a watching connection isn't a viewer: it isn't in `viewers`, and doesn't keep others from a [`kill`](#kill). It gets the [`exit` event](#exit) too.
+
+| Field | |
+|---|---|
+| `reads` | A list of `space`, `addr` and `len`, as in `read_ram`: 1 to 256 entries of at least 1 byte, at most 64 KiB in all. |
+| `on_change` | Optional, default false: send an event only when a byte differs from the last values sent. |
+
+```json
+{"id":18,"cmd":"watch_ram","reads":[{"space":"bus","addr":8257536,"len":2},{"space":"save_ram","addr":0,"len":4}]}
+{"id":18,"ok":true,"result":{"frame":1560,"data":["AAE=","AAAAAA=="]}}
+```
+
+- The result has the values as they are now, one for each of `reads`. Every frame after it has its event, at any speed.
+- The events of a [`step`](#step)'s frames come before the `step`'s reply on the same connection.
+- An entry that `read_ram` would refuse refuses the command, with the same code. The message starts with the entry, such as `'reads'[2]`, counted from 0. An earlier watch goes on then.
+- A connection has one watch: another `watch_ram` replaces it. It ends with [`unwatch_ram`](#unwatch_ram), and when the client disconnects or shuts down its sending side.
+- Only frames send events. After a loaded state, a reset or a write, the next frame's event has the new values; **while the game is paused, read again** when you need the current ones.
+
+**A client that doesn't keep up misses events; it never slows the game down.** While more than 1 MiB of `ram` events waits for a client, further ones are dropped, and `skipped` in the next one says how many. Other replies don't count towards that, and a client isn't disconnected for `ram` events. One that must not miss any, however fast the game runs, pauses it and uses `step` with an `n` of 1, reading each event before the next `step`.
+
+### `unwatch_ram`
+
+Ends the watch. `skipped` is how many events were dropped since the last one sent, usually 0. Without a watch it does nothing.
+
+```json
+{"id":19,"cmd":"unwatch_ram"}
+{"id":19,"ok":true,"result":{"frame":1560,"skipped":0}}
+```
+
 ### `grab_frame`
 
 The last frame the game showed, as RGB24: three bytes a pixel, rows from the top, no padding. `transport` is `"shm"` (the default) or `"inline"`.
@@ -317,10 +348,10 @@ The last frame the game showed, as RGB24: three bytes a pixel, rows from the top
 - `inline` puts it into the reply, as base64 in `data`. That needs no shared memory, but costs far more. A frame too big for a reply line is `unsupported`.
 
 ```json
-{"id":18,"cmd":"grab_frame"}
-{"id":18,"ok":true,"result":{"transport":"shm","frame":1560,"width":256,"height":224,"slot":0,"seq":2}}
-{"id":19,"cmd":"grab_frame","transport":"inline"}
-{"id":19,"ok":true,"result":{"transport":"inline","frame":1560,"width":2,"height":1,"data":"/wAAAP8A"}}
+{"id":20,"cmd":"grab_frame"}
+{"id":20,"ok":true,"result":{"transport":"shm","frame":1560,"width":256,"height":224,"slot":0,"seq":2}}
+{"id":21,"cmd":"grab_frame","transport":"inline"}
+{"id":21,"ok":true,"result":{"transport":"inline","frame":1560,"width":2,"height":1,"data":"/wAAAP8A"}}
 ```
 
 Before the first frame it is `invalid_state`. `shm` is `unsupported` when `info`'s `transports` doesn't have it.
@@ -330,8 +361,8 @@ Before the first frame it is `invalid_state`. `shm` is `unsupported` when `info`
 Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game shows a new frame, at most `fps` times a second (0.001 to 240), and an [`exit` event](#exit) when the instance ends. Attaching again changes the rate.
 
 ```json
-{"id":20,"cmd":"attach","fps":60}
-{"id":20,"ok":true,"result":{"fps":60,"viewers":1}}
+{"id":22,"cmd":"attach","fps":60}
+{"id":22,"ok":true,"result":{"fps":60,"viewers":1}}
 ```
 
 `viewers` counts all attached connections, this one included. Viewers don't slow the game down: each has its own rate, and one that is behind gets the newest frame, not all it missed. `unsupported` when there is no shared memory.
@@ -341,8 +372,8 @@ Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game
 Changes the rate of an attached connection; `invalid_state` for one that isn't.
 
 ```json
-{"id":21,"cmd":"set_viewer_fps","fps":10}
-{"id":21,"ok":true,"result":{"fps":10,"viewers":1}}
+{"id":23,"cmd":"set_viewer_fps","fps":10}
+{"id":23,"ok":true,"result":{"fps":10,"viewers":1}}
 ```
 
 ### `detach`
@@ -350,8 +381,8 @@ Changes the rate of an attached connection; `invalid_state` for one that isn't.
 Ends the events. `viewers` is how many are left.
 
 ```json
-{"id":22,"cmd":"detach"}
-{"id":22,"ok":true,"result":{"viewers":0}}
+{"id":24,"cmd":"detach"}
+{"id":24,"ok":true,"result":{"viewers":0}}
 ```
 
 ### `kill`
@@ -359,10 +390,10 @@ Ends the events. `viewers` is how many are left.
 Ends the instance as a normal exit does, saving what it saves then. In the browser it closes the game, and the browser stays open.
 
 ```json
-{"id":23,"cmd":"kill"}
-{"id":23,"ok":false,"error":{"code":"in_use","message":"1 other client is watching it; send \"force\": true to end it anyway","viewers":1}}
-{"id":24,"cmd":"kill","force":true}
-{"id":24,"ok":true,"result":{"frame":1560}}
+{"id":25,"cmd":"kill"}
+{"id":25,"ok":false,"error":{"code":"in_use","message":"1 other client is watching it; send \"force\": true to end it anyway","viewers":1}}
+{"id":26,"cmd":"kill","force":true}
+{"id":26,"ok":true,"result":{"frame":1560}}
 ```
 
 While other connections are attached it is `in_use`, with their number in the error's `viewers`, unless `force` is true. **A script that owns its instance should always send `force`**, or a person who happens to be watching keeps it from cleaning up. Without `force` it is for tools that let a person end something others may be looking at.
@@ -371,7 +402,7 @@ The reply comes before the end. The connection closes once the instance has save
 
 ## Events
 
-Lines with an `event` and no `id`, sent only to [attached](#attach) connections, between replies.
+Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#attach) connections, `ram` to those with a [watch](#watch_ram), and `exit` to both.
 
 ### `frame`
 
@@ -380,6 +411,24 @@ The game shows a new frame, and it is in shared memory: the fields are those of 
 ```json
 {"event":"frame","transport":"shm","frame":1561,"width":256,"height":224,"slot":1,"seq":2}
 ```
+
+### `ram`
+
+The watched bytes right after a frame, all from that same frame.
+
+```json
+{"event":"ram","frame":1561,"skipped":0,"data":["AQE=","AAAAAA=="]}
+{"event":"ram","frame":1575,"skipped":13,"data":["AgE=",null]}
+```
+
+| Field | |
+|---|---|
+| `frame` | The frame that has just run. |
+| `skipped` | How many events were dropped between the last one sent and this one, because the client was [behind](#watch_ram). It counts those of a watch that this one replaced too. |
+| `data` | One entry for each of `reads`, in base64; null for a place that can't be read any more. |
+
+- When events were dropped and no frame follows, because the game is paused or ends, one more event comes as soon as there is room: with the last frame's number, the values as they are then, and `skipped`, which counts that frame's own event too. It may come after the reply to the `step` that ran the frames, and it comes before `exit`.
+- With `on_change`, the first event after dropped ones is sent even if the values equal the last ones sent, and until then every frame counts as dropped.
 
 ### `exit`
 

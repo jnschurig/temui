@@ -19,6 +19,8 @@ pub const max_request = 4 * 1024 * 1024;
 pub const max_output = 8 * 1024 * 1024;
 pub const max_ram = 1024 * 1024;
 pub const max_batch = 256;
+pub const max_watch_reads = 256;
+pub const max_watch_bytes = 64 * 1024;
 pub const max_step = 1_000_000;
 pub const max_fps: f64 = 240;
 
@@ -36,6 +38,8 @@ pub const Command = enum {
     read_ram,
     write_ram,
     batch_ram,
+    watch_ram,
+    unwatch_ram,
     grab_frame,
     attach,
     set_viewer_fps,
@@ -248,6 +252,8 @@ pub const Args = union(Command) {
     read_ram: RamRead,
     write_ram: RamBytes,
     batch_ram: BatchRam,
+    watch_ram: WatchRam,
+    unwatch_ram: Empty,
     grab_frame: struct { transport: Transport = .shm },
     attach: Fps,
     set_viewer_fps: Fps,
@@ -295,6 +301,31 @@ pub const BatchRam = struct {
         if (entries > max_batch) return std.fmt.comptimePrint("'expect', 'reads' and 'writes' can have at most {d} entries in all", .{max_batch});
         if (bytes > max_ram) return std.fmt.comptimePrint("'expect', 'reads' and 'writes' can have at most {d} bytes in all", .{max_ram});
         return null;
+    }
+};
+
+pub const WatchRam = struct {
+    reads: []const WatchRead,
+    on_change: bool = false,
+
+    pub fn check(a: WatchRam) ?[]const u8 {
+        if (a.reads.len == 0) return "give at least one entry in 'reads'";
+        if (a.reads.len > max_watch_reads) return std.fmt.comptimePrint("'reads' can have at most {d} entries", .{max_watch_reads});
+        var bytes: u64 = 0;
+        for (a.reads) |e| bytes += e.len;
+        if (bytes > max_watch_bytes) return std.fmt.comptimePrint("'reads' can have at most {d} bytes in all", .{max_watch_bytes});
+        return null;
+    }
+};
+
+pub const WatchRead = struct {
+    space: []const u8,
+    addr: u64,
+    len: u64,
+
+    pub fn check(a: WatchRead) ?[]const u8 {
+        if (a.len >= 1 and a.len <= max_watch_bytes) return null;
+        return std.fmt.comptimePrint("field 'len' must be from 1 to {d}", .{max_watch_bytes});
     }
 };
 
@@ -657,6 +688,8 @@ pub const Result = union(Command) {
     read_ram: struct { frame: u64, data: Bytes },
     write_ram: At,
     batch_ram: Batch,
+    watch_ram: struct { frame: u64, data: []const ?Bytes },
+    unwatch_ram: struct { frame: u64, skipped: u64 },
     grab_frame: Grab,
     attach: Viewing,
     set_viewer_fps: Viewing,
@@ -677,11 +710,18 @@ pub const ExitReason = enum {
     @"error",
 };
 
-pub const EventKind = enum { frame, exit };
+pub const EventKind = enum { frame, ram, exit };
 
 pub const Event = union(EventKind) {
     frame: ShmFrame,
+    ram: Ram,
     exit: Exit,
+};
+
+pub const Ram = struct {
+    frame: u64,
+    skipped: u64,
+    data: []const ?Bytes,
 };
 
 pub const Exit = struct { reason: ExitReason, frame: u64 };
@@ -844,6 +884,9 @@ test "every command's request: its wire form, and back" {
             .writes = &.{.{ .space = "bus", .addr = 4, .data = .{ .bytes = "\xff" } }},
         } }, "\"batch_ram\",\"expect\":[{\"space\":\"bus\",\"addr\":1,\"data\":\"AQ==\"}],\"reads\":[{\"space\":\"save_ram\",\"addr\":0,\"len\":2},{\"space\":\"rom\",\"addr\":3,\"len\":0}],\"writes\":[{\"space\":\"bus\",\"addr\":4,\"data\":\"/w==\"}]" },
         .{ .{ .batch_ram = .{ .writes = &.{.{ .space = "bus", .addr = 4, .data = .{ .bytes = "" } }} } }, "\"batch_ram\",\"writes\":[{\"space\":\"bus\",\"addr\":4,\"data\":\"\"}]" },
+        .{ .{ .watch_ram = .{ .reads = &.{ .{ .space = "bus", .addr = 1, .len = 2 }, .{ .space = "rom", .addr = 0, .len = 4 } } } }, "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":1,\"len\":2},{\"space\":\"rom\",\"addr\":0,\"len\":4}],\"on_change\":false" },
+        .{ .{ .watch_ram = .{ .reads = &.{.{ .space = "bus", .addr = 1, .len = 2 }}, .on_change = true } }, "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":1,\"len\":2}],\"on_change\":true" },
+        .{ .{ .unwatch_ram = .{} }, "\"unwatch_ram\"" },
         .{ .{ .grab_frame = .{ .transport = .@"inline" } }, "\"grab_frame\",\"transport\":\"inline\"" },
         .{ .{ .attach = .{ .fps = 60 } }, "\"attach\",\"fps\":60" },
         .{ .{ .set_viewer_fps = .{ .fps = 0.5 } }, "\"set_viewer_fps\",\"fps\":0.5" },
@@ -874,7 +917,7 @@ test "request fields: other forms and defaults" {
 }
 
 test "the checked commands are these, each with a check the decoder can see" {
-    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .batch_ram, .attach, .set_viewer_fps });
+    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps });
     inline for (comptime std.enums.values(Command)) |cmd|
         try testing.expectEqual(checked.contains(cmd), @hasDecl(@FieldType(Args, @tagName(cmd)), "check"));
 }
@@ -917,6 +960,11 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"batch_ram\",\"writes\":[{\"id\":1,\"space\":\"bus\",\"addr\":0,\"data\":\"\"}]", "'writes'[0]: unknown field 'id'" },
         .{ "\"batch_ram\",\"writes\":[{\"space\":\"bus\",\"addr\":0,\"data\":\"\"}],\"read\":[]", "unknown field 'read'" },
         .{ "\"batch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1}],\"writes\":1", "field 'writes' must be a list of objects" },
+        .{ "\"watch_ram\"", "missing field 'reads'" },
+        .{ "\"watch_ram\",\"reads\":[]", "give at least one entry in 'reads'" },
+        .{ "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1},{\"space\":\"bus\",\"addr\":0,\"len\":0}]", "'reads'[1]: field 'len' must be from 1 to 65536" },
+        .{ "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":65537}]", "'reads'[0]: field 'len' must be from 1 to 65536" },
+        .{ "\"watch_ram\",\"reads\":[{\"space\":\"bus\",\"addr\":0,\"len\":1}],\"on_change\":1", "field 'on_change' must be true or false" },
         .{ "\"grab_frame\",\"transport\":\"tcp\"", "field 'transport' must be \"shm\" or \"inline\"" },
         .{ "\"attach\",\"fps\":0", "field 'fps' must be from 0.001 to 240" },
         .{ "\"attach\",\"fps\":241", "field 'fps' must be from 0.001 to 240" },
@@ -961,6 +1009,19 @@ test "a batch's limits count all three lists" {
         .{ .{ .reads = &.{most}, .expect = &.{byte} }, null },
         .{ .{ .reads = &.{most}, .expect = &.{byte}, .writes = &.{byte} }, too_big },
     }) |c| try testing.expectEqualDeep(c[1], c[0].check());
+}
+
+test "a watch's limits" {
+    const one: WatchRead = .{ .space = "bus", .addr = 0, .len = 1 };
+    const reads: [max_watch_reads + 1]WatchRead = @splat(one);
+    const most: WatchRead = .{ .space = "bus", .addr = 0, .len = max_watch_bytes - 1 };
+    const Case = struct { []const WatchRead, ?[]const u8 };
+    for ([_]Case{
+        .{ reads[1..], null },
+        .{ &reads, "'reads' can have at most 256 entries" },
+        .{ &.{ most, one }, null },
+        .{ &.{ most, one, one }, "'reads' can have at most 65536 bytes in all" },
+    }) |c| try testing.expectEqualDeep(c[1], (WatchRam{ .reads = c[0] }).check());
 }
 
 test "a state's path, name or slot" {
@@ -1072,6 +1133,8 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .write_ram = .{ .frame = 3 } }, "{\"frame\":3}" },
         .{ .{ .batch_ram = .{ .frame = 3, .matched = true, .data = &.{ .{ .bytes = "\x00\x01" }, .{ .bytes = "" } } } }, "{\"frame\":3,\"matched\":true,\"data\":[\"AAE=\",\"\"]}" },
         .{ .{ .batch_ram = .{ .frame = 3, .matched = false } }, "{\"frame\":3,\"matched\":false}" },
+        .{ .{ .watch_ram = .{ .frame = 3, .data = &.{.{ .bytes = "\x00\x01" }} } }, "{\"frame\":3,\"data\":[\"AAE=\"]}" },
+        .{ .{ .unwatch_ram = .{ .frame = 3, .skipped = 2 } }, "{\"frame\":3,\"skipped\":2}" },
         .{ .{ .grab_frame = .{ .shm = test_shm } }, "{\"transport\":\"shm\",\"frame\":60,\"width\":256,\"height\":224,\"slot\":1,\"seq\":12}" },
         .{ .{ .grab_frame = .{ .@"inline" = .{ .frame = 60, .width = 1, .height = 1, .data = .{ .bytes = "\x01\x02\x03" } } } }, "{\"transport\":\"inline\",\"frame\":60,\"width\":1,\"height\":1,\"data\":\"AQID\"}" },
         .{ .{ .attach = .{ .fps = 60, .viewers = 1 } }, "{\"fps\":60,\"viewers\":1}" },
@@ -1127,6 +1190,7 @@ test "events: their wire form, and back" {
     const a = arena.allocator();
     for ([_]struct { Event, []const u8 }{
         .{ .{ .frame = test_shm }, "{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":60,\"width\":256,\"height\":224,\"slot\":1,\"seq\":12}\n" },
+        .{ .{ .ram = .{ .frame = 61, .skipped = 2, .data = &.{ .{ .bytes = "\x00\x01" }, null } } }, "{\"event\":\"ram\",\"frame\":61,\"skipped\":2,\"data\":[\"AAE=\",null]}\n" },
         .{ .{ .exit = .{ .reason = .frame_limit, .frame = 600 } }, "{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":600}\n" },
         .{ .{ .exit = .{ .reason = .@"error", .frame = 0 } }, "{\"event\":\"exit\",\"reason\":\"error\",\"frame\":0}\n" },
     }) |c| {
