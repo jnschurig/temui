@@ -39,6 +39,13 @@ echo "stress: $runs runs of $shards shards, ${limit}s limit each, $cpus busy loo
 # The test runner prints "i/N name..." then OK, SKIP or FAIL (stderr not a
 # tty). The last started test is the one a hang or crash happened in.
 last_started() { grep -E '^[0-9]+/[0-9]+ ' "$1" | tail -1 | sed -E 's/^[0-9]+\/[0-9]+ //; s/\.\.\..*$//'; }
+failed_tests() {
+  awk '
+    /^[0-9]+\/[0-9]+ / { name = $0; sub(/^[0-9]+\/[0-9]+ /, "", name); sub(/\.\.\..*$/, "", name) }
+    /FAIL \([A-Za-z0-9_]+\)$/ { print name }
+  ' "$1"
+}
+leaks_and_logged_errors() { grep -E '^[0-9]+ (errors were logged|tests leaked memory)\.$' "$1"; }
 # A crash the runner's handler then hung in shows as a hang; say so.
 crash_note() { grep -qE 'Segmentation fault|panic|Illegal instruction|Bus error' "$1" && echo " after a crash: $(grep -m1 -E 'Segmentation fault|panic|Illegal instruction|Bus error' "$1" | sed -E 's/^.*\.\.\.//')"; }
 
@@ -74,9 +81,10 @@ run_shard() {
   if [ -e "$log.timeout" ]; then
     line="hang: $(last_started "$log") (killed after ${limit}s)$(crash_note "$log")"
   elif [ "$status" -ne 0 ]; then
-    fails=$(sed -nE 's/^[0-9]+\/[0-9]+ (.*)\.\.\.FAIL.*$/\1/p' "$log")
+    fails=$(failed_tests "$log")
+    [ -n "$fails" ] || fails=$(leaks_and_logged_errors "$log")
     if [ -n "$fails" ]; then
-      line=$(printf 'fail: %s\n' "$fails")
+      line="fail: ${fails//$'\n'/$'\n'fail: }"
     else
       line="crash (exit $status): $(last_started "$log")"
     fi

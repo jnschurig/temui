@@ -168,12 +168,31 @@ static int protected_wrapper(lua_State *L)
    return after_protected(L, LUA_OK, 0);
 }
 
+static int handler_until_stopped(lua_State *L)
+{
+   if (ctx_of(L)->stopped) return 1;
+   lua_pushvalue(L, lua_upvalueindex(2));
+   lua_insert(L, 1);
+   lua_call(L, lua_gettop(L) - 1, 1);
+   return 1;
+}
+
+static int xpcall_wrapper(lua_State *L)
+{
+   luaL_checktype(L, 2, LUA_TFUNCTION);
+   lua_pushvalue(L, lua_upvalueindex(1));
+   lua_pushvalue(L, 2);
+   lua_pushcclosure(L, handler_until_stopped, 2);
+   lua_replace(L, 2);
+   return protected_wrapper(L);
+}
+
 /* Replaces t[name] (t at the top of the stack) with its wrapper. */
-static void wrap_protected(lua_State *L, run_ctx *c, const char *name)
+static void wrap_protected(lua_State *L, run_ctx *c, const char *name, lua_CFunction wrapper)
 {
    lua_pushlightuserdata(L, c);
    lua_getfield(L, -2, name);
-   lua_pushcclosure(L, protected_wrapper, 2);
+   lua_pushcclosure(L, wrapper, 2);
    lua_setfield(L, -2, name);
 }
 
@@ -444,12 +463,12 @@ static int protected_main(lua_State *L)
    restrict_require(L, c);
 
    lua_pushglobaltable(L);
-   wrap_protected(L, c, "pcall");
-   wrap_protected(L, c, "xpcall");
+   wrap_protected(L, c, "pcall", protected_wrapper);
+   wrap_protected(L, c, "xpcall", xpcall_wrapper);
    lua_pop(L, 1);
    lua_getglobal(L, "coroutine");
-   wrap_protected(L, c, "resume");
-   wrap_protected(L, c, "close");
+   wrap_protected(L, c, "resume", protected_wrapper);
+   wrap_protected(L, c, "close", protected_wrapper);
    lua_pop(L, 1);
    /* debug.sethook could remove the time budget's hook. */
    lua_getglobal(L, "debug");

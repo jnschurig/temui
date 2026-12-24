@@ -490,7 +490,7 @@ test "precompiled chunks are refused" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const msg = try expectFailed(try runSource(arena.allocator(), "\x1bLua\x55\x00"));
-    try testing.expect(std.mem.find(u8, msg, "binary") != null);
+    try testing.expect(std.mem.find(u8, msg, "attempt to load a binary chunk") != null);
 }
 
 test "an endless loop stops at the budget" {
@@ -502,6 +502,11 @@ test "an endless loop stops at the budget" {
         "while true do pcall(function() while true do end end) end",
         "local co = coroutine.create(function() while true do end end)\nwhile true do coroutine.resume(co) end",
         "if debug.sethook then debug.sethook() end\nwhile true do end",
+        "local function spin() while true do end end\nwhile true do xpcall(spin, print) end",
+        "xpcall(error, function() while true do end end)",
+        "xpcall(function() while true do end end, function() while true do end end)",
+        "local spin = setmetatable({}, { __close = function() while true do end end })\nwhile true do\n  local co = coroutine.create(function() local x <close> = spin; coroutine.yield() end)\n  coroutine.resume(co)\n  coroutine.close(co)\nend",
+        "error(setmetatable({}, { __tostring = function() while true do end end }))",
     };
     for (cases) |src| {
         const res = try run(testing.io, a, .{ .source = src, .name = "config.lua", .budget = .fromMilliseconds(100) });
@@ -509,6 +514,23 @@ test "an endless loop stops at the budget" {
         try testing.expect(std.mem.startsWith(u8, msg, "config.lua:"));
         try testing.expect(std.mem.find(u8, msg, "100 ms limit") != null);
     }
+}
+
+test "xpcall passes arguments on and returns what its handler makes of the error" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const v = try expectValue(try runSource(arena.allocator(),
+        \\local function handler(m) return "handled " .. m end
+        \\return { { xpcall(error, handler, "x", 0) }, { xpcall(math.max, handler, 1, 3) }, { pcall(xpcall, error) } }
+    ));
+    const failed = v.table[0].value.table;
+    try testing.expectEqual(false, failed[0].value.boolean);
+    try testing.expectEqualStrings("handled x", failed[1].value.string);
+    const worked = v.table[1].value.table;
+    try testing.expectEqual(true, worked[0].value.boolean);
+    try testing.expectEqual(3, worked[1].value.integer);
+    const no_handler = v.table[2].value.table;
+    try testing.expectEqual(false, no_handler[0].value.boolean);
 }
 
 test "print, io.write and io.stdout land in the output" {
@@ -577,6 +599,10 @@ test "require finds sibling modules and nothing else" {
 
     const bad = try expectFailed(try run(testing.io, a, .{ .source = "require('theme.bad')", .name = "config.lua", .module_dir = dir }));
     try testing.expect(std.mem.startsWith(u8, bad, "theme/bad.lua:3: "));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "compiled.lua", .data = "\x1bLua\x55\x00" });
+    const compiled = try expectFailed(try run(testing.io, a, .{ .source = "require('compiled')", .name = "config.lua", .module_dir = dir }));
+    try testing.expect(std.mem.find(u8, compiled, "attempt to load a binary chunk") != null);
 
     for ([_][]const u8{ "require('..keys')", "require('/etc/passwd')", "require('a\\\\b')" }) |src| {
         const m = try expectFailed(try run(testing.io, a, .{ .source = src, .name = "config.lua", .module_dir = dir }));
