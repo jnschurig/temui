@@ -174,14 +174,10 @@ pub fn get(
         return err;
     };
 
-    const U = union(enum) {
-        done: GetError!Result,
-        tick: Io.Cancelable!void,
-    };
     var live: Live = .{};
-    var buf: [2]U = undefined;
-    var sel: Io.Select(U) = .init(f.io, &buf);
-    defer sel.cancelDiscard();
+    var buf: [2]Event = undefined;
+    var sel: Io.Select(Event) = .init(f.io, &buf);
+    defer finishTask(&sel);
     sel.concurrent(.done, run, .{ f, url, sink, max_bytes, &live, diag }) catch {
         diag.set("{f}: cannot start the download task", .{text.redacted(url)});
         return error.ConcurrencyUnavailable;
@@ -204,8 +200,7 @@ pub fn get(
             .done => |r| return r,
             .tick => {
                 if (f.opts.cancel) |c| if (c.load(.acquire)) {
-                    // Wait for the task to finish before returning.
-                    sel.cancelDiscard();
+                    finishTask(&sel);
                     log.info("{f}: canceled", .{text.redacted(url)});
                     return error.Canceled;
                 };
@@ -218,8 +213,7 @@ pub fn get(
                 const connected = live.connected.load(.acquire);
                 const limit = if (connected) f.opts.stall_timeout else f.opts.connect_timeout;
                 if (since.durationTo(now).nanoseconds > limit.nanoseconds) {
-                    // Wait for the task to finish before writing `diag`.
-                    sel.cancelDiscard();
+                    finishTask(&sel);
                     const ms = limit.toMilliseconds();
                     if (connected) {
                         diag.set("{f}: no data for {d} ms (stall timeout)", .{ text.redacted(url), ms });
@@ -242,6 +236,15 @@ pub fn get(
             },
         }
     }
+}
+
+const Event = union(enum) {
+    done: GetError!Result,
+    tick: Io.Cancelable!void,
+};
+
+fn finishTask(sel: *Io.Select(Event)) void {
+    sel.cancelDiscard();
 }
 
 fn sleepTick(io: Io) Io.Cancelable!void {
@@ -414,7 +417,7 @@ fn parseHttpDate(s: []const u8) ?u64 {
     const mm = std.fmt.parseInt(u8, time[3..5], 10) catch return null;
     const ss = std.fmt.parseInt(u8, time[6..8], 10) catch return null;
     if (year < 1970 or day < 1 or day > 31 or hh > 23 or mm > 59 or ss > 60) return null;
-    // Days from civil (Howard Hinnant), for dates from 1970.
+    // https://howardhinnant.github.io/date_algorithms.html#days_from_civil
     const y: i64 = @as(i64, year) - @intFromBool(month <= 2);
     const era = @divFloor(y, 400);
     const yoe = y - era * 400;

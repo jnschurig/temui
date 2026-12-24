@@ -386,6 +386,27 @@ test "install: signature failures are fatal, even with --allow-unsigned" {
     }
 }
 
+test "install: a library is loaded only after its signature passes" {
+    var h: Harness = undefined;
+    h.init(true);
+    defer h.deinit();
+    try h.serve(signed_platform);
+    var lbuf: catalog.LibNameBuf = undefined;
+    const lib = libFile(&h, &lbuf);
+    const unloadable = "not a library";
+    h.served.route(test_core, "zip").response.ok.body = try h.served.zip(lib, unloadable);
+
+    try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
+    try expectContains(h.err.written(), " does not match its signature (sha256 ");
+    try h.expectFiles(&.{});
+
+    h.reset();
+    h.served.route(test_core, "sig").response.ok.body = try h.served.signed(lib, unloadable, build_time);
+    try expectCode(&h, 1, try commands.install(&h.ctx, &.{test_core}, .{}));
+    try expectContains(h.err.written(), "the post-install check failed: ");
+    try h.expectFiles(&.{});
+}
+
 test "install: a core the buildbot doesn't build, with the system's alternative" {
     var h: Harness = undefined;
     h.init(true);

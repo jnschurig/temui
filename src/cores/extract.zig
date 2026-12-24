@@ -142,6 +142,7 @@ test "exact name match among decoys" {
     defer tmp.cleanup();
     try writeZip(tmp.dir, "a.zip", &.{
         .{ .name = "../snes9x_libretro.so", .data = "evil1" },
+        .{ .name = "../s9x_libretro.so", .data = "evil4" },
         .{ .name = "x/snes9x_libretro.so", .data = "evil2", .method = .deflate },
         .{ .name = "snes9x_libretro.so", .data = "real", .method = .deflate },
         .{ .name = "snes9x_libretro.sox", .data = "evil3" },

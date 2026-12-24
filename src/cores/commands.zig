@@ -246,97 +246,128 @@ fn fetchCore(r: *Run, core: []const u8, system: ?catalog.System) !Fetched {
     const zip_url = try gpa.print("{s}/{s}/latest/{s}.zip", .{ ctx.source.base_url, dir, lib_name });
     errdefer gpa.free(zip_url);
 
-    // 1. The zip, to a temporary file that is always deleted.
-    var zbuf: [@sizeOf(catalog.LibNameBuf) + ".zip".len]u8 = undefined;
-    const zip_name = std.mem.print(&zbuf, "{s}.zip", .{lib_name}) catch unreachable;
-    var zip_tmp = try r.store.createTemp(zip_name);
-    defer zip_tmp.discard();
-    log.info("downloading {f}", .{text.redacted(zip_url)});
-    const last_modified = blk: {
-        var wbuf: [64 * 1024]u8 = undefined;
-        var fw = zip_tmp.file.writer(ctx.io, &wbuf);
-        var diag: Fetcher.Diagnostic = .{};
-        const progress: ?Fetcher.Progress = if (ctx.counters) |c|
-            .{ .counters = c }
-        else if (ctx.stderr_tty)
-            .{ .line = .{ .out = ctx.err, .label = zip_name } }
-        else
-            null;
-        const res = r.fetcher.get(zip_url, &fw.interface, ctx.source.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            error.SinkFailed => return fw.err orelse err,
-            else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
-        };
-        if (res.status == .not_found) {
-            const alt: ?[]const u8 = if (system) |sys| sys.alternative() else null;
-            if (alt != null and !std.mem.eql(u8, alt.?, core))
-                return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.source.platform.name(), alt.? });
-            return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot", .{ core, ctx.source.platform.name() });
-        }
-        fw.interface.flush() catch return fw.err.?;
-        break :blk res.last_modified;
-    };
-    try zip_tmp.close();
+    var zip = try download(r, core, system, lib_name, zip_url);
+    defer zip.file.discard();
     try checkCanceled(ctx);
 
-    // 2. Only the entry named `lib_name`, to a temporary library.
-    var lib_tmp = try r.store.createTemp(lib_name);
-    errdefer lib_tmp.discard();
-    const ex = blk: {
-        const zip_file = try r.store.dir.openFile(ctx.io, zip_tmp.name(), .{});
-        defer zip_file.close(ctx.io);
-        var rbuf: [16 * 1024]u8 = undefined;
-        var zr = zip_file.reader(ctx.io, &rbuf);
-        var wbuf: [64 * 1024]u8 = undefined;
-        var lw = lib_tmp.file.writer(ctx.io, &wbuf);
-        break :blk extract.extractEntry(&zr, lib_name, &lw.interface, ctx.source.limits.lib_bytes) catch |err| switch (err) {
-            error.Canceled => return err,
-            error.WriteFailed => return lw.err orelse err,
-            error.EntryMissing => return log_mod.report(.cores, ctx.err, "{s}: {f} has no {s}", .{ core, text.redacted(zip_url), lib_name }),
-            error.TooLarge => return log_mod.report(.cores, ctx.err, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.source.limits.lib_bytes }),
-            else => return log_mod.report(.cores, ctx.err, "{s}: {f} is not a usable zip archive ({t})", .{ core, text.redacted(zip_url), err }),
-        };
-    };
-    log.info("extracted {s}: {d} bytes, sha256 {s}", .{ lib_name, ex.size, &pin_mod.hexHash(ex.sha256) });
-
+    var lib = try extractLib(r, core, lib_name, zip_url, zip);
+    errdefer lib.file.discard();
     try checkCanceled(ctx);
 
-    // 3. The signature, where the buildbot signs.
-    var build_time = last_modified;
-    var key_id: ?[8]u8 = null;
-    if (ctx.source.platform.signed()) {
-        var sig_buf: [max_sig_bytes]u8 = undefined;
-        if (try fetchSig(r, core, lib_name, &sig_buf)) |v| {
-            try verifySig(ctx, core, lib_name, v, ex.sha256);
-            key_id = v.key_id;
-            build_time = v.build_time;
-        }
-    } else if (!r.unsigned_note_shown) {
-        r.unsigned_note_shown = true;
-        try ctx.err.print("temui: note: {s}\n", .{macos_note});
-        log.info("{s}", .{macos_note});
-    }
-
-    // 4. The post-install check, only after the signature passed.
+    const trusted = try trust(r, core, lib_name, lib, zip.last_modified);
     try checkCanceled(ctx);
-    try lib_tmp.close();
-    const lib_path = try r.store.pathOf(gpa, lib_tmp.name());
-    defer gpa.free(lib_path);
-    var hd: host.Diagnostic = .{};
-    const info = host.probe(gpa, ctx.io, lib_path, &hd) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return log_mod.report(.cores, ctx.err, "{s}: the post-install check failed: {s}", .{ core, hd.message() }),
-    };
-    log.info("{s}: probed {f} {f}", .{ core, text.sanitized(info.library_name), text.sanitized(info.library_version) });
 
+    const info = try probe(r, core, trusted);
     return .{
-        .lib = lib_tmp,
-        .hash = ex.sha256,
-        .build_time = build_time,
-        .key_id = key_id,
+        .lib = trusted.file,
+        .hash = trusted.sha256,
+        .build_time = trusted.build_time,
+        .key_id = trusted.key_id,
         .info = info,
         .url = zip_url,
     };
+}
+
+const Zip = struct {
+    file: store_mod.Temp,
+    last_modified: ?u64,
+};
+
+const UntrustedLib = struct {
+    file: store_mod.Temp,
+    sha256: [32]u8,
+};
+
+const TrustedLib = struct {
+    file: store_mod.Temp,
+    sha256: [32]u8,
+    build_time: ?u64,
+    key_id: ?[8]u8,
+};
+
+fn download(r: *Run, core: []const u8, system: ?catalog.System, lib_name: []const u8, url: []const u8) !Zip {
+    const ctx = r.ctx;
+    var name_buf: [@sizeOf(catalog.LibNameBuf) + ".zip".len]u8 = undefined;
+    const zip_name = std.mem.print(&name_buf, "{s}.zip", .{lib_name}) catch unreachable;
+    var file = try r.store.createTemp(zip_name);
+    errdefer file.discard();
+    log.info("downloading {f}", .{text.redacted(url)});
+
+    var wbuf: [64 * 1024]u8 = undefined;
+    var fw = file.file.writer(ctx.io, &wbuf);
+    var diag: Fetcher.Diagnostic = .{};
+    const progress: ?Fetcher.Progress = if (ctx.counters) |c|
+        .{ .counters = c }
+    else if (ctx.stderr_tty)
+        .{ .line = .{ .out = ctx.err, .label = zip_name } }
+    else
+        null;
+    const res = r.fetcher.get(url, &fw.interface, ctx.source.limits.zip_bytes, progress, &diag) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        error.SinkFailed => return fw.err orelse err,
+        else => return log_mod.report(.cores, ctx.err, "{s}: {s}", .{ core, diag.message() }),
+    };
+    if (res.status == .not_found) {
+        const alt: ?[]const u8 = if (system) |sys| sys.alternative() else null;
+        if (alt != null and !std.mem.eql(u8, alt.?, core))
+            return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot; try: temui core install {s}", .{ core, ctx.source.platform.name(), alt.? });
+        return log_mod.report(.cores, ctx.err, "{s} is not available for {s} on the buildbot", .{ core, ctx.source.platform.name() });
+    }
+    fw.interface.flush() catch return fw.err.?;
+    try file.close();
+    return .{ .file = file, .last_modified = res.last_modified };
+}
+
+fn extractLib(r: *Run, core: []const u8, lib_name: []const u8, zip_url: []const u8, zip: Zip) !UntrustedLib {
+    const ctx = r.ctx;
+    var file = try r.store.createTemp(lib_name);
+    errdefer file.discard();
+    const zip_file = try r.store.dir.openFile(ctx.io, zip.file.name(), .{});
+    defer zip_file.close(ctx.io);
+    var rbuf: [16 * 1024]u8 = undefined;
+    var zr = zip_file.reader(ctx.io, &rbuf);
+    var wbuf: [64 * 1024]u8 = undefined;
+    var lw = file.file.writer(ctx.io, &wbuf);
+    const ex = extract.extractEntry(&zr, lib_name, &lw.interface, ctx.source.limits.lib_bytes) catch |err| switch (err) {
+        error.Canceled => return err,
+        error.WriteFailed => return lw.err orelse err,
+        error.EntryMissing => return log_mod.report(.cores, ctx.err, "{s}: {f} has no {s}", .{ core, text.redacted(zip_url), lib_name }),
+        error.TooLarge => return log_mod.report(.cores, ctx.err, "{s}: {s} in {f} is larger than {d} bytes; refusing", .{ core, lib_name, text.redacted(zip_url), ctx.source.limits.lib_bytes }),
+        else => return log_mod.report(.cores, ctx.err, "{s}: {f} is not a usable zip archive ({t})", .{ core, text.redacted(zip_url), err }),
+    };
+    log.info("extracted {s}: {d} bytes, sha256 {s}", .{ lib_name, ex.size, &pin_mod.hexHash(ex.sha256) });
+    try file.close();
+    return .{ .file = file, .sha256 = ex.sha256 };
+}
+
+fn trust(r: *Run, core: []const u8, lib_name: []const u8, lib: UntrustedLib, last_modified: ?u64) !TrustedLib {
+    const ctx = r.ctx;
+    const unsigned: TrustedLib = .{ .file = lib.file, .sha256 = lib.sha256, .build_time = last_modified, .key_id = null };
+    if (!ctx.source.platform.signed()) {
+        if (!r.unsigned_note_shown) {
+            r.unsigned_note_shown = true;
+            try ctx.err.print("temui: note: {s}\n", .{macos_note});
+            log.info("{s}", .{macos_note});
+        }
+        return unsigned;
+    }
+    var sig_buf: [max_sig_bytes]u8 = undefined;
+    const v = try fetchSig(r, core, lib_name, &sig_buf) orelse return unsigned;
+    try verifySig(ctx, core, lib_name, v, lib.sha256);
+    return .{ .file = lib.file, .sha256 = lib.sha256, .build_time = v.build_time, .key_id = v.key_id };
+}
+
+fn probe(r: *Run, core: []const u8, lib: TrustedLib) !host.ProbeInfo {
+    const ctx = r.ctx;
+    const path = try r.store.pathOf(ctx.gpa, lib.file.name());
+    defer ctx.gpa.free(path);
+    var diag: host.Diagnostic = .{};
+    const info = host.probe(ctx.gpa, ctx.io, path, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return log_mod.report(.cores, ctx.err, "{s}: the post-install check failed: {s}", .{ core, diag.message() }),
+    };
+    log.info("{s}: probed {f} {f}", .{ core, text.sanitized(info.library_name), text.sanitized(info.library_version) });
+    return info;
 }
 
 /// `Canceled` once `ctx.source.fetch.cancel` is set (install on launch), between

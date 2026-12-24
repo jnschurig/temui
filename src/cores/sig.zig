@@ -45,9 +45,7 @@ fn key(comptime id_hex: *const [16]u8, comptime sec1: [65]u8) Key {
     return .{ .id = id, .sec1 = sec1 };
 }
 
-/// libretro's two public signing keys, current first (key 2 is the standby,
-/// so a rotation keeps working). Data only: copied from RetroArch's
-/// `core_signing_keys.h`, no code.
+// https://github.com/libretro/RetroArch/blob/master/core_signing_keys.h
 pub const libretro_keys = [_]Key{
     key("d28989b6af403a92", .{
         0x04, 0xf5, 0x34, 0x74, 0x8b, 0x00, 0x9c, 0x94, 0x2e, 0xc7, 0x6a, 0x9a,
