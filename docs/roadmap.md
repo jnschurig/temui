@@ -46,7 +46,7 @@ Spike items (02, and the spikes inside 07, 12 and 15) exist to retire risks befo
 | 26 | [Status line truncation](roadmap/26-status-line-truncation.md) | next | 06 | ☐ |
 | 27 | [Lua scripting API](roadmap/27-lua-scripting-api.md) | later | 10, 12, 29 | ☐ |
 | 28 | [First-run config offer](roadmap/28-first-run-config-offer.md) | next | 10, 11 | ☐ |
-| 29 | [Memory by bus address](roadmap/29-memory-bus-addressing.md) | next | 12 | ☐ |
+| 29 | [Memory by bus address](roadmap/29-memory-bus-addressing.md) | next | 12 | ☑ 2026-12-24 |
 
 ---
 
