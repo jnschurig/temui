@@ -1,11 +1,3 @@
-//! The client's side of the control protocol (D5, D6), for `temui ls`,
-//! `temui ctl` and whatever else in temui drives other instances: a
-//! connection to one (`Conn`), what all of them are doing (`list`), and
-//! starting one (`spawn`). There is no daemon: the registry says who is
-//! there, and each instance answers for itself.
-//!
-//! Everything here blocks, for at most the timeouts given.
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -19,8 +11,6 @@ const log = std.log.scoped(.control);
 
 const read_chunk = 64 * 1024;
 
-/// A connection to an instance, past the handshake. After an error from any
-/// call only `close` is left: a late reply would answer the next request.
 pub const Conn = struct {
     gpa: Allocator,
     socket: sock.Handle,
@@ -28,23 +18,16 @@ pub const Conn = struct {
     last_id: i64 = 0,
 
     pub const Error = Allocator.Error || error{
-        /// Nothing came, or could be sent, for the timeout.
         Timeout,
-        /// The instance closed the connection, or ended.
         Disconnected,
-        /// It sent something that isn't the protocol.
         BadMessage,
     };
 
     pub const OpenError = Error || sock.Error || error{
-        /// It speaks another version, as `meta.protocol` may say.
         WrongProtocol,
-        /// It has as many clients as it takes.
         Busy,
     };
 
-    /// Connects to the instance `meta` lists. `timeout` is for each time the
-    /// connection waits, now and later (`setTimeout`).
     pub fn open(gpa: Allocator, meta: *const registry.Metadata, timeout: Io.Duration) OpenError!Conn {
         if (meta.protocol != proto.version) return error.WrongProtocol;
         var c: Conn = .{ .gpa = gpa, .socket = try sock.connect(meta.socket, timeout) };
@@ -72,19 +55,15 @@ pub const Conn = struct {
         c.* = undefined;
     }
 
-    /// Null: wait for as long as the instance lives, as for a long `step`.
     pub fn setTimeout(c: *Conn, timeout: ?Io.Duration) sock.Error!void {
         return sock.setTimeout(c.socket, timeout);
     }
 
     pub const Reply = struct {
-        /// As it came, without its newline.
         line: []const u8,
         outcome: proto.Message.Outcome,
     };
 
-    /// Asks, and waits for the answer; events are dropped meanwhile. The
-    /// reply lives in `arena`, and until the next call here.
     pub fn request(c: *Conn, arena: Allocator, args: proto.Args) Error!Reply {
         c.last_id += 1;
         const id: proto.Id = .{ .integer = c.last_id };
@@ -92,20 +71,16 @@ pub const Conn = struct {
         defer out.deinit();
         proto.writeRequest(&out.writer, .{ .id = id, .args = args }) catch return error.OutOfMemory;
         c.send(out.written()) catch |err| switch (err) {
-            // One client too many is told so and disconnected, perhaps
-            // before it has said anything: the reason is still there.
             error.Disconnected => {},
             else => |e| return e,
         };
         while (try c.line()) |l| switch (try proto.parseMessage(arena, l)) {
-            // Without an id it is about the connection.
             .reply => |r| if (r.id == null or r.id.?.eql(id)) return .{ .line = l, .outcome = r.outcome },
             .event, .unknown_event => {},
         };
         return error.Disconnected;
     }
 
-    /// `request` for one command, with its result typed.
     pub fn call(c: *Conn, comptime cmd: proto.Command, arena: Allocator, args: @FieldType(proto.Args, @tagName(cmd))) Error!Called(cmd) {
         const r = try c.request(arena, @unionInit(proto.Args, @tagName(cmd), args));
         return switch (r.outcome) {
@@ -114,7 +89,6 @@ pub const Conn = struct {
         };
     }
 
-    /// Sends whole lines as they are.
     pub fn send(c: *Conn, bytes: []const u8) error{ Timeout, Disconnected }!void {
         var left = bytes;
         while (left.len > 0) switch (sock.write(c.socket, left)) {
@@ -124,8 +98,6 @@ pub const Conn = struct {
         };
     }
 
-    /// The next line, a reply or an event, valid until the next call here;
-    /// null once the instance has closed the connection.
     pub fn line(c: *Conn) Error!?[]const u8 {
         while (true) {
             if (c.lines.next() catch return error.BadMessage) |l| return l;
@@ -145,29 +117,21 @@ pub fn Called(comptime cmd: proto.Command) type {
     };
 }
 
-// ---- Every instance --------------------------------------------------------
-
-/// A live instance.
 pub const Listed = struct {
     meta: *const registry.Metadata,
     state: State,
 
     pub const State = union(enum) {
         info: proto.Info,
-        /// It didn't answer (in time).
         unresponsive,
-        /// It has as many clients as it takes, so it can't be asked.
         busy,
-        /// It speaks another version (`meta.protocol`).
         other_protocol,
     };
 };
 
 pub const Listing = struct {
     entries: registry.List,
-    /// One per entry, as each is asked on a thread of its own.
     arenas: []std.heap.ArenaAllocator,
-    /// Oldest first.
     items: []const Listed,
 
     pub fn deinit(l: *Listing) void {
@@ -177,14 +141,8 @@ pub const Listing = struct {
     }
 };
 
-/// Instances asked at the same time.
 const max_threads = 16;
 
-/// Sweeps dead entries from the runtime directory `dir`, then asks every
-/// live instance how it is, all at once, so a slow one doesn't hold up the
-/// rest. `timeout` is for each step of asking one: connecting, the
-/// handshake, the answer. `except` is left out: the caller's own instance,
-/// which can't answer while the caller waits. `gpa` must be thread-safe.
 pub fn list(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration, except: ?registry.Id) !Listing {
     var entries = try registry.list(gpa, io, dir);
     errdefer entries.deinit();
@@ -206,13 +164,11 @@ pub fn list(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration, except: ?
         var started: usize = 0;
         defer for (threads[0..started]) |t| t.join();
         while (started < threads.len and started + 1 < n) : (started += 1) {
-            // With fewer it only takes longer.
             threads[started] = std.Thread.spawn(.{}, Asking.run, .{&asking}) catch break;
         }
         asking.run();
     }
 
-    // Those that hung up may have ended since they were listed.
     var now: ?registry.List = null;
     defer if (now) |*l| l.deinit();
     var kept: usize = 0;
@@ -234,7 +190,6 @@ pub fn list(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration, except: ?
 
 const Answer = Allocator.Error!union(enum) {
     state: Listed.State,
-    /// The connection was refused or lost.
     hung_up,
 };
 
@@ -278,17 +233,11 @@ const Asking = struct {
     }
 };
 
-// ---- A new one -------------------------------------------------------------
-
-/// Starts a headless run in the background with `args`, `run`'s options, and
-/// waits until it listens. Its warnings, and why it failed, go to `stderr`.
 pub fn spawn(gpa: Allocator, io: Io, args: []const []const u8, o: detach.Options, stderr: *Io.Writer) !detach.Started {
     const all = try std.mem.concat(gpa, []const u8, &.{ &.{ "run", "--headless", "--detach" }, args });
     defer gpa.free(all);
     return detach.start(gpa, io, all, o, stderr);
 }
-
-// ---- Tests -----------------------------------------------------------------
 
 const testing = std.testing;
 const Instances = @import("../testing/Instances.zig");
@@ -310,7 +259,6 @@ fn find(l: *const Listing, id: registry.Id) !*const Listed {
     return error.NotListed;
 }
 
-/// An entry of this process's that never answers.
 const Fake = struct {
     dir: Io.Dir,
     claim: registry.Claim,
@@ -371,7 +319,6 @@ test "spawn, then drive the run over a connection" {
     try testing.expectEqual(5, (try c.call(.step, arena, .{ .n = 5 })).ok.frame);
     try testing.expectEqual(proto.ErrorCode.unsupported, (try c.call(.read_ram, arena, .{ .space = "nope", .addr = 0, .len = 1 })).failed.known().?);
 
-    // Frame events on the same connection are passed over.
     try testing.expectEqual(240, (try c.call(.attach, arena, .{ .fps = 240 })).ok.fps);
     for (6..30) |frame| try testing.expectEqual(frame, (try c.call(.step, arena, .{ .n = 1 })).ok.frame);
     const i = (try c.call(.info, arena, .{})).ok;
@@ -379,7 +326,6 @@ test "spawn, then drive the run over a connection" {
     try testing.expect(i.you_attached and i.paused);
     try testing.expectEqualStrings("bot", i.name.?);
 
-    // The raw reply.
     const r = try c.request(arena, .{ .pause = .{} });
     try testing.expect(r.outcome == .ok);
     try testing.expectStringEndsWith(r.line, "\"ok\":true,\"result\":{\"frame\":29}}");
@@ -401,15 +347,14 @@ test "spawn passes on why the run failed" {
 }
 
 test "list: instances that don't answer" {
-    const lv = logs.quiet(); // they are logged
+    const lv = logs.quiet();
     defer logs.restore(lv);
     var in: Instances = try .init();
     defer in.deinit();
-    try in.expectNone(); // makes the directory
+    try in.expectNone();
     var silent: Fake = undefined;
     try silent.init(&in, .{});
     defer silent.deinit();
-    // Its lock is held, but nobody listens.
     var deaf: Fake = undefined;
     try deaf.init(&in, .{ .listens = false });
     defer deaf.deinit();
@@ -430,7 +375,6 @@ test "list: running, paused, busy and foreign instances" {
     try foreign.init(&in, .{ .protocol = proto.version + 1 });
     defer foreign.deinit();
 
-    // Takes every place `busy` has.
     var clients: [Server.max_clients]Remote = undefined;
     var n: usize = 0;
     defer for (clients[0..n]) |*c| c.close();
@@ -468,7 +412,6 @@ test "list: running, paused, busy and foreign instances" {
         try testing.expectEqual(Listed.State.other_protocol, (try find(&l, foreign.claim.id)).state);
     }
 
-    // A place given up makes it answer again, for `killAll` too.
     n -= 1;
     clients[n].close();
     const d: wait.Deadline = .start(testing.io, "a place to be free");
@@ -496,7 +439,6 @@ test "list: more instances than threads, and none" {
         try testing.expect((try find(&l, id)).state == .info);
         for (fakes) |f| try testing.expectEqual(Listed.State.other_protocol, (try find(&l, f.claim.id)).state);
     }
-    // First the fakes, which `killAll` would wait for in vain.
     while (n > 0) : (n -= 1) fakes[n - 1].deinit();
     in.killAll();
     var l = try listAll(&in, wait.default_timeout);

@@ -1,15 +1,3 @@
-//! The sync menu's work (D15): one key pressed in this temui acts on every
-//! running one, found in the registry and driven over their sockets.
-//!
-//! Asking the others can take a while, so each operation runs on a thread of
-//! its own, one at a time and in the order pressed: a step after a pause
-//! finds everything paused. This temui's own game isn't asked over its
-//! socket, which it may not have: the loop does its part when it takes the
-//! result, before the next operation starts.
-//!
-//! The loop calls `start` before each wait and `take` after it, and wakes
-//! every `poll_ns` while `working`. A `Sync` must not move while it is.
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -26,33 +14,26 @@ const Sync = @This();
 
 pub const poll_ns: i96 = 5 * std.time.ns_per_ms;
 
-/// Operations waiting for the one under way. More are dropped: only an
-/// instance that hangs lets them pile up.
 const max_queued = 16;
 
 pub const Op = enum { normal_speed, faster, slower, toggle_pause, step };
 
-/// What one operation comes to, once the others are known.
 pub const Act = union(enum) {
     normal_speed,
     faster,
     slower,
     pause,
     @"resume",
-    /// That many frames, on the paused ones.
     step: u32,
 };
 
 pub const Result = struct {
     act: Act,
     changed: u32 = 0,
-    /// Running, for a step; covered, for a step or resuming.
     skipped: u32 = 0,
     failed: u32 = 0,
-    /// The other instances couldn't be found (logged).
     alone: bool = false,
 
-    /// `Sync: paused 3 instances, 1 failed`.
     pub fn format(r: Result, w: *Io.Writer) Io.Writer.Error!void {
         try w.print("Sync: {s} {d} instance{s}", .{
             switch (r.act) {
@@ -76,27 +57,20 @@ const Queued = struct { op: Op, n: u32 = 1 };
 
 gpa: Allocator,
 io: Io,
-/// Where the runtime directory is found; null: this game is on its own.
 env: ?dirs.Env,
-/// For each step of asking or driving an instance: one that hangs holds up
-/// the keys pressed after it, and quitting.
 timeout: Io.Duration = .fromSeconds(1),
-/// This process's own instance, if it has one: left out.
 own: ?registry.Id = null,
 queue: [max_queued]Queued = undefined,
 queued: usize = 0,
-/// Under way, or finished and not yet taken, while `busy`.
 job: Job = undefined,
 busy: bool = false,
 pinned_while_busy: Pinned = .{},
-/// Null while `busy`: there was no thread to be had, and the job is done.
 thread: ?std.Thread = null,
 
 pub fn init(gpa: Allocator, io: Io, env: ?dirs.Env) Sync {
     return .{ .gpa = gpa, .io = io, .env = env };
 }
 
-/// Waits for the operation under way, which stops at the next instance.
 pub fn deinit(s: *Sync) void {
     if (s.busy) s.pinned_while_busy.assertNotMoved();
     if (s.thread) |t| {
@@ -107,7 +81,6 @@ pub fn deinit(s: *Sync) void {
 }
 
 pub fn push(s: *Sync, op: Op) void {
-    // Steps in a row are one: a held key mustn't leave a backlog.
     if (op == .step and s.queued > 0 and s.queue[s.queued - 1].op == .step) {
         const n = &s.queue[s.queued - 1].n;
         n.* = @min(n.* + 1, proto.max_step);
@@ -118,13 +91,10 @@ pub fn push(s: *Sync, op: Op) void {
     s.queued += 1;
 }
 
-/// Something is under way, or waits to be.
 pub fn working(s: *const Sync) bool {
     return s.busy or s.queued > 0;
 }
 
-/// Starts the next operation, unless one is under way. `running`: this
-/// temui's own game is.
 pub fn start(s: *Sync, running: bool) void {
     if (s.busy or s.queued == 0) return;
     const next = s.queue[0];
@@ -141,8 +111,6 @@ pub fn start(s: *Sync, running: bool) void {
     };
 }
 
-/// The operation that has finished, if one has, for the loop to do on its
-/// own game and count.
 pub fn take(s: *Sync) ?Result {
     if (!s.busy) return null;
     s.pinned_while_busy.assertNotMoved();
@@ -160,11 +128,9 @@ const Job = struct {
     timeout: Io.Duration,
     own: ?registry.Id,
     todo: Queued,
-    /// This temui's own game was running at the start.
     running: bool,
     cancelled: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
-    /// Once `done`.
     result: Result = undefined,
 
     fn run(j: *Job) void {
@@ -175,7 +141,6 @@ const Job = struct {
         j.done.store(true, .release);
     }
 
-    /// Pausing and resuming is one key: anything running is paused first.
     fn act(j: *const Job, any_running: bool) Act {
         return switch (j.todo.op) {
             .normal_speed => .normal_speed,
@@ -240,7 +205,6 @@ const Job = struct {
             .step => |n| .{ .step = .{ .n = n } },
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // It has ended since it was listed.
             error.Disconnected, error.ConnectionRefused, error.FileNotFound => return .gone,
             else => {
                 log.warn("sync: instance {s} doesn't answer: {t}", .{ meta.id, err });
@@ -248,13 +212,11 @@ const Job = struct {
             },
         };
         const refusal = reply orelse return .changed;
-        // Covered, or no longer paused.
         if (refusal.known() == .invalid_state) return .skipped;
         log.warn("sync: instance {s} refused: {s}", .{ meta.id, refusal.message });
         return .failed;
     }
 
-    /// Null: done.
     fn ask(j: *const Job, arena: Allocator, meta: *const registry.Metadata, args: proto.Args) client.Conn.OpenError!?proto.Refusal {
         var c: client.Conn = try .open(j.gpa, meta, j.timeout);
         defer c.close();
@@ -265,8 +227,6 @@ const Job = struct {
     }
 };
 
-// ---- Tests -----------------------------------------------------------------
-
 const testing = std.testing;
 const Instances = @import("../testing/Instances.zig");
 const logs = @import("../testing/logs.zig");
@@ -274,7 +234,7 @@ const wait = @import("../testing/wait.zig");
 const rom = @import("test_options").testcore_rom;
 
 test "steps in a row are one operation, and only so many wait" {
-    const lv = logs.quiet(); // the dropped one is logged
+    const lv = logs.quiet();
     defer logs.restore(lv);
     var s: Sync = .init(testing.allocator, testing.io, null);
     defer s.deinit();
@@ -293,7 +253,6 @@ test "what a result says" {
     }) |c| try testing.expectEqualStrings(c[1], try std.mem.print(&buf, "{f}", .{c[0]}));
 }
 
-/// `ops` in turn, as a loop does them; the last one's result.
 fn doAll(s: *Sync, running: bool, ops: []const Op) !Result {
     for (ops) |op| s.push(op);
     var last: ?Result = null;
@@ -334,16 +293,13 @@ test "each instance moves from its own speed; anything running is paused first; 
     try testing.expectEqual(Result{ .act = .normal_speed, .changed = 2 }, try doAll(&s, false, &.{.normal_speed}));
     try expectInfo(&in, fast, .{ .speed = .normal, .paused = true });
 
-    // One runs, though not this temui's own.
     try testing.expectEqual(Result{ .act = .{ .step = 1 }, .changed = 1, .skipped = 1 }, try doAll(&s, false, &.{.step}));
     try expectInfo(&in, fast, .{ .speed = .normal, .paused = true, .frame = 1 });
     try testing.expectEqual(Result{ .act = .pause, .changed = 2 }, try doAll(&s, false, &.{.toggle_pause}));
     try expectInfo(&in, slow, .{ .speed = .normal, .paused = true });
-    // In order: resumed, paused, stepped.
     try testing.expectEqual(Result{ .act = .{ .step = 3 }, .changed = 2 }, try doAll(&s, false, &.{ .toggle_pause, .toggle_pause, .step, .step, .step }));
     try expectInfo(&in, slow, .{ .speed = .normal, .paused = true });
 
-    // Its own entry is left out.
     s.own = slow;
     try testing.expectEqual(Result{ .act = .{ .step = 1 }, .changed = 1 }, try doAll(&s, false, &.{.step}));
 }

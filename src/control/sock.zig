@@ -1,16 +1,3 @@
-//! The control protocol's transport (D6): AF_UNIX stream sockets on every
-//! OS, small enough to fold into the play loop's one wait
-//! (`play/Events.zig`).
-//!
-//! The instance's side never blocks: `listen`, `accept`, `read` and `write`
-//! on non-blocking sockets. The client's side (`connect`) blocks, with a
-//! timeout on every call.
-//!
-//! POSIX waits on the sockets themselves (`poll`). Windows goes through
-//! Winsock rather than Zig std's AFD sockets: `WSAEventSelect` ties the
-//! listener and every accepted socket to one event (`Ready`), so the wait
-//! gains one handle however many clients there are.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -23,46 +10,27 @@ const log = std.log.scoped(.control);
 
 const sockaddr_un = if (is_windows) win.ws2_32.sockaddr.un else c.sockaddr.un;
 
-/// A socket: a file descriptor, or a Winsock `SOCKET`.
 pub const Handle = if (is_windows) usize else c.fd_t;
 
-/// Longest socket path: `sun_path` less its terminating NUL.
 pub const max_path = @typeInfo(@FieldType(sockaddr_un, "path")).array.len - 1;
 
 pub const Error = error{
-    /// The path doesn't fit `sun_path` (`max_path`), or is empty.
     BadPathLength,
     AddressInUse,
     AccessDenied,
-    /// Nothing is at the path. (Windows may say `ConnectionRefused`.)
     FileNotFound,
-    /// Nobody listens on the socket file (any more).
     ConnectionRefused,
     Timeout,
     SystemResources,
-    /// Logged, with the system's error code.
     Unexpected,
 };
 
-/// What a `read` or `write` did.
 pub const Transfer = union(enum) {
-    /// Bytes moved, at least one.
     n: usize,
-    /// Nothing can move now. On a `connect`ed socket: it timed out.
     would_block,
-    /// The other side is gone, or the connection broke.
     closed,
 };
 
-/// What wakes the loop for the instance's sockets. POSIX: nothing, since
-/// `poll` takes the sockets. Windows: one manual-reset event that the
-/// listener and all its clients set.
-///
-/// The event says "something happened", not where, and Winsock sets it once
-/// per condition. So after a wake: `reset` first, then serve every socket.
-/// `accept`, `read` and (after a `would_block`) `write` each arm their
-/// condition again, and set the event at once if it still holds; a socket
-/// left unread stays silent until its next `read`.
 pub const Ready = struct {
     event: if (is_windows) win.HANDLE else void,
 
@@ -80,9 +48,6 @@ pub const Ready = struct {
     }
 };
 
-/// Listens on `path`, which must not exist, non-blocking. The socket file is
-/// the user's alone (0600; on Windows it takes the directory's ACL).
-/// `close` leaves the file: remove it with `unlinkPath`.
 pub fn listen(path: []const u8, ready: Ready) Error!Handle {
     const addr = try address(path);
     const s = try open();
@@ -90,20 +55,16 @@ pub fn listen(path: []const u8, ready: Ready) Error!Handle {
     if (is_windows) {
         if (bind(s, @ptrCast(&addr), @sizeOf(sockaddr_un)) != 0) return wsaError("bind");
         if (ws_listen(s, backlog) != 0) return wsaError("listen");
-        // Makes the socket non-blocking too.
         if (WSAEventSelect(s, ready.event, FD_ACCEPT) != 0) return wsaError("WSAEventSelect");
     } else {
         try setNonblock(s);
         if (c.bind(s, @ptrCast(&addr), @sizeOf(sockaddr_un)) != 0) return posixError("bind");
-        // Before `listen`, so nobody can connect in between. Not `umask`: it
-        // is process-wide, and the save writer's thread creates files.
         if (c.chmod(@ptrCast(&addr.path), 0o600) != 0) return posixError("chmod");
         if (c.listen(s, backlog) != 0) return posixError("listen");
     }
     return s;
 }
 
-/// The next waiting connection, non-blocking; null when there is none.
 pub fn accept(listener: Handle, ready: Ready) Error!?Handle {
     while (true) {
         if (is_windows) {
@@ -115,7 +76,6 @@ pub fn accept(listener: Handle, ready: Ready) Error!?Handle {
             };
             errdefer close(s);
             _ = SetHandleInformation(@ptrFromInt(s), HANDLE_FLAG_INHERIT, 0);
-            // An accepted socket starts with the listener's selection.
             if (WSAEventSelect(s, ready.event, FD_READ | FD_WRITE | FD_CLOSE) != 0) return wsaError("WSAEventSelect");
             return s;
         }
@@ -132,8 +92,6 @@ pub fn accept(listener: Handle, ready: Ready) Error!?Handle {
     }
 }
 
-/// Connects to the instance listening on `path`. The socket blocks: this
-/// call, and every later `read` and `write`, for at most `timeout`.
 pub fn connect(path: []const u8, timeout: Io.Duration) Error!Handle {
     const addr = try address(path);
     const s = try open();
@@ -148,8 +106,6 @@ pub fn connect(path: []const u8, timeout: Io.Duration) Error!Handle {
         try setTimeout(s, timeout);
         return s;
     }
-    // Before connecting: on Linux the send timeout covers `connect`, which
-    // waits while the listener's backlog is full.
     try setTimeout(s, timeout);
     while (c.connect(s, @ptrCast(&addr), @sizeOf(sockaddr_un)) != 0) switch (c.errno(-1)) {
         .INTR => continue,
@@ -159,10 +115,7 @@ pub fn connect(path: []const u8, timeout: Io.Duration) Error!Handle {
     return s;
 }
 
-/// How long a `connect`ed socket's `read` and `write` block from now on;
-/// null: until they can move something.
 pub fn setTimeout(s: Handle, timeout: ?Io.Duration) Error!void {
-    // Zero means "forever" to the system.
     const ms: u31 = if (timeout) |t| timeoutMs(t) else 0;
     if (is_windows) {
         const t: win.DWORD = ms;
@@ -177,7 +130,6 @@ pub fn setTimeout(s: Handle, timeout: ?Io.Duration) Error!void {
     };
     for ([_]u32{ c.SO.RCVTIMEO, c.SO.SNDTIMEO }) |opt| {
         if (c.setsockopt(s, c.SOL.SOCKET, opt, &tv, @sizeOf(c.timeval)) != 0) switch (c.errno(-1)) {
-            // macOS: the other side is gone, as the next read or write says.
             .INVAL => return,
             else => |e| return posixCode("setsockopt", e),
         };
@@ -188,7 +140,6 @@ fn timeoutMs(t: Io.Duration) u31 {
     return @intCast(std.math.clamp(t.toMilliseconds(), 1, std.math.maxInt(u31)));
 }
 
-/// Reads what has arrived into `buf` (not empty).
 pub fn read(s: Handle, buf: []u8) Transfer {
     std.debug.assert(buf.len > 0);
     if (is_windows) return wsaTransfer("recv", recv(s, buf.ptr, @intCast(@min(buf.len, max_transfer)), 0));
@@ -198,12 +149,10 @@ pub fn read(s: Handle, buf: []u8) Transfer {
     }
 }
 
-/// Writes as much of `bytes` (not empty) as fits now.
 pub fn write(s: Handle, bytes: []const u8) Transfer {
     std.debug.assert(bytes.len > 0);
     if (is_windows) return wsaTransfer("send", send(s, bytes.ptr, @intCast(@min(bytes.len, max_transfer)), 0));
     while (true) {
-        // A closed peer is an error here, never a SIGPIPE (macOS: `open`).
         const n = c.send(s, bytes.ptr, bytes.len, if (builtin.os.tag == .linux) c.MSG.NOSIGNAL else 0);
         return posixTransfer("send", n) orelse continue;
     }
@@ -217,7 +166,6 @@ pub fn close(s: Handle) void {
     }
 }
 
-/// Removes a socket file; one that doesn't exist is fine.
 pub fn unlinkPath(io: Io, path: []const u8) !void {
     Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -225,8 +173,6 @@ pub fn unlinkPath(io: Io, path: []const u8) !void {
     };
 }
 
-/// Connections waiting to be accepted. When full, a connect waits (Linux)
-/// or is refused (macOS, Windows).
 const backlog = 64;
 
 fn address(path: []const u8) error{BadPathLength}!sockaddr_un {
@@ -236,7 +182,6 @@ fn address(path: []const u8) error{BadPathLength}!sockaddr_un {
     return addr;
 }
 
-/// A new blocking socket that child processes don't inherit.
 fn open() Error!Handle {
     if (is_windows) {
         try startWinsock();
@@ -248,16 +193,12 @@ fn open() Error!Handle {
     errdefer close(s);
     try setCloexec(s);
     if (builtin.os.tag == .macos) {
-        // Accepted sockets inherit it from the listener.
         const on: c_int = 1;
         if (c.setsockopt(s, c.SOL.SOCKET, SO_NOSIGPIPE, &on, @sizeOf(c_int)) != 0) return posixError("setsockopt");
     }
     return s;
 }
 
-// ---------------------------------------------------------------- POSIX
-
-/// macOS (sys/socket.h); not in Zig's std.
 const SO_NOSIGPIPE = 0x1022;
 
 fn setNonblock(s: Handle) Error!void {
@@ -268,7 +209,6 @@ fn setCloexec(s: Handle) Error!void {
     if (c.fcntl(s, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return posixError("fcntl");
 }
 
-/// Null: interrupted, try again.
 fn posixTransfer(what: []const u8, n: isize) ?Transfer {
     if (n > 0) return .{ .n = @intCast(n) };
     if (n == 0) return .closed;
@@ -299,8 +239,6 @@ fn posixCode(what: []const u8, e: c.E) Error {
     };
 }
 
-// ---------------------------------------------------------------- Windows
-
 const INVALID_SOCKET = std.math.maxInt(usize);
 const max_transfer = std.math.maxInt(c_int);
 const WSA_FLAG_OVERLAPPED: win.DWORD = 0x01;
@@ -325,7 +263,6 @@ const WSAESHUTDOWN = 10058;
 const WSAETIMEDOUT = 10060;
 const WSAECONNREFUSED = 10061;
 
-/// `select`'s set, holding one socket.
 const FdSet = extern struct { count: c_uint = 1, sockets: [64]usize };
 const WinTimeval = extern struct { sec: c_long, usec: c_long };
 
@@ -343,7 +280,6 @@ extern "ws2_32" fn recv(s: usize, buf: [*]u8, len: c_int, flags: c_int) callconv
 extern "ws2_32" fn send(s: usize, buf: [*]const u8, len: c_int, flags: c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
 extern "ws2_32" fn select(n: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, timeout: ?*const WinTimeval) callconv(.winapi) c_int;
-// Named like this file's own functions, so imported under other names.
 const ws_listen = @extern(*const fn (usize, c_int) callconv(.winapi) c_int, .{ .name = "listen", .library_name = "ws2_32" });
 const ws_accept = @extern(*const fn (usize, ?*anyopaque, ?*c_int) callconv(.winapi) usize, .{ .name = "accept", .library_name = "ws2_32" });
 const ws_connect = @extern(*const fn (usize, *const anyopaque, c_int) callconv(.winapi) c_int, .{ .name = "connect", .library_name = "ws2_32" });
@@ -352,11 +288,8 @@ const ws_getsockopt = @extern(*const fn (usize, c_int, c_int, *anyopaque, *c_int
 
 var winsock_started: std.atomic.Value(bool) = .init(false);
 
-/// Once per process. Winsock counts its users, so two threads racing here do
-/// no harm; it is never shut down.
 fn startWinsock() Error!void {
     if (winsock_started.load(.acquire)) return;
-    // A `WSADATA`, at most 408 bytes; nothing in it is needed.
     var data: [512]u8 align(8) = undefined;
     const r = WSAStartup(0x0202, &data);
     if (r != 0) return wsaCode("WSAStartup", r);
@@ -368,7 +301,6 @@ fn setBlocking(s: usize, blocking: bool) Error!void {
     if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) return wsaError("ioctlsocket");
 }
 
-/// Waits for a pending `connect` and returns how it ended.
 fn finishConnect(s: usize, ms: u31) Error!void {
     var writable: FdSet = .{ .sockets = undefined };
     var failed: FdSet = .{ .sockets = undefined };
@@ -416,8 +348,6 @@ fn wsaCode(what: []const u8, e: c_int) Error {
     };
 }
 
-// ---------------------------------------------------------------- tests
-
 const testing = std.testing;
 const wait = @import("../testing/wait.zig");
 const tmp_paths = @import("../testing/tmp.zig");
@@ -426,8 +356,6 @@ const test_timeout = wait.default_timeout;
 
 const Want = enum { read, write };
 
-/// Waits as the loop does until `s` (one of `ready`'s) can be served, then
-/// resets. Fails after `test_timeout`.
 fn waitReady(ready: Ready, s: Handle, want: Want) !void {
     const ms: u31 = @intCast(test_timeout.toMilliseconds());
     if (is_windows) {
@@ -439,7 +367,6 @@ fn waitReady(ready: Ready, s: Handle, want: Want) !void {
     while (c.poll(&fds, 1, ms) != 1) if (d.expired()) return error.TestTimeout;
 }
 
-/// `accept`, waiting for the connection.
 fn acceptOne(listener: Handle, ready: Ready) !Handle {
     const d: wait.Deadline = .start(testing.io, "a connection");
     while (true) {
@@ -449,7 +376,6 @@ fn acceptOne(listener: Handle, ready: Ready) !Handle {
     }
 }
 
-/// Reads until `want` has arrived; `ready` null for a blocking client.
 fn expectRead(s: Handle, ready: ?Ready, want: []const u8) !void {
     const d: wait.Deadline = .start(testing.io, "a line");
     var buf: [64]u8 = undefined;
@@ -473,25 +399,21 @@ fn exchange(path: []const u8) !void {
     defer close(listener);
     try testing.expectEqual(null, try accept(listener, ready));
 
-    // An incoming connection wakes the loop.
     const client = try connect(path, test_timeout);
     var client_open = true;
     defer if (client_open) close(client);
     const s = try acceptOne(listener, ready);
     defer close(s);
 
-    // Nothing sent yet: a read returns at once.
     var buf: [8]u8 = undefined;
     try testing.expectEqual(Transfer.would_block, read(s, &buf));
 
-    // Data wakes it, and a line goes each way.
     try testing.expectEqual(Transfer{ .n = 6 }, write(client, "hello\n"));
     try waitReady(ready, s, .read);
     try expectRead(s, ready, "hello\n");
     try testing.expectEqual(Transfer{ .n = 3 }, write(s, "ok\n"));
     try expectRead(client, null, "ok\n");
 
-    // So does the other side closing.
     close(client);
     client_open = false;
     const d: wait.Deadline = .start(testing.io, "the close");
@@ -511,7 +433,6 @@ test "a line each way, and what wakes the loop" {
     var buf: tmp_paths.PathBuf = undefined;
     try exchange(tmp_paths.tmpPath(&buf, &tmp, "s.sock"));
 
-    // Absolute, as instances use it, unless the checkout is too deep.
     var abs: [Io.Dir.max_path_bytes]u8 = undefined;
     const dir = abs[0..try tmp.dir.realPath(testing.io, &abs)];
     const path = try testing.allocator.print("{s}{c}a.sock", .{ dir, Io.Dir.path.sep });
@@ -538,7 +459,6 @@ test "a full socket blocks the writer until the reader catches up" {
     while (true) switch (write(s, &chunk)) {
         .n => |n| {
             sent += n;
-            // Far more than any OS buffers.
             try testing.expect(sent < 256 * 1024 * 1024);
         },
         .would_block => break,
@@ -628,7 +548,6 @@ test "a client's timeout can be lifted" {
     try setTimeout(client, null);
     const Late = struct {
         fn send(to: Handle) void {
-            // Past the timeout it had; if this thread is late, no harm.
             testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
             _ = write(to, "x");
         }

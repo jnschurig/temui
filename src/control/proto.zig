@@ -1,14 +1,3 @@
-//! The control protocol's messages (D6, `docs/protocol.md`): one JSON object
-//! per line, both ways. Pure: bytes in, typed values out, and back.
-//!
-//! The instance reads requests strictly (`parseRequest`): an unknown field
-//! or command is an error, so a typo or something an older instance lacks is
-//! never silently ignored. The client reads replies and events leniently
-//! (`parseMessage`), since a newer instance may add to them.
-//!
-//! `Command` is the one list of commands: `Args` and `Result` have a field
-//! for each, and `hello` reports it.
-
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -23,18 +12,12 @@ const schema = @import("../config/schema.zig");
 const registry = @import("registry.zig");
 const term_text = @import("../term/text.zig");
 
-/// The one version this temui speaks.
 pub const version: u32 = 1;
 
-/// The longest request line.
 pub const max_request = 4 * 1024 * 1024;
-/// The most output kept for a client that isn't reading, and so the longest
-/// reply line.
 pub const max_output = 8 * 1024 * 1024;
-/// The most bytes one `read_ram` or `write_ram` moves.
 pub const max_ram = 1024 * 1024;
 pub const max_step = 1_000_000;
-/// Frame events per second.
 pub const max_fps: f64 = 240;
 
 pub const Command = enum {
@@ -74,7 +57,6 @@ pub const ErrorCode = enum {
     in_use,
     no_save_dir,
 
-    /// Whether the instance closes the connection after it.
     pub fn closes(c: ErrorCode) bool {
         return switch (c) {
             .unsupported_protocol, .too_many_clients, .line_too_long => true,
@@ -83,9 +65,6 @@ pub const ErrorCode = enum {
     }
 };
 
-// ---- Values --------------------------------------------------------------
-
-/// A request's id: the client's choice, echoed in the reply.
 pub const Id = union(enum) {
     integer: i64,
     string: []const u8,
@@ -112,7 +91,6 @@ pub const Id = union(enum) {
     }
 };
 
-/// `2`, `0.5` or `"max"`.
 pub const Speed = struct {
     value: Pacer.Speed,
 
@@ -137,8 +115,6 @@ pub const Speed = struct {
     }
 };
 
-/// Every button's state. Read from `{"a": true}` (the ones not named are
-/// up) or `["a"]`, the buttons that are down.
 pub const Buttons = struct {
     down: host.Buttons = @splat(false),
 
@@ -176,7 +152,6 @@ pub const Buttons = struct {
     }
 };
 
-/// Bytes, base64 (standard alphabet, padded) on the wire.
 pub const Bytes = struct {
     bytes: []const u8,
 
@@ -190,7 +165,6 @@ pub const Bytes = struct {
         return .{ .bytes = out };
     }
 
-    /// Encoded straight into the output: a frame isn't copied on the way.
     pub fn jsonStringify(b: Bytes, jw: anytype) !void {
         try jw.beginWriteRaw();
         try jw.writer.writeByte('"');
@@ -204,10 +178,8 @@ pub const Bytes = struct {
     }
 };
 
-/// The slots by name; the numbered ones are plain numbers.
 const NamedSlot = enum { quick, @"resume" };
 
-/// `1` to `9`, `"quick"` or `"resume"`.
 pub const Slot = union(enum) {
     n: u8,
     named: NamedSlot,
@@ -230,24 +202,17 @@ pub const Slot = union(enum) {
     }
 };
 
-/// The memory spaces of this version. Requests carry the name as text: one
-/// this temui doesn't know is `unsupported`, like one the core lacks.
 pub const Space = enum { save_ram, rtc, system_ram, video_ram };
 
 pub const Transport = enum { shm, @"inline" };
 
 pub const SpeedStep = enum { faster, slower };
 
-// ---- Requests ------------------------------------------------------------
-
 pub const Empty = struct {};
 
-/// Each command's request fields. A struct's `check` says what is wrong with
-/// values that have the right types; `pub`, or `@hasDecl` misses it.
 pub const Args = union(Command) {
     hello: struct {
         protocol: u32,
-        /// Who is connecting, for the log.
         client: ?[]const u8 = null,
     },
     info: Empty,
@@ -265,7 +230,6 @@ pub const Args = union(Command) {
     set_input: struct {
         port: u32,
         buttons: Buttons,
-        /// The first frame it is in effect for; null: the next one run.
         frame: ?u64 = null,
 
         pub fn check(a: @This()) ?[]const u8 {
@@ -301,7 +265,6 @@ pub const Args = union(Command) {
     kill: struct { force: bool = false },
 };
 
-/// A speed, or a step along the ladder the speed keys walk.
 pub const SetSpeed = struct {
     speed: ?Speed = null,
     step: ?SpeedStep = null,
@@ -310,7 +273,6 @@ pub const SetSpeed = struct {
         return if ((a.speed == null) == (a.step == null)) "give either 'speed' or 'step'" else null;
     }
 
-    /// The speed it sets when the current one is `now`.
     pub fn target(a: SetSpeed, now: Pacer.Speed) Pacer.Speed {
         if (a.speed) |s| return s.value;
         return switch (a.step.?) {
@@ -323,8 +285,6 @@ pub const SetSpeed = struct {
 pub const Fps = struct {
     fps: f64,
 
-    /// Low enough for any use, and far from overflowing the time between
-    /// two events.
     const min = schema.min_number;
 
     pub fn check(a: Fps) ?[]const u8 {
@@ -333,12 +293,10 @@ pub const Fps = struct {
     }
 };
 
-/// Which state to save or load: one of the three.
 fn StateRef(comptime verb: enum { save, load }) type {
     return struct {
         slot: ?Slot = null,
         name: ?[]const u8 = null,
-        /// Absolute.
         path: ?[]const u8 = null,
 
         const Ref = @This();
@@ -375,33 +333,24 @@ pub const Request = struct {
     args: Args,
 };
 
-/// What an error reply says.
 pub const Failure = struct {
     code: ErrorCode,
     message: []const u8,
-    /// `unsupported_protocol`: the versions the instance speaks.
     supported: ?[]const u32 = null,
-    /// `invalid_state` for a `step` cut short: the last frame run.
     frame: ?u64 = null,
-    /// `in_use`: how many other connections watch.
     viewers: ?u32 = null,
 };
 
-/// A connection starts with `hello`.
 pub const Handshake = enum { waiting, done };
 
 pub const Incoming = union(enum) {
     request: Request,
     refused: struct {
-        /// Null when the line had no usable one.
         id: ?Id,
         failure: Failure,
     },
 };
 
-/// Reads one request line. `hs` moves on with a good `hello`; until then
-/// everything else is refused, whatever it holds. What it returns lives in
-/// `arena` (and `line`).
 pub fn parseRequest(arena: Allocator, line: []const u8, hs: *Handshake) Allocator.Error!Incoming {
     var d: Decoder = .{ .arena = arena };
     const args = d.request(line, hs.*) catch |err| switch (err) {
@@ -415,7 +364,6 @@ pub fn parseRequest(arena: Allocator, line: []const u8, hs: *Handshake) Allocato
 const Decoder = struct {
     arena: Allocator,
     id: ?Id = null,
-    /// Set with error.Refused.
     failure: Failure = undefined,
 
     const Error = error{ OutOfMemory, Refused };
@@ -443,7 +391,6 @@ const Decoder = struct {
         if (cmd_value != .string) return d.refuse(.invalid_request, "field 'cmd' must be a string", .{});
         const c = cmd orelse return d.refuse(.unknown_command, "unknown command '{s}'", .{shown(cmd_value.string)});
 
-        // Before the other fields: another version's `hello` may have more.
         if (c == .hello) if (o.get("protocol")) |p| if (p == .integer and p.integer != version) {
             d.failure = .{
                 .code = .unsupported_protocol,
@@ -480,15 +427,12 @@ const Decoder = struct {
         return r;
     }
 
-    /// Stricter than std.json, which takes `"5"` or `5.0` for a whole
-    /// number. Null: not a `T`.
     fn value(d: *Decoder, T: type, v: Value) Allocator.Error!?T {
         if (T == []const u8) return if (v == .string) v.string else null;
         return switch (@typeInfo(T)) {
             .bool => if (v == .bool) v.bool else null,
             .int => switch (v) {
                 .integer => |i| std.math.cast(T, i),
-                // Past an i64.
                 .number_string => |s| std.fmt.parseInt(T, s, 10) catch null,
                 else => null,
             },
@@ -518,12 +462,10 @@ fn number(v: Value) ?f64 {
     };
 }
 
-/// A client's text as an error message repeats it.
 fn shown(s: []const u8) []const u8 {
     return term_text.utf8Cut(s, 64);
 }
 
-/// Writes `r` as a line: the client's side of `parseRequest`.
 pub fn writeRequest(w: *Io.Writer, r: Request) Io.Writer.Error!void {
     var jw: Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
     try jw.beginObject();
@@ -548,22 +490,16 @@ fn writeFields(jw: *Stringify, v: anytype) Io.Writer.Error!void {
     }
 }
 
-// ---- Replies and events --------------------------------------------------
-
-/// The last frame run.
 pub const At = struct { frame: u64 };
 
 pub const Hello = struct {
     protocol: u32 = version,
-    /// temui's version.
     temui: []const u8,
     instance: registry.Metadata,
-    /// The commands it takes. Text: a newer instance has more.
     commands: []const []const u8 = @typeInfo(Command).@"enum".field_names,
 };
 
 pub const SpaceInfo = struct {
-    /// Text, as a newer instance may have more than `Space`.
     space: []const u8,
     size: u64,
 };
@@ -577,33 +513,21 @@ pub const Info = struct {
     rom: []const u8,
     core: []const u8,
     system: ?[]const u8,
-    /// The last frame run (0: none yet).
     frame: u64,
-    /// `--frames N`.
     frame_limit: ?u64,
-    /// `frame / frame_limit`, 0 to 1.
     progress: ?f64,
     paused: bool,
-    /// Something is over the game (the browser, say), so it doesn't run.
     covered: bool,
     speed: Speed,
-    /// Frames run per second, measured.
     fps: f64,
-    /// Seconds since it started.
     uptime: f64,
-    /// Attached connections, the asking one included.
     viewers: u32,
-    /// Whether the asking connection is one of them.
     you_attached: bool,
-    /// The directory it saves to; null: a headless run without `--persist`.
     persist: ?[]const u8,
     spaces: []const SpaceInfo,
-    /// How it can hand out frames (`Transport`).
     transports: []const []const u8,
 };
 
-/// A frame in the shared-memory file (`frame_shm.zig`): in `slot`, for as
-/// long as the slot's sequence number is `seq`.
 pub const ShmFrame = struct {
     transport: enum { shm } = .shm,
     frame: u64,
@@ -618,7 +542,6 @@ pub const InlineFrame = struct {
     frame: u64,
     width: u32,
     height: u32,
-    /// Packed RGB24.
     data: Bytes,
 };
 
@@ -642,19 +565,15 @@ pub const Grab = union(Transport) {
     }
 };
 
-/// A state's file, and the last frame run when it was saved or loaded.
 pub const StateFile = struct { path: []const u8, frame: u64 };
 
-/// Each command's `result`.
 pub const Result = union(Command) {
     hello: Hello,
     info: Info,
     pause: At,
     @"resume": At,
     step: At,
-    /// The speed now set.
     set_speed: struct { speed: Speed },
-    /// The first frame the input is in effect for.
     set_input: At,
     save_state: StateFile,
     load_state: StateFile,
@@ -670,7 +589,6 @@ pub const Result = union(Command) {
 
 pub const Viewing = struct {
     fps: f64,
-    /// Attached connections, this one included.
     viewers: u32,
 };
 
@@ -678,20 +596,17 @@ pub const ExitReason = enum {
     frame_limit,
     kill,
     signal,
-    /// The player quit or closed the game, or `play --duration` ended.
     quit,
     @"error",
 };
 
 pub const EventKind = enum { frame, exit };
 
-/// What subscribed connections are sent unasked.
 pub const Event = union(EventKind) {
     frame: ShmFrame,
     exit: Exit,
 };
 
-/// Why the instance ends, and the last frame run.
 pub const Exit = struct { reason: ExitReason, frame: u64 };
 
 pub fn writeReply(w: *Io.Writer, id: Id, result: Result) Io.Writer.Error!void {
@@ -705,8 +620,6 @@ pub fn writeReply(w: *Io.Writer, id: Id, result: Result) Io.Writer.Error!void {
     try w.writeByte('\n');
 }
 
-/// `id` is null for an error that answers no request, or one whose id
-/// couldn't be read.
 pub fn writeError(w: *Io.Writer, id: ?Id, f: Failure) Io.Writer.Error!void {
     var jw: Stringify = .{ .writer = w, .options = .{ .emit_null_optional_fields = false } };
     try beginReply(&jw, id, false);
@@ -736,23 +649,18 @@ pub fn writeEvent(w: *Io.Writer, e: Event) Io.Writer.Error!void {
     try w.writeByte('\n');
 }
 
-/// What a client reads.
 pub const Message = union(enum) {
     reply: struct { id: ?Id, outcome: Outcome },
     event: Event,
-    /// One this temui doesn't know, by name: to be ignored.
     unknown_event: []const u8,
 
     pub const Outcome = union(enum) {
-        /// For `parseResult`.
         ok: Value,
         failed: Refusal,
     };
 };
 
-/// An error reply as a client reads it.
 pub const Refusal = struct {
-    /// As sent; `known` when this temui has it too.
     code: []const u8,
     message: []const u8 = "",
     supported: ?[]const u32 = null,
@@ -768,8 +676,6 @@ pub const MessageError = error{ OutOfMemory, BadMessage };
 
 const lenient: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
-/// Reads one line from an instance; unknown fields are ignored. What it
-/// returns lives in `arena` (and `line`).
 pub fn parseMessage(arena: Allocator, line: []const u8) MessageError!Message {
     const v = std.json.parseFromSliceLeaky(Value, arena, line, lenient) catch |err| return bad(err);
     if (v != .object) return error.BadMessage;
@@ -791,7 +697,6 @@ pub fn parseMessage(arena: Allocator, line: []const u8) MessageError!Message {
     } };
 }
 
-/// `cmd`'s typed result, from a reply's `ok`.
 pub fn parseResult(comptime cmd: Command, arena: Allocator, v: Value) MessageError!@FieldType(Result, @tagName(cmd)) {
     return fromValue(@FieldType(Result, @tagName(cmd)), arena, v);
 }
@@ -804,14 +709,11 @@ fn bad(err: anyerror) MessageError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.BadMessage;
 }
 
-// ---- Tests -------------------------------------------------------------
-
 const testing = std.testing;
 const rep = @import("../testing/strings.zig").rep;
 
 const abs_path = if (@import("builtin").os.tag == .windows) "C:\\s\\a.state" else "/s/a.state";
 
-/// Reads `line` after the handshake.
 fn parsed(arena: Allocator, line: []const u8) !Incoming {
     var hs: Handshake = .done;
     return parseRequest(arena, line, &hs);
@@ -882,11 +784,9 @@ test "every command's request: its wire form, and back" {
 test "request fields: other forms and defaults" {
     try expectArgs("{\"id\":1,\"cmd\":\"grab_frame\"}", .{ .grab_frame = .{ .transport = .shm } });
     try expectArgs("{\"id\":1,\"cmd\":\"kill\"}", .{ .kill = .{ .force = false } });
-    // Null is the same as absent for what may be absent.
     try expectArgs("{\"id\":1,\"cmd\":\"load_state\",\"slot\":null,\"name\":\"a b\"}", .{ .load_state = .{ .name = "a b" } });
     try expectArgs("{\"buttons\":{\"a\":true,\"b\":false},\"port\":7,\"cmd\":\"set_input\",\"id\":\"x\"}\r", .{ .set_input = .{ .port = 7, .buttons = .of(&.{.a}) } });
     try expectArgs("{\"id\":1,\"cmd\":\"set_speed\",\"speed\":2}", .{ .set_speed = .{ .speed = .{ .value = .{ .x = 2 } } } });
-    // Past what an i64 holds.
     try expectArgs("{\"id\":1,\"cmd\":\"set_input\",\"port\":0,\"buttons\":[],\"frame\":18446744073709551615}", .{ .set_input = .{ .port = 0, .buttons = .of(&.{}), .frame = std.math.maxInt(u64) } });
 }
 
@@ -978,7 +878,6 @@ test "lines that aren't requests" {
     try expectRefused("{\"id\":1.5,\"cmd\":\"info\"}", .invalid_request, "field 'id' must be a whole number or a string");
     try expectRefused("{\"id\":1}", .invalid_request, "field 'cmd' must be a string");
     try expectRefused("{\"id\":1,\"cmd\":\"fly\"}", .unknown_command, "unknown command 'fly'");
-    // A long name is cut, not in the middle of a character.
     try expectRefused("{\"id\":1,\"cmd\":\"" ++ comptime rep("a", 63) ++ "é\"}", .unknown_command, "unknown command '" ++ comptime rep("a", 63) ++ "'");
 }
 
@@ -996,16 +895,13 @@ test "the handshake comes first" {
     defer arena.deinit();
     const a = arena.allocator();
     var hs: Handshake = .waiting;
-    // Whatever else is wrong with it.
     for ([_][]const u8{ "{\"id\":1,\"cmd\":\"info\"}", "{\"id\":1,\"cmd\":\"fly\"}", "{\"id\":1,\"cmd\":\"step\"}", "{\"id\":1}" }) |line| {
         const got = try parseRequest(a, line, &hs);
         try testing.expectEqual(ErrorCode.handshake_required, got.refused.failure.code);
         try testing.expect(got.refused.id.?.eql(.{ .integer = 1 }));
     }
     try testing.expectEqual(ErrorCode.invalid_json, (try parseRequest(a, "{", &hs)).refused.failure.code);
-    // A bad hello doesn't count either.
     try testing.expectEqual(ErrorCode.invalid_request, (try parseRequest(a, "{\"id\":1,\"cmd\":\"hello\"}", &hs)).refused.failure.code);
-    // Another version's, with fields this one doesn't have.
     const other = (try parseRequest(a, "{\"id\":1,\"cmd\":\"hello\",\"protocol\":2,\"token\":\"x\"}", &hs)).refused.failure;
     try testing.expectEqual(ErrorCode.unsupported_protocol, other.code);
     try testing.expectEqualSlices(u32, &.{1}, other.supported.?);
@@ -1093,7 +989,6 @@ test "every error code: its wire form, and back" {
         try testing.expectEqual(null, m.reply.id);
         try testing.expectEqual(code, m.reply.outcome.failed.known().?);
     }
-    // What some codes add.
     var out: Io.Writer.Allocating = .init(a);
     try writeError(&out.writer, .{ .integer = 4 }, .{ .code = .in_use, .message = "2 watch", .viewers = 2 });
     try writeError(&out.writer, .{ .integer = 5 }, .{ .code = .invalid_state, .message = "paused", .frame = 70 });
@@ -1174,7 +1069,6 @@ test "docs/protocol.md has every command, event, error code and button, and its 
     var requests: std.EnumSet(Command) = .empty;
     var results: std.EnumSet(Command) = .empty;
     var events: std.EnumSet(EventKind) = .empty;
-    // The request that the next reply answers.
     var asked: ?Request = null;
     var in_example = false;
     var lines = std.mem.splitScalar(u8, doc, '\n');
@@ -1191,7 +1085,6 @@ test "docs/protocol.md has every command, event, error code and button, and its 
         if (std.mem.find(u8, line, "\"cmd\":") != null) {
             asked = switch (try parsed(arena, line)) {
                 .request => |r| r,
-                // An example of an error.
                 .refused => |r| .{ .id = r.id.?, .args = .{ .info = .{} } },
             };
             requests.insert(asked.?.args);
