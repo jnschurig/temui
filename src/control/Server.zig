@@ -16,6 +16,7 @@ const Server = @This();
 pub const max_clients = 16;
 const max_refused = 16;
 pub const max_poll_fds = max_clients + max_refused + 1;
+pub const max_ram_waiting = 1024 * 1024;
 
 const pass_requests = 64;
 const pass_bytes = 1024 * 1024;
@@ -32,6 +33,8 @@ pub const Answer = union(enum) {
     failed: proto.Failure,
     later,
 };
+
+pub const RamQueued = enum { queued, dropped, not_watching };
 
 pub const Handler = struct {
     ctx: *anyopaque,
@@ -53,6 +56,35 @@ const Refused = struct {
     until_ns: i96,
 };
 
+const RamOutput = struct {
+    const Span = struct { start: u64, end: u64 };
+
+    spans: std.Deque(Span) = .empty,
+    waiting: usize = 0,
+
+    fn deinit(r: *RamOutput, gpa: Allocator) void {
+        r.spans.deinit(gpa);
+    }
+
+    fn add(r: *RamOutput, gpa: Allocator, start: u64, end: u64) Allocator.Error!void {
+        const last = r.spans.backPtr();
+        if (last != null and last.?.end == start) {
+            last.?.end = end;
+        } else try r.spans.pushBack(gpa, .{ .start = start, .end = end });
+        r.waiting += @intCast(end - start);
+    }
+
+    fn sentUpTo(r: *RamOutput, sent: u64) void {
+        while (r.spans.frontPtr()) |first| {
+            const start = std.math.clamp(sent, first.start, first.end);
+            r.waiting -= @intCast(start - first.start);
+            first.start = start;
+            if (start < first.end) return;
+            _ = r.spans.popFront();
+        }
+    }
+};
+
 const Client = struct {
     socket: sock.Handle,
     number: u32,
@@ -64,7 +96,10 @@ const Client = struct {
     out_start: usize = 0,
     sent: u64 = 0,
     event_end: u64 = 0,
+    ram: RamOutput = .{},
+    ram_unflushed: bool = false,
     view: ?View = null,
+    watching: bool = false,
     eof: bool = false,
     closing: bool = false,
     dead: bool = false,
@@ -73,11 +108,17 @@ const Client = struct {
         return cl.out.items[cl.out_start..];
     }
 
+    fn queuedEnd(cl: *const Client) u64 {
+        return cl.sent + cl.unsent().len;
+    }
+
     fn flush(cl: *Client, gpa: Allocator) void {
+        cl.ram_unflushed = false;
         while (!cl.dead and cl.unsent().len > 0) switch (sock.write(cl.socket, cl.unsent())) {
             .n => |n| {
                 cl.out_start += n;
                 cl.sent += n;
+                cl.ram.sentUpTo(cl.sent);
             },
             .would_block => return,
             .closed => cl.dead = true,
@@ -236,6 +277,7 @@ fn drop(s: *Server, i: usize) void {
     sock.close(cl.socket);
     cl.lines.deinit(s.gpa);
     cl.out.deinit(s.gpa);
+    cl.ram.deinit(s.gpa);
     s.clearDeferred(cl);
     s.clients[i] = null;
 }
@@ -258,6 +300,7 @@ fn serve(s: *Server, i: usize, handler: Handler) void {
             .closed => {
                 cl.eof = true;
                 cl.view = null;
+                cl.watching = false;
                 break;
             },
         }
@@ -347,6 +390,51 @@ pub fn viewers(s: *const Server) u32 {
     return n;
 }
 
+pub fn watch(s: *Server, ref: Ref) void {
+    const cl = s.find(ref) orelse return;
+    if (!cl.eof) cl.watching = true;
+}
+
+pub fn unwatch(s: *Server, ref: Ref) void {
+    const cl = s.find(ref) orelse return;
+    cl.watching = false;
+}
+
+pub fn watching(s: *Server, ref: Ref) bool {
+    const cl = s.find(ref) orelse return false;
+    return cl.watching and !cl.closing;
+}
+
+pub fn queueRam(s: *Server, ref: Ref, event: proto.Event) RamQueued {
+    if (!s.watching(ref)) return .not_watching;
+    const cl = s.find(ref).?;
+    if (cl.ram.waiting > max_ram_waiting) {
+        cl.flush(s.gpa);
+        if (cl.dead) return .not_watching;
+        if (cl.ram.waiting > max_ram_waiting) return .dropped;
+    }
+    const start = cl.queuedEnd();
+    var w = s.output(cl);
+    const written = proto.writeEvent(&w.writer, event);
+    cl.out = w.toArrayList();
+    written catch {
+        outOfMemory(cl);
+        return .not_watching;
+    };
+    cl.ram.add(s.gpa, start, cl.queuedEnd()) catch {
+        outOfMemory(cl);
+        return .not_watching;
+    };
+    cl.ram_unflushed = true;
+    return .queued;
+}
+
+pub fn flushRam(s: *Server) void {
+    for (&s.clients) |*slot| if (slot.*) |*cl| {
+        if (cl.ram_unflushed) cl.flush(s.gpa);
+    };
+}
+
 pub fn newPicture(s: *Server) void {
     s.picture +%= 1;
 }
@@ -366,13 +454,13 @@ pub fn sendFrame(s: *Server, now_ns: i96, frame: ?proto.ShmFrame) void {
         v.seen = s.picture;
         v.next_ns = if (now_ns - due < v.period()) due + v.period() else now_ns + v.period();
         s.queueEvent(cl, .{ .frame = frame orelse continue });
-        cl.event_end = cl.sent + cl.unsent().len;
+        cl.event_end = cl.queuedEnd();
     };
 }
 
 pub fn farewell(s: *Server, io: Io, exit: proto.Exit, patience: Io.Duration) void {
     for (&s.clients) |*slot| if (slot.*) |*cl| {
-        if (cl.view != null and !cl.dead and !cl.closing) s.queueEvent(cl, .{ .exit = exit });
+        if ((cl.view != null or cl.watching) and !cl.dead and !cl.closing) s.queueEvent(cl, .{ .exit = exit });
     };
     const give_up = Io.Clock.awake.now(io).addDuration(patience).nanoseconds;
     while (true) {
@@ -418,8 +506,8 @@ fn queueEvent(s: *Server, cl: *Client, event: proto.Event) void {
 }
 
 fn output(s: *Server, cl: *Client) Io.Writer.Allocating {
-    if (cl.out_start > 0) {
-        const left = cl.unsent().len;
+    const left = cl.unsent().len;
+    if (cl.out_start > 0 and cl.out_start >= left) {
         @memmove(cl.out.items[0..left], cl.out.items[cl.out_start..]);
         cl.out.items.len = left;
         cl.out_start = 0;
@@ -431,7 +519,7 @@ fn queued(s: *Server, cl: *Client, w: *Io.Writer.Allocating, written: Io.Writer.
     cl.out = w.toArrayList();
     written catch return outOfMemory(cl);
     cl.flush(s.gpa);
-    if (cl.unsent().len > proto.max_output) {
+    if (cl.unsent().len - cl.ram.waiting > proto.max_output) {
         log.warn("client {d} doesn't read its replies: disconnecting it", .{cl.number});
         cl.dead = true;
     }
@@ -531,6 +619,17 @@ const Fixture = struct {
 
     fn client(f: *Fixture) !TestClient {
         return .open(&f.loop, f.path);
+    }
+
+    fn watch(f: *Fixture, t: *const TestClient) Ref {
+        const ref = f.refOf(t.number);
+        f.server.watch(ref);
+        return ref;
+    }
+
+    fn refOf(f: *Fixture, number: u32) Ref {
+        for (&f.server.clients, 0..) |*slot, i| if (slot.*) |*cl| if (cl.number == number) return .{ .slot = @intCast(i), .number = number };
+        unreachable;
     }
 
     fn find(f: *Fixture, number: u32) ?*Client {
@@ -868,6 +967,211 @@ test "a client that falls behind gets the newest frame only" {
     try a.expect("\"frame\":99,");
 }
 
+fn receive(t: *TestClient, max: usize) !void {
+    const room = try t.lines.space(testing.allocator, max);
+    switch (sock.read(t.socket, room[0..max])) {
+        .n => |n| {
+            t.lines.filled(n);
+            t.got += n;
+        },
+        else => return error.CantReceive,
+    }
+}
+
+fn expectFrames(t: *TestClient, first: u64, last: u64) !void {
+    for (first..last + 1) |n| {
+        var buf: [32]u8 = undefined;
+        try t.expect(try std.mem.print(&buf, "\"frame\":{d},", .{n}));
+    }
+}
+
+test "ram events: sent together, and dropped only while more than 1 MiB of them waits" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    const cl = f.find(a.number).?;
+    try testing.expectEqual(.not_watching, f.server.queueRam(f.refOf(a.number), .{ .frame = testFrame(1) }));
+    const ref = f.watch(&a);
+    try testing.expectEqual(0, f.server.viewers());
+
+    const sent = cl.sent;
+    for (1..4) |n| try testing.expectEqual(.queued, f.server.queueRam(ref, .{ .frame = testFrame(n) }));
+    try testing.expectEqual(sent, cl.sent);
+    try testing.expectEqual(cl.unsent().len, cl.ram.waiting);
+    f.server.flushRam();
+    try testing.expectEqual(0, cl.unsent().len);
+    try testing.expectEqual(0, cl.ram.waiting);
+
+    var n: u64 = 4;
+    while (true) : (n += 1) {
+        const before = cl.ram.waiting;
+        switch (f.server.queueRam(ref, .{ .frame = testFrame(n) })) {
+            .queued => if (before <= max_ram_waiting) try testing.expect(cl.ram.waiting > before),
+            .dropped => {
+                try testing.expect(cl.ram.waiting > max_ram_waiting);
+                break;
+            },
+            .not_watching => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(.dropped, f.server.queueRam(ref, .{ .frame = testFrame(n) }));
+    while (cl.ram.waiting > max_ram_waiting) {
+        try receive(&a, read_chunk);
+        if (f.server.queueRam(ref, .{ .frame = testFrame(n) }) == .queued) break;
+    }
+    try expectFrames(&a, 1, n);
+    try testing.expectEqual(0, cl.ram.waiting);
+    try testing.expectEqual(.queued, f.server.queueRam(ref, .{ .frame = testFrame(n + 1) }));
+    try expectFrames(&a, n + 1, n + 1);
+
+    f.server.unwatch(ref);
+    try testing.expectEqual(.not_watching, f.server.queueRam(ref, .{ .frame = testFrame(n) }));
+}
+
+test "ram events: large replies in between cause no drops, and still count for themselves" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    const ref = f.watch(&a);
+    const cl = f.find(a.number).?;
+    f.handled = 0;
+    const read_ram = "{\"id\":1,\"cmd\":\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048576}\n";
+    for (1..4) |n| {
+        try testing.expectEqual(.queued, f.server.queueRam(ref, .{ .frame = testFrame(n) }));
+        try a.send(read_ram);
+        try f.serveUntilHandled(n);
+    }
+    try testing.expectEqual(.queued, f.server.queueRam(ref, .{ .frame = testFrame(4) }));
+    try testing.expect(cl.unsent().len > 2 * max_ram_waiting);
+    try testing.expect(cl.ram.waiting < 1000);
+    for (1..4) |n| {
+        try expectFrames(&a, n, n);
+        try a.expect("\"ok\":true");
+    }
+    try expectFrames(&a, 4, 4);
+
+    while (f.server.queueRam(ref, .{ .frame = testFrame(5) }) == .queued) {}
+    f.handled = 0;
+    var replies: usize = 0;
+    const d: wait.Deadline = .start(testing.io, "the client to be disconnected");
+    while (f.find(a.number)) |x| {
+        try testing.expect(x.ram.waiting > max_ram_waiting - read_chunk);
+        replies = x.unsent().len - x.ram.waiting;
+        try testing.expect(replies <= proto.max_output);
+        if (!x.more) a.send(read_ram ++ read_ram) catch {};
+        f.service();
+        if (d.expired()) return error.TestTimeout;
+    }
+    try testing.expect(replies > proto.max_output - 2 * proto.max_ram);
+    try testing.expectEqual(.not_watching, f.server.queueRam(ref, .{ .frame = testFrame(6) }));
+}
+
+test "ram events: any mix of output and partial sends keeps the bytes in order, and the count right" {
+    const gpa = testing.allocator;
+    const Piece = struct { start: u64, end: u64, ram: bool };
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    const ref = f.watch(&a);
+    const cl = f.find(a.number).?;
+    const base = cl.sent;
+    try testing.expectEqual(base, a.got);
+
+    var want: Io.Writer.Allocating = .init(gpa);
+    defer want.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(gpa);
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+    const data = try gpa.alloc(u8, 200_000);
+    defer gpa.free(data);
+    var prng: std.Random.DefaultPrng = .init(29);
+    const random = prng.random();
+    random.bytes(data);
+
+    for (0..5000) |n| {
+        const start = base + want.written().len;
+        switch (random.uintLessThan(u8, 100)) {
+            0...69 => {
+                const event: proto.Event = .{ .frame = testFrame(n) };
+                if (f.server.queueRam(ref, event) == .queued) try proto.writeEvent(&want.writer, event);
+            },
+            70...72 => if (cl.unsent().len < proto.max_output / 2) {
+                const answer: Answer = .{ .ok = .{ .read_ram = .{ .frame = n, .data = .{ .bytes = data[0..random.uintAtMost(usize, data.len)] } } } };
+                f.server.queueReply(cl, .{ .integer = 1 }, answer);
+                try proto.writeReply(&want.writer, .{ .integer = 1 }, answer.ok);
+            },
+            73...79 => f.server.flushRam(),
+            else => {
+                var buf: [40_000]u8 = undefined;
+                if (cl.sent > base + got.items.len) switch (sock.read(a.socket, buf[0..random.intRangeAtMost(usize, 1, buf.len)])) {
+                    .n => |len| try got.appendSlice(gpa, buf[0..len]),
+                    else => return error.CantReceive,
+                };
+            },
+        }
+        const end = base + want.written().len;
+        if (end > start) try pieces.append(gpa, .{ .start = start, .end = end, .ram = std.mem.startsWith(u8, want.written()[@intCast(start - base)..], "{\"event\"") });
+        try testing.expectEqual(end, cl.queuedEnd());
+        var waiting: u64 = 0;
+        for (pieces.items) |p| {
+            if (p.ram) waiting += p.end - std.math.clamp(cl.sent, p.start, p.end);
+        }
+        try testing.expectEqual(waiting, cl.ram.waiting);
+    }
+    while (got.items.len < want.written().len) {
+        cl.flush(gpa);
+        try testing.expect(!cl.dead);
+        var buf: [40_000]u8 = undefined;
+        switch (sock.read(a.socket, &buf)) {
+            .n => |len| try got.appendSlice(gpa, buf[0..len]),
+            else => return error.CantReceive,
+        }
+    }
+    try testing.expect(std.mem.eql(u8, want.written(), got.items));
+    try testing.expectEqual(0, cl.ram.waiting);
+    try testing.expectEqual(0, cl.ram.spans.len);
+}
+
+test "a watch ends when the client stops sending, or is being disconnected" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    const ref = f.watch(&a);
+    try testing.expect(f.server.watching(ref));
+    f.find(a.number).?.closing = true;
+    try testing.expect(!f.server.watching(ref));
+    try testing.expectEqual(.not_watching, f.server.queueRam(ref, .{ .frame = testFrame(1) }));
+    try a.expectClosed();
+
+    if (is_windows) return;
+    var h = try f.client();
+    defer h.close();
+    const half = f.watch(&h);
+    try testing.expectEqual(.queued, f.server.queueRam(half, .{ .frame = testFrame(2) }));
+    try testing.expectEqual(0, c.shutdown(h.socket, c.SHUT.WR));
+    const d: wait.Deadline = .start(testing.io, "the end of the watch");
+    while (f.server.watching(half)) {
+        f.service();
+        if (f.server.watching(half)) try d.tick();
+    }
+    try testing.expectEqual(.not_watching, f.server.queueRam(half, .{ .frame = testFrame(3) }));
+    f.server.watch(half);
+    try testing.expect(!f.server.watching(half));
+    try h.expect("\"frame\":2,");
+    try h.expectClosed();
+}
+
 test "farewell: attached clients hear why, all get what they are owed, then the end" {
     var f: Fixture = undefined;
     try f.init();
@@ -878,6 +1182,10 @@ test "farewell: attached clients hear why, all get what they are owed, then the 
     try sendAttach(&a, "60");
     var b = try f.client();
     defer b.close();
+    var watcher = try f.client();
+    defer watcher.close();
+    const ref = f.watch(&watcher);
+    try testing.expectEqual(.queued, f.server.queueRam(ref, .{ .frame = testFrame(5) }));
     var stuck = try f.client();
     defer stuck.close();
     f.handled = 0;
@@ -899,6 +1207,9 @@ test "farewell: attached clients hear why, all get what they are owed, then the 
     up = false;
     try a.expect("{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":5}");
     try a.expectClosed();
+    try watcher.expect("\"frame\":5,");
+    try watcher.expect("{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":5}");
+    try watcher.expectClosed();
     try b.expect("{\"id\":1,\"ok\":true,\"result\":{\"frame\":5}}");
     try b.expectClosed();
 }

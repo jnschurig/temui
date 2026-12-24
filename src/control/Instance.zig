@@ -208,6 +208,7 @@ pub fn tick(i: *Instance, now: i96) void {
     i.settleSteps(.running);
     i.settleSaves();
     i.sendFrames(now);
+    i.server.flushRam();
 }
 
 pub fn setCovered(i: *Instance, covered: bool, now: i96) void {
