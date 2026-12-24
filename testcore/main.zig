@@ -15,6 +15,7 @@ const stall_key = spec.stall_key;
 const tone_key = spec.tone_key;
 const sram_key = spec.sram_key;
 const serialize_key = spec.serialize_key;
+const memory_map_key = spec.memory_map_key;
 
 extern "c" fn puts(s: [*:0]const u8) c_int;
 extern "c" fn usleep(us: c_uint) c_int;
@@ -106,6 +107,7 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
         .{ .key = tone_key, .value = "Play the 440 Hz tone (off: silent samples); on|off" },
         .{ .key = sram_key, .value = "Have SRAM (off: none); on|off" },
         .{ .key = serialize_key, .value = "Support save states (off: none, sigterm: yes, but the first save is sent a SIGTERM); on|off|sigterm" },
+        .{ .key = memory_map_key, .value = "Send a memory map; off|on" },
         .{ .key = null, .value = null },
     };
     _ = env(c.RETRO_ENVIRONMENT_SET_VARIABLES, @ptrCast(@constCast(&vars)));
@@ -212,6 +214,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     game.no_sram = optionIs(sram_key, "off");
     game.no_serialize = optionIs(serialize_key, "off");
     game.sigterm_in_next_serialize = optionIs(serialize_key, "sigterm");
+    if (optionIs(memory_map_key, "on")) sendMemoryMap();
     game.fresh = true;
     game.loaded = true;
     log(c.RETRO_LOG_INFO, "temui test core: loaded %u bytes, crc32 %08x, format %s\n", .{
@@ -220,6 +223,21 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
         @as([*:0]const u8, @tagName(game.format)),
     });
     return true;
+}
+
+fn sendMemoryMap() void {
+    const bus = spec.bus;
+    const descriptors = [_]c.struct_retro_memory_descriptor{
+        .{ .ptr = &game.sram, .start = bus.named.start, .len = bus.named.len, .@"addrspace" = bus.named.name },
+        .{ .ptr = null, .start = bus.hole.start, .len = bus.hole.len },
+        .{ .ptr = &game.ram, .start = bus.mirror.start, .select = bus.mirror.select, .len = bus.mirror.len },
+        .{ .ptr = &game.sram, .start = bus.split.start, .select = bus.split.select, .disconnect = bus.split.disconnect, .len = bus.split.len },
+        .{ .ptr = &game.sram, .offset = bus.sram_page.offset, .start = bus.sram_page.start, .len = bus.sram_page.len },
+        .{ .ptr = &game.ram, .offset = bus.ram_page.offset, .start = bus.ram_page.start, .len = bus.ram_page.len },
+        .{ .ptr = @constCast(&spec.fixed_bytes), .start = bus.fixed.start, .len = bus.fixed.len, .flags = c.RETRO_MEMDESC_CONST },
+    };
+    var map: c.struct_retro_memory_map = .{ .descriptors = &descriptors, .num_descriptors = descriptors.len };
+    if (!env(c.RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map)) log(c.RETRO_LOG_WARN, "temui test core: memory map refused\n", .{});
 }
 
 fn optionValue(key: [*:0]const u8) ?[]const u8 {
