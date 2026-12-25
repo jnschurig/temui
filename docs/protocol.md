@@ -88,7 +88,7 @@ Opens the connection. `client`, optional, is a name for the instance's log.
 
 ```json
 {"id":1,"cmd":"hello","protocol":1,"client":"my-bot"}
-{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"saves":null,"ending":false,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","list_states","delete_state","reset","export_sram","import_sram","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill","join","leave","set_mode","hold","panel"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"saves":null,"ending":false,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","list_states","delete_state","reset","export_sram","import_sram","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill","join","leave","set_mode","hold","panel","listen"]}}
 ```
 
 | Result field | |

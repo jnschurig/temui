@@ -474,6 +474,8 @@ test {
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");
     _ = @import("play/Events.zig");
+    _ = @import("client/Link.zig");
+    _ = @import("client/Remote.zig");
     _ = @import("control/sock.zig");
     _ = @import("control/rundir.zig");
     _ = @import("control/registry.zig");
