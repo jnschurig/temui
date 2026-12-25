@@ -54,6 +54,7 @@ frame_limit: ?u64 = null,
 on_schedule: bool = true,
 input: InputQueue.Ports = @splat(@splat(false)),
 socket_input: InputQueue.Ports = @splat(@splat(false)),
+client_input: InputQueue.Ports = @splat(@splat(false)),
 queue: ?*InputQueue = null,
 after_frame: ?Hook = null,
 audio: ?*Output = null,
@@ -179,9 +180,9 @@ fn runOne(e: *Engine) error{OutOfMemory}![]const i16 {
 }
 
 fn runCore(e: *Engine) error{OutOfMemory}![]const i16 {
-    for (e.input, e.socket_input, 0..) |player, socket, port| {
+    for (e.input, e.socket_input, e.client_input, 0..) |player, socket, clients, port| {
         var b = player;
-        for (&b, socket) |*down, s| down.* = down.* or s;
+        for (&b, socket, clients) |*down, s, held| down.* = down.* or s or held;
         host.setInput(@intCast(port), b);
     }
     try host.runFrame();
@@ -414,9 +415,11 @@ test "set_input reaches the core on the next frame and stays until changed" {
     try testing.expectEqual(mask, coreButtons(0));
 
     e.apply(.{ .set_input = .{ .port = 0, .buttons = @splat(false) } }, fc.t);
+    e.client_input[1][lr.RETRO_DEVICE_ID_JOYPAD_A] = true;
     e.apply(.step, fc.t);
     _ = try e.tick(fc.t, no_budget);
     try testing.expectEqual(0, coreButtons(0));
+    try testing.expectEqual(@as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_A, coreButtons(1));
 }
 
 test "set_input on port 1 reaches the core's port 1, and zeroing it reads 0" {

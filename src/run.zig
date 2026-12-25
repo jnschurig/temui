@@ -105,7 +105,7 @@ pub fn run(
             .playable = opts.playable,
             .system = opts.save_system,
             .env = env,
-            .hooks = .{ .ctx = &r, .statusChangedFn = Run.statusChanged, .killFn = Run.kill },
+            .hooks = .{ .ctx = &r, .statusChangedFn = Run.statusChanged, .endFn = Run.end },
         }, clock.now(), &why)) {
             r.instance = &instance;
             events.opts.control = &instance.server;
@@ -160,7 +160,7 @@ const Run = struct {
     saves: *GameSaves,
     instance: ?*Instance = null,
     dump: ?Dump = null,
-    killed: bool = false,
+    ended: ?proto.ExitReason = null,
     diag: *host.Diagnostic,
 
     fn loop(r: *Run) Error!proto.ExitReason {
@@ -177,7 +177,7 @@ const Run = struct {
             const ran = try e.tick(now, if (r.dump == null) turn_budget_ns else 0);
             if (r.instance) |i| i.tick(r.clock.now());
             if (ran > 0) if (r.dump) |*d| try d.ran(e, r.diag);
-            if (r.killed) return .kill;
+            if (r.ended) |why| return why;
             if (e.limitReached()) return .frame_limit;
         }
     }
@@ -206,9 +206,9 @@ const Run = struct {
 
     fn statusChanged(_: *anyopaque, _: Instance.Change) void {}
 
-    fn kill(ctx: *anyopaque) void {
+    fn end(ctx: *anyopaque, why: proto.ExitReason) void {
         const r: *Run = @ptrCast(@alignCast(ctx));
-        r.killed = true;
+        r.ended = r.ended orelse why;
     }
 };
 

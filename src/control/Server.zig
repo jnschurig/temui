@@ -39,6 +39,7 @@ pub const RamQueued = enum { queued, dropped, not_watching };
 pub const Handler = struct {
     ctx: *anyopaque,
     handleFn: *const fn (ctx: *anyopaque, arena: Allocator, from: Ref, args: proto.Args) Allocator.Error!Answer,
+    goneFn: *const fn (ctx: *anyopaque, who: Ref) void,
 };
 
 const View = struct {
@@ -103,6 +104,7 @@ const Client = struct {
     eof: bool = false,
     closing: bool = false,
     dead: bool = false,
+    gone: bool = false,
 
     fn unsent(cl: *const Client) []const u8 {
         return cl.out.items[cl.out_start..];
@@ -223,7 +225,17 @@ pub fn service(s: *Server, now_ns: i96, handler: Handler) void {
     if (s.accept_after == null) s.acceptAll(now_ns);
     s.closeRefused(now_ns);
     for (0..max_clients) |i| if (s.clients[i] != null) s.serve(i, handler);
-    for (0..max_clients) |i| if (s.clients[i]) |cl| if (cl.dead) s.drop(i);
+    for (0..max_clients) |i| {
+        s.noteGone(i, handler);
+        if (s.clients[i]) |cl| if (cl.dead) s.drop(i);
+    }
+}
+
+fn noteGone(s: *Server, i: usize, handler: Handler) void {
+    const cl = if (s.clients[i]) |*cl| cl else return;
+    if (cl.gone or !(cl.dead or cl.closing or (cl.eof and !cl.lines.hasLine()))) return;
+    cl.gone = true;
+    handler.goneFn(handler.ctx, .{ .slot = @intCast(i), .number = cl.number });
 }
 
 fn acceptAll(s: *Server, now_ns: i96) void {
@@ -382,11 +394,14 @@ pub fn attached(s: *const Server, ref: Ref) bool {
     return cl.number == ref.number and cl.view != null;
 }
 
+pub fn viewing(s: *const Server, slot: usize) bool {
+    const cl = if (s.clients[slot]) |*cl| cl else return false;
+    return cl.view != null and !cl.dead;
+}
+
 pub fn viewers(s: *const Server) u32 {
     var n: u32 = 0;
-    for (&s.clients) |*slot| if (slot.*) |*cl| {
-        if (cl.view != null and !cl.dead) n += 1;
-    };
+    for (0..max_clients) |slot| n += @intFromBool(s.viewing(slot));
     return n;
 }
 
@@ -560,6 +575,7 @@ const Fixture = struct {
     now: i96 = 0,
     handled: usize = 0,
     stepping: ?Ref = null,
+    gone: std.ArrayList(u32) = .empty,
 
     fn init(f: *Fixture) !void {
         f.* = .{ .tmp = testing.tmpDir(.{}) };
@@ -572,7 +588,13 @@ const Fixture = struct {
 
     fn deinit(f: *Fixture) void {
         f.server.deinit();
+        f.gone.deinit(testing.allocator);
         f.tmp.cleanup();
+    }
+
+    fn noteGoneClient(ctx: *anyopaque, who: Ref) void {
+        const f: *Fixture = @ptrCast(@alignCast(ctx));
+        f.gone.append(testing.allocator, who.number) catch @panic("out of memory");
     }
 
     fn answer(ctx: *anyopaque, arena: Allocator, from: Ref, args: proto.Args) Allocator.Error!Answer {
@@ -606,7 +628,7 @@ const Fixture = struct {
     }
 
     fn service(f: *Fixture) void {
-        f.server.service(f.now, .{ .ctx = f, .handleFn = answer });
+        f.server.service(f.now, .{ .ctx = f, .handleFn = answer, .goneFn = noteGoneClient });
     }
 
     fn serveUntilHandled(f: *Fixture, want: usize) !void {
@@ -744,6 +766,7 @@ test "a client that leaves during its request, and one that only stops sending" 
         f.service();
         if (f.server.viewers() > 0) try d.tick();
     }
+    try testing.expectEqualSlices(u32, &.{a.number}, f.gone.items);
     f.server.finish(f.stepping.?, .{ .ok = .{ .step = .{ .frame = 5 } } });
     while (f.find(a.number) != null) {
         f.service();
@@ -754,18 +777,24 @@ test "a client that leaves during its request, and one that only stops sending" 
     try testing.expectEqual(f.stepping.?.slot, 0);
     f.server.attach(f.stepping.?, 60, f.now);
     try testing.expectEqual(0, f.server.viewers());
+    try testing.expectEqual(1, f.gone.items.len);
 
     if (is_windows) return;
     var h = try f.client();
     defer h.close();
     try h.send("{\"id\":1,\"cmd\":\"step\",\"n\":5}\n{\"id\":2,\"cmd\":\"pause\"}\n");
     try testing.expectEqual(0, c.shutdown(h.socket, c.SHUT.WR));
-    try f.serveUntilHandled(3);
-    f.service();
+    const half: wait.Deadline = .start(testing.io, "the half-close to be noticed");
+    while (f.stepping.?.number != h.number or !f.find(h.number).?.eof) {
+        f.service();
+        try half.tick();
+    }
+    try testing.expectEqual(1, f.gone.items.len);
     f.server.finish(f.stepping.?, .{ .ok = .{ .step = .{ .frame = 5 } } });
     try h.expect("{\"id\":1,\"ok\":true");
     try h.expect("{\"id\":2,\"ok\":true");
     try h.expectClosed();
+    try testing.expectEqualSlices(u32, &.{ a.number, h.number }, f.gone.items);
 }
 
 test "one client too many is refused, until another leaves" {

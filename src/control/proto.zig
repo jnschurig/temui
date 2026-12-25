@@ -13,6 +13,8 @@ const schema = @import("../config/schema.zig");
 const registry = @import("registry.zig");
 const term_text = @import("../term/text.zig");
 
+pub const Mode = @import("../ui/common.zig").Mode;
+
 pub const version: u32 = 1;
 
 pub const max_request = 4 * 1024 * 1024;
@@ -45,6 +47,11 @@ pub const Command = enum {
     set_viewer_fps,
     detach,
     kill,
+    join,
+    leave,
+    set_mode,
+    hold,
+    panel,
 };
 
 pub const ErrorCode = enum {
@@ -242,8 +249,7 @@ pub const Args = union(Command) {
         frame: ?u64 = null,
 
         pub fn check(a: @This()) ?[]const u8 {
-            if (a.port < host.max_ports) return null;
-            return std.fmt.comptimePrint("field 'port' must be from 0 to {d}", .{host.max_ports - 1});
+            return portProblem(a.port);
         }
     },
     save_state: StateRef(.save),
@@ -259,6 +265,32 @@ pub const Args = union(Command) {
     set_viewer_fps: Fps,
     detach: Empty,
     kill: struct { force: bool = false },
+    join: struct { can_play: bool = true },
+    leave: struct { end: bool = false },
+    set_mode: SetMode,
+    hold: struct {
+        port: u32,
+        buttons: Buttons,
+
+        pub fn check(a: @This()) ?[]const u8 {
+            return portProblem(a.port);
+        }
+    },
+    panel: struct { open: bool },
+};
+
+fn portProblem(port: u32) ?[]const u8 {
+    if (port < host.max_ports) return null;
+    return std.fmt.comptimePrint("field 'port' must be from 0 to {d}", .{host.max_ports - 1});
+}
+
+pub const SetMode = struct {
+    mode: Mode,
+    stay_paused: ?bool = null,
+
+    pub fn check(a: SetMode) ?[]const u8 {
+        return if (a.mode == .game and a.stay_paused != null) "'stay_paused' goes only with the mode \"tui\"" else null;
+    }
 };
 
 pub const RamRead = struct {
@@ -696,6 +728,11 @@ pub const Result = union(Command) {
     set_viewer_fps: Viewing,
     detach: struct { viewers: u32 },
     kill: At,
+    join: struct { mode: ?Mode, paused: bool, clients: u32 },
+    leave: struct { ended: bool, clients: u32 },
+    set_mode: struct { mode: Mode, paused: bool },
+    hold: At,
+    panel: struct { open: bool, paused: bool },
 };
 
 pub const Viewing = struct {
@@ -893,6 +930,12 @@ test "every command's request: its wire form, and back" {
         .{ .{ .set_viewer_fps = .{ .fps = 0.5 } }, "\"set_viewer_fps\",\"fps\":0.5" },
         .{ .{ .detach = .{} }, "\"detach\"" },
         .{ .{ .kill = .{ .force = true } }, "\"kill\",\"force\":true" },
+        .{ .{ .join = .{ .can_play = false } }, "\"join\",\"can_play\":false" },
+        .{ .{ .leave = .{ .end = true } }, "\"leave\",\"end\":true" },
+        .{ .{ .set_mode = .{ .mode = .game } }, "\"set_mode\",\"mode\":\"game\"" },
+        .{ .{ .set_mode = .{ .mode = .tui, .stay_paused = false } }, "\"set_mode\",\"mode\":\"tui\",\"stay_paused\":false" },
+        .{ .{ .hold = .{ .port = 1, .buttons = .of(&.{ .a, .up }) } }, "\"hold\",\"port\":1,\"buttons\":[\"up\",\"a\"]" },
+        .{ .{ .panel = .{ .open = true } }, "\"panel\",\"open\":true" },
     };
     var seen: std.EnumSet(Command) = .empty;
     for (cases) |c| {
@@ -911,6 +954,8 @@ test "every command's request: its wire form, and back" {
 test "request fields: other forms and defaults" {
     try expectArgs("{\"id\":1,\"cmd\":\"grab_frame\"}", .{ .grab_frame = .{ .transport = .shm } });
     try expectArgs("{\"id\":1,\"cmd\":\"kill\"}", .{ .kill = .{ .force = false } });
+    try expectArgs("{\"id\":1,\"cmd\":\"join\"}", .{ .join = .{ .can_play = true } });
+    try expectArgs("{\"id\":1,\"cmd\":\"leave\"}", .{ .leave = .{ .end = false } });
     try expectArgs("{\"id\":1,\"cmd\":\"load_state\",\"slot\":null,\"name\":\"a b\"}", .{ .load_state = .{ .name = "a b" } });
     try expectArgs("{\"buttons\":{\"a\":true,\"b\":false},\"port\":7,\"cmd\":\"set_input\",\"id\":\"x\"}\r", .{ .set_input = .{ .port = 7, .buttons = .of(&.{.a}) } });
     try expectArgs("{\"id\":1,\"cmd\":\"set_speed\",\"speed\":2}", .{ .set_speed = .{ .speed = .{ .value = .{ .x = 2 } } } });
@@ -918,7 +963,7 @@ test "request fields: other forms and defaults" {
 }
 
 test "the checked commands are these, each with a check the decoder can see" {
-    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps });
+    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps, .set_mode, .hold });
     inline for (comptime std.enums.values(Command)) |cmd|
         try testing.expectEqual(checked.contains(cmd), @hasDecl(@FieldType(Args, @tagName(cmd)), "check"));
 }
@@ -970,6 +1015,12 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"attach\",\"fps\":0", "field 'fps' must be from 0.001 to 240" },
         .{ "\"attach\",\"fps\":241", "field 'fps' must be from 0.001 to 240" },
         .{ "\"kill\",\"force\":1", "field 'force' must be true or false" },
+        .{ "\"set_mode\"", "missing field 'mode'" },
+        .{ "\"set_mode\",\"mode\":\"menu\"", "field 'mode' must be \"game\" or \"tui\"" },
+        .{ "\"set_mode\",\"mode\":\"game\",\"stay_paused\":true", "'stay_paused' goes only with the mode \"tui\"" },
+        .{ "\"hold\",\"port\":8,\"buttons\":[]", "field 'port' must be from 0 to 7" },
+        .{ "\"hold\",\"port\":0,\"buttons\":[],\"frame\":3", "unknown field 'frame'" },
+        .{ "\"panel\"", "missing field 'open'" },
     }) |c| {
         const line = try testing.allocator.print("{{\"id\":1,\"cmd\":{s}}}", .{c[0]});
         defer testing.allocator.free(line);
@@ -1143,6 +1194,12 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .set_viewer_fps = .{ .fps = 10, .viewers = 1 } }, "{\"fps\":10,\"viewers\":1}" },
         .{ .{ .detach = .{ .viewers = 0 } }, "{\"viewers\":0}" },
         .{ .{ .kill = .{ .frame = 99 } }, "{\"frame\":99}" },
+        .{ .{ .join = .{ .mode = .game, .paused = false, .clients = 2 } }, "{\"mode\":\"game\",\"paused\":false,\"clients\":2}" },
+        .{ .{ .join = .{ .mode = null, .paused = true, .clients = 1 } }, "{\"mode\":null,\"paused\":true,\"clients\":1}" },
+        .{ .{ .leave = .{ .ended = true, .clients = 0 } }, "{\"ended\":true,\"clients\":0}" },
+        .{ .{ .set_mode = .{ .mode = .tui, .paused = true } }, "{\"mode\":\"tui\",\"paused\":true}" },
+        .{ .{ .hold = .{ .frame = 100 } }, "{\"frame\":100}" },
+        .{ .{ .panel = .{ .open = true, .paused = true } }, "{\"open\":true,\"paused\":true}" },
     };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

@@ -47,7 +47,7 @@ Both ways, one JSON object per line, in UTF-8, ended by `\n`.
 - Reply lines can be longer than that, up to 8 MiB.
 - A client that doesn't read is disconnected once 8 MiB of output are waiting for it, not counting [`ram` events](#watch_ram), which are dropped instead. It never slows the game down.
 - Up to 16 clients can be connected at once. One more gets `too_many_clients`, and is disconnected.
-- A client may shut down its sending side and still read: it gets the replies to everything it sent, then the connection closes. It stops being a [viewer](#attach) at that moment, though, and its [watch](#watch_ram) ends, so keep the sending side open to receive events.
+- A client may shut down its sending side and still read: it gets the replies to everything it sent, then the connection closes. Once those requests are done it no longer counts as a [client that joined](#join); it stops being a [viewer](#attach) at once, and its [watch](#watch_ram) ends, so keep the sending side open to receive events.
 
 ## Handshake
 
@@ -88,7 +88,7 @@ Opens the connection. `client`, optional, is a name for the instance's log.
 
 ```json
 {"id":1,"cmd":"hello","protocol":1,"client":"my-bot"}
-{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"saves":null,"ending":false,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"saves":null,"ending":false,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill","join","leave","set_mode","hold","panel"]}}
 ```
 
 | Result field | |
@@ -112,7 +112,7 @@ What the instance runs, and how it is doing.
 | `playable` | Whether a person can play it: true for `play`, the browser and `run --playable`. |
 | `frame_limit`, `progress` | `--frames N`, and how much of it has run, from 0 to 1. Null without one. |
 | `paused` | |
-| `covered` | Another screen (the browser, the controls, the state explorer) is over the game, so it doesn't run. |
+| `covered` | Another screen (the browser, the controls, the state explorer) is over the game, or a client has a [`panel`](#panel) open, so it doesn't run. |
 | `speed` | A multiple of the normal speed, or `"max"`: as fast as it can. |
 | `fps` | Frames run per second, measured. |
 | `uptime` | Seconds since the game started. |
@@ -184,7 +184,7 @@ Sets which buttons a controller holds from a frame on, until that port's next in
 - The result's `frame` is the first frame the input is in effect for.
 - A frame that has run already is `frame_in_past`. Inputs may be sent in any order; one for the same port and frame replaces the earlier one.
 - Up to 4096 inputs can wait for their frames; one more is `queue_full`.
-- In `play` and the browser, a button is down when either the player or a client holds it.
+- A button is down when anyone holds it: a script with `set_input`, a player's client with [`hold`](#hold), or the player of `play` and the browser.
 
 ### `save_state`
 
@@ -397,9 +397,86 @@ Ends the instance as a normal exit does, saving what it saves then. In the brows
 {"id":26,"ok":true,"result":{"frame":1560}}
 ```
 
-While other connections are attached it is `in_use`, with their number in the error's `viewers`, unless `force` is true. **A script that owns its instance should always send `force`**, or a person who happens to be watching keeps it from cleaning up. Without `force` it is for tools that let a person end something others may be looking at.
+While other connections are attached or have [joined](#join) it is `in_use`, with their number in the error's `viewers`, unless `force` is true. **A script that owns its instance should always send `force`**, or a person who happens to be watching keeps it from cleaning up. Without `force` it is for tools that let a person end something others may be looking at.
 
 The reply comes before the end. The connection closes once the instance has saved and removed its files.
+
+### `join`
+
+Makes the connection a **client**: a person's view of the game, not just a script's. The commands from here on are for programs that let someone play. Scripts don't need them: a connection that hasn't joined can use everything above, and joining changes nothing about those commands.
+
+```json
+{"id":27,"cmd":"join"}
+{"id":27,"ok":true,"result":{"mode":"game","paused":false,"clients":1}}
+```
+
+| Field | |
+|---|---|
+| `can_play` | Optional, default true. False for a client that can't tell when a key is released: it may watch and open panels, but not `hold` or `set_mode`. |
+
+| Result field | |
+|---|---|
+| `mode` | `"game"` or `"tui"`: the session's mode, one for all its clients. Null in a watch-only instance (`playable` is false in [`info`](#info)). |
+| `paused` | |
+| `clients` | How many have joined, this one included. |
+
+- Joining changes neither the pause nor the mode. Joining again only changes `can_play`.
+- It doesn't send frames: use [`attach`](#attach) for that.
+- `invalid_state` once the last client has ended the instance; `unsupported` for a game that runs in its player's own terminal (`play` and the browser).
+- **A connection that ends without `leave`,** however it does, leaves without `end`: its buttons are released, its panel closes, and the game goes on.
+
+### `leave`
+
+Stops being a client. With `end` true (default false), the instance ends if this was its last client, as after a `kill`, with the exit reason `quit`. The instance decides that, as it alone knows who is there: `ended` says what it did, and `clients` how many are left.
+
+```json
+{"id":28,"cmd":"leave","end":true}
+{"id":28,"ok":true,"result":{"ended":false,"clients":1}}
+```
+
+`invalid_state` for a connection that hasn't joined.
+
+### `set_mode`
+
+Switches between game mode, in which clients hold buttons, and TUI mode, which pauses the game. The mode is the same for all clients.
+
+```json
+{"id":29,"cmd":"set_mode","mode":"tui","stay_paused":true}
+{"id":29,"ok":true,"result":{"mode":"tui","paused":true}}
+```
+
+| Field | |
+|---|---|
+| `mode` | `"game"` or `"tui"`. |
+| `stay_paused` | Optional, only with `"tui"`: whether the game stays paused when it returns to game mode. Without it, a game that TUI mode paused resumes then, and one that was paused before doesn't. |
+
+- A switch releases the buttons of all clients.
+- [`pause`](#pause) and [`resume`](#resume) act at once in either mode. A `pause` lasts into game mode; after a `resume` in TUI mode there is no pause to keep, so `stay_paused` is `invalid_state`.
+- `invalid_state` for a connection that hasn't joined or joined with `can_play` false, and in a watch-only instance.
+
+### `hold`
+
+Sets which buttons this client holds, from the next frame on, until its next `hold` for that port. `port` and `buttons` are those of [`set_input`](#set_input), and `frame` is the first frame it is in effect for.
+
+```json
+{"id":30,"cmd":"hold","port":0,"buttons":["right","a"]}
+{"id":30,"ok":true,"result":{"frame":1561}}
+```
+
+- It doesn't replace what other clients hold or a script has set with `set_input`: a button is down while anyone holds it.
+- The buttons are released when the mode changes, when this client opens a panel, and when it leaves or its connection ends.
+- `invalid_state` in TUI mode, and in the cases listed for `set_mode`.
+
+### `panel`
+
+Says that this client has opened a screen over the game (a browser, the controls), or closed it. While any client has one open the game is paused and `covered`: it refuses `resume` and `step`. When the last one closes, the game goes on unless something else paused it.
+
+```json
+{"id":31,"cmd":"panel","open":true}
+{"id":31,"ok":true,"result":{"open":true,"paused":true}}
+```
+
+`invalid_state` for a connection that hasn't joined. A watch-only instance isn't paused by it.
 
 ## Events
 

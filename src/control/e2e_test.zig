@@ -325,6 +325,43 @@ test "e2e: a run someone else watches is killed only by force" {
     try in.expectNone();
 }
 
+fn waitForButtons(s: *Session, want: u16) !void {
+    const d: wait.Deadline = .start(testing.io, "the core to see the buttons");
+    while (testcore.sramButtons(try s.ram(.save_ram, 0, testcore.sram_size), 0) != want) try d.tick();
+}
+
+test "e2e: a player's client that is killed lets go of its button, and the session plays on" {
+    const io = testing.io;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    var s: Session = try .open(&in, try in.start(&.{ "--rom", rom, "--playable", "--name", "game" }));
+    defer s.close();
+    try testing.expectEqual(1, (try s.ok(.join, .{})).clients);
+    _ = try s.ok(.hold, .{ .port = 0, .buttons = .of(&.{.b}) });
+    const mine = heldAt(&.{.{ .port = 0, .frame = 0, .buttons = .of(&.{.b}) }}, 0, 0);
+    const both = heldAt(&.{.{ .port = 0, .frame = 0, .buttons = .of(&.{ .a, .b }) }}, 0, 0);
+
+    var other = try in.spawnPiped(&.{ "ctl", "game", "raw" }, .pipe);
+    defer other.kill(io);
+    try other.stdin.?.writeStreamingAll(io, "{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"a\"]}\n");
+    try waitForButtons(&s, both);
+    if (is_windows) other.kill(io) else {
+        try killHard(@intCast(other.id.?));
+        _ = try other.wait(io);
+    }
+    try waitForButtons(&s, mine);
+
+    const now = try s.ok(.info, .{});
+    try testing.expect(!now.paused);
+    const d: wait.Deadline = .start(io, "the session to go on");
+    while ((try s.ok(.info, .{})).frame <= now.frame) try d.tick();
+    const left = try s.ok(.leave, .{ .end = true });
+    try testing.expect(left.ended and left.clients == 0);
+    while (try s.conn.line()) |_| {}
+    try in.expectNoFiles();
+}
+
 test "e2e: a run keeps its saves with --persist, and resumes only when asked" {
     var in: Instances = try .init();
     defer in.deinit();

@@ -224,9 +224,10 @@ fn startServing(g: *Game, sv: Serve, now: i96) error{OutOfMemory}!void {
     g.instance.start(g.gpa, g.io, &g.engine, &g.saves, .{
         .kind = sv.kind,
         .playable = true,
+        .takes_clients = false,
         .system = sv.system,
         .env = sv.env,
-        .hooks = .{ .ctx = g, .statusChangedFn = remoteChange, .killFn = remoteKill },
+        .hooks = .{ .ctx = g, .statusChangedFn = remoteChange, .endFn = remoteEnd },
     }, now, &why) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NameTaken, error.CantServe => {
@@ -348,7 +349,7 @@ fn remoteChange(ctx: *anyopaque, change: Instance.Change) void {
     g.viewer.statusChanged();
 }
 
-fn remoteKill(ctx: *anyopaque) void {
+fn remoteEnd(ctx: *anyopaque, _: proto.ExitReason) void {
     const g: *Game = @ptrCast(@alignCast(ctx));
     g.remote.kill = g.instance.meta.kind;
 }
