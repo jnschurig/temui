@@ -126,6 +126,20 @@ pub const keys = [_]Key{
         .apply = applyStep,
     },
     .{
+        .path = "audio.buffer_ms",
+        .doc = "Milliseconds of sound kept buffered: less is a shorter delay, more survives longer hiccups",
+        .expected = "an integer from 1 to 200",
+        .text = .number,
+        .apply = applyBufferMs,
+    },
+    .{
+        .path = "audio.period_ms",
+        .doc = "Milliseconds of sound the device is asked to take at a time; it may take another amount",
+        .expected = "an integer from 1 to 20",
+        .text = .number,
+        .apply = applyPeriodMs,
+    },
+    .{
         .path = "video.renderer",
         .doc = "A renderer, or a table of terminal = renderer with an optional default",
         .expected = renderer_names ++ ", or a table of terminal = renderer",
@@ -617,6 +631,14 @@ fn applyStep(ctx: *Ctx, v: Value) Fail!void {
     ctx.cfg.audio.step = @intCast(integer(v, 1, 100) orelse return error.Invalid);
 }
 
+fn applyBufferMs(ctx: *Ctx, v: Value) Fail!void {
+    ctx.cfg.audio.buffer_ms = @intCast(integer(v, 1, 200) orelse return error.Invalid);
+}
+
+fn applyPeriodMs(ctx: *Ctx, v: Value) Fail!void {
+    ctx.cfg.audio.period_ms = @intCast(integer(v, 1, 20) orelse return error.Invalid);
+}
+
 const once = "each terminal name, and default, once (case is ignored)";
 
 fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
@@ -1019,6 +1041,8 @@ test "every key: its default" {
         .{ "input.quick_load", "\"ctrl-l\"" },
         .{ "audio.volume", "\"last\"" },
         .{ "audio.step", "20" },
+        .{ "audio.buffer_ms", "64" },
+        .{ "audio.period_ms", "10" },
         .{ "video.renderer", "\"auto\"" },
         .{ "video.present_fps", "nil" },
         .{ "emulation.speed", "1" },
@@ -1061,6 +1085,10 @@ test "every key: a valid value in the config" {
         .{ "audio.volume", "'last'", "\"last\"" },
         .{ "audio.step", "30", "30" },
         .{ "audio.step", "1", "1" },
+        .{ "audio.buffer_ms", "1", "1" },
+        .{ "audio.buffer_ms", "200", "200" },
+        .{ "audio.period_ms", "1", "1" },
+        .{ "audio.period_ms", "20", "20" },
         .{ "video.renderer", "'halfblock'", "\"halfblock\"" },
         .{ "video.renderer", "'auto'", "\"auto\"" },
         .{ "video.renderer", "{ WezTerm = 'halfblock', default = 'ascii', ['my term'] = 'auto' }", "{ default = \"ascii\", [\"my term\"] = \"auto\", wezterm = \"halfblock\" }" },
@@ -1130,6 +1158,10 @@ test "every key: an invalid value in the config" {
         .{ "audio.volume", "50.5", "audio.volume: expected \"last\" or an integer from 0 to 100, got 50.5" },
         .{ "audio.volume", "'loud'", "audio.volume: expected \"last\" or an integer from 0 to 100, got \"loud\"" },
         .{ "audio.step", "0", "audio.step: expected an integer from 1 to 100, got 0" },
+        .{ "audio.buffer_ms", "0", "audio.buffer_ms: expected an integer from 1 to 200, got 0" },
+        .{ "audio.buffer_ms", "201", "audio.buffer_ms: expected an integer from 1 to 200, got 201" },
+        .{ "audio.period_ms", "0", "audio.period_ms: expected an integer from 1 to 20, got 0" },
+        .{ "audio.period_ms", "21", "audio.period_ms: expected an integer from 1 to 20, got 21" },
         .{ "audio.step", "true", "audio.step: expected an integer from 1 to 100, got true" },
         .{ "video.renderer", "'sixel'", "video.renderer: expected " ++ renderer_names ++ ", or a table of terminal = renderer, got \"sixel\"" },
         .{ "video.renderer", "{ wezterm = 'sixel' }", "video.renderer.wezterm: expected " ++ renderer_names ++ ", got \"sixel\"" },

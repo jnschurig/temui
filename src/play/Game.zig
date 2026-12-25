@@ -16,6 +16,7 @@ const common = @import("../ui/common.zig");
 const stats_line = @import("stats_line.zig");
 const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
+const pace = @import("../audio/pace.zig");
 const state = @import("../state.zig");
 const layout = @import("../saves/layout.zig");
 const States = @import("../saves/States.zig");
@@ -46,6 +47,8 @@ pub const Config = struct {
     present_fps: ?f64 = null,
     detailed_stats: bool = false,
     audio: bool = true,
+    audio_buffer_ms: u8 = pace.default_buffer_ms,
+    audio_period_ms: u8 = pace.default_period_ms,
     volume_step: u8 = 20,
     volume: u8 = 100,
     muted: bool = false,
@@ -396,7 +399,11 @@ fn openAudio(g: *Game, cfg: Config, now: i96) error{OutOfMemory}!void {
         return;
     }
     var why: Output.Reason = undefined;
-    const o = Output.open(g.gpa, host.avInfo().timing.sample_rate, &why) catch |e| switch (e) {
+    const o = Output.open(g.gpa, .{
+        .core_rate = host.avInfo().timing.sample_rate,
+        .buffer_ms = cfg.audio_buffer_ms,
+        .period_ms = cfg.audio_period_ms,
+    }, &why) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoAudio => {
             g.no_audio = .{ .failed = why };
@@ -728,7 +735,7 @@ pub fn status(g: *Game, now: i96) stats_line.State {
         .paused = g.engine.paused(),
         .rebases = g.engine.stats().rebases,
         .audio = if (g.audio) |o| .{
-            .fill_ms = @intCast(@min(o.fillNs() / std.time.ns_per_ms, std.math.maxInt(u32))),
+            .delay_ms = @intCast(@min(o.delayNs() / std.time.ns_per_ms, std.math.maxInt(u32))),
             .underruns = o.shared.underruns.load(.monotonic),
             .overruns = o.main.overruns,
         } else null,

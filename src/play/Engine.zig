@@ -205,7 +205,7 @@ fn finish(e: *Engine, ran: u64, end: i96) void {
 
 fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     const o = e.audio.?;
-    const tgt = pace.target(o.rate);
+    const tgt = o.target;
     var ran: u64 = 0;
     var end = now;
     var cut_short = false;
@@ -238,7 +238,7 @@ pub fn nextDeadline(e: *const Engine, now: i96) ?i96 {
     if (e.pacer.step_credit > 0) return now;
     if (e.audio_paced) {
         const o = e.audio.?;
-        return pace.deadline(now, o.fillFrames(), pace.target(o.rate), o.rate);
+        return pace.deadline(now, o.fillFrames(), o.target, o.rate);
     }
     return e.pacer.nextDeadline();
 }
@@ -702,7 +702,7 @@ const Sim = struct {
 
     fn init(s: *Sim, cfg: Config) !void {
         var failure: @import("../audio/ma.zig").Failure = undefined;
-        s.o = try Output.init(testing.allocator, host.avInfo().timing.sample_rate, device_rate, &failure);
+        s.o = try Output.init(testing.allocator, .{ .core_rate = host.avInfo().timing.sample_rate }, device_rate, &failure);
         s.e = .init(s.fc.clock(), cfg);
         s.e.setAudio(&s.o, s.fc.t);
     }
@@ -751,7 +751,7 @@ test "120 s at 1x, audio-paced: no underruns, steady fill, fps within 0.1 %" {
 
     try testing.expectEqual(underruns, s.o.shared.underruns.load(.monotonic));
     try testing.expectEqual(0, s.o.main.overruns);
-    const tgt = pace.target(device_rate);
+    const tgt = s.o.target;
     const per_frame = device_rate / 60;
     try testing.expect(s.min_fill >= tgt - period);
     try testing.expect(s.max_fill <= tgt + per_frame + period);

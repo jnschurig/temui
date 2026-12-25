@@ -4,6 +4,7 @@ const Value = std.atomic.Value;
 const text = @import("../term/text.zig");
 const Gain = @import("Gain.zig");
 const ma = @import("ma.zig");
+const pace = @import("pace.zig");
 const Ring = @import("Ring.zig");
 
 const log = std.log.scoped(.audio);
@@ -18,12 +19,19 @@ const staging_out_frames = 4096;
 
 rate: u32,
 core_rate: f64,
+target: usize,
 ring: Ring,
 device: ?ma.Device = null,
 events: ?*const Events = null,
 main: Main,
 callback: Callback,
 shared: Shared = .{},
+
+pub const Config = struct {
+    core_rate: f64,
+    buffer_ms: u32 = pace.default_buffer_ms,
+    period_ms: u32 = pace.default_period_ms,
+};
 
 const Main = struct {
     resampler: ma.Resampler,
@@ -72,6 +80,10 @@ const Opened = struct {
     fn of(o: *Output) *Opened {
         return @alignCast(@fieldParentPtr("output", o));
     }
+
+    fn deviceConfig(opened: *Opened, cfg: Config) ma.Device.Config {
+        return .{ .on_data = onData, .on_event = onEvent, .user = opened, .period_ms = cfg.period_ms };
+    }
 };
 
 pub const Reason = union(enum) {
@@ -97,9 +109,9 @@ pub fn usableRate(hz: f64) bool {
     return std.math.isFinite(hz) and hz > 0;
 }
 
-pub fn open(gpa: std.mem.Allocator, core_rate: f64, why: *Reason) error{ NoAudio, OutOfMemory }!*Output {
-    if (!usableRate(core_rate)) {
-        why.* = .{ .bad_rate = core_rate };
+pub fn open(gpa: std.mem.Allocator, cfg: Config, why: *Reason) error{ NoAudio, OutOfMemory }!*Output {
+    if (!usableRate(cfg.core_rate)) {
+        why.* = .{ .bad_rate = cfg.core_rate };
         return error.NoAudio;
     }
     const opened = try gpa.create(Opened);
@@ -108,7 +120,7 @@ pub fn open(gpa: std.mem.Allocator, core_rate: f64, why: *Reason) error{ NoAudio
     const o = &opened.output;
 
     var failure: ma.Failure = undefined;
-    var device = ma.Device.open(.{ .on_data = onData, .on_event = onEvent, .user = opened }, &failure) catch {
+    var device = ma.Device.open(opened.deviceConfig(cfg), &failure) catch {
         why.* = .{ .device = failure };
         return error.NoAudio;
     };
@@ -117,7 +129,7 @@ pub fn open(gpa: std.mem.Allocator, core_rate: f64, why: *Reason) error{ NoAudio
             opened.events.expectStop();
             device.close();
         }
-        o.* = init(gpa, core_rate, device.info.sample_rate, &failure) catch |e| switch (e) {
+        o.* = init(gpa, cfg, device.info.sample_rate, &failure) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Resampler => {
                 why.* = .{ .resampler = failure };
@@ -134,6 +146,15 @@ pub fn open(gpa: std.mem.Allocator, core_rate: f64, why: *Reason) error{ NoAudio
         return error.NoAudio;
     };
     return o;
+}
+
+pub fn openWithoutDevice(gpa: std.mem.Allocator, cfg: Config, device_rate: u32) error{ OutOfMemory, Resampler }!*Output {
+    const opened = try gpa.create(Opened);
+    errdefer gpa.destroy(opened);
+    var failure: ma.Failure = undefined;
+    opened.* = .{ .output = try init(gpa, cfg, device_rate, &failure) };
+    opened.output.events = &opened.events;
+    return &opened.output;
 }
 
 pub fn close(o: *Output, gpa: std.mem.Allocator, io: std.Io) void {
@@ -164,21 +185,22 @@ fn logOpened(o: *const Output) void {
     log.info("opened {s} device {f}: {d} Hz, period {d} frames ({d:.1} ms) x {d} (buffer {d:.1} ms)", .{
         info.backend(), text.escaped(info.device()), o.rate, info.period_frames, period_ms, info.periods, buffer_ms,
     });
-    log.info("core {d} Hz resampled to {d} Hz; ring {d} frames", .{ o.core_rate, o.rate, o.ring.capacity() });
+    log.info("core {d} Hz resampled to {d} Hz; keeping {d} frames buffered; ring {d} frames", .{ o.core_rate, o.rate, o.target, o.ring.capacity() });
 }
 
-pub fn init(gpa: std.mem.Allocator, core_rate: f64, device_rate: u32, failure: *ma.Failure) error{ OutOfMemory, Resampler }!Output {
-    std.debug.assert(device_rate > 0 and usableRate(core_rate));
-    var ring: Ring = try .init(gpa, (@as(usize, device_rate) * ring_ms + 999) / 1000);
+pub fn init(gpa: std.mem.Allocator, cfg: Config, device_rate: u32, failure: *ma.Failure) error{ OutOfMemory, Resampler }!Output {
+    std.debug.assert(device_rate > 0 and usableRate(cfg.core_rate));
+    var ring: Ring = try .init(gpa, pace.target(device_rate, ring_ms + cfg.buffer_ms));
     errdefer ring.deinit(gpa);
-    var resampler: ma.Resampler = try .init(core_rate, device_rate, failure);
+    var resampler: ma.Resampler = try .init(cfg.core_rate, device_rate, failure);
     errdefer resampler.deinit();
     const staging_in = try gpa.alloc(f32, 2 * staging_in_frames);
     errdefer gpa.free(staging_in);
     const staging_out = try gpa.alloc(f32, 2 * staging_out_frames);
     return .{
         .rate = device_rate,
-        .core_rate = core_rate,
+        .core_rate = cfg.core_rate,
+        .target = pace.target(device_rate, cfg.buffer_ms),
         .ring = ring,
         .main = .{ .resampler = resampler, .staging_in = staging_in, .staging_out = staging_out },
         .callback = .{ .gain = .init(device_rate) },
@@ -210,6 +232,10 @@ pub fn push(o: *Output, samples: []const i16) void {
         i += n;
     }
     if (short) o.main.overruns += 1;
+}
+
+pub fn correct(o: *Output, factor: f64) void {
+    o.main.resampler.setCorrection(factor);
 }
 
 pub fn setPlaying(o: *Output, on: bool) void {
@@ -255,6 +281,11 @@ pub fn fillFrames(o: *const Output) usize {
 
 pub fn fillNs(o: *const Output) u64 {
     return @as(u64, o.fillFrames()) * std.time.ns_per_s / o.rate;
+}
+
+pub fn delayNs(o: *const Output) u64 {
+    const device = if (o.device) |*d| d.info.bufferFrames() else 0;
+    return (o.fillFrames() + device) * std.time.ns_per_s / o.rate;
 }
 
 pub fn deviceLost(o: *const Output) bool {
@@ -329,7 +360,7 @@ const rate_48k = 48000;
 
 fn testOutput(core_rate: f64) !Output {
     var failure: ma.Failure = undefined;
-    return init(testing.allocator, core_rate, rate_48k, &failure);
+    return init(testing.allocator, .{ .core_rate = core_rate }, rate_48k, &failure);
 }
 
 fn pushDc(o: *Output, n: usize, level: f32) !void {
@@ -526,7 +557,7 @@ test "the volume keys step by volume_step and unmute; mute toggles; setVolume cl
 test "open rejects an unusable sample rate before touching the device" {
     for ([_]f64{ 0, -48000, std.math.nan(f64), std.math.inf(f64) }) |hz| {
         var why: Reason = undefined;
-        try testing.expectError(error.NoAudio, open(testing.allocator, hz, &why));
+        try testing.expectError(error.NoAudio, open(testing.allocator, .{ .core_rate = hz }, &why));
         try testing.expect(why == .bad_rate);
     }
     var buf: [64]u8 = undefined;
@@ -534,6 +565,16 @@ test "open rejects an unusable sample rate before touching the device" {
     try testing.expectEqualStrings("the core's sample rate (0) isn't usable", try std.mem.print(&buf, "{f}", .{r}));
     const none: Reason = .{ .device = .{ .code = ma.Failure.no_device } };
     try testing.expectEqualStrings("no audio device", try std.mem.print(&buf, "{f}", .{none}));
+}
+
+test "the buffer sets the target, and the period reaches the device" {
+    var failure: ma.Failure = undefined;
+    const cfg: Config = .{ .core_rate = 48000, .buffer_ms = 200, .period_ms = 3 };
+    var opened: Opened = .{ .output = try init(testing.allocator, cfg, rate_48k, &failure) };
+    defer opened.output.deinit(testing.allocator);
+    try testing.expectEqual(9600, opened.output.target);
+    try testing.expect(opened.output.ring.capacity() >= 9600 + 12000);
+    try testing.expectEqual(3, opened.deviceConfig(cfg).period_ms);
 }
 
 const test_tone = @import("test_tone.zig");

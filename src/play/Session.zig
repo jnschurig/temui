@@ -53,6 +53,8 @@ pub fn gameConfig(l: Launch, t: *const cli.Tuning, term: *Terminal, level: state
         .present_fps = t.present_fps.of(l.system),
         .detailed_stats = l.overlay,
         .audio = l.audio,
+        .audio_buffer_ms = t.audio_buffer_ms,
+        .audio_period_ms = t.audio_period_ms,
         .volume_step = t.volume_step,
         .volume = level.volume_pct,
         .muted = level.muted,

@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Backend = @import("../term/caps.zig").Backend;
 const Speed = @import("../play/Pacer.zig").Speed;
+const pace = @import("../audio/pace.zig");
 const statusline = @import("../ui/statusline.zig");
 const keyname = @import("keyname.zig");
 const map = @import("../controls/map.zig");
@@ -36,6 +37,8 @@ pub const Roms = struct {
 pub const Audio = struct {
     volume: Volume = .last,
     step: u8 = 20,
+    buffer_ms: u8 = pace.default_buffer_ms,
+    period_ms: u8 = pace.default_period_ms,
 };
 
 pub const Volume = union(enum) {

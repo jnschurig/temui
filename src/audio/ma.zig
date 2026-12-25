@@ -56,6 +56,11 @@ pub const Info = extern struct {
     pub fn device(i: *const Info) []const u8 {
         return std.mem.sliceTo(&i.device_z, 0);
     }
+
+    pub fn bufferFrames(i: *const Info) u64 {
+        const periods = if (std.mem.eql(u8, i.backend(), "Core Audio")) 1 else @max(i.periods, 1);
+        return @as(u64, i.period_frames) * periods;
+    }
 };
 
 const Handle = opaque {};
@@ -72,7 +77,7 @@ pub const Device = struct {
         on_data: RealtimeDataFn,
         on_event: EventFn,
         user: ?*anyopaque,
-        period_ms: u32 = 10,
+        period_ms: u32,
     };
 
     pub fn open(config: Config, failure: *Failure) error{AudioDevice}!Device {
@@ -119,10 +124,12 @@ const CResampler = opaque {};
 
 extern fn temui_resampler_init(rate_in: u32, rate_out: u32, result: *c_int) callconv(.c) ?*CResampler;
 extern fn temui_resampler_process(r: *CResampler, in: [*]const f32, in_frames: *u64, out: [*]f32, out_frames: *u64) callconv(.c) c_int;
+extern fn temui_resampler_set_rate_in(r: *CResampler, rate_in: u32) callconv(.c) void;
 extern fn temui_resampler_uninit(r: *CResampler) callconv(.c) void;
 
 pub const Resampler = struct {
     r: *CResampler,
+    rate_in: u32,
 
     const scale = 1000;
 
@@ -139,7 +146,13 @@ pub const Resampler = struct {
             failure.* = .{ .code = r };
             return error.Resampler;
         };
-        return .{ .r = c };
+        return .{ .r = c, .rate_in = in };
+    }
+
+    pub fn setCorrection(rs: *Resampler, factor: f64) void {
+        std.debug.assert(factor > 0.5 and factor < 2);
+        const in = @round(@as(f64, @floatFromInt(rs.rate_in)) * factor);
+        temui_resampler_set_rate_in(rs.r, @intFromFloat(@min(in, std.math.maxInt(u32))));
     }
 
     pub fn deinit(rs: *Resampler) void {
@@ -174,6 +187,7 @@ test "Failure.description" {
 }
 
 const test_tone = @import("test_tone.zig");
+const spec = @import("testcore_spec");
 
 fn expectResampled(rate_in: f64, rate_out: u32) !void {
     const gpa = std.testing.allocator;
@@ -208,6 +222,40 @@ fn expectResampled(rate_in: f64, rate_out: u32) !void {
     if (@abs(hz - 440.0) > 0.5) {
         std.debug.print("{d} → {d}: {d:.3} Hz\n", .{ rate_in, rate_out, hz });
         return error.TestUnexpectedResult;
+    }
+}
+
+test "Resampler: a correction changes the length by that much, without a step in the sound" {
+    const gpa = std.testing.allocator;
+    for ([_]struct { f64, u32 }{ .{ 48000, 48000 }, .{ 32040.5, 48000 }, .{ 48000, 44100 } }) |rates| {
+        const rate_in, const rate_out = rates;
+        const piece = 480;
+        const pieces = 100;
+        const in = try gpa.alloc(f32, 2 * piece);
+        defer gpa.free(in);
+        const out = try gpa.alloc(f32, 2 * 2 * piece * pieces);
+        defer gpa.free(out);
+        var failure: Failure = undefined;
+        var rs = try Resampler.init(rate_in, rate_out, &failure);
+        defer rs.deinit();
+        var phase: u32 = 0;
+        var n: usize = 0;
+        var want: f64 = 0;
+        for (0..pieces) |k| {
+            const factor: f64 = if (k % 2 == 0) 1.005 else 0.998;
+            rs.setCorrection(factor);
+            test_tone.fill(f32, in, &phase, rate_in, .same);
+            const p = rs.process(in, out[2 * n ..]);
+            try std.testing.expectEqual(piece, p.in);
+            n += p.out;
+            want += piece * @as(f64, @floatFromInt(rate_out)) / (rate_in * factor);
+        }
+        try std.testing.expectApproxEqAbs(want, @as(f64, @floatFromInt(n)), 2);
+        var max_step: f32 = 0;
+        for (rate_out / 100..n) |i| max_step = @max(max_step, @abs(out[2 * i] - out[2 * (i - 1)]));
+        const level: f32 = @as(f32, spec.tone_amplitude) / 32768;
+        const steepest = level * 2 * std.math.pi * spec.tone_hz / @as(f32, @floatFromInt(rate_out));
+        try std.testing.expect(max_step < 2 * steepest);
     }
 }
 

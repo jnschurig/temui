@@ -156,6 +156,8 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
         .speed = cfg.emulation.speed,
         .present_fps = cfg.video.present_fps,
         .keys = cfg.input,
+        .audio_buffer_ms = cfg.audio.buffer_ms,
+        .audio_period_ms = cfg.audio.period_ms,
         .volume_step = cfg.audio.step,
         .volume = switch (cfg.audio.volume) {
             .last => null,
@@ -462,14 +464,14 @@ test "help and version: valid flags apply, bad ones don't stop them" {
     try testing.expectEqualStrings("1", try schema.showForTest(&h.cfg, "emulation.speed"));
 }
 
-test "applyTo: play and the browser get speed, present fps, mode key, quick keys, renderer, buildbot URL and the roms keys" {
+test "applyTo: play and the browser get speed, present fps, sound buffer, mode key, quick keys, renderer, buildbot URL and the roms keys" {
     var f: Fixture = try .init();
     defer f.deinit();
     try f.d.write("temui/config.lua",
         \\return {
         \\  emulation = { speed = 2 }, video = { present_fps = { default = 30, snes = 60.1 }, renderer = { wezterm = 'halfblock', default = 'ascii' } },
         \\  input = { mode_key = 'ctrl-g', quick_save = 'f5', quick_load = 'f9' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
-        \\  roms = { dir = '/r/roms', open_last = true },
+        \\  roms = { dir = '/r/roms', open_last = true }, audio = { buffer_ms = 20, period_ms = 3 },
         \\}
     );
     for ([_][]const [:0]const u8{ &.{ "play", "g" }, &.{} }) |args| {
@@ -481,6 +483,8 @@ test "applyTo: play and the browser get speed, present fps, mode key, quick keys
             try testing.expect(t.speed.eql(.{ .x = 2 }));
             try testing.expectEqual(@as(?f64, 60.1), t.present_fps.of(.snes));
             try testing.expectEqual(@as(?f64, 30), t.present_fps.of(.nes));
+            try testing.expectEqual(20, t.audio_buffer_ms);
+            try testing.expectEqual(3, t.audio_period_ms);
             try testing.expect(t.keys.mode_key.eql(.{ .ctrl = 'g' }));
             try testing.expect(t.keys.quick_save.eql(.{ .function = 5 }));
             try testing.expect(t.keys.quick_load.eql(.{ .function = 9 }));

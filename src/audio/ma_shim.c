@@ -160,6 +160,13 @@ void temui_audio_close(temui_audio *a)
    ma_free(a, NULL);
 }
 
+void temui_resampler_set_rate_in(ma_resampler *r, ma_uint32 rate_in)
+{
+   ma_linear_resampler *l = &r->state.linear;
+   l->inAdvanceInt = rate_in / l->config.sampleRateOut;
+   l->inAdvanceFrac = rate_in % l->config.sampleRateOut;
+}
+
 ma_resampler *temui_resampler_init(ma_uint32 rate_in, ma_uint32 rate_out, int *result)
 {
    ma_resampler_config cfg;
@@ -178,6 +185,9 @@ ma_resampler *temui_resampler_init(ma_uint32 rate_in, ma_uint32 rate_out, int *r
       *result = res;
       return NULL;
    }
+   r->state.linear.config.sampleRateIn = rate_in;
+   r->state.linear.config.sampleRateOut = rate_out;
+   temui_resampler_set_rate_in(r, rate_in);
    *result = MA_SUCCESS;
    return r;
 }
