@@ -771,6 +771,27 @@ test "the test core's tone: a sine by default, silent samples with temui_test_to
     }
 }
 
+test "temui_test_flash=on: one color while A is held, the usual picture otherwise" {
+    var buttons: Buttons = @splat(false);
+    buttons[c.RETRO_DEVICE_ID_JOYPAD_A] = true;
+    for ([_]bool{ false, true }) |on| {
+        try loadTestCore(if (on) &.{.{ .key = testcore.flash_key, .value = "on" }} else &.{});
+        defer unload();
+        setInput(0, buttons);
+        try runFrame();
+        try testing.expectEqual(on, allOf(frame().rgb, testcore.flash_rgb));
+        setInput(0, @splat(false));
+        try runFrame();
+        try testing.expect(!allOf(frame().rgb, testcore.flash_rgb));
+    }
+}
+
+fn allOf(rgb: []const u8, color: [3]u8) bool {
+    var i: usize = 0;
+    while (i < rgb.len) : (i += 3) if (!std.mem.eql(u8, rgb[i..][0..3], &color)) return false;
+    return true;
+}
+
 test "held button lights its box and appears in SRAM" {
     try loadTestCore(&.{});
     defer unload();

@@ -1,0 +1,5 @@
+temui-bench delay (fast): key press to drawn frame, test core at 60 fps, ascii on a pty, 5 rounds of 100 presses
+
+ms              min   median      p95      max   medians of the rounds
+no audio       0.16    10.17    16.38    18.41   9.18 to 10.17
+audio          6.92    17.03    25.55    27.69   15.94 to 17.65

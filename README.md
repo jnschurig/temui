@@ -44,6 +44,7 @@ zig build lint                            # every linter; comments are banned, e
 zig build bench                           # benchmarks: zig-out/bin/temui-bench
 zig build bench-control                   # what the control server costs (about two minutes)
 zig build bench-memory                    # what reads by bus address cost (seconds)
+zig build bench-delay                     # key press to drawn frame (about a minute and a half)
 ```
 
 The two macOS targets need the macOS SDK (for Core Audio's headers, used by miniaudio), so they build only on a Mac; `cross-macos` builds just those. Linux and Windows build from any host.

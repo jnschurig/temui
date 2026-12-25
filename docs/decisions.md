@@ -435,7 +435,7 @@ states/<system>/<rom>/slot1.state … slot9.state, quick.state, resume.state, na
 - A test waits for a condition, never for a fixed time: it polls with a deadline that fails naming what it waited for (`src/testing/wait.zig`), and smoke-test steps wait for the log line or output the previous key should cause (`Step.log`, `Step.out`). The deadline is a hang guard: generous, not a speed check.
 - Time-driven logic (the watchdog, holds, pacing) is tested on a fake clock, stepped by the test.
 - Bounds that hold on any machine stay: a wake is never early, a wait doesn't spin (its CPU time is a fraction of the time waited), a run has no more frames than the core's rate allows.
-- Speed is measured, never asserted, by opt-in steps that report numbers and never fail: `zig build bench-wake` (deadline wake accuracy), `zig build bench-memory` (reads by bus address), `temui-bench`. CI runs `zig build test --test-timeout 2m`, so a hang names its test; `scripts/stress-tests.sh` runs the tests repeatedly beside a busy loop per CPU to shake out flakes.
+- Speed is measured, never asserted, by opt-in steps that report numbers and never fail: `zig build bench-wake` (deadline wake accuracy), `zig build bench-memory` (reads by bus address), `zig build bench-delay` (key press to drawn frame), `temui-bench`. CI runs `zig build test --test-timeout 2m`, so a hang names its test; `scripts/stress-tests.sh` runs the tests repeatedly beside a busy loop per CPU to shake out flakes.
 - `zig build test` runs the unit tests in several processes at once (shards: `scripts/test_runner.zig`, `-Dtest-shards=N`), so a test may not depend on which tests ran before it in its process, nor share a file, port or directory with another.
 
 **Alternatives rejected.**

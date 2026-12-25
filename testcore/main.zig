@@ -16,6 +16,7 @@ const tone_key = spec.tone_key;
 const sram_key = spec.sram_key;
 const serialize_key = spec.serialize_key;
 const memory_map_key = spec.memory_map_key;
+const flash_key = spec.flash_key;
 
 extern "c" fn puts(s: [*:0]const u8) c_int;
 extern "c" fn usleep(us: c_uint) c_int;
@@ -68,6 +69,7 @@ const Game = struct {
     no_sram: bool = false,
     no_serialize: bool = false,
     sigterm_in_next_serialize: bool = false,
+    flash: bool = false,
     fresh: bool = false,
     phase: u32 = 0,
     ports: [2]u16 = @splat(0),
@@ -108,6 +110,7 @@ export fn retro_set_environment(f: c.retro_environment_t) void {
         .{ .key = sram_key, .value = "Have SRAM (off: none); on|off" },
         .{ .key = serialize_key, .value = "Support save states (off: none, sigterm: yes, but the first save is sent a SIGTERM); on|off|sigterm" },
         .{ .key = memory_map_key, .value = "Send a memory map; off|on" },
+        .{ .key = flash_key, .value = "Fill the picture with one color while A is held; off|on" },
         .{ .key = null, .value = null },
     };
     _ = env(c.RETRO_ENVIRONMENT_SET_VARIABLES, @ptrCast(@constCast(&vars)));
@@ -214,6 +217,7 @@ export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {
     game.no_sram = optionIs(sram_key, "off");
     game.no_serialize = optionIs(serialize_key, "off");
     game.sigterm_in_next_serialize = optionIs(serialize_key, "sigterm");
+    game.flash = optionIs(flash_key, "on");
     if (optionIs(memory_map_key, "on")) sendMemoryMap();
     game.fresh = true;
     game.loaded = true;
@@ -381,6 +385,8 @@ export fn retro_get_memory_size(id: c_uint) usize {
 
 const Rgb = struct { r: u8, g: u8, b: u8 };
 
+const a_button: u16 = 1 << c.RETRO_DEVICE_ID_JOYPAD_A;
+
 const bar_colors = [8]Rgb{
     .{ .r = 255, .g = 255, .b = 255 }, .{ .r = 255, .g = 255, .b = 0 },
     .{ .r = 0, .g = 255, .b = 255 },   .{ .r = 0, .g = 255, .b = 0 },
@@ -389,6 +395,7 @@ const bar_colors = [8]Rgb{
 };
 
 fn pixelAt(x: u32, y: u32, buttons: u16) Rgb {
+    if (game.flash and buttons & a_button != 0) return .{ .r = spec.flash_rgb[0], .g = spec.flash_rgb[1], .b = spec.flash_rgb[2] };
     if (y < bars_end) {
         const bar = bar_colors[((x / 32) + game.seed % 8) % 8];
         if (x == (game.frame -% 1) % width) return .{ .r = 255 - bar.r, .g = 255 - bar.g, .b = 255 - bar.b };
