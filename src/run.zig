@@ -77,23 +77,6 @@ pub fn run(
         .diag = diag,
     };
     r.engine.frame_limit = opts.frames;
-    try saves.start(clock.now());
-    if (opts.persist_dir != null or opts.playable) if (notice.take()) |n| warn(stderr, "{s}", .{n});
-    if (opts.playable) {
-        if (opts.state_file) |p| try saves.loadStartState(.{ .path = p, .arg = opts.state.? }, diag) else saves.loadResume();
-        if (notice.take()) |n| stderr.print("temui: {s}\n", .{n}) catch {};
-    } else if (opts.state_file) |p| try loadState(gpa, io, p, stderr, diag);
-
-    if (opts.dump_ppm) |path| r.dump = .{
-        .io = io,
-        .path = path,
-        .every = opts.dump_every,
-        .dir = std.Io.Dir.cwd().createDirPathOpen(io, path, .{}) catch |err| {
-            diag.set("cannot create {s}: {t}", .{ path, err });
-            return error.DumpFailed;
-        },
-    };
-    defer if (r.dump) |*d| d.dir.close(io);
 
     var instance: Instance = undefined;
     if (opts.server) {
@@ -125,6 +108,27 @@ pub fn run(
             },
         }
     }
+    errdefer r.stop(.@"error");
+    if (opts.playable) instance.governSaves(session.terminationRequested);
+    try saves.start(clock.now());
+    if (opts.persist_dir != null or opts.playable) if (notice.take()) |n| warn(stderr, "{s}", .{n});
+    if (opts.playable) {
+        if (opts.state_file) |p| try saves.loadStartState(.{ .path = p, .arg = opts.state.? }, diag) else saves.loadResume();
+        if (notice.take()) |n| stderr.print("temui: {s}\n", .{n}) catch {};
+    } else if (opts.state_file) |p| try loadState(gpa, io, p, stderr, diag);
+
+    if (opts.dump_ppm) |path| r.dump = .{
+        .io = io,
+        .path = path,
+        .every = opts.dump_every,
+        .dir = std.Io.Dir.cwd().createDirPathOpen(io, path, .{}) catch |err| {
+            diag.set("cannot create {s}: {t}", .{ path, err });
+            return error.DumpFailed;
+        },
+    };
+    defer if (r.dump) |*d| d.dir.close(io);
+    r.engine.pacer.rebaseAt(clock.now());
+
     stderr.flush() catch {};
     if (detached) |d| d.announce(instance.meta.id) catch |err| {
         diag.set("cannot detach: {t}", .{err});
@@ -202,6 +206,10 @@ const Run = struct {
         if (r.instance) |i| i.beginEnding();
         r.saves.writeSram();
         r.saves.settle();
+        r.stop(why);
+    }
+
+    fn stop(r: *Run, why: proto.ExitReason) void {
         r.events.opts.control = null;
         if (r.instance) |i| i.stop(why);
         r.instance = null;
@@ -281,6 +289,7 @@ const PathBuf = tmp_mod.PathBuf;
 const Instances = @import("testing/Instances.zig");
 const Client = @import("testing/ControlClient.zig");
 const Writer = @import("saves/Writer.zig");
+const registry = @import("control/registry.zig");
 const wait = @import("testing/wait.zig");
 
 fn testRun(frames: u64) cli.Run {
@@ -538,35 +547,6 @@ test "run saves only with a persist directory: SRAM and the resume state, which 
     try testing.expectEqual(2, try tmp_mod.countEntries(d.tmp.dir));
 }
 
-test "run --playable saves as play does: SRAM and the resume state come back, also under --persist" {
-    var d: RomDir = try .init();
-    defer d.deinit();
-    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
-    defer testing.allocator.free(dir);
-    var cap: Captured = .{};
-    for ([_]bool{ false, true }) |persist| {
-        try d.tmp.dir.deleteTree(testing.io, "p");
-        var opts = testRun(5);
-        opts.rom = d.rom;
-        opts.playable = true;
-        if (persist) opts.persist_dir = dir else opts.saves.dir = dir;
-        try cap.run(&opts);
-        try testing.expectEqualStrings("", cap.err);
-        try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
-
-        opts.frames = 3;
-        try cap.run(&opts);
-        try testing.expectStringStartsWith(cap.err, "temui: Resumed");
-        const sram = try d.sram();
-        defer testing.allocator.free(sram);
-        try testing.expectEqual(8, testcore.sramFrames(sram));
-
-        opts.saves.@"resume" = false;
-        try cap.run(&opts);
-        try testing.expectEqualStrings("", cap.err);
-    }
-}
-
 test "run --playable without a usable runtime directory fails: nobody could play it" {
     const lv = logs.quiet();
     defer logs.restore(lv);
@@ -821,6 +801,182 @@ test "the end of a playable run: the reply, the entry's 'ending', the saves, the
     Writer.before_write_in_tests = Gate.untilOpen;
     defer Writer.before_write_in_tests = null;
     var remote: Remote = .{ .in = &in, .script = Gate.script };
+    const t = try std.Thread.spawn(.{}, Remote.main, .{&remote});
+    var cap: Captured = .{};
+    const res = cap.runIn(&in, &opts);
+    t.join();
+    if (remote.err) |err| return err;
+    try res;
+}
+
+fn stepThreeAndLeave(c: *Client) !void {
+    try c.send("{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"step\",\"n\":3}\n{\"id\":3,\"cmd\":\"leave\",\"end\":true}\n");
+    try c.expectLast("\"reason\":\"quit\",\"frame\":3");
+}
+
+fn stepThreeAndKill(c: *Client) !void {
+    try c.send("{\"id\":1,\"cmd\":\"step\",\"n\":3}\n");
+    try c.expect("\"frame\":3");
+    try c.send("{\"id\":2,\"cmd\":\"kill\"}\n");
+    while (try c.line()) |_| {}
+}
+
+test "run --playable saves as play does while a client is attached, also under --persist; without one it saves nothing" {
+    var d: RomDir = try .init();
+    defer d.deinit();
+    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(dir);
+    var cap: Captured = .{};
+    for ([_]bool{ false, true }) |persist| {
+        try d.tmp.dir.deleteTree(testing.io, "p");
+        var opts = testRun(1);
+        opts.frames = null;
+        opts.paused = true;
+        opts.rom = d.rom;
+        opts.playable = true;
+        if (persist) opts.persist_dir = dir else opts.saves.dir = dir;
+        try runWith(&cap, &opts, stepThreeAndKill);
+        try testing.expectError(error.FileNotFound, d.sram());
+
+        try runWith(&cap, &opts, stepThreeAndLeave);
+        try testing.expectEqualStrings("", cap.err);
+        try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
+        try runWith(&cap, &opts, stepThreeAndLeave);
+        try testing.expectStringStartsWith(cap.err, "temui: Resumed");
+        const sram = try d.sram();
+        defer testing.allocator.free(sram);
+        try testing.expectEqual(6, testcore.sramFrames(sram));
+
+        opts.saves.@"resume" = false;
+        try runWith(&cap, &opts, stepThreeAndLeave);
+        try testing.expectEqualStrings("", cap.err);
+    }
+}
+
+const Restart = struct {
+    var rom: []const u8 = undefined;
+    var persist: []const u8 = undefined;
+    var child: ?std.process.Child = null;
+
+    fn entries() !struct { usize, ?[]u8 } {
+        var l = try Gate.in.list();
+        defer l.deinit();
+        for (l.entries) |e| if (!e.meta.ending)
+            return .{ l.entries.len, try testing.allocator.dupe(u8, e.meta.socket) };
+        return .{ l.entries.len, null };
+    }
+
+    fn script(c: *Client) !void {
+        defer Gate.open.store(true, .release);
+        try c.send("{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"step\",\"n\":7}\n{\"id\":3,\"cmd\":\"leave\",\"end\":true}\n");
+        try c.expect("\"clients\":1");
+        try c.expect("\"frame\":7");
+        try c.expect("\"ended\":true");
+        try Gate.untilEnding();
+        child = try Gate.in.spawn(&.{ "run", "--headless", "--rom", rom, "--persist", persist, "--playable", "--paused" });
+        const d: wait.Deadline = .start(testing.io, "the restarted session to register");
+        const socket = while (true) {
+            const n, const other = try entries();
+            if (other) |s| {
+                errdefer testing.allocator.free(s);
+                try testing.expectEqual(2, n);
+                break s;
+            }
+            try d.tick();
+        };
+        defer testing.allocator.free(socket);
+        Gate.open.store(true, .release);
+        try c.expect("{\"event\":\"exit\",\"reason\":\"quit\"");
+
+        var next: Client = try .remote(socket);
+        defer next.close();
+        next.statuses = true;
+        try next.send("{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"step\",\"n\":1}\n");
+        try next.expect("\"clients\":1");
+        while (try next.line()) |l| if (std.mem.find(u8, l, "\"event\":\"status\"") != null) {
+            try testing.expect(std.mem.find(u8, l, "\"saving\":{\"sram\":true,\"state\":true,\"off\":null}") != null);
+            break;
+        };
+        try next.send("{\"id\":3,\"cmd\":\"leave\",\"end\":true}\n");
+        while (try next.line()) |_| {}
+        try Gate.in.waitForNone();
+    }
+};
+
+test "a session started while the last one still saves waits for it, has its progress, and saves by itself" {
+    var d: RomDir = try .init();
+    defer d.deinit();
+    var in: Instances = try .init();
+    defer in.deinit();
+    const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(persist);
+    var opts = testRun(1);
+    opts.frames = null;
+    opts.paused = true;
+    opts.rom = d.rom;
+    opts.playable = true;
+    opts.persist_dir = persist;
+    Restart.rom = d.rom;
+    Restart.persist = persist;
+    Restart.child = null;
+    defer if (Restart.child) |*c| c.kill(testing.io);
+    Gate.in = &in;
+    Gate.open.store(false, .release);
+    Writer.before_write_in_tests = Gate.untilOpen;
+    defer Writer.before_write_in_tests = null;
+    var remote: Remote = .{ .in = &in, .script = Restart.script };
+    const t = try std.Thread.spawn(.{}, Remote.main, .{&remote});
+    var cap: Captured = .{};
+    const res = cap.runIn(&in, &opts);
+    t.join();
+    if (remote.err) |err| return err;
+    try res;
+    const sram = try d.sram();
+    defer testing.allocator.free(sram);
+    try testing.expectEqual(8, testcore.sramFrames(sram));
+}
+
+const Locked = struct {
+    var in: *const Instances = undefined;
+    var saves: std.Io.Dir = undefined;
+
+    fn script(c: *Client) !void {
+        const path = try std.Io.Dir.path.join(testing.allocator, &.{ in.path, registry.guard_name });
+        defer testing.allocator.free(path);
+        {
+            const lock = try std.Io.Dir.cwd().openFile(testing.io, path, .{ .lock = .exclusive });
+            defer lock.close(testing.io);
+            try c.send("{\"id\":1,\"cmd\":\"join\"}\n");
+            try c.expect("\"clients\":1");
+            try c.waitForFrame(150);
+            try testing.expectError(error.FileNotFound, saves.access(testing.io, "p/saves/other/game.srm", .{}));
+        }
+        const d: wait.Deadline = .start(testing.io, "SRAM to be written once the registry is free");
+        while (true) {
+            if (saves.access(testing.io, "p/saves/other/game.srm", .{})) |_| break else |_| try d.tick();
+        }
+        try c.send("{\"id\":2,\"cmd\":\"kill\"}\n");
+        while (try c.line()) |_| {}
+    }
+};
+
+test "a registry that stays locked holds up the saves, not the game" {
+    var d: RomDir = try .init();
+    defer d.deinit();
+    var in: Instances = try .init();
+    defer in.deinit();
+    const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(persist);
+    var opts = testRun(1);
+    opts.frames = null;
+    opts.speed = .{ .x = 1 };
+    opts.rom = d.rom;
+    opts.playable = true;
+    opts.persist_dir = persist;
+    opts.saves.autosave_interval = 1;
+    Locked.in = &in;
+    Locked.saves = d.tmp.dir;
+    var remote: Remote = .{ .in = &in, .script = Locked.script };
     const t = try std.Thread.spawn(.{}, Remote.main, .{&remote});
     var cap: Captured = .{};
     const res = cap.runIn(&in, &opts);

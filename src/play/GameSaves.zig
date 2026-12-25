@@ -1,16 +1,23 @@
 const std = @import("std");
 const host = @import("../libretro/host.zig");
 const text = @import("../term/text.zig");
+const time = @import("../time.zig");
 const Engine = @import("Engine.zig");
 const layout = @import("../saves/layout.zig");
 const Sram = @import("../saves/Sram.zig");
 const Writer = @import("../saves/Writer.zig");
 const States = @import("../saves/States.zig");
+const AutoSave = @import("../saves/AutoSave.zig");
+const Guard = @import("../saves/Guard.zig");
 
 const GameSaves = @This();
 
 const log = std.log.scoped(.play);
 const ns_per_s = std.time.ns_per_s;
+
+const look_period_attached = 2 * ns_per_s;
+const look_period_detached = 10 * ns_per_s;
+const last_write_patience: std.Io.Duration = .fromSeconds(10);
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -75,6 +82,18 @@ const Saving = struct {
     load_resume: bool,
     write_resume: bool,
     can_state: bool = false,
+    auto: ?AutoSave = null,
+    guard: Guard = undefined,
+    next_look: i96 = 0,
+
+    fn saysAuto(s: *const Saving) bool {
+        return if (s.auto) |a| a.on() else true;
+    }
+
+    fn lookDue(s: *const Saving) ?i96 {
+        const a = s.auto orelse return null;
+        return if (a.blocked == null or a.asked_back) s.next_look else null;
+    }
 };
 
 pub fn init(gpa: std.mem.Allocator, io: std.Io, notice: *Notice) GameSaves {
@@ -157,12 +176,76 @@ pub fn coreSaveDir(explicit: ?[]const u8, opened: ?[]const u8, rom_path: []const
     return explicit orelse opened orelse std.Io.Dir.path.dirname(rom_path) orelse ".";
 }
 
+pub fn govern(gs: *GameSaves, others: Guard.Others, around: Guard.Around) void {
+    const s = if (gs.saving) |*x| x else return;
+    const root = if (s.root) |*r| r else return;
+    std.debug.assert(s.writer.thread == null and s.sram == null);
+    s.guard = .{ .io = gs.io, .root = root.dir, .rom = &s.rom, .others = others };
+    s.writer.guard = &s.guard;
+    s.auto = .{};
+    if (around == .others) gs.heard(s, .other_session);
+}
+
+pub fn attach(gs: *GameSaves, now: i96) void {
+    const s = if (gs.saving) |*x| x else return;
+    const a = if (s.auto) |*x| x else return;
+    if (a.attached) return;
+    a.attached = true;
+    if (a.off()) |why| return gs.saysOff(why);
+    gs.ask(s, .check);
+    s.next_look = now + look_period_attached;
+}
+
+pub fn detach(gs: *GameSaves) void {
+    const s = if (gs.saving) |*x| x else return;
+    const a = if (s.auto) |*x| x else return;
+    if (!a.attached) return;
+    if (a.on()) {
+        s.writer.patience = last_write_patience;
+        gs.writeResume();
+        gs.writeSram();
+        s.writer.patience = .zero;
+    }
+    a.attached = false;
+    log.info("saves: nobody is attached: nothing is saved automatically", .{});
+}
+
+pub fn beforeEnding(gs: *GameSaves) void {
+    const s = if (gs.saving) |*x| x else return;
+    if (s.auto == null) return;
+    s.writer.patience = last_write_patience;
+    gs.settle();
+    if (s.auto.?.on()) {
+        gs.ask(s, .look);
+        gs.settle();
+    }
+    s.writer.patience = null;
+}
+
+fn ask(_: *GameSaves, s: *Saving, what: Writer.Tag.Kind) void {
+    s.writer.ask(what) catch |err| log.warn("saves: could not queue a look at the other sessions: {t}", .{err});
+}
+
+fn heard(gs: *GameSaves, s: *Saving, f: Guard.Found) void {
+    const a = if (s.auto) |*x| x else return;
+    if (!a.found(f)) return;
+    const why = a.off().?;
+    log.warn("saves: automatic saving is off: {s}", .{why.text()});
+    if (a.attached) gs.saysOff(why);
+}
+
+fn saysOff(gs: *GameSaves, why: AutoSave.Reason) void {
+    gs.notice.set("Automatic saving is off: {s}", .{why.text()});
+}
+
 pub fn start(gs: *GameSaves, now: i96) error{OutOfMemory}!void {
     const s = if (gs.saving) |*x| x else return;
+    if (s.auto != null) s.guard.learn();
     if (s.root) |*root| {
         if (Sram.memory() != null) {
             if (Sram.load(gs.gpa, root, &s.rom)) |sr| {
                 s.sram = sr;
+                if (s.auto != null) s.guard.known.set(.sram, .of(sr.original));
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => gs.notice.set("The game's save couldn't be read ({t}); it won't be saved", .{err}),
@@ -176,6 +259,7 @@ pub fn start(gs: *GameSaves, now: i96) error{OutOfMemory}!void {
         if (!s.can_state) log.info("saves: the core doesn't support save states", .{});
     } else |err| log.warn("saves: no save states: the ROM couldn't be hashed ({t})", .{err});
     if (s.sram != null and s.interval_ns > 0) s.next_check = now + s.interval_ns;
+    s.next_look = now;
 }
 
 pub fn close(gs: *GameSaves) void {
@@ -192,6 +276,7 @@ pub fn close(gs: *GameSaves) void {
 
 pub fn writeSram(gs: *GameSaves) void {
     const s = if (gs.saving) |*x| x else return;
+    if (!s.saysAuto()) return;
     const sr = if (s.sram) |*x| x else return;
     _ = sr.writeIfChanged(&s.writer) catch |err| {
         log.warn("saves: could not queue the SRAM write: {t}", .{err});
@@ -202,6 +287,11 @@ pub fn writeSram(gs: *GameSaves) void {
 pub fn tick(gs: *GameSaves, now: i96) void {
     const s = if (gs.saving) |*x| x else return;
     gs.takeIn(s);
+    if (s.lookDue()) |at| if (now >= at) {
+        const a = &s.auto.?;
+        gs.ask(s, if (a.asked_back) .adopt else .look);
+        s.next_look = now + @as(i96, if (a.attached) look_period_attached else look_period_detached);
+    };
     const due = s.next_check orelse return;
     if (now < due) return;
     gs.writeSram();
@@ -210,20 +300,26 @@ pub fn tick(gs: *GameSaves, now: i96) void {
 
 pub fn settle(gs: *GameSaves) void {
     const s = if (gs.saving) |*x| x else return;
-    s.writer.drain();
-    gs.takeIn(s);
+    while (s.writer.pending()) {
+        s.writer.drain();
+        gs.takeIn(s);
+    }
 }
 
 fn takeIn(gs: *GameSaves, s: *Saving) void {
     while (s.writer.poll()) |r| {
         if (s.sram) |*sr| sr.onResult(&r);
+        if (r.tag.kind != .adopt) gs.heard(s, r.found);
         switch (r.tag.kind) {
-            .state => if (s.states) |*st| {
+            .look, .check => {},
+            .adopt => gs.adopted(s, &r),
+            .state, .@"resume" => if (s.states) |*st| {
                 var nb: States.Notice = undefined;
                 if (st.onResult(&r, &nb)) |done| {
                     if (done.notice) |n| gs.notice.set("{s}", .{n});
                     if (done.token) |t| gs.results.appendAssumeCapacity(.{ .token = t, .err = r.err });
                 }
+                if (r.tag.kind == .state and r.written()) gs.savedByHand(s);
             },
             .sram => if (r.err) |err| gs.notice.set("Couldn't save SRAM ({t}); retrying", .{err}),
             .sram_bak => if (r.err) |err| gs.notice.set("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
@@ -231,9 +327,24 @@ fn takeIn(gs: *GameSaves, s: *Saving) void {
     }
 }
 
+fn savedByHand(gs: *GameSaves, s: *Saving) void {
+    const a = if (s.auto) |*x| x else return;
+    a.savedByHand();
+    if (a.asked_back) gs.ask(s, .adopt);
+}
+
+fn adopted(_: *GameSaves, s: *Saving, r: *const Writer.Result) void {
+    const a = &s.auto.?;
+    a.adopted(r.found);
+    if (r.found != .clear) return;
+    if (r.sram_replaced) if (s.sram) |*sr| sr.fileReplaced();
+    log.info("saves: automatic saving is on again, after a save by hand", .{});
+}
+
 pub fn nextCheck(gs: *const GameSaves) ?i96 {
-    const s = gs.saving orelse return null;
-    return s.next_check;
+    const s = if (gs.saving) |*x| x else return null;
+    const check = if (s.saysAuto()) s.next_check else null;
+    return time.earliest(check, s.lookDue());
 }
 
 pub fn writerPending(gs: *const GameSaves) bool {
@@ -249,12 +360,18 @@ pub fn quitResumes(gs: *const GameSaves) bool {
 pub const Automatic = struct {
     sram: ?bool,
     state: bool,
+    off: ?AutoSave.Reason = null,
 };
 
 pub fn automatic(gs: *const GameSaves) ?Automatic {
     const s = if (gs.saving) |*x| x else return .{ .sram = if (Sram.memory() == null) null else false, .state = false };
     if (s.root == null) return null;
-    return .{ .sram = if (Sram.memory() == null) null else s.sram != null, .state = s.write_resume and s.can_state };
+    const on = s.saysAuto();
+    return .{
+        .sram = if (Sram.memory() == null) null else on and s.sram != null,
+        .state = on and s.write_resume and s.can_state,
+        .off = if (s.auto) |a| a.off() else null,
+    };
 }
 
 fn startResumes(gs: *const GameSaves) bool {
@@ -263,7 +380,7 @@ fn startResumes(gs: *const GameSaves) bool {
 }
 
 pub fn writeResume(gs: *GameSaves) void {
-    if (!gs.quitResumes()) return;
+    if (!gs.quitResumes() or !gs.saving.?.saysAuto()) return;
     gs.saving.?.states.?.save(.@"resume", null) catch |err| {
         var nb: States.Notice = undefined;
         log.warn("saves: no resume state: {s}", .{States.saveFailedText(&nb, resume_target, err)});
@@ -398,7 +515,6 @@ pub fn readSlots(gs: *GameSaves) void {
 const testing = std.testing;
 const lr = @import("libretro");
 const logs = @import("../testing/logs.zig");
-const time = @import("../time.zig");
 const testcore = @import("testcore_spec");
 
 const test_rom = "/r/Game.sfc";
@@ -411,6 +527,8 @@ const Harness = struct {
     notice: Notice = .{},
     gs: GameSaves = undefined,
     engine: Engine = undefined,
+    fake: Guard.FakeOthers = .{},
+    around: ?Guard.Around = null,
 
     fn init(h: *Harness) !void {
         h.* = .{ .tmp = testing.tmpDir(.{}), .dir = undefined };
@@ -438,7 +556,48 @@ const Harness = struct {
         in_dir.dir = h.dir;
         const core_dir = try h.gs.open(in_dir, test_rom);
         if (core_dir) |d| testing.allocator.free(d);
+        if (h.around) |a| h.gs.govern(h.fake.others(), a);
         try h.gs.start(0);
+    }
+
+    fn startGoverned(h: *Harness, around: Guard.Around) !void {
+        h.around = around;
+        try h.start(.{ .dir = null, .system = .other });
+        h.gs.loadResume();
+        h.gs.settle();
+        _ = h.notice.take();
+    }
+
+    fn turn(h: *Harness, now: i96) void {
+        h.gs.tick(now);
+        h.gs.settle();
+    }
+
+    fn sramOnDisk(h: *Harness) !?u32 {
+        const b = h.tmp.dir.readFileAlloc(testing.io, "d/" ++ test_sram, testing.allocator, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => |e| return e,
+        };
+        defer testing.allocator.free(b);
+        return testcore.sramFrames(b);
+    }
+
+    fn putSram(h: *Harness, frames: u32) !void {
+        var bytes: [testcore.sram_size]u8 = @splat(0);
+        testcore.setSramFrames(&bytes, frames);
+        try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "d/" ++ test_sram, .data = &bytes });
+    }
+
+    fn hasResume(h: *Harness) bool {
+        h.tmp.dir.access(testing.io, "d/" ++ test_states ++ "resume.state", .{}) catch return false;
+        return true;
+    }
+
+    fn end(h: *Harness) void {
+        h.gs.beforeEnding();
+        h.gs.writeResume();
+        h.gs.writeSram();
+        h.gs.settle();
     }
 
     fn writeUserSaves(h: *Harness) !void {
@@ -622,6 +781,202 @@ test "two ways to the same save directory give one SRAM path; read-only gives no
 
     try h.start(.{ .dir = null, .system = .other, .read_only = true });
     try testing.expectEqual(@as(?[]const u8, null), h.gs.sramPath());
+}
+
+const s_ns = ns_per_s;
+
+test "automatic saving: only while attached, and once at the last detach" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    try testing.expectEqual(.detached, h.gs.automatic().?.off.?);
+    try run(2);
+    h.turn(11 * s_ns);
+    try testing.expectEqual(null, try h.sramOnDisk());
+
+    h.gs.attach(20 * s_ns);
+    try testing.expectEqualDeep(Automatic{ .sram = true, .state = true }, h.gs.automatic().?);
+    h.turn(22 * s_ns);
+    try testing.expectEqual(2, try h.sramOnDisk());
+    try testing.expect(!h.hasResume());
+
+    try run(1);
+    h.gs.detach();
+    h.gs.settle();
+    try testing.expectEqual(3, try h.sramOnDisk());
+    try testing.expect(h.hasResume());
+    try run(1);
+    h.turn(60 * s_ns);
+    h.end();
+    try testing.expectEqual(3, try h.sramOnDisk());
+    try testing.expectEqual(null, h.notice.take());
+}
+
+test "automatic saving: attached at the end saves both, and the next session has them" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    h.gs.attach(0);
+    try run(5);
+    h.end();
+    h.gs.close();
+    try h.startGoverned(.alone);
+    try testing.expectEqual(5, counter());
+    h.gs.attach(0);
+    h.gs.settle();
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+}
+
+test "automatic saving: another session turns it off until a save by hand after that one is gone" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    h.gs.attach(0);
+    h.gs.settle();
+    h.fake.around.store(.others, .release);
+    try run(1);
+    h.turn(3 * s_ns);
+    try testing.expectEqual(.other_session, h.gs.automatic().?.off.?);
+    try testing.expect(!h.gs.automatic().?.sram.? and !h.gs.automatic().?.state);
+    try testing.expectEqualStrings("Automatic saving is off: another session of this game is running", h.notice.take().?);
+    h.gs.save(.quick);
+    h.gs.settle();
+    try testing.expectEqual(.other_session, h.gs.automatic().?.off.?);
+
+    h.fake.around.store(.alone, .release);
+    h.turn(30 * s_ns);
+    h.gs.detach();
+    h.gs.settle();
+    try testing.expectEqual(null, try h.sramOnDisk());
+    try testing.expect(!h.hasResume());
+    _ = h.notice.take();
+    h.gs.attach(31 * s_ns);
+    try testing.expectEqualStrings("Automatic saving is off: another session of this game is running", h.notice.take().?);
+
+    h.gs.save(.{ .slot = 1 });
+    h.gs.settle();
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+    h.turn(60 * s_ns);
+    try testing.expectEqual(1, try h.sramOnDisk());
+}
+
+test "automatic saving: started beside a live session, it is off from the start" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.others);
+    try testing.expectEqual(.other_session, h.gs.automatic().?.off.?);
+    h.gs.attach(0);
+    try run(1);
+    h.end();
+    try testing.expectEqual(null, try h.sramOnDisk());
+}
+
+test "automatic saving: files changed while detached are left alone, and kept as .bak when taken over" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    h.gs.attach(0);
+    try run(3);
+    h.gs.detach();
+    h.gs.settle();
+    try h.putSram(500);
+    h.gs.attach(s_ns);
+    h.gs.settle();
+    try testing.expectEqual(.files_changed, h.gs.automatic().?.off.?);
+    try testing.expectEqualStrings("Automatic saving is off: the save files aren't the ones this session knows", h.notice.take().?);
+    try run(1);
+    h.turn(30 * s_ns);
+    h.gs.detach();
+    h.gs.settle();
+    try testing.expectEqual(500, try h.sramOnDisk());
+
+    h.gs.attach(31 * s_ns);
+    h.gs.save(.quick);
+    h.gs.settle();
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+    h.turn(60 * s_ns);
+    try testing.expectEqual(4, try h.sramOnDisk());
+    const bak = try h.tmp.dir.readFileAlloc(testing.io, "d/" ++ test_sram ++ ".bak", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bak);
+    try testing.expectEqual(500, testcore.sramFrames(bak));
+}
+
+test "automatic saving: changed just before a write at the end, the file is still left alone" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    h.gs.attach(0);
+    h.gs.settle();
+    try run(1);
+    try h.putSram(500);
+    h.end();
+    try testing.expectEqual(500, try h.sramOnDisk());
+    try testing.expect(!h.hasResume());
+}
+
+test "automatic saving: a busy registry puts a write off, and the next check makes up for it" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    h.gs.attach(0);
+    h.gs.settle();
+    try run(1);
+    h.fake.around.store(.busy, .release);
+    h.turn(11 * s_ns);
+    try testing.expectEqual(null, try h.sramOnDisk());
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+    h.fake.around.store(.alone, .release);
+    h.turn(22 * s_ns);
+    try testing.expectEqual(1, try h.sramOnDisk());
+}
+
+const Slow = struct {
+    var let: std.atomic.Value(bool) = .init(false);
+    fn wait() void {
+        @import("../testing/wait.zig").untilSet(testing.io, "the write to be let through", &let) catch {};
+    }
+};
+
+test "automatic saving: the session's own unfinished write doesn't turn it off" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    h.gs.attach(0);
+    h.gs.settle();
+    Slow.let.store(false, .release);
+    Writer.before_write_in_tests = Slow.wait;
+    defer Writer.before_write_in_tests = null;
+    defer Slow.let.store(true, .release);
+    try run(1);
+    h.gs.tick(11 * s_ns);
+    h.gs.detach();
+    h.gs.attach(12 * s_ns);
+    h.gs.tick(15 * s_ns);
+    try run(1);
+    h.gs.tick(22 * s_ns);
+    Slow.let.store(true, .release);
+    h.gs.settle();
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+    try testing.expectEqual(2, try h.sramOnDisk());
+    try testing.expect(h.hasResume());
 }
 
 test "every save under way has room for its result" {

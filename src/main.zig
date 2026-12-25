@@ -408,6 +408,8 @@ test {
     _ = @import("saves/localtime.zig");
     _ = @import("saves/rom_hash.zig");
     _ = @import("saves/Writer.zig");
+    _ = @import("saves/AutoSave.zig");
+    _ = @import("saves/Guard.zig");
     _ = @import("saves/Sram.zig");
     _ = @import("saves/States.zig");
     _ = @import("saves/Explorer.zig");
@@ -479,6 +481,7 @@ test {
     _ = @import("control/proto.zig");
     _ = @import("control/InputQueue.zig");
     _ = @import("control/Players.zig");
+    _ = @import("control/SameSaves.zig");
     _ = @import("control/frame_shm.zig");
     _ = @import("control/Server.zig");
     _ = @import("control/Watch.zig");

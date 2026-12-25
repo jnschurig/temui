@@ -518,7 +518,7 @@ The watched bytes right after a frame, all from that same frame.
 How the session is doing, for a [client](#join) to show. It always has every field. One comes right after joining, then one for every change. When only `stats` changes, they come at most 4 times a second. A client that is slow to read gets the newest one, not all it missed.
 
 ```json
-{"event":"status","mode":"tui","paused":true,"paused_by":"mode","speed":1,"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051,"clients":2,"panel_elsewhere":false,"sound":null,"saving":{"sram":true,"state":true},"notice":"Saved slot 3","stats":{"frame":1561,"fps":60.1,"rebases":0}}
+{"event":"status","mode":"tui","paused":true,"paused_by":"mode","speed":1,"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051,"clients":2,"panel_elsewhere":false,"sound":null,"saving":{"sram":true,"state":true,"off":null},"notice":"Saved slot 3","stats":{"frame":1561,"fps":60.1,"rebases":0}}
 ```
 
 | Field | |
@@ -528,7 +528,7 @@ How the session is doing, for a [client](#join) to show. It always has every fie
 | `speed` | As in [`info`](#info). |
 | `panel_elsewhere` | Another client has a panel open. |
 | `sound` | Which client gets the sound: `"here"` for this one, `"elsewhere"`, or null for none. |
-| `saving` | What is saved without being asked: `sram`, the game's own save (null for a game that has none), and `state`, the progress when the game ends. Null for an instance that saves nothing. |
+| `saving` | What is saved without being asked: `sram`, the game's own save (null for a game that has none), and `state`, the progress when the game ends. Null for an instance that saves nothing. `off` says why a [playable](#join) instance saves neither at the moment, or is null: `"detached"`, nobody has joined; `"other_session"`, another instance saves to the same files; `"files_changed"`, the files aren't the ones this instance last read or wrote. The last two stay until a state is saved with `save_state` and no other such instance is left. |
 | `notice` | A message for people about something that has just happened, sent once. Usually null. |
 | `stats` | `frame`, the last frame run; `fps`, as in `info`; and `rebases`, how often the game fell so far behind its speed that it gave up catching up. |
 

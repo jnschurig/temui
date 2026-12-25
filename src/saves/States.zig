@@ -144,7 +144,7 @@ fn queue(s: *States, target: layout.StateArg, dir: []const u8, name: []const u8,
     var p: Pending = .init(target, token);
     p.seq = s.seq +% 1;
     owned = false;
-    try s.writer.submit(.{ .kind = .state, .seq = p.seq }, dir, name, bytes, keep_bak);
+    try s.writer.submit(.{ .kind = if (p.kind == .@"resume") .@"resume" else .state, .seq = p.seq }, dir, name, bytes, keep_bak);
     s.seq = p.seq;
     s.pending.appendAssumeCapacity(p);
     log.info("save {f}: queued {s}/{s} ({d} bytes)", .{ target, dir, name, bytes.len });
@@ -156,13 +156,14 @@ pub const Saved = struct {
 };
 
 pub fn onResult(s: *States, r: *const Writer.Result, out: *Notice) ?Saved {
-    if (r.tag.kind != .state) return null;
+    if (r.tag.kind != .state and r.tag.kind != .@"resume") return null;
     const i = for (s.pending.items, 0..) |p, i| {
         if (p.seq == r.tag.seq) break i;
     } else return null;
     const p = s.pending.orderedRemove(i);
     const l: Label = .{ .t = p.what() };
     var w: Io.Writer = .fixed(out);
+    if (r.found != .clear) return .{ .token = p.token, .notice = null };
     if (r.err) |err| {
         w.print("Couldn't save {f} ({t})", .{ l, err }) catch {};
     } else switch (p.kind) {

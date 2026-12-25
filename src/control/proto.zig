@@ -9,6 +9,7 @@ const map = @import("../controls/map.zig");
 const Pacer = @import("../play/Pacer.zig");
 const layout = @import("../saves/layout.zig");
 const names = @import("../saves/names.zig");
+const AutoSave = @import("../saves/AutoSave.zig");
 const schema = @import("../config/schema.zig");
 const registry = @import("registry.zig");
 const term_text = @import("../term/text.zig");
@@ -775,7 +776,7 @@ pub const Status = struct {
 
     pub const PausedBy = enum { panel, mode, pause };
     pub const SoundPlace = enum { here, elsewhere };
-    pub const Saving = struct { sram: ?bool = null, state: bool };
+    pub const Saving = struct { sram: ?bool = null, state: bool, off: ?AutoSave.Reason = null };
     pub const Stats = struct { frame: u64, fps: f64, rebases: u64 };
 };
 
@@ -1288,10 +1289,10 @@ test "events: their wire form, and back" {
             .clients = 2,
             .panel_elsewhere = false,
             .sound = .elsewhere,
-            .saving = .{ .sram = true, .state = false },
+            .saving = .{ .sram = false, .state = false, .off = .other_session },
             .notice = "Saved slot 3",
             .stats = .{ .frame = 61, .fps = 59.5, .rebases = 1 },
-        } }, "{\"event\":\"status\",\"mode\":\"tui\",\"paused\":true,\"paused_by\":\"mode\",\"speed\":2,\"aspect_ratio\":1.25,\"core_fps\":60.1,\"clients\":2,\"panel_elsewhere\":false,\"sound\":\"elsewhere\",\"saving\":{\"sram\":true,\"state\":false},\"notice\":\"Saved slot 3\",\"stats\":{\"frame\":61,\"fps\":59.5,\"rebases\":1}}\n" },
+        } }, "{\"event\":\"status\",\"mode\":\"tui\",\"paused\":true,\"paused_by\":\"mode\",\"speed\":2,\"aspect_ratio\":1.25,\"core_fps\":60.1,\"clients\":2,\"panel_elsewhere\":false,\"sound\":\"elsewhere\",\"saving\":{\"sram\":false,\"state\":false,\"off\":\"other_session\"},\"notice\":\"Saved slot 3\",\"stats\":{\"frame\":61,\"fps\":59.5,\"rebases\":1}}\n" },
         .{ .{ .status = .{ .paused = false, .speed = .{ .value = .max }, .core_fps = 60, .clients = 1, .panel_elsewhere = false, .stats = .{ .frame = 0, .fps = 0, .rebases = 0 } } }, "{\"event\":\"status\",\"mode\":null,\"paused\":false,\"paused_by\":null,\"speed\":\"max\",\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false,\"sound\":null,\"saving\":null,\"notice\":null,\"stats\":{\"frame\":0,\"fps\":0,\"rebases\":0}}\n" },
         .{ .{ .exit = .{ .reason = .frame_limit, .frame = 600 } }, "{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":600}\n" },
         .{ .{ .exit = .{ .reason = .@"error", .frame = 0 } }, "{\"event\":\"exit\",\"reason\":\"error\",\"frame\":0}\n" },

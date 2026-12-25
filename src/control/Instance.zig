@@ -22,6 +22,7 @@ const proto = @import("proto.zig");
 const frame_shm = @import("frame_shm.zig");
 const InputQueue = @import("InputQueue.zig");
 const Players = @import("Players.zig");
+const SameSaves = @import("SameSaves.zig");
 const Server = @import("Server.zig");
 const Watch = @import("Watch.zig");
 const term_text = @import("../term/text.zig");
@@ -76,6 +77,7 @@ const Told = struct {
 
 const stats_period_ns = 250 * std.time.ns_per_ms;
 const inline_overhead = 1024;
+const ending_patience: Io.Duration = .fromSeconds(10);
 
 pinned: Pinned = .{},
 gpa: Allocator,
@@ -105,6 +107,7 @@ published: ?struct { seq: u64, at: proto.ShmFrame } = null,
 publish_failed: bool = false,
 farewell_patience: Io.Duration = .fromMilliseconds(500),
 covered: bool = false,
+same_saves: SameSaves = undefined,
 started_ns: i96,
 now: i96,
 
@@ -205,9 +208,23 @@ fn utf8(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(s)});
 }
 
+pub fn governSaves(i: *Instance, interrupted: *const fn () bool) void {
+    i.pinned.assertNotMoved();
+    i.same_saves = .{
+        .gpa = i.gpa,
+        .io = i.io,
+        .dir = i.run.dir,
+        .id = i.claim.id,
+        .saves = i.meta.saves orelse return,
+        .rom = i.meta.rom,
+    };
+    i.saves.govern(i.same_saves.others(), i.same_saves.waitForEnding(ending_patience, interrupted));
+}
+
 pub fn beginEnding(i: *Instance) void {
     if (i.meta.ending) return;
     i.server.flushAll();
+    i.saves.beforeEnding();
     i.meta.ending = true;
     i.claim.republish(i.gpa, i.meta) catch |err| log.warn("instance {s}: can't mark its entry as ending: {s}", .{ i.meta.id, reason.of(err) });
 }
@@ -302,7 +319,7 @@ fn status(i: *const Instance, to: Server.Ref, now: i96) proto.Status {
         .clients = p.count(),
         .panel_elsewhere = p.panelElsewhere(to),
         .sound = if (p.soundOwner()) |owner| if (std.meta.eql(owner, to)) .here else .elsewhere else null,
-        .saving = if (i.saves.automatic()) |a| .{ .sram = a.sram, .state = a.state } else null,
+        .saving = if (i.saves.automatic()) |a| .{ .sram = a.sram, .state = a.state, .off = a.off } else null,
         .stats = .{ .frame = e.frame_number, .fps = e.stats().rates(now).emulated_fps, .rebases = e.stats().rebases },
     };
 }
@@ -335,8 +352,10 @@ fn followPlayers(i: *Instance) void {
 
 fn clientGone(ctx: *anyopaque, who: Server.Ref) void {
     const i: *Instance = @ptrCast(@alignCast(ctx));
-    if (i.players.drop(who) == .not_joined) return;
+    const left = i.players.drop(who);
+    if (left == .not_joined) return;
     log.info("client {d} is gone without leaving; {d} left", .{ who.number, i.players.count() });
+    if (left == .last_detached) i.saves.detach();
     i.followPlayers();
 }
 
@@ -545,6 +564,7 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             i.players.join(from, a.can_play) catch return refuse(.invalid_state, "the instance is ending");
             log.info("client {d} joined; {d} now", .{ from.number, i.players.count() });
             i.server.setJoined(from, true);
+            i.saves.attach(i.now);
             const known = if (i.told[from.slot]) |t| t.from.number == from.number else false;
             if (!known) i.told[from.slot] = .{ .from = from, .notices = i.notices };
             i.followPlayers();
@@ -560,6 +580,7 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             const left = i.players.leave(from, a.end);
             if (left == .not_joined) return refusePlay(error.NotJoined);
             log.info("client {d} left; {d} still here", .{ from.number, i.players.count() });
+            if (left == .last_detached) i.saves.detach();
             i.followPlayers();
             if (left == .session_ends) i.hooks.endFn(i.hooks.ctx, .quit) else i.server.setJoined(from, false);
             return .{ .ok = .{ .leave = .{ .ended = left == .session_ends, .clients = i.players.count() } } };
@@ -1394,7 +1415,7 @@ test "panel: covers the game until it closes or its client is gone" {
 }
 
 const event_start = "{\"event\":\"status\",";
-const told_paused = event_start ++ "\"mode\":\"game\",\"paused\":true,\"paused_by\":\"pause\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":false,\"state\":false},\"notice\":null,\"stats\":{\"frame\":0,\"fps\":0,\"rebases\":0}}";
+const told_paused = event_start ++ "\"mode\":\"game\",\"paused\":true,\"paused_by\":\"pause\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":false,\"state\":false,\"off\":null},\"notice\":null,\"stats\":{\"frame\":0,\"fps\":0,\"rebases\":0}}";
 
 test "status: sent to a client that joins, and then on every change, to clients only" {
     var f: Fixture = undefined;
@@ -1449,7 +1470,7 @@ test "status: a notice reaches every client once, and not one that joins later" 
     defer b.close();
     a.statuses = true;
     b.statuses = true;
-    try a.expect("\"saving\":{\"sram\":true,\"state\":true},\"notice\":null");
+    try a.expect("\"saving\":{\"sram\":true,\"state\":true,\"off\":null},\"notice\":null");
     try a.expect("\"clients\":2");
     try b.expect("\"clients\":2");
     f.notice.set("a\xffb", .{});
@@ -1458,7 +1479,7 @@ test "status: a notice reaches every client once, and not one that joins later" 
     defer late.close();
     late.statuses = true;
     try late.expect("\"notice\":null");
-    try a.expect("\"clients\":3,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":true,\"state\":true},\"notice\":null");
+    try a.expect("\"clients\":3,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":true,\"state\":true,\"off\":null},\"notice\":null");
 }
 
 test "status: statistics alone come at most 4 times a second, and stop with a paused game" {

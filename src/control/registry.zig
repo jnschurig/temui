@@ -16,7 +16,7 @@ pub const socket_name_len = @typeInfo(FileName(.sock)).array.len;
 
 pub const max_name = 32;
 
-const guard_name = "registry.lock";
+pub const guard_name = "registry.lock";
 const guard_timeout: Io.Duration = .fromSeconds(2);
 
 const max_metadata = 64 * 1024;
@@ -147,8 +147,12 @@ pub const List = struct {
 };
 
 pub fn list(gpa: Allocator, io: Io, dir: Io.Dir) !List {
+    return listWithin(gpa, io, dir, guard_timeout);
+}
+
+pub fn listWithin(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration) !List {
     var ids = ids: {
-        const guard: Guard = try .acquire(io, dir, guard_timeout);
+        const guard: Guard = try .acquire(io, dir, timeout);
         defer guard.release();
         break :ids try sweep(gpa, io, dir);
     };

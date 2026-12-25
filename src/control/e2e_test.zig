@@ -4,6 +4,7 @@ const Io = std.Io;
 const testing = std.testing;
 const client = @import("client.zig");
 const proto = @import("proto.zig");
+const AutoSave = @import("../saves/AutoSave.zig");
 const registry = @import("registry.zig");
 const frame_shm = @import("frame_shm.zig");
 const Instances = @import("../testing/Instances.zig");
@@ -430,6 +431,7 @@ test "e2e: a playable run resumes by itself, and says that it is playable and wh
         defer s.close();
         const i = try s.ok(.info, .{});
         try testing.expect(i.playable and i.speed.value.eql(.normal));
+        _ = try s.ok(.join, .{});
         _ = try s.ok(.step, .{ .n = 5 });
         _ = try s.ok(.write_ram, .{ .space = "system_ram", .addr = 0, .data = .{ .bytes = &.{in_state} } });
         _ = try s.ok(.step, .{ .n = 2 });
@@ -457,6 +459,117 @@ test "e2e: a playable run resumes by itself, and says that it is playable and wh
     try testing.expectEqual(in_state, (try s.ram(.system_ram, 0, 1))[0]);
     try s.kill();
     try in.expectNone();
+}
+
+fn savingOff(in: *const Instances, id: registry.Id) !?AutoSave.Reason {
+    var s: Session = try .open(in, id);
+    defer s.close();
+    _ = try s.ok(.join, .{ .can_play = false });
+    while (try s.conn.line()) |l| switch (try proto.parseMessage(s.arena_state.allocator(), l)) {
+        .event => |e| if (e == .status) {
+            _ = try s.ok(.leave, .{});
+            return e.status.saving.?.off;
+        },
+        else => {},
+    };
+    return error.Disconnected;
+}
+
+fn waitForSavingOff(in: *const Instances, id: registry.Id, want: ?AutoSave.Reason) !void {
+    const d: wait.Deadline = .start(testing.io, "automatic saving to change");
+    while (try savingOff(in, id) != want) try d.tick();
+}
+
+const SaveDir = struct {
+    path: []u8,
+
+    const sram = "saves/saves/other/testcore.srm";
+    const progress = "saves/states/other/testcore/resume.state";
+
+    fn init(in: *const Instances) !SaveDir {
+        return .{ .path = try Io.Dir.path.join(testing.allocator, &.{ Io.Dir.path.dirname(in.path).?, "saves" }) };
+    }
+
+    fn deinit(d: SaveDir) void {
+        testing.allocator.free(d.path);
+    }
+
+    fn start(d: SaveDir, in: *const Instances) !registry.Id {
+        return in.start(&.{ "--rom", rom, "--paused", "--playable", "--saves.dir", d.path, "--saves.autosave_interval", "1" });
+    }
+};
+
+fn sramFramesIn(in: *const Instances) !?u32 {
+    const b = in.tmp.dir.readFileAlloc(testing.io, SaveDir.sram, testing.allocator, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |e| return e,
+    };
+    defer testing.allocator.free(b);
+    return testcore.sramFrames(b);
+}
+
+test "e2e: two sessions of one ROM don't save by themselves; the one left does again after a save by hand" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const saves: SaveDir = try .init(&in);
+    defer saves.deinit();
+    const a_id = try saves.start(&in);
+    var a: Session = try .open(&in, a_id);
+    defer a.close();
+    _ = try a.ok(.join, .{});
+    try testing.expectEqual(null, try savingOff(&in, a_id));
+
+    const b_id = try saves.start(&in);
+    var b: Session = try .open(&in, b_id);
+    defer b.close();
+    _ = try b.ok(.join, .{});
+    try testing.expectEqual(.other_session, try savingOff(&in, b_id));
+    try waitForSavingOff(&in, a_id, .other_session);
+    _ = try a.ok(.step, .{ .n = 2 });
+    _ = try b.ok(.step, .{ .n = 4 });
+    try a.kill();
+    try testing.expectEqual(null, try sramFramesIn(&in));
+    try testing.expectError(error.FileNotFound, in.tmp.dir.access(testing.io, SaveDir.progress, .{}));
+
+    try testing.expectEqual(.other_session, try savingOff(&in, b_id));
+    _ = try b.ok(.save_state, .{ .slot = .{ .n = 1 } });
+    try waitForSavingOff(&in, b_id, null);
+    try testing.expect((try b.ok(.leave, .{ .end = true })).ended);
+    while (try b.conn.line()) |_| {}
+    try testing.expectEqual(4, try sramFramesIn(&in));
+    try in.tmp.dir.access(testing.io, SaveDir.progress, .{});
+}
+
+test "e2e: a detached session saves once, then leaves the saves of one that came and went alone" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const saves: SaveDir = try .init(&in);
+    defer saves.deinit();
+    const a_id = try saves.start(&in);
+    var a: Session = try .open(&in, a_id);
+    defer a.close();
+    _ = try a.ok(.join, .{});
+    _ = try a.ok(.step, .{ .n = 3 });
+    try testing.expect(!(try a.ok(.leave, .{})).ended);
+    const d: wait.Deadline = .start(testing.io, "the write at the detach");
+    while (try sramFramesIn(&in) != 3) try d.tick();
+    _ = try a.ok(.step, .{ .n = 5 });
+
+    var b: Session = try .open(&in, try saves.start(&in));
+    defer b.close();
+    try b.kill();
+    var theirs: [testcore.sram_size]u8 = @splat(0);
+    testcore.setSramFrames(&theirs, 500);
+    try in.tmp.dir.writeFile(testing.io, .{ .sub_path = SaveDir.sram, .data = &theirs });
+
+    _ = try a.ok(.join, .{});
+    const off: wait.Deadline = .start(testing.io, "automatic saving to go off");
+    while (try savingOff(&in, a_id) == null) try off.tick();
+    try a.kill();
+    try testing.expectEqual(500, try sramFramesIn(&in));
+    try testing.expectError(error.FileNotFound, in.tmp.dir.access(testing.io, SaveDir.progress ++ ".bak", .{}));
 }
 
 fn nobodyConnects(path: []const u8) !bool {
