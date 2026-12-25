@@ -175,6 +175,7 @@ export fn retro_set_controller_port_device(port: c_uint, device: c_uint) void {
 export fn retro_reset() void {
     game.frame = 0;
     game.phase = 0;
+    game.fresh = true;
 }
 
 export fn retro_load_game(info: ?*const c.struct_retro_game_info) bool {

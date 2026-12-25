@@ -629,7 +629,7 @@ fn deleteNamed(g: *Game, name: []const u8) void {
     const st = &g.saves.saving.?.states.?;
     var mb: States.Notice = undefined;
     var w: std.Io.Writer = .fixed(&mb);
-    if (st.deleteNamed(name)) {
+    if (st.delete(.{ .named = name })) {
         w.print("Deleted '{s}'", .{name}) catch {};
     } else |err| switch (err) {
         error.Empty => w.print("'{s}' was already gone", .{name}) catch {},

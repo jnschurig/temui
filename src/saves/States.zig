@@ -357,20 +357,44 @@ pub const Slot = union(enum) {
     unreadable,
 };
 
-pub fn slotTimes(s: *States) [9]Slot {
-    s.writer.drain();
-    var out: [9]Slot = @splat(.empty);
-    var db: layout.PathBuf = undefined;
-    var dir = (s.root.?.openExisting(s.rom.stateDir(&db, .{ .slot = 1 })) catch |err| {
-        log.warn("could not open {s}: {t}", .{ s.rom.stateDir(&db, .{ .slot = 1 }), err });
-        return out;
-    }) orelse return out;
-    defer dir.close(s.io);
-    for (&out, 1..) |*o, n| {
-        var nb: layout.PathBuf = undefined;
-        o.* = readTime(s.io, dir, layout.stateName(&nb, .{ .slot = @intCast(n) }));
-    }
+const slot_count = 9;
+
+pub const unnamed: [slot_count + 2]layout.Which = blk: {
+    var all: [slot_count + 2]layout.Which = undefined;
+    for (all[0..slot_count], 1..) |*w, n| w.* = .{ .slot = n };
+    all[slot_count] = .quick;
+    all[slot_count + 1] = .@"resume";
+    break :blk all;
+};
+
+pub const Listing = struct {
+    times: [unnamed.len]Slot = @splat(.empty),
+    named: []Named = &.{},
+};
+
+pub fn list(s: *States, gpa: std.mem.Allocator, root: *const layout.Root) error{OutOfMemory}!Listing {
+    var l: Listing = .{};
+    s.readTimes(root, &unnamed, &l.times);
+    l.named = try s.listNamedIn(gpa, root);
+    return l;
+}
+
+pub fn slotTimes(s: *States) [slot_count]Slot {
+    var out: [slot_count]Slot = @splat(.empty);
+    s.readTimes(s.root.?, unnamed[0..slot_count], &out);
     return out;
+}
+
+fn readTimes(s: *States, root: *const layout.Root, which: []const layout.Which, out: []Slot) void {
+    s.writer.drain();
+    var db: layout.PathBuf = undefined;
+    const sub = s.rom.stateDir(&db, .quick);
+    var dir = (root.openExisting(sub) catch |err| return log.warn("could not open {s}: {t}", .{ sub, err })) orelse return;
+    defer dir.close(s.io);
+    for (which, out) |w, *o| {
+        var nb: layout.PathBuf = undefined;
+        o.* = readTime(s.io, dir, layout.stateName(&nb, w));
+    }
 }
 
 fn readTime(io: Io, dir: Io.Dir, name: []const u8) Slot {
@@ -391,18 +415,22 @@ pub const Named = struct {
 };
 
 pub fn listNamed(s: *States, gpa: std.mem.Allocator) error{OutOfMemory}![]Named {
+    return s.listNamedIn(gpa, s.root.?);
+}
+
+fn listNamedIn(s: *States, gpa: std.mem.Allocator, root: *const layout.Root) error{OutOfMemory}![]Named {
     s.writer.drain();
-    var list: std.ArrayList(Named) = .empty;
+    var found: std.ArrayList(Named) = .empty;
     errdefer {
-        for (list.items) |n| gpa.free(n.name);
-        list.deinit(gpa);
+        for (found.items) |n| gpa.free(n.name);
+        found.deinit(gpa);
     }
     var db: layout.PathBuf = undefined;
     const sub = s.rom.namedDir(&db);
-    var dir = (s.root.?.openExisting(sub) catch |err| {
+    var dir = (root.openExisting(sub) catch |err| {
         log.warn("could not open {s}: {t}", .{ sub, err });
-        return list.toOwnedSlice(gpa);
-    }) orelse return list.toOwnedSlice(gpa);
+        return found.toOwnedSlice(gpa);
+    }) orelse return found.toOwnedSlice(gpa);
     defer dir.close(s.io);
     var it = dir.iterate();
     while (true) {
@@ -418,11 +446,11 @@ pub fn listNamed(s: *States, gpa: std.mem.Allocator) error{OutOfMemory}![]Named 
             .saved => |x| x,
             else => null,
         };
-        try list.ensureUnusedCapacity(gpa, 1);
-        list.appendAssumeCapacity(.{ .name = try gpa.dupe(u8, name), .time = t });
+        try found.ensureUnusedCapacity(gpa, 1);
+        found.appendAssumeCapacity(.{ .name = try gpa.dupe(u8, name), .time = t });
     }
-    std.mem.sort(Named, list.items, {}, newerFirst);
-    return list.toOwnedSlice(gpa);
+    std.mem.sort(Named, found.items, {}, newerFirst);
+    return found.toOwnedSlice(gpa);
 }
 
 fn newerFirst(_: void, a: Named, b: Named) bool {
@@ -432,9 +460,9 @@ fn newerFirst(_: void, a: Named, b: Named) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-pub fn freeNamed(gpa: std.mem.Allocator, list: []Named) void {
-    for (list) |n| gpa.free(n.name);
-    gpa.free(list);
+pub fn freeNamed(gpa: std.mem.Allocator, named: []Named) void {
+    for (named) |n| gpa.free(n.name);
+    gpa.free(named);
 }
 
 pub fn namedExists(s: *States, name: []const u8) bool {
@@ -458,24 +486,24 @@ pub fn namedExists(s: *States, name: []const u8) bool {
     return true;
 }
 
-pub fn deleteNamed(s: *States, name: []const u8) !void {
+pub fn delete(s: *States, which: layout.Which) !void {
     s.writer.drain();
     var db: layout.PathBuf = undefined;
-    const sub = s.rom.namedDir(&db);
+    const sub = s.rom.stateDir(&db, which);
     var dir = (try s.root.?.openExisting(sub)) orelse return error.Empty;
     defer dir.close(s.io);
     var nb: layout.PathBuf = undefined;
-    const file = layout.stateName(&nb, .{ .named = name });
+    const file = layout.stateName(&nb, which);
     var bb: [layout.max_path + 4]u8 = undefined;
     const bak = std.mem.print(&bb, "{s}.bak", .{file}) catch unreachable;
     dir.rename(file, dir, bak, s.io) catch |err| switch (err) {
         error.FileNotFound => return error.Empty,
         else => {
-            log.warn("delete '{s}': could not rename {s}/{s}: {t}", .{ name, sub, file, err });
+            log.warn("delete {f}: could not rename {s}/{s}: {t}", .{ which, sub, file, err });
             return err;
         },
     };
-    log.info("delete '{s}': {s}/{s} is now {s}", .{ name, sub, file, bak });
+    log.info("delete {f}: {s}/{s} is now {s}", .{ which, sub, file, bak });
 }
 
 const testing = std.testing;
@@ -736,15 +764,15 @@ test "named states list newest first; delete keeps a .bak" {
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "states/other/Game/named/.old.state.tmp", .data = "" });
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "states/other/Game/named/notes.txt", .data = "" });
 
-    const list = try f.s.listNamed(testing.allocator);
-    defer freeNamed(testing.allocator, list);
+    const named = try f.s.listNamed(testing.allocator);
+    defer freeNamed(testing.allocator, named);
     const want = [_][]const u8{ "new", "also mid", "mid", "old", "broken" };
-    try testing.expectEqual(want.len, list.len);
-    for (want, list) |w, n| try testing.expectEqualStrings(w, n.name);
-    try testing.expectEqual(@as(?i64, null), list[4].time);
+    try testing.expectEqual(want.len, named.len);
+    for (want, named) |w, n| try testing.expectEqualStrings(w, n.name);
+    try testing.expectEqual(@as(?i64, null), named[4].time);
 
-    try f.s.deleteNamed("mid");
-    try testing.expectError(error.Empty, f.s.deleteNamed("mid"));
+    try f.s.delete(.{ .named = "mid" });
+    try testing.expectError(error.Empty, f.s.delete(.{ .named = "mid" }));
     _ = try f.tmp.dir.statFile(testing.io, "states/other/Game/named/mid.state.bak", .{});
     const after = try f.s.listNamed(testing.allocator);
     defer freeNamed(testing.allocator, after);
@@ -755,10 +783,12 @@ test "listing with no states yet is empty" {
     var f: Fixture = undefined;
     try f.init(&.{});
     defer f.deinit();
-    const list = try f.s.listNamed(testing.allocator);
-    defer freeNamed(testing.allocator, list);
-    try testing.expectEqual(@as(usize, 0), list.len);
-    try testing.expectError(error.Empty, f.s.deleteNamed("x"));
+    const l = try f.s.list(testing.allocator, &f.root);
+    defer freeNamed(testing.allocator, l.named);
+    try testing.expectEqual(@as(usize, 0), l.named.len);
+    for (l.times) |t| try testing.expectEqual(Slot.empty, t);
+    try testing.expectError(error.Empty, f.s.delete(.{ .named = "x" }));
+    try testing.expectError(error.Empty, f.s.delete(.quick));
 }
 
 test "namedExists asks the filesystem, so its case rules decide" {

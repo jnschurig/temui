@@ -48,6 +48,10 @@ pub fn wrote(g: *Guard, f: File, bytes: []const u8) void {
     g.known.set(f, .of(bytes));
 }
 
+pub fn isKnown(g: *const Guard, f: File) bool {
+    return g.onDisk(f).eql(g.known.get(f));
+}
+
 pub fn look(g: *const Guard, patience: ?Io.Duration) Found {
     const p = patience orelse return .clear;
     return switch (g.others.lookFn(g.others.ctx, p)) {
@@ -61,7 +65,7 @@ pub fn check(g: *const Guard, patience: ?Io.Duration) Found {
     const around = g.look(patience);
     if (around != .clear) return around;
     for (std.enums.values(File)) |f| {
-        if (g.onDisk(f).eql(g.known.get(f))) continue;
+        if (g.isKnown(f)) continue;
         var pb: layout.PathBuf = undefined;
         log.warn("{s} isn't as this session last read or wrote it", .{g.path(&pb, f)});
         return .files_changed;
@@ -74,7 +78,7 @@ pub const Adopted = struct { found: Found, sram_replaced: bool = false };
 pub fn adopt(g: *Guard, gpa: std.mem.Allocator, patience: ?Io.Duration) Adopted {
     const around = g.look(patience);
     if (around != .clear) return .{ .found = around };
-    const replaced = !g.onDisk(.sram).eql(g.known.get(.sram));
+    const replaced = !g.isKnown(.sram);
     if (replaced) g.keepSram(gpa) catch |err| {
         log.warn("could not keep the SRAM found on disk as .srm.bak, so automatic saving stays off: {t}", .{err});
         return .{ .found = .files_changed };

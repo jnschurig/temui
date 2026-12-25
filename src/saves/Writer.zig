@@ -16,6 +16,8 @@ pub const Tag = packed struct(u32) {
     pub const Kind = enum(u8) {
         sram,
         sram_bak,
+        sram_by_hand,
+        sram_export,
         state,
         @"resume",
         look,
@@ -25,7 +27,7 @@ pub const Tag = packed struct(u32) {
         pub fn isQuestion(k: Kind) bool {
             return switch (k) {
                 .look, .check, .adopt => true,
-                .sram, .sram_bak, .state, .@"resume" => false,
+                .sram, .sram_bak, .sram_by_hand, .sram_export, .state, .@"resume" => false,
             };
         }
     };
@@ -214,10 +216,11 @@ fn perform(w: *Writer, job: Job) Result {
         log.info("not writing {s}: {t}", .{ r.path(), r.found });
         return r;
     }
-    if (atomic.writeAtomicIn(w.io, w.root, job.dir, job.name, job.bytes, .{ .keep_bak = job.keep_bak })) {
+    const replaces_unknown = if (w.guard) |g| job.tag.kind == .sram_by_hand and !g.isKnown(.sram) else false;
+    if (atomic.writeAtomicIn(w.io, w.root, job.dir, job.name, job.bytes, .{ .keep_bak = job.keep_bak or replaces_unknown })) {
         r.duration_ns = elapsed(w.io, t0);
         if (w.guard) |g| switch (job.tag.kind) {
-            .sram => g.wrote(.sram, job.bytes),
+            .sram, .sram_by_hand => g.wrote(.sram, job.bytes),
             .@"resume" => g.wrote(.@"resume", job.bytes),
             else => {},
         };

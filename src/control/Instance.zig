@@ -57,6 +57,7 @@ const Step = struct {
 };
 
 const Save = struct {
+    what: enum { state, sram },
     from: Server.Ref,
     token: GameSaves.Token,
     path: []const u8,
@@ -96,7 +97,7 @@ queue: InputQueue = .{},
 players: Players,
 takes_clients: bool,
 steps: [Server.max_clients]?Step = @splat(null),
-state_saves: [Server.max_clients]?Save = @splat(null),
+file_saves: [Server.max_clients]?Save = @splat(null),
 watches: [Server.max_clients]?Watching = @splat(null),
 told: [Server.max_clients]?Told = @splat(null),
 notice: term_text.Message(256) = .{},
@@ -386,7 +387,7 @@ fn settleSteps(i: *Instance, end: enum { running, exiting }) void {
 
 fn settleSaves(i: *Instance) void {
     while (i.saves.takeResult()) |r| {
-        const slot = for (&i.state_saves) |*slot| {
+        const slot = for (&i.file_saves) |*slot| {
             if (slot.*) |s| if (s.token == r.token) break slot;
         } else continue;
         const s = slot.*.?;
@@ -398,7 +399,10 @@ fn settleSaves(i: *Instance) void {
             var buf: [256]u8 = undefined;
             const message = std.mem.print(&buf, "the file couldn't be written: {s}", .{reason.of(err)}) catch "the file couldn't be written";
             i.server.finish(s.from, refuse(.io_error, message));
-        } else i.server.finish(s.from, .{ .ok = .{ .save_state = .{ .path = s.path, .frame = s.frame } } });
+        } else i.server.finish(s.from, .{ .ok = switch (s.what) {
+            .state => .{ .save_state = .{ .path = s.path, .frame = s.frame } },
+            .sram => .{ .export_sram = .{ .path = s.path, .frame = s.frame } },
+        } });
     }
 }
 
@@ -529,6 +533,15 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
         .kill => |a| return i.kill(arena, from, a.force),
         .save_state => |a| return i.saveState(arena, from, a.target()),
         .load_state => |a| return i.loadState(arena, a.target()),
+        .list_states => return i.listStates(arena),
+        .delete_state => |a| return i.deleteState(arena, a.target()),
+        .reset => {
+            i.saves.writeSram();
+            e.apply(.reset, i.now);
+            return .{ .ok = .{ .reset = i.at() } };
+        },
+        .export_sram => |a| return i.exportSram(arena, from, a.path, a.replace),
+        .import_sram => |a| return i.importSram(arena, a.path),
         .memory => return .{ .ok = .{ .memory = .{ .spaces = try i.listSpaces(arena) } } },
         .read_ram => |a| {
             if (try i.ramProblem(arena, a.space, a.addr, a.len, .read)) |f| return .{ .failed = f };
@@ -655,13 +668,76 @@ fn saveState(i: *Instance, arena: Allocator, from: Server.Ref, target: layout.St
         error.OutOfMemory => error.OutOfMemory,
         error.NoSaveDir, error.SavingOff => |e| nowhere(e),
         error.Unsupported => |e| refuse(.unsupported, States.saveFailedReason(e)),
-        error.SerializeFailed, error.NoDirectory => |e| stateFailed(arena, shown_path, States.saveFailedReason(e)),
+        error.SerializeFailed, error.NoDirectory => |e| fileFailed(arena, shown_path, States.saveFailedReason(e)),
     };
-    const slot = &i.state_saves[from.slot];
-    if (slot.*) |old| i.gpa.free(old.path);
-    slot.* = .{ .from = from, .token = i.last_token, .path = shown_path, .frame = i.engine.frame_number };
     kept = true;
+    return i.answerOnceWritten(from, .state, shown_path);
+}
+
+fn answerOnceWritten(i: *Instance, from: Server.Ref, what: @FieldType(Save, "what"), owned_path: []const u8) Server.Answer {
+    const slot = &i.file_saves[from.slot];
+    if (slot.*) |old| i.gpa.free(old.path);
+    slot.* = .{ .what = what, .from = from, .token = i.last_token, .path = owned_path, .frame = i.engine.frame_number };
     return .later;
+}
+
+fn listStates(i: *Instance, arena: Allocator) Allocator.Error!Server.Answer {
+    const l = i.saves.listStates(arena) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir => refuse(.no_save_dir, no_state_dir_text),
+        error.SavingOff => |e| nowhere(e),
+    };
+    var slots: std.ArrayList(proto.StateList.InSlot) = .empty;
+    for (States.unnamed, l.times) |which, t| try slots.append(arena, .{ .slot = proto.Slot.of(which).?, .time = switch (t) {
+        .empty => continue,
+        .saved => |at_s| at_s,
+        .unreadable => null,
+    } });
+    const named = try arena.alloc(proto.StateList.Named, l.named.len);
+    for (named, l.named) |*out, n| out.* = .{ .name = n.name, .time = n.time };
+    return .{ .ok = .{ .list_states = .{ .slots = slots.items, .named = named } } };
+}
+
+fn deleteState(i: *Instance, arena: Allocator, target: layout.StateArg) Allocator.Error!Server.Answer {
+    const file = i.saves.statePath(arena, target) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir => refuse(.no_save_dir, no_state_dir_text),
+        error.SavingOff => |e| nowhere(e),
+    };
+    const shown_path = try utf8(arena, file);
+    i.saves.deleteState(target.which) catch |err| return switch (err) {
+        error.NoSaveDir => refuse(.no_save_dir, no_state_dir_text),
+        error.SavingOff => nowhere(error.SavingOff),
+        error.Empty => fileFailed(arena, shown_path, States.loadFailedReason(error.Empty)),
+        else => fileFailed(arena, shown_path, reason.of(err)),
+    };
+    return .{ .ok = .{ .delete_state = .{ .path = shown_path } } };
+}
+
+const no_state_dir_text = "this run has no save directory: start it with --persist";
+
+fn exportSram(i: *Instance, arena: Allocator, from: Server.Ref, path: []const u8, replace: bool) Allocator.Error!Server.Answer {
+    const owned_path = try i.gpa.dupe(u8, path);
+    var kept = false;
+    defer if (!kept) i.gpa.free(owned_path);
+    i.last_token += 1;
+    i.saves.exportSram(path, replace, i.last_token) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSram => |e| refuse(.unsupported, GameSaves.exportFailedReason(e)),
+        error.Exists => refuse(.exists, try arena.print("{s} exists already; send \"replace\": true to replace it", .{path})),
+        error.IsDirectory, error.NoDirectory => |e| fileFailed(arena, path, GameSaves.exportFailedReason(e)),
+    };
+    kept = true;
+    return i.answerOnceWritten(from, .sram, owned_path);
+}
+
+fn importSram(i: *Instance, arena: Allocator, path: []const u8) Allocator.Error!Server.Answer {
+    const got = i.saves.importSram(path, i.engine, i.now) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSram => |e| refuse(.unsupported, GameSaves.importFailedReason(e)),
+        else => |e| fileFailed(arena, path, GameSaves.importFailedReason(e)),
+    };
+    return .{ .ok = .{ .import_sram = .{ .path = path, .frame = i.engine.frame_number, .file_size = got.file_size, .sram_size = got.sram_size } } };
 }
 
 fn loadState(i: *Instance, arena: Allocator, target: layout.StateArg) Allocator.Error!Server.Answer {
@@ -674,7 +750,7 @@ fn loadState(i: *Instance, arena: Allocator, target: layout.StateArg) Allocator.
         error.OutOfMemory => error.OutOfMemory,
         error.NoSaveDir, error.SavingOff => |e| nowhere(e),
         error.Unsupported => |e| refuse(.unsupported, States.loadFailedReason(e)),
-        else => |e| stateFailed(arena, shown_path, States.loadFailedReason(e)),
+        else => |e| fileFailed(arena, shown_path, States.loadFailedReason(e)),
     };
     return .{ .ok = .{ .load_state = .{ .path = shown_path, .frame = i.engine.frame_number } } };
 }
@@ -686,7 +762,7 @@ fn nowhere(err: error{ NoSaveDir, SavingOff }) Server.Answer {
     };
 }
 
-fn stateFailed(arena: Allocator, path: []const u8, why: []const u8) Allocator.Error!Server.Answer {
+fn fileFailed(arena: Allocator, path: []const u8, why: []const u8) Allocator.Error!Server.Answer {
     return refuse(.io_error, try arena.print("{s}: {s}", .{ path, why }));
 }
 
@@ -1697,6 +1773,147 @@ test "states that can't be saved or loaded" {
     }
 }
 
+fn sramFrames() u32 {
+    return testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+}
+
+test "list_states and delete_state: what is there, and a deleted one is kept as .bak" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try c.ask("{\"id\":1,\"cmd\":\"list_states\"}", "{\"id\":1,\"ok\":true,\"result\":{\"slots\":[],\"named\":[]}}");
+    for ([_][]const u8{ "\"slot\":2", "\"slot\":\"quick\"", "\"name\":\"boss\"" }) |which|
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"save_state\",{s}}}", .{which}, "\"ok\":true");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/states/snes/Game/slot9.state", .data = "no" });
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try c.send("{\"id\":3,\"cmd\":\"list_states\"}\n");
+    const m = try proto.parseMessage(arena.allocator(), (try c.line()).?);
+    const l = try proto.parseResult(.list_states, arena.allocator(), m.reply.outcome.ok);
+    try testing.expectEqual(3, l.slots.len);
+    try testing.expectEqual(2, l.slots[0].slot.n);
+    try testing.expect(l.slots[0].time.? > 1_700_000_000);
+    try testing.expectEqual(9, l.slots[1].slot.n);
+    try testing.expectEqual(null, l.slots[1].time);
+    try testing.expectEqual(.quick, l.slots[2].slot.named);
+    try testing.expectEqual(1, l.named.len);
+    try testing.expectEqualStrings("boss", l.named[0].name);
+    try testing.expect(l.named[0].time != null);
+
+    for ([_][2][]const u8{ .{ "\"slot\":2", "slot2.state" }, .{ "\"name\":\"boss\"", "named/boss.state" } }) |case| {
+        try f.askf(&c, "{{\"id\":4,\"cmd\":\"delete_state\",{s}}}", .{case[0]}, "\"ok\":true,\"result\":{\"path\":");
+        try f.askf(&c, "{{\"id\":5,\"cmd\":\"delete_state\",{s}}}", .{case[0]}, "\"io_error\"");
+        var buf: [96]u8 = undefined;
+        try f.tmp.dir.access(testing.io, try std.mem.print(&buf, "saves/states/snes/Game/{s}.bak", .{case[1]}), .{});
+    }
+    try f.askf(&c, "{{\"id\":6,\"cmd\":\"list_states\"}}", .{}, "\"named\":[]}");
+}
+
+test "a run without a save directory lists the player's states, and can't delete them" {
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .read_only });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"list_states\"}}", .{}, "\"slots\":[],\"named\":[]");
+    try f.tmp.dir.createDirPath(testing.io, "saves/states/snes/Game");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/states/snes/Game/slot1.state", .data = "no" });
+    try f.askf(&c, "{{\"id\":2,\"cmd\":\"list_states\"}}", .{}, "\"slots\":[{\"slot\":1,\"time\":null}]");
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"delete_state\",\"slot\":1}}", .{}, "\"no_save_dir\"");
+    try f.tmp.dir.access(testing.io, "saves/states/snes/Game/slot1.state", .{});
+}
+
+test "reset: the core starts over, the frame number, the pause and SRAM don't" {
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":3}}", .{}, "\"frame\":3}");
+    const first = try testing.allocator.alloc(u8, host.serializeSize());
+    defer testing.allocator.free(first);
+    try host.serialize(first);
+    try c.ask("{\"id\":2,\"cmd\":\"reset\"}", "{\"id\":2,\"ok\":true,\"result\":{\"frame\":3}}");
+    const after = try testing.allocator.alloc(u8, first.len);
+    defer testing.allocator.free(after);
+    try host.serialize(after);
+    try testing.expect(!std.mem.eql(u8, first, after));
+    try testing.expect(f.engine.paused());
+    try testing.expectEqual(3, sramFrames());
+    f.saves.settle();
+    try f.tmp.dir.access(testing.io, "saves/saves/snes/Game.srm", .{});
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"step\",\"n\":1}}", .{}, "\"frame\":4}");
+}
+
+test "export_sram and import_sram: the core sees the exported bytes after the reset, whatever the run saves" {
+    for ([_]@FieldType(Fixture.Options, "saves"){ .on, .read_only, .off }) |saves| {
+        errdefer std.debug.print("saves {t}\n", .{saves});
+        var f: Fixture = undefined;
+        try f.init(.{ .saves = saves });
+        defer f.deinit();
+        var c = try f.client();
+        defer c.close();
+        const file = try f.jsonPath("my game.sav");
+        defer testing.allocator.free(file);
+        try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":3}}", .{}, "\"frame\":3}");
+        const want = try testing.allocator.print("{{\"id\":2,\"ok\":true,\"result\":{{\"path\":{s},\"frame\":3}}}}", .{file});
+        defer testing.allocator.free(want);
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"export_sram\",\"path\":{s}}}", .{file}, want);
+        const exported = try testing.allocator.dupe(u8, host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+        defer testing.allocator.free(exported);
+        const on_disk = try f.tmp.dir.readFileAlloc(testing.io, "my game.sav", testing.allocator, .limited(1 << 20));
+        defer testing.allocator.free(on_disk);
+        try testing.expectEqualSlices(u8, exported, on_disk);
+
+        try f.askf(&c, "{{\"id\":3,\"cmd\":\"step\",\"n\":4}}", .{}, "\"frame\":7}");
+        try f.askf(&c, "{{\"id\":4,\"cmd\":\"export_sram\",\"path\":{s}}}", .{file}, "\"code\":\"exists\"");
+        try f.askf(&c, "{{\"id\":5,\"cmd\":\"import_sram\",\"path\":{s}}}", .{file}, "\"frame\":7,\"file_size\":8192,\"sram_size\":8192}");
+        try testing.expectEqualSlices(u8, exported, host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+        try f.askf(&c, "{{\"id\":6,\"cmd\":\"step\",\"n\":2}}", .{}, "\"frame\":9}");
+        try testing.expectEqual(5, sramFrames());
+        try f.askf(&c, "{{\"id\":7,\"cmd\":\"export_sram\",\"path\":{s},\"replace\":true}}", .{file}, "\"frame\":9}");
+        try testing.expectEqual(null, f.saves.takeResult());
+    }
+}
+
+test "export_sram and import_sram: what they refuse, and a file of another size" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":3}}", .{}, "\"ok\":true");
+    try f.tmp.dir.createDirPath(testing.io, "dir");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "empty", .data = "" });
+    for ([_][3][]const u8{
+        .{ "export_sram", "no/a.srm", "its directory can't be opened" },
+        .{ "export_sram", "dir", "it is a directory" },
+        .{ "import_sram", "none", "there is no such file" },
+        .{ "import_sram", "empty", "the file is empty" },
+        .{ "import_sram", "dir", "couldn't read the file" },
+    }) |case| {
+        const file = try f.jsonPath(case[1]);
+        defer testing.allocator.free(file);
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"{s}\",\"path\":{s}}}", .{ case[0], file }, case[2]);
+        try testing.expectEqual(3, sramFrames());
+    }
+
+    const short = try f.jsonPath("short");
+    defer testing.allocator.free(short);
+    host.memory(lr.RETRO_MEMORY_SAVE_RAM).?[100] = 7;
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "short", .data = "\x4d\x00\x00\x00" });
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"import_sram\",\"path\":{s}}}", .{short}, "\"file_size\":4,\"sram_size\":8192}");
+    try testing.expectEqual(77, sramFrames());
+    try testing.expectEqual(0, host.memory(lr.RETRO_MEMORY_SAVE_RAM).?[100]);
+}
+
 test "a save's client may leave before it is written, and is answered though the instance stops" {
     var f: Fixture = undefined;
     try f.init(.{ .saves = .on });
@@ -1718,7 +1935,7 @@ test "a save's client may leave before it is written, and is answered though the
     a.close();
     f.saves.settle();
     f.i.tick(f.fc.t);
-    for (f.i.state_saves) |s| try testing.expectEqual(null, s);
+    for (f.i.file_saves) |s| try testing.expectEqual(null, s);
     var b = try f.client();
     defer b.close();
     try b.send("{\"id\":2,\"cmd\":\"save_state\",\"slot\":2}\n");
@@ -1764,10 +1981,10 @@ test "a save's result is not taken for that of the client that has its slot now"
     try b.send("{\"id\":2,\"cmd\":\"save_state\",\"slot\":2}\n");
     try Late.untilAsked(&f, 2);
     f.i.tick(f.fc.t);
-    try testing.expectEqual(2, f.i.state_saves[0].?.token);
+    try testing.expectEqual(2, f.i.file_saves[0].?.token);
     f.saves.settle();
     f.i.tick(f.fc.t);
-    try testing.expectEqual(null, f.i.state_saves[0]);
+    try testing.expectEqual(null, f.i.file_saves[0]);
     try b.expect("{\"id\":2,\"ok\":true,\"result\":{\"path\":");
 }
 

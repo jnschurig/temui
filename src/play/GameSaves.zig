@@ -3,6 +3,7 @@ const host = @import("../libretro/host.zig");
 const text = @import("../term/text.zig");
 const time = @import("../time.zig");
 const Engine = @import("Engine.zig");
+const atomic = @import("../fs/atomic.zig");
 const layout = @import("../saves/layout.zig");
 const Sram = @import("../saves/Sram.zig");
 const Writer = @import("../saves/Writer.zig");
@@ -25,6 +26,7 @@ notice: *Notice,
 saving: ?Saving = null,
 slot_times: [9]States.Slot = @splat(.empty),
 results: std.ArrayList(Result) = .empty,
+exports: std.ArrayList(Export) = .empty,
 
 pub const Config = struct {
     dir: ?[]const u8,
@@ -47,6 +49,43 @@ pub const SaveError = States.SaveError || error{
     SavingOff,
 };
 pub const LoadError = States.LoadError || error{ NoSaveDir, SavingOff };
+
+pub const ListError = error{ OutOfMemory, NoSaveDir, SavingOff };
+
+pub const ExportError = error{ OutOfMemory, NoSram, Exists, IsDirectory, NoDirectory };
+
+pub fn exportFailedReason(err: ExportError) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.NoSram => no_sram_text,
+        error.Exists => "it exists already",
+        error.IsDirectory => "it is a directory",
+        error.NoDirectory => "its directory can't be opened",
+    };
+}
+
+pub const ImportError = error{ OutOfMemory, NoSram, NoFile, EmptyFile, TooBig, ReadFailed };
+
+pub fn importFailedReason(err: ImportError) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.NoSram => no_sram_text,
+        error.NoFile => "there is no such file",
+        error.EmptyFile => "the file is empty",
+        error.TooBig => std.fmt.comptimePrint("over {d} MiB: not an SRAM file", .{Sram.max_file >> 20}),
+        error.ReadFailed => "couldn't read the file (see the log)",
+    };
+}
+
+const no_sram_text = "this game has no SRAM";
+
+pub const Imported = struct { file_size: usize, sram_size: usize };
+
+const Export = struct {
+    token: ?Token,
+    own: bool,
+    name: text.Message(atomic.max_name) = .{},
+};
 
 pub const StartState = struct {
     path: []const u8,
@@ -264,6 +303,7 @@ pub fn start(gs: *GameSaves, now: i96) error{OutOfMemory}!void {
 
 pub fn close(gs: *GameSaves) void {
     gs.results.clearAndFree(gs.gpa);
+    gs.exports.clearAndFree(gs.gpa);
     const s = if (gs.saving) |*x| x else return;
     s.writer.deinit();
     if (s.sram) |*sr| sr.deinit();
@@ -323,6 +363,10 @@ fn takeIn(gs: *GameSaves, s: *Saving) void {
             },
             .sram => if (r.err) |err| gs.notice.set("Couldn't save SRAM ({t}); retrying", .{err}),
             .sram_bak => if (r.err) |err| gs.notice.set("Couldn't keep the old SRAM as .srm.bak ({t})", .{err}),
+            .sram_by_hand, .sram_export => {
+                gs.exported(&r);
+                if (r.written()) gs.savedByHand(s);
+            },
         }
     }
 }
@@ -433,7 +477,7 @@ pub fn saveTo(gs: *GameSaves, target: layout.StateArg, token: ?Token) SaveError!
         gs.notice.set("Can't save: this run has no save directory", .{});
         return error.NoSaveDir;
     }
-    try gs.results.ensureUnusedCapacity(gs.gpa, st.pending.items.len + 1);
+    try gs.makeRoomForResult();
     const res = switch (target) {
         .which => |w| st.save(w, token),
         .path => |p| st.saveFile(p, token),
@@ -443,6 +487,136 @@ pub fn saveTo(gs: *GameSaves, target: layout.StateArg, token: ?Token) SaveError!
         gs.notice.set("{s}", .{States.saveFailedText(&nb, target, err)});
         return err;
     };
+}
+
+fn makeRoomForResult(gs: *GameSaves) error{OutOfMemory}!void {
+    const states = if (gs.saving) |*s| if (s.states) |*st| st.pending.items.len else 0 else 0;
+    try gs.results.ensureUnusedCapacity(gs.gpa, states + gs.exports.items.len + 1);
+}
+
+pub fn listStates(gs: *GameSaves, gpa: std.mem.Allocator) ListError!States.Listing {
+    const s = if (gs.saving) |*x| x else return error.SavingOff;
+    const st = if (s.states) |*x| x else return error.SavingOff;
+    if (st.root) |root| return st.list(gpa, root);
+    const dir = s.dir orelse return error.NoSaveDir;
+    var root: layout.Root = .{ .io = gs.io, .dir = std.Io.Dir.cwd().openDir(gs.io, dir, .{}) catch |err| {
+        if (err != error.FileNotFound) log.warn("saves: cannot open {s}: {t}", .{ dir, err });
+        return .{};
+    } };
+    defer root.close();
+    return st.list(gpa, &root);
+}
+
+pub fn deleteState(gs: *GameSaves, which: layout.Which) !void {
+    const s = if (gs.saving) |*x| x else return error.SavingOff;
+    const st = if (s.states) |*x| x else return error.SavingOff;
+    if (st.root == null) return error.NoSaveDir;
+    return st.delete(which);
+}
+
+pub fn exportSram(gs: *GameSaves, path: []const u8, replace: bool, token: ?Token) ExportError!void {
+    const mem = Sram.memory() orelse return error.NoSram;
+    const cwd = std.Io.Dir.cwd();
+    const dir = std.Io.Dir.path.dirname(path) orelse return error.NoDirectory;
+    const name = std.Io.Dir.path.basename(path);
+    var d = cwd.openDir(gs.io, dir, .{}) catch |err| {
+        log.warn("export SRAM to {s}: could not open its directory: {t}", .{ path, err });
+        return error.NoDirectory;
+    };
+    d.close(gs.io);
+    const own = try gs.isOwnSram(path);
+    if (cwd.statFile(gs.io, path, .{})) |st| {
+        if (st.kind == .directory) return error.IsDirectory;
+        if (!own and !replace) return error.Exists;
+    } else |err| if (err != error.FileNotFound) {
+        log.warn("export SRAM to {s}: could not check whether it exists: {t}", .{ path, err });
+        if (!own and !replace) return error.Exists;
+    }
+
+    if (own) gs.settle();
+    try gs.makeRoomForResult();
+    try gs.exports.ensureUnusedCapacity(gs.gpa, 1);
+    var e: Export = .{ .token = token, .own = own };
+    e.name.set("{s}", .{name});
+
+    const s = if (gs.saving) |*x| x else {
+        var w: Writer = .init(gs.gpa, gs.io, cwd);
+        defer w.deinit();
+        try w.submit(.{ .kind = .sram_export }, dir, name, try gs.gpa.dupe(u8, mem), false);
+        gs.exports.appendAssumeCapacity(e);
+        return gs.exported(&w.poll().?);
+    };
+    if (!own) {
+        try s.writer.submit(.{ .kind = .sram_export }, dir, name, try gs.gpa.dupe(u8, mem), false);
+    } else if (s.sram) |*sr| {
+        try sr.writeByHand(&s.writer);
+    } else {
+        var db: layout.PathBuf = undefined;
+        var nb: layout.PathBuf = undefined;
+        try s.writer.submit(.{ .kind = .sram_by_hand }, s.rom.sramDir(&db), s.rom.sramName(&nb), try gs.gpa.dupe(u8, mem), true);
+    }
+    gs.exports.appendAssumeCapacity(e);
+}
+
+fn exported(gs: *GameSaves, r: *const Writer.Result) void {
+    const e = gs.exports.orderedRemove(0);
+    if (e.token) |t| gs.results.appendAssumeCapacity(.{ .token = t, .err = r.err });
+    const name = e.name.message();
+    if (r.err) |err| {
+        gs.notice.set("Couldn't export SRAM to {s} ({t})", .{ name, err });
+    } else if (e.own) {
+        gs.notice.set("Saved SRAM", .{});
+    } else gs.notice.set("Exported SRAM to {s}", .{name});
+}
+
+fn isOwnSram(gs: *const GameSaves, path: []const u8) error{OutOfMemory}!bool {
+    const own = gs.sramPath() orelse return false;
+    const dir = try gs.realPath(std.Io.Dir.path.dirname(path).?) orelse return false;
+    defer gs.gpa.free(dir);
+    const in_dir = try std.Io.Dir.path.join(gs.gpa, &.{ dir, std.Io.Dir.path.basename(path) });
+    defer gs.gpa.free(in_dir);
+    if (std.mem.eql(u8, in_dir, own)) return true;
+    const file = try gs.realPath(path) orelse return false;
+    defer gs.gpa.free(file);
+    const own_file = try gs.realPath(own) orelse return false;
+    defer gs.gpa.free(own_file);
+    return std.mem.eql(u8, file, own_file);
+}
+
+fn realPath(gs: *const GameSaves, path: []const u8) error{OutOfMemory}!?[:0]u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(gs.io, path, gs.gpa) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+pub fn importSram(gs: *GameSaves, path: []const u8, engine: *Engine, now: i96) ImportError!Imported {
+    const mem = Sram.memory() orelse return error.NoSram;
+    if (gs.saving) |*s| s.writer.drain();
+    const bytes = std.Io.Dir.cwd().readFileAlloc(gs.io, path, gs.gpa, .limited(Sram.max_file)) catch |err| {
+        log.warn("import SRAM from {s}: {t}", .{ path, err });
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FileNotFound => error.NoFile,
+            error.StreamTooLong => error.TooBig,
+            else => error.ReadFailed,
+        };
+    };
+    defer gs.gpa.free(bytes);
+    if (bytes.len == 0) return error.EmptyFile;
+    const n = @min(bytes.len, mem.len);
+    @memcpy(mem[0..n], bytes[0..n]);
+    @memset(mem[n..], 0);
+    engine.apply(.reset, now);
+    const name = std.Io.Dir.path.basename(path);
+    if (bytes.len != mem.len) {
+        log.warn("imported SRAM from {s}: {d} bytes, but the core's SRAM is {d}; copied {d}", .{ path, bytes.len, mem.len, n });
+        gs.notice.set("Imported SRAM and reset, but the file has {d} bytes, not {d}: {s}", .{ bytes.len, mem.len, name });
+    } else {
+        log.info("imported SRAM from {s} ({d} bytes)", .{ path, bytes.len });
+        gs.notice.set("Imported SRAM from {s} and reset", .{name});
+    }
+    return .{ .file_size = bytes.len, .sram_size = mem.len };
 }
 
 pub fn takeResult(gs: *GameSaves) ?Result {
@@ -947,6 +1121,107 @@ test "automatic saving: a busy registry puts a write off, and the next check mak
     try testing.expectEqual(1, try h.sramOnDisk());
 }
 
+fn sramBak(h: *Harness) !u32 {
+    const b = try h.tmp.dir.readFileAlloc(testing.io, "d/" ++ test_sram ++ ".bak", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(b);
+    return testcore.sramFrames(b);
+}
+
+test "an export to the normal save needs no replace, and keeps the save from before the session as .bak" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.tmp.dir.createDirPath(testing.io, "d/saves/other");
+    try h.putSram(100);
+    try h.startGoverned(.alone);
+    const normal = h.gs.sramPath().?;
+    try run(1);
+    try h.gs.exportSram(normal, false, 1);
+    h.gs.settle();
+    try testing.expectEqual(Result{ .token = 1, .err = null }, h.gs.takeResult().?);
+    try testing.expectEqualStrings("Saved SRAM", h.notice.take().?);
+    try testing.expectEqual(101, try h.sramOnDisk());
+    try testing.expectEqual(100, try sramBak(&h));
+
+    h.gs.attach(0);
+    try run(1);
+    h.turn(11 * s_ns);
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+    try testing.expectEqual(102, try h.sramOnDisk());
+    try run(1);
+    try h.gs.exportSram(normal, false, null);
+    h.gs.settle();
+    try testing.expectEqual(103, try h.sramOnDisk());
+    try testing.expectEqual(100, try sramBak(&h));
+}
+
+test "an export to the normal save over another session's keeps that one as .bak, and turns automatic saving back on" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.tmp.dir.createDirPath(testing.io, "d/saves/other");
+    try h.putSram(100);
+    try h.startGoverned(.alone);
+    try h.putSram(500);
+    h.gs.attach(0);
+    h.gs.settle();
+    try testing.expectEqual(.files_changed, h.gs.automatic().?.off.?);
+    try run(1);
+    try h.gs.exportSram(h.gs.sramPath().?, false, null);
+    h.gs.settle();
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+    try run(1);
+    h.turn(60 * s_ns);
+    try testing.expectEqual(102, try h.sramOnDisk());
+    try testing.expectEqual(500, try sramBak(&h));
+}
+
+test "an export elsewhere counts as a save by hand too, and leaves the normal save alone" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.others);
+    h.gs.attach(0);
+    h.gs.settle();
+    _ = h.notice.take();
+    h.fake.around.store(.alone, .release);
+    const file = try h.path("x.srm");
+    defer testing.allocator.free(file);
+    try run(2);
+    try h.gs.exportSram(file, false, null);
+    h.gs.settle();
+    try testing.expectEqualStrings("Exported SRAM to x.srm", h.notice.take().?);
+    try testing.expectEqual(null, h.gs.automatic().?.off);
+    try testing.expectEqual(null, try h.sramOnDisk());
+}
+
+test "the normal save by another way to it is still the normal save" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.startGoverned(.alone);
+    try h.tmp.dir.symLink(testing.io, "d", "link", .{ .is_directory = true });
+    try h.tmp.dir.symLink(testing.io, "d/" ++ test_sram, "file.srm", .{});
+    for ([_][]const u8{ "link/" ++ test_sram, "d/saves/../" ++ test_sram, "file.srm" }) |sub| {
+        errdefer std.debug.print("by {s}\n", .{sub});
+        const p = try h.path(sub);
+        defer testing.allocator.free(p);
+        try run(1);
+        try h.gs.exportSram(p, false, null);
+        h.gs.settle();
+        try testing.expectEqualStrings("Saved SRAM", h.notice.take().?);
+        try testing.expectEqual(counter(), try h.sramOnDisk());
+        h.gs.attach(0);
+        h.gs.settle();
+        try testing.expectEqual(null, h.gs.automatic().?.off);
+    }
+}
+
 const Slow = struct {
     var let: std.atomic.Value(bool) = .init(false);
     fn wait() void {
@@ -977,6 +1252,32 @@ test "automatic saving: the session's own unfinished write doesn't turn it off" 
     try testing.expectEqual(null, h.gs.automatic().?.off);
     try testing.expectEqual(2, try h.sramOnDisk());
     try testing.expect(h.hasResume());
+}
+
+test "an autosave queued behind an export to the normal save doesn't replace its .bak" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.tmp.dir.createDirPath(testing.io, "d/saves/other");
+    try h.putSram(100);
+    try h.startGoverned(.alone);
+    h.gs.attach(0);
+    h.gs.settle();
+    try h.putSram(500);
+    Slow.let.store(false, .release);
+    Writer.before_write_in_tests = Slow.wait;
+    defer Writer.before_write_in_tests = null;
+    defer Slow.let.store(true, .release);
+    try run(1);
+    try h.gs.exportSram(h.gs.sramPath().?, false, null);
+    try run(1);
+    h.gs.tick(11 * s_ns);
+    Slow.let.store(true, .release);
+    h.gs.settle();
+    try testing.expectEqual(102, try h.sramOnDisk());
+    try testing.expectEqual(500, try sramBak(&h));
 }
 
 test "every save under way has room for its result" {

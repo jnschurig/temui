@@ -300,7 +300,7 @@ test "N steps while paused advance the core's frame counter by exactly N" {
     try testing.expectEqual(null, e.nextDeadline(fc.t));
 }
 
-test "reset zeroes the test core's frame counter and keeps the pause" {
+test "reset starts the test core over from its SRAM and keeps the pause" {
     try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
@@ -311,11 +311,12 @@ test "reset zeroes the test core's frame counter and keeps the pause" {
     }
     const before = coreFrames();
     try testing.expect(before >= 5);
+    testcore.setSramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?, 40);
     e.apply(.reset, fc.t);
     try testing.expect(e.paused());
     e.apply(.step, fc.t);
     try testing.expectEqual(1, try e.tick(fc.t, no_budget));
-    try testing.expectEqual(1, coreFrames());
+    try testing.expectEqual(41, coreFrames());
     try testing.expect(e.paused());
 }
 

@@ -37,6 +37,11 @@ pub const Command = enum {
     set_input,
     save_state,
     load_state,
+    list_states,
+    delete_state,
+    reset,
+    export_sram,
+    import_sram,
     memory,
     read_ram,
     write_ram,
@@ -73,6 +78,7 @@ pub const ErrorCode = enum {
     line_too_long,
     in_use,
     no_save_dir,
+    exists,
 
     pub fn closes(c: ErrorCode) bool {
         return switch (c) {
@@ -217,6 +223,19 @@ pub const Slot = union(enum) {
             .named => |t| try jw.write(@tagName(t)),
         }
     }
+
+    pub fn jsonParseFromValue(gpa: Allocator, v: Value, _: std.json.ParseOptions) !Slot {
+        return try from(gpa, v) orelse error.UnexpectedToken;
+    }
+
+    pub fn of(w: layout.Which) ?Slot {
+        return switch (w) {
+            .slot => |n| .{ .n = n },
+            .quick => .{ .named = .quick },
+            .@"resume" => .{ .named = .@"resume" },
+            .named => null,
+        };
+    }
 };
 
 pub const Space = Memory.Space;
@@ -255,6 +274,24 @@ pub const Args = union(Command) {
     },
     save_state: StateRef(.save),
     load_state: StateRef(.load),
+    list_states: Empty,
+    delete_state: StateRef(.delete),
+    reset: Empty,
+    export_sram: struct {
+        path: []const u8,
+        replace: bool = false,
+
+        pub fn check(a: @This()) ?[]const u8 {
+            return pathProblem(a.path);
+        }
+    },
+    import_sram: struct {
+        path: []const u8,
+
+        pub fn check(a: @This()) ?[]const u8 {
+            return pathProblem(a.path);
+        }
+    },
     memory: Empty,
     read_ram: RamRead,
     write_ram: RamBytes,
@@ -283,6 +320,12 @@ pub const Args = union(Command) {
 fn portProblem(port: u32) ?[]const u8 {
     if (port < host.max_ports) return null;
     return std.fmt.comptimePrint("field 'port' must be from 0 to {d}", .{host.max_ports - 1});
+}
+
+fn pathProblem(path: []const u8) ?[]const u8 {
+    if (!Io.Dir.path.isAbsolute(path)) return "field 'path' must be an absolute path";
+    if (std.mem.findScalar(u8, path, 0) != null) return "field 'path' can't hold a NUL";
+    return null;
 }
 
 pub const SetMode = struct {
@@ -390,7 +433,7 @@ pub const Fps = struct {
     }
 };
 
-fn StateRef(comptime verb: enum { save, load }) type {
+fn StateRef(comptime verb: enum { save, load, delete }) type {
     return struct {
         slot: ?Slot = null,
         name: ?[]const u8 = null,
@@ -412,15 +455,16 @@ fn StateRef(comptime verb: enum { save, load }) type {
 
         pub fn check(a: Ref) ?[]const u8 {
             const given = @as(u8, @intFromBool(a.slot != null)) + @intFromBool(a.name != null) + @intFromBool(a.path != null);
+            if (verb == .delete and (given != 1 or a.path != null)) return "give either 'slot' or 'name'";
             if (given != 1) return "give one of 'slot', 'name' and 'path'";
             if (a.name) |n| if (names.validate(n)) |p| return p.message();
-            if (a.path) |p| {
-                if (!Io.Dir.path.isAbsolute(p)) return "field 'path' must be an absolute path";
-                if (std.mem.findScalar(u8, p, 0) != null) return "field 'path' can't hold a NUL";
-            }
-            if (verb == .save) if (a.slot) |s| if (s == .named and s.named == .@"resume")
-                return "the resume state is written when the game ends; save to another slot";
-            return null;
+            if (a.path) |p| if (pathProblem(p)) |why| return why;
+            const is_resume = if (a.slot) |s| s == .named and s.named == .@"resume" else false;
+            return switch (verb) {
+                .save => if (is_resume) "the resume state is written when the game ends; save to another slot" else null,
+                .load => null,
+                .delete => if (is_resume) "the resume state can't be deleted: the game writes it when it ends" else null,
+            };
         }
     };
 }
@@ -710,6 +754,14 @@ pub const Grab = union(Transport) {
 
 pub const StateFile = struct { path: []const u8, frame: u64 };
 
+pub const StateList = struct {
+    slots: []const InSlot,
+    named: []const Named,
+
+    pub const InSlot = struct { slot: Slot, time: ?i64 };
+    pub const Named = struct { name: []const u8, time: ?i64 };
+};
+
 pub const Result = union(Command) {
     hello: Hello,
     info: Info,
@@ -720,6 +772,11 @@ pub const Result = union(Command) {
     set_input: At,
     save_state: StateFile,
     load_state: StateFile,
+    list_states: StateList,
+    delete_state: struct { path: []const u8 },
+    reset: At,
+    export_sram: StateFile,
+    import_sram: struct { path: []const u8, frame: u64, file_size: u64, sram_size: u64 },
     memory: struct { spaces: []const SpaceInfo },
     read_ram: struct { frame: u64, data: Bytes },
     write_ram: At,
@@ -895,6 +952,7 @@ const testing = std.testing;
 const rep = @import("../testing/strings.zig").rep;
 
 const abs_path = if (@import("builtin").os.tag == .windows) "C:\\s\\a.state" else "/s/a.state";
+const abs_json = if (@import("builtin").os.tag == .windows) "\"C:\\\\s\\\\a.state\"" else "\"/s/a.state\"";
 
 fn parsed(arena: Allocator, line: []const u8) !Incoming {
     var hs: Handshake = .done;
@@ -940,6 +998,12 @@ test "every command's request: its wire form, and back" {
         .{ .{ .save_state = .{ .slot = .{ .named = .quick } } }, "\"save_state\",\"slot\":\"quick\"" },
         .{ .{ .load_state = .{ .slot = .{ .named = .@"resume" } } }, "\"load_state\",\"slot\":\"resume\"" },
         .{ .{ .load_state = .{ .name = "boss" } }, "\"load_state\",\"name\":\"boss\"" },
+        .{ .{ .list_states = .{} }, "\"list_states\"" },
+        .{ .{ .delete_state = .{ .slot = .{ .n = 4 } } }, "\"delete_state\",\"slot\":4" },
+        .{ .{ .delete_state = .{ .name = "boss" } }, "\"delete_state\",\"name\":\"boss\"" },
+        .{ .{ .reset = .{} }, "\"reset\"" },
+        .{ .{ .export_sram = .{ .path = abs_path, .replace = true } }, "\"export_sram\",\"path\":" ++ abs_json ++ ",\"replace\":true" },
+        .{ .{ .import_sram = .{ .path = abs_path } }, "\"import_sram\",\"path\":" ++ abs_json },
         .{ .{ .memory = .{} }, "\"memory\"" },
         .{ .{ .read_ram = .{ .space = "system_ram", .addr = 0, .len = 16 } }, "\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":16" },
         .{ .{ .write_ram = .{ .space = "save_ram", .addr = 9, .data = .{ .bytes = "\x00\xff" } } }, "\"write_ram\",\"space\":\"save_ram\",\"addr\":9,\"data\":\"AP8=\"" },
@@ -990,7 +1054,7 @@ test "request fields: other forms and defaults" {
 }
 
 test "the checked commands are these, each with a check the decoder can see" {
-    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps, .set_mode, .hold });
+    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .delete_state, .export_sram, .import_sram, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps, .set_mode, .hold });
     inline for (comptime std.enums.values(Command)) |cmd|
         try testing.expectEqual(checked.contains(cmd), @hasDecl(@FieldType(Args, @tagName(cmd)), "check"));
 }
@@ -1020,6 +1084,12 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"save_state\",\"slot\":\"resume\"", "the resume state is written when the game ends; save to another slot" },
         .{ "\"save_state\",\"name\":\"../a\"", names.Problem.bad_char.message() },
         .{ "\"load_state\",\"path\":\"a.state\"", "field 'path' must be an absolute path" },
+        .{ "\"delete_state\"", "give either 'slot' or 'name'" },
+        .{ "\"delete_state\",\"path\":\"/a\"", "give either 'slot' or 'name'" },
+        .{ "\"delete_state\",\"slot\":\"resume\"", "the resume state can't be deleted: the game writes it when it ends" },
+        .{ "\"export_sram\"", "missing field 'path'" },
+        .{ "\"export_sram\",\"path\":\"a.srm\"", "field 'path' must be an absolute path" },
+        .{ "\"import_sram\",\"path\":\"\"", "field 'path' must be an absolute path" },
         .{ "\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048577", "field 'len' must be at most 1048576" },
         .{ "\"write_ram\",\"space\":\"system_ram\",\"addr\":0,\"data\":\"A\"", "field 'data' must be base64" },
         .{ "\"batch_ram\"", "give at least one entry in 'expect', 'reads' or 'writes'" },
@@ -1209,6 +1279,11 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .set_input = .{ .frame = 2 } }, "{\"frame\":2}" },
         .{ .{ .save_state = .{ .path = "/s/slot1.state", .frame = 5 } }, "{\"path\":\"/s/slot1.state\",\"frame\":5}" },
         .{ .{ .load_state = .{ .path = "/s/slot1.state", .frame = 5 } }, "{\"path\":\"/s/slot1.state\",\"frame\":5}" },
+        .{ .{ .list_states = .{ .slots = &.{ .{ .slot = .{ .n = 1 }, .time = 1797989871 }, .{ .slot = .{ .named = .quick }, .time = null } }, .named = &.{.{ .name = "boss", .time = 5 }} } }, "{\"slots\":[{\"slot\":1,\"time\":1797989871},{\"slot\":\"quick\",\"time\":null}],\"named\":[{\"name\":\"boss\",\"time\":5}]}" },
+        .{ .{ .delete_state = .{ .path = "/s/slot1.state" } }, "{\"path\":\"/s/slot1.state\"}" },
+        .{ .{ .reset = .{ .frame = 5 } }, "{\"frame\":5}" },
+        .{ .{ .export_sram = .{ .path = "/s/a.srm", .frame = 5 } }, "{\"path\":\"/s/a.srm\",\"frame\":5}" },
+        .{ .{ .import_sram = .{ .path = "/s/a.srm", .frame = 5, .file_size = 4, .sram_size = 8192 } }, "{\"path\":\"/s/a.srm\",\"frame\":5,\"file_size\":4,\"sram_size\":8192}" },
         .{ .{ .memory = .{ .spaces = &spaces } }, "{\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}]}" },
         .{ .{ .memory = .{ .spaces = &all_spaces } }, "{\"spaces\":[{\"space\":\"rom\",\"size\":16,\"read_only\":true},{\"space\":\"bus\",\"size\":65536,\"source\":\"core\",\"ranges\":[{\"start\":4096,\"len\":2,\"read_only\":true}]}]}" },
         .{ .{ .read_ram = .{ .frame = 3, .data = .{ .bytes = "abcd" } } }, "{\"frame\":3,\"data\":\"YWJjZA==\"}" },

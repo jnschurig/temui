@@ -78,31 +78,50 @@ pub fn writeIfChanged(s: *Sram, w: *Writer) error{OutOfMemory}!bool {
 }
 
 fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
+    if (s.original) |orig| if (!s.bak_queued) {
+        var db: layout.PathBuf = undefined;
+        var nb: layout.PathBuf = undefined;
+        try w.submit(.{ .kind = .sram_bak }, s.rom.sramDir(&db), s.rom.sramBakName(&nb), try s.gpa.dupe(u8, orig), false);
+        s.bak_queued = true;
+    };
+    return s.queue(w, .sram, false);
+}
+
+pub fn writeByHand(s: *Sram, w: *Writer) error{OutOfMemory}!void {
+    std.debug.assert(!s.bak_queued);
+    try s.queue(w, .sram_by_hand, s.original != null);
+    s.bak_queued = true;
+}
+
+fn queue(s: *Sram, w: *Writer, kind: Writer.Tag.Kind, keep_bak: bool) error{OutOfMemory}!void {
     const mem = memory() orelse return;
     var db: layout.PathBuf = undefined;
     var nb: layout.PathBuf = undefined;
-    const dir = s.rom.sramDir(&db);
-    if (s.original) |orig| if (!s.bak_queued) {
-        try w.submit(.{ .kind = .sram_bak }, dir, s.rom.sramBakName(&nb), try s.gpa.dupe(u8, orig), false);
-        s.bak_queued = true;
-    };
     const copy = try s.gpa.dupe(u8, mem);
     errdefer s.gpa.free(copy);
     const out = try s.gpa.dupe(u8, mem);
     s.seq +%= 1;
-    try w.submit(.{ .kind = .sram, .seq = s.seq }, dir, s.rom.sramName(&nb), out, false);
+    try w.submit(.{ .kind = kind, .seq = s.seq }, s.rom.sramDir(&db), s.rom.sramName(&nb), out, keep_bak);
     if (s.pending) |b| s.gpa.free(b);
     s.pending = copy;
     s.pending_seq = s.seq;
 }
 
 pub fn onResult(s: *Sram, r: *const Writer.Result) void {
-    if (r.tag.kind == .sram_bak) {
-        s.bak_queued = false;
-        if (r.found == .clear) s.forgetOriginal();
-        return;
+    switch (r.tag.kind) {
+        .sram => {},
+        .sram_bak => {
+            s.bak_queued = false;
+            if (r.found == .clear) s.forgetOriginal();
+            return;
+        },
+        .sram_by_hand => {
+            s.bak_queued = false;
+            if (r.written()) s.forgetOriginal();
+        },
+        else => return,
     }
-    if (r.tag.kind != .sram or s.pending == null or r.tag.seq != s.pending_seq) return;
+    if (s.pending == null or r.tag.seq != s.pending_seq) return;
     const b = s.pending.?;
     s.pending = null;
     if (r.written()) {
