@@ -58,6 +58,7 @@ pub const Command = enum {
     set_mode,
     hold,
     panel,
+    listen,
 };
 
 pub const ErrorCode = enum {
@@ -315,6 +316,7 @@ pub const Args = union(Command) {
         }
     },
     panel: struct { open: bool },
+    listen: struct { on: bool },
 };
 
 fn portProblem(port: u32) ?[]const u8 {
@@ -793,6 +795,7 @@ pub const Result = union(Command) {
     set_mode: struct { mode: Mode, paused: bool },
     hold: At,
     panel: struct { open: bool, paused: bool },
+    listen: struct { on: bool, sample_rate: ?f64 },
 };
 
 pub const Viewing = struct {
@@ -808,10 +811,11 @@ pub const ExitReason = enum {
     @"error",
 };
 
-pub const EventKind = enum { frame, ram, status, exit };
+pub const EventKind = enum { frame, audio, ram, status, exit };
 
 pub const Event = union(EventKind) {
     frame: ShmFrame,
+    audio: Audio,
     ram: Ram,
     status: Status,
     exit: Exit,
@@ -835,6 +839,13 @@ pub const Status = struct {
     pub const SoundPlace = enum { here, elsewhere };
     pub const Saving = struct { sram: ?bool = null, state: bool, off: ?AutoSave.Reason = null };
     pub const Stats = struct { frame: u64, fps: f64, rebases: u64 };
+};
+
+pub const Audio = struct {
+    frame: u64,
+    position: u64,
+    sample_rate: f64,
+    data: Bytes,
 };
 
 pub const Ram = struct {
@@ -1027,6 +1038,7 @@ test "every command's request: its wire form, and back" {
         .{ .{ .set_mode = .{ .mode = .tui, .stay_paused = false } }, "\"set_mode\",\"mode\":\"tui\",\"stay_paused\":false" },
         .{ .{ .hold = .{ .port = 1, .buttons = .of(&.{ .a, .up }) } }, "\"hold\",\"port\":1,\"buttons\":[\"up\",\"a\"]" },
         .{ .{ .panel = .{ .open = true } }, "\"panel\",\"open\":true" },
+        .{ .{ .listen = .{ .on = true } }, "\"listen\",\"on\":true" },
     };
     var seen: std.EnumSet(Command) = .empty;
     for (cases) |c| {
@@ -1118,6 +1130,7 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"hold\",\"port\":8,\"buttons\":[]", "field 'port' must be from 0 to 7" },
         .{ "\"hold\",\"port\":0,\"buttons\":[],\"frame\":3", "unknown field 'frame'" },
         .{ "\"panel\"", "missing field 'open'" },
+        .{ "\"listen\"", "missing field 'on'" },
     }) |c| {
         const line = try testing.allocator.print("{{\"id\":1,\"cmd\":{s}}}", .{c[0]});
         defer testing.allocator.free(line);
@@ -1304,6 +1317,7 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .set_mode = .{ .mode = .tui, .paused = true } }, "{\"mode\":\"tui\",\"paused\":true}" },
         .{ .{ .hold = .{ .frame = 100 } }, "{\"frame\":100}" },
         .{ .{ .panel = .{ .open = true, .paused = true } }, "{\"open\":true,\"paused\":true}" },
+        .{ .{ .listen = .{ .on = true, .sample_rate = 32040.5 } }, "{\"on\":true,\"sample_rate\":32040.5}" },
     };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1353,6 +1367,7 @@ test "events: their wire form, and back" {
     const a = arena.allocator();
     for ([_]struct { Event, []const u8 }{
         .{ .{ .frame = test_shm }, "{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":60,\"width\":256,\"height\":224,\"slot\":1,\"seq\":12}\n" },
+        .{ .{ .audio = .{ .frame = 61, .position = 48000, .sample_rate = 32040.5, .data = .{ .bytes = "\x00\x01\x02\x03" } } }, "{\"event\":\"audio\",\"frame\":61,\"position\":48000,\"sample_rate\":32040.5,\"data\":\"AAECAw==\"}\n" },
         .{ .{ .ram = .{ .frame = 61, .skipped = 2, .data = &.{ .{ .bytes = "\x00\x01" }, null } } }, "{\"event\":\"ram\",\"frame\":61,\"skipped\":2,\"data\":[\"AAE=\",null]}\n" },
         .{ .{ .status = .{
             .mode = .tui,

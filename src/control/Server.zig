@@ -35,7 +35,7 @@ pub const Answer = union(enum) {
     later,
 };
 
-pub const RamQueued = enum { queued, dropped, not_watching };
+pub const Queued = enum { queued, dropped, not_watching };
 
 pub const Handler = struct {
     ctx: *anyopaque,
@@ -62,17 +62,17 @@ const Refused = struct {
     until_ns: i96,
 };
 
-const RamOutput = struct {
+const EventOutput = struct {
     const Span = struct { start: u64, end: u64 };
 
     spans: std.Deque(Span) = .empty,
     waiting: usize = 0,
 
-    fn deinit(r: *RamOutput, gpa: Allocator) void {
+    fn deinit(r: *EventOutput, gpa: Allocator) void {
         r.spans.deinit(gpa);
     }
 
-    fn add(r: *RamOutput, gpa: Allocator, start: u64, end: u64) Allocator.Error!void {
+    fn add(r: *EventOutput, gpa: Allocator, start: u64, end: u64) Allocator.Error!void {
         const last = r.spans.backPtr();
         if (last != null and last.?.end == start) {
             last.?.end = end;
@@ -80,7 +80,7 @@ const RamOutput = struct {
         r.waiting += @intCast(end - start);
     }
 
-    fn sentUpTo(r: *RamOutput, sent: u64) void {
+    fn sentUpTo(r: *EventOutput, sent: u64) void {
         while (r.spans.frontPtr()) |first| {
             const start = std.math.clamp(sent, first.start, first.end);
             r.waiting -= @intCast(start - first.start);
@@ -102,7 +102,8 @@ const Client = struct {
     out_start: usize = 0,
     sent: u64 = 0,
     event_end: u64 = 0,
-    ram: RamOutput = .{},
+    ram: EventOutput = .{},
+    sound: EventOutput = .{},
     ram_unflushed: bool = false,
     view: ?View = null,
     watching: bool = false,
@@ -127,6 +128,7 @@ const Client = struct {
                 cl.out_start += n;
                 cl.sent += n;
                 cl.ram.sentUpTo(cl.sent);
+                cl.sound.sentUpTo(cl.sent);
             },
             .would_block => return,
             .closed => cl.dead = true,
@@ -297,6 +299,7 @@ fn drop(s: *Server, i: usize) void {
     cl.lines.deinit(s.gpa);
     cl.out.deinit(s.gpa);
     cl.ram.deinit(s.gpa);
+    cl.sound.deinit(s.gpa);
     s.clearDeferred(cl);
     s.clients[i] = null;
 }
@@ -446,7 +449,7 @@ pub fn watching(s: *Server, ref: Ref) bool {
     return cl.watching and !cl.closing;
 }
 
-pub fn queueRam(s: *Server, ref: Ref, event: proto.Event) RamQueued {
+pub fn queueRam(s: *Server, ref: Ref, event: proto.Event) Queued {
     if (!s.watching(ref)) return .not_watching;
     const cl = s.find(ref).?;
     if (cl.ram.waiting > max_ram_waiting) {
@@ -457,25 +460,38 @@ pub fn queueRam(s: *Server, ref: Ref, event: proto.Event) RamQueued {
     return s.appendRam(cl, event);
 }
 
+pub fn sendSound(s: *Server, ref: Ref, sound: proto.Audio, max_waiting: usize) void {
+    const cl = s.find(ref) orelse return;
+    if (cl.closing or cl.eof) return;
+    if (cl.sound.waiting > 0) cl.flush(s.gpa);
+    if (cl.dead or cl.sound.waiting > max_waiting) return;
+    if (s.appendEvent(cl, &cl.sound, .{ .audio = sound })) cl.flush(s.gpa);
+}
+
 pub fn queueLastRam(s: *Server, ref: Ref, event: proto.Event) void {
     if (s.watching(ref)) _ = s.appendRam(s.find(ref).?, event);
 }
 
-fn appendRam(s: *Server, cl: *Client, event: proto.Event) RamQueued {
+fn appendRam(s: *Server, cl: *Client, event: proto.Event) Queued {
+    if (!s.appendEvent(cl, &cl.ram, event)) return .not_watching;
+    cl.ram_unflushed = true;
+    return .queued;
+}
+
+fn appendEvent(s: *Server, cl: *Client, counted: *EventOutput, event: proto.Event) bool {
     const start = cl.queuedEnd();
     var w = s.output(cl);
     const written = proto.writeEvent(&w.writer, event);
     cl.out = w.toArrayList();
     written catch {
         outOfMemory(cl);
-        return .not_watching;
+        return false;
     };
-    cl.ram.add(s.gpa, start, cl.queuedEnd()) catch {
+    counted.add(s.gpa, start, cl.queuedEnd()) catch {
         outOfMemory(cl);
-        return .not_watching;
+        return false;
     };
-    cl.ram_unflushed = true;
-    return .queued;
+    return true;
 }
 
 pub fn flushRam(s: *Server) void {
@@ -570,7 +586,7 @@ fn queued(s: *Server, cl: *Client, w: *Io.Writer.Allocating, written: Io.Writer.
     written catch return outOfMemory(cl);
     cl.flush(s.gpa);
     if (cl.dead) return;
-    if (cl.unsent().len - cl.ram.waiting > proto.max_output) {
+    if (cl.unsent().len - cl.ram.waiting - cl.sound.waiting > proto.max_output) {
         log.warn("client {d} doesn't read its replies: disconnecting it", .{cl.number});
         cl.dead = true;
     }
@@ -1257,6 +1273,38 @@ test "ram events: any mix of output and partial sends keeps the bytes in order, 
     try testing.expect(std.mem.eql(u8, want.written(), got.items));
     try testing.expectEqual(0, cl.ram.waiting);
     try testing.expectEqual(0, cl.ram.spans.len);
+}
+
+fn testSound(n: u64, bytes: []const u8) proto.Audio {
+    return .{ .frame = n, .position = n * 800, .sample_rate = 48000, .data = .{ .bytes = bytes } };
+}
+
+test "sound: dropped beyond its own limit, and never a reason to disconnect" {
+    const max_waiting = 64_000;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    const ref = f.refOf(a.number);
+    const cl = f.find(a.number).?;
+    const samples: [3200]u8 = @splat(1);
+    const one_event = 4500;
+
+    var n: u64 = 1;
+    while (cl.sound.waiting <= max_waiting) : (n += 1) f.server.sendSound(ref, testSound(n, &samples), max_waiting);
+    const full = cl.queuedEnd();
+    for (0..5000) |k| f.server.sendSound(ref, testSound(n + k, &samples), max_waiting);
+    try testing.expectEqual(full, cl.queuedEnd());
+    try testing.expect(cl.sound.waiting <= max_waiting + one_event);
+    try testing.expectEqual(cl.unsent().len, cl.sound.waiting);
+    f.service();
+    try testing.expect(f.find(a.number) != null);
+
+    try expectFrames(&a, 1, n - 1);
+    try testing.expectEqual(0, cl.sound.waiting);
+    f.server.sendSound(ref, testSound(9000, &samples), max_waiting);
+    try a.expect("\"frame\":9000,\"position\":7200000,");
 }
 
 test "a watch ends when the client stops sending, or is being disconnected" {

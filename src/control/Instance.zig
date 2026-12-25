@@ -15,6 +15,7 @@ const temui_log = @import("../log.zig");
 const layout = @import("../saves/layout.zig");
 const States = @import("../saves/States.zig");
 const Engine = @import("../play/Engine.zig");
+const Output = @import("../audio/Output.zig");
 const GameSaves = @import("../play/GameSaves.zig");
 const rundir = @import("rundir.zig");
 const registry = @import("registry.zig");
@@ -78,6 +79,7 @@ const Told = struct {
 
 const stats_period_ns = 250 * std.time.ns_per_ms;
 const inline_overhead = 1024;
+const max_sound_waiting_s = 0.25;
 const ending_patience: Io.Duration = .fromSeconds(10);
 
 pinned: Pinned = .{},
@@ -100,6 +102,8 @@ steps: [Server.max_clients]?Step = @splat(null),
 file_saves: [Server.max_clients]?Save = @splat(null),
 watches: [Server.max_clients]?Watching = @splat(null),
 told: [Server.max_clients]?Told = @splat(null),
+sound: std.ArrayList(i16) = .empty,
+sound_at: u64 = 0,
 notice: term_text.Message(256) = .{},
 notices: u32 = 0,
 last_token: GameSaves.Token = 0,
@@ -241,6 +245,7 @@ pub fn stop(i: *Instance, why: proto.ExitReason) void {
     }
     i.server.farewell(i.io, .{ .reason = why, .frame = i.engine.frame_number }, i.farewell_patience);
     i.engine.queue = null;
+    i.engine.after_frame = null;
     i.engine.socket_input = @splat(@splat(false));
     i.engine.client_input = @splat(@splat(false));
     if (i.shm) |*s| s.close();
@@ -248,6 +253,7 @@ pub fn stop(i: *Instance, why: proto.ExitReason) void {
     i.claim.release();
     i.server.deinit();
     i.queue.deinit(i.gpa);
+    i.sound.deinit(i.gpa);
     i.run.deinit(i.gpa, i.io);
     i.arena.deinit();
     i.* = undefined;
@@ -262,6 +268,7 @@ pub fn service(i: *Instance, now: i96) void {
 pub fn tick(i: *Instance, now: i96) void {
     i.pinned.assertNotMoved();
     i.sendFrames(now);
+    i.sendSound();
     i.settleSteps(.running);
     i.settleSaves();
     i.settleWatches();
@@ -343,6 +350,7 @@ fn isCovered(i: *const Instance) bool {
 fn followPlayers(i: *Instance) void {
     const e = i.engine;
     e.client_input = i.players.input();
+    i.followHook();
     const paused = i.players.paused();
     const cuts_step = i.players.covered() and e.pacer.step_credit > 0;
     if (paused == e.paused() and !cuts_step) return;
@@ -406,12 +414,54 @@ fn settleSaves(i: *Instance) void {
     }
 }
 
-fn afterFrame(ctx: *anyopaque, _: u64) void {
+fn followHook(i: *Instance) void {
+    const wanted = i.players.soundOwner() != null or for (i.watches) |w| {
+        if (w != null) break true;
+    } else false;
+    i.engine.after_frame = if (wanted) .{ .ctx = i, .run = afterFrame } else null;
+}
+
+fn afterFrame(ctx: *anyopaque, ran: Engine.Ran) void {
     const i: *Instance = @ptrCast(@alignCast(ctx));
+    i.keepSound(ran);
     for (&i.watches, 0..) |*slot, n| if (slot.*) |*w| {
         const event = i.sampled(&w.watch);
         if (w.watch.due() and i.queueRam(n, event) == .dropped) w.watch.skipped += 1;
     };
+}
+
+fn keepSound(i: *Instance, ran: Engine.Ran) void {
+    const e = i.engine;
+    if (e.paused() or !e.speed().eql(.normal) or ran.samples.len == 0) return;
+    if (i.players.soundOwner() == null) return;
+    if (i.sound.items.len == 0) i.sound_at = ran.position;
+    i.sound.appendSlice(i.gpa, ran.samples) catch {
+        log.warn("out of memory: {d} samples of sound are lost", .{(i.sound.items.len + ran.samples.len) / 2});
+        i.sound.clearRetainingCapacity();
+    };
+}
+
+fn sendSound(i: *Instance) void {
+    if (i.sound.items.len == 0) return;
+    defer i.sound.clearRetainingCapacity();
+    const owner = i.players.soundOwner() orelse return;
+    const rate = soundRate() orelse return;
+    i.server.sendSound(owner, .{
+        .frame = i.engine.frame_number,
+        .position = i.sound_at,
+        .sample_rate = rate,
+        .data = .{ .bytes = std.mem.sliceAsBytes(i.sound.items) },
+    }, maxSoundWaiting(rate));
+}
+
+fn maxSoundWaiting(rate: f64) usize {
+    const samples: usize = @trunc(@min(rate, std.math.maxInt(u32)) * max_sound_waiting_s);
+    return std.base64.standard.Encoder.calcSize(samples * 2 * @sizeOf(i16));
+}
+
+fn soundRate() ?f64 {
+    const hz = host.avInfo().timing.sample_rate;
+    return if (Output.usableRate(hz)) hz else null;
 }
 
 fn settleWatches(i: *Instance) void {
@@ -424,7 +474,7 @@ fn settleWatches(i: *Instance) void {
     };
 }
 
-fn queueRam(i: *Instance, slot: usize, event: proto.Ram) Server.RamQueued {
+fn queueRam(i: *Instance, slot: usize, event: proto.Ram) Server.Queued {
     const w = &i.watches[slot].?;
     const queued = i.server.queueRam(w.from, .{ .ram = event });
     switch (queued) {
@@ -452,7 +502,7 @@ fn startWatch(i: *Instance, arena: Allocator, from: Server.Ref, a: proto.WatchRa
     new.skipped = i.endWatchOf(from);
     i.watches[from.slot] = .{ .from = from, .watch = new };
     i.server.watch(from);
-    i.engine.after_frame = .{ .ctx = i, .run = afterFrame };
+    i.followHook();
     return .{ .ok = .{ .watch_ram = .{ .frame = i.engine.frame_number, .data = data } } };
 }
 
@@ -466,8 +516,7 @@ fn endWatchOf(i: *Instance, from: Server.Ref) u64 {
 fn endWatch(i: *Instance, slot: usize) void {
     if (i.watches[slot]) |*w| w.watch.deinit(i.gpa) else return;
     i.watches[slot] = null;
-    for (i.watches) |w| if (w != null) return;
-    i.engine.after_frame = null;
+    i.followHook();
 }
 
 fn sendFrames(i: *Instance, now: i96) void {
@@ -614,6 +663,13 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             i.players.setPanel(from, a.open) catch |err| return refusePlay(err);
             i.followPlayers();
             return .{ .ok = .{ .panel = .{ .open = a.open, .paused = e.paused() } } };
+        },
+        .listen => |a| {
+            const rate = soundRate();
+            if (a.on and rate == null and i.players.has(from)) return refuse(.unsupported, "the core has no usable sample rate, so there is no sound");
+            i.players.listen(from, a.on) catch |err| return refusePlay(err);
+            i.followPlayers();
+            return .{ .ok = .{ .listen = .{ .on = a.on, .sample_rate = rate } } };
         },
     }
 }
@@ -1635,6 +1691,208 @@ test "the end: clients get the exit event without taking frames, also the one th
     try b.expect("{\"event\":\"exit\",\"reason\":\"quit\"");
     try b.expectClosed();
     try a.expectClosed();
+}
+
+fn coreSamples(frames: usize) ![]i16 {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var all: std.ArrayList(i16) = .empty;
+    errdefer all.deinit(testing.allocator);
+    for (0..frames) |_| {
+        try host.runFrame();
+        try all.appendSlice(testing.allocator, host.drainAudio());
+    }
+    return all.toOwnedSlice(testing.allocator);
+}
+
+fn listening(f: *Fixture) !Client {
+    var c = try joined(f);
+    errdefer c.close();
+    try c.ask("{\"id\":\"l\",\"cmd\":\"listen\",\"on\":true}", "{\"id\":\"l\",\"ok\":true,\"result\":{\"on\":true,\"sample_rate\":48000}}");
+    return c;
+}
+
+fn runDue(f: *Fixture) !void {
+    f.fc.t = @max(f.fc.t, f.engine.nextDeadline(f.fc.t).?);
+    f.ticking = true;
+    defer f.ticking = false;
+    const before = f.engine.frame_number;
+    try Fixture.turn(f);
+    try testing.expect(f.engine.frame_number > before);
+}
+
+test "listen: every sample the core made, after the frame's own event, next to a watch" {
+    const frames = 40;
+    const want = try coreSamples(frames);
+    defer testing.allocator.free(want);
+    try testing.expect(std.mem.findNone(i16, want, &.{0}) != null);
+
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var c = try listening(&f);
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"attach\",\"fps\":60}}", .{}, "\"ok\":true");
+    try f.askf(&c, "{{\"id\":2,{s}}}", .{small_watch}, "\"ok\":true");
+    try testing.expectEqual(0, f.engine.frame_number);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    while (f.engine.frame_number < frames) {
+        try runDue(&f);
+        const n = f.engine.frame_number;
+        var seen: std.EnumSet(proto.EventKind) = .empty;
+        while (!seen.contains(.audio) or !seen.contains(.ram)) {
+            const e = (try proto.parseMessage(arena.allocator(), (try c.line()).?)).event;
+            switch (e) {
+                .frame => |x| try testing.expectEqual(n, x.frame),
+                .audio => |x| {
+                    try testing.expect(seen.contains(.frame));
+                    try testing.expectEqual(n, x.frame);
+                    try testing.expectEqual(48000, x.sample_rate);
+                    try testing.expectEqual(got.items.len / 4, x.position);
+                    try got.appendSlice(testing.allocator, x.data.bytes);
+                },
+                .ram => |x| if (x.frame != n) continue,
+                else => return error.TestUnexpectedResult,
+            }
+            seen.insert(e);
+        }
+    }
+    const all = std.mem.sliceAsBytes(want);
+    try testing.expect(got.items.len >= all.len);
+    try testing.expectEqualSlices(u8, all, got.items[0..all.len]);
+}
+
+const AudioReader = struct {
+    c: *Client,
+    arena: std.heap.ArenaAllocator = .init(testing.allocator),
+
+    fn deinit(r: *AudioReader) void {
+        r.arena.deinit();
+    }
+
+    fn next(r: *AudioReader) !proto.Audio {
+        _ = r.arena.reset(.retain_capacity);
+        const l = try r.c.line() orelse return error.Disconnected;
+        const m = try proto.parseMessage(r.arena.allocator(), try r.arena.allocator().dupe(u8, l));
+        if (m != .event or m.event != .audio) {
+            std.debug.print("not sound: {s}\n", .{l[0..@min(l.len, 200)]});
+            return error.NotAudio;
+        }
+        return m.event.audio;
+    }
+
+    fn end(a: proto.Audio) u64 {
+        return a.position + a.data.bytes.len / 4;
+    }
+};
+
+test "listen: only at 1x and unpaused, and the position tells what is missing" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var c = try listening(&f);
+    defer c.close();
+    var r: AudioReader = .{ .c = &c };
+    defer r.deinit();
+    try runDue(&f);
+    const first = AudioReader.end(try r.next());
+
+    f.engine.apply(.pause, f.fc.t);
+    f.engine.apply(.{ .step_n = 3 }, f.fc.t);
+    f.ticking = true;
+    while (f.engine.pacer.step_credit > 0) try Fixture.turn(&f);
+    f.ticking = false;
+    const stepped = f.engine.sound_position;
+    try testing.expectEqual(first + 3 * testcore.audio_frames, stepped);
+    f.engine.apply(.@"resume", f.fc.t);
+    try runDue(&f);
+    const resumed = try r.next();
+    try testing.expectEqual(stepped, resumed.position);
+
+    f.engine.apply(.{ .set_speed = .{ .x = 2 } }, f.fc.t);
+    try runDue(&f);
+    f.engine.apply(.{ .set_speed = .normal }, f.fc.t);
+    const back = f.engine.sound_position;
+    try testing.expect(back > AudioReader.end(resumed));
+    try runDue(&f);
+    try testing.expectEqual(back, (try r.next()).position);
+
+    try c.ask("{\"id\":1,\"cmd\":\"listen\",\"on\":false}", "{\"id\":1,\"ok\":true,\"result\":{\"on\":false,\"sample_rate\":48000}}");
+    try testing.expectEqual(null, f.engine.after_frame);
+    try runDue(&f);
+    try testing.expect(f.engine.sound_position > back + testcore.audio_frames);
+    try c.ask("{\"id\":2,\"cmd\":\"listen\",\"on\":false}", "{\"id\":2,\"ok\":true,\"result\":{\"on\":false,\"sample_rate\":48000}}");
+}
+
+test "listen: a client that never reads loses sound, and the game goes on" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var c = try listening(&f);
+    defer c.close();
+    const cl = &f.i.server.clients[0].?;
+    const max = maxSoundWaiting(48000);
+    while (cl.sound.waiting <= max) try runDue(&f);
+    const full = cl.sent + cl.out.items.len - cl.out_start;
+    const at_frame = f.engine.frame_number;
+    for (0..600) |_| try runDue(&f);
+    try testing.expect(f.engine.frame_number >= at_frame + 600);
+    try testing.expectEqual(full, cl.sent + cl.out.items.len - cl.out_start);
+    try testing.expect(!cl.dead);
+
+    var r: AudioReader = .{ .c = &c };
+    defer r.deinit();
+    var at_sample: u64 = 0;
+    while (cl.sound.waiting > 0) {
+        const a = try r.next();
+        try testing.expectEqual(at_sample, a.position);
+        at_sample = AudioReader.end(a);
+    }
+    try runDue(&f);
+    while (true) {
+        const a = try r.next();
+        if (a.position == at_sample) {
+            at_sample = AudioReader.end(a);
+            continue;
+        }
+        try testing.expect(a.position >= at_sample + 500 * testcore.audio_frames);
+        break;
+    }
+}
+
+test "listen: the sound goes to the client that joined last, and back when it is gone" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var script = try f.client();
+    defer script.close();
+    try script.ask("{\"id\":1,\"cmd\":\"listen\",\"on\":true}", "{\"id\":1," ++ not_joined);
+    var a = try listening(&f);
+    defer a.close();
+    var ra: AudioReader = .{ .c = &a };
+    defer ra.deinit();
+    try runDue(&f);
+    const first = AudioReader.end(try ra.next());
+
+    var b = try listening(&f);
+    var rb: AudioReader = .{ .c = &b };
+    defer rb.deinit();
+    try runDue(&f);
+    try testing.expectEqual(first, (try rb.next()).position);
+    b.close();
+    try waitForPlayers(&f, 1);
+    const gone_at = f.engine.sound_position;
+    try testing.expect(gone_at > first);
+    try runDue(&f);
+    try testing.expectEqual(gone_at, (try ra.next()).position);
 }
 
 test "a watch-only session can be joined, but not played" {

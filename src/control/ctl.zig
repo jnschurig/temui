@@ -439,7 +439,7 @@ const Run = struct {
                 const result = proto.parseResult(t, r.arena, v) catch |err| return r.lost(err);
                 try print(r.stdout, t, a, result);
             },
-            .hello, .batch_ram, .watch_ram, .unwatch_ram, .grab_frame, .attach, .set_viewer_fps, .detach, .join, .leave, .set_mode, .hold, .panel => unreachable,
+            .hello, .batch_ram, .watch_ram, .unwatch_ram, .grab_frame, .attach, .set_viewer_fps, .detach, .join, .leave, .set_mode, .hold, .panel, .listen => unreachable,
         }
     }
 
@@ -573,8 +573,7 @@ const Run = struct {
                         break :ended false;
                     },
                     .exit => true,
-                    .status => false,
-                    .frame => false,
+                    .status, .frame, .audio => false,
                 },
                 .reply, .unknown_event => false,
             };

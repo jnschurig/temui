@@ -93,7 +93,7 @@ pub const Reason = union(enum) {
     }
 };
 
-fn usableRate(hz: f64) bool {
+pub fn usableRate(hz: f64) bool {
     return std.math.isFinite(hz) and hz > 0;
 }
 

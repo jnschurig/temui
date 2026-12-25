@@ -38,7 +38,13 @@ pub const PortInput = struct {
 
 pub const Hook = struct {
     ctx: *anyopaque,
-    run: *const fn (ctx: *anyopaque, frame_number: u64) void,
+    run: *const fn (ctx: *anyopaque, ran: Ran) void,
+};
+
+pub const Ran = struct {
+    number: u64,
+    samples: []const i16,
+    position: u64,
 };
 
 const fallback_fps = 60;
@@ -57,6 +63,7 @@ socket_input: InputQueue.Ports = @splat(@splat(false)),
 client_input: InputQueue.Ports = @splat(@splat(false)),
 queue: ?*InputQueue = null,
 after_frame: ?Hook = null,
+sound_position: u64 = 0,
 audio: ?*Output = null,
 audio_paced: bool = false,
 refilling: bool = false,
@@ -175,7 +182,8 @@ fn runOne(e: *Engine) error{OutOfMemory}![]const i16 {
     if (e.queue) |q| q.take(e.frame_number + 1, &e.socket_input);
     const samples = try e.runCore();
     e.frame_number += 1;
-    if (e.after_frame) |h| h.run(h.ctx, e.frame_number);
+    if (e.after_frame) |h| h.run(h.ctx, .{ .number = e.frame_number, .samples = samples, .position = e.sound_position });
+    e.sound_position += samples.len / 2;
     return samples;
 }
 
@@ -600,15 +608,18 @@ const HookLog = struct {
     calls: u64 = 0,
     in_step: bool = true,
     core_offset: u32 = 0,
+    position: u64 = 0,
 
     fn hook(l: *HookLog) Hook {
         return .{ .ctx = l, .run = note };
     }
 
-    fn note(ctx: *anyopaque, n: u64) void {
+    fn note(ctx: *anyopaque, ran: Ran) void {
         const l: *HookLog = @ptrCast(@alignCast(ctx));
         l.calls += 1;
-        if (n != l.calls or coreFrames() != n + l.core_offset) l.in_step = false;
+        if (ran.number != l.calls or coreFrames() != ran.number + l.core_offset) l.in_step = false;
+        if (ran.position != l.position or ran.samples.len != 2 * testcore.audio_frames) l.in_step = false;
+        l.position += ran.samples.len / 2;
     }
 
     fn expectFrames(l: *const HookLog, n: u64) !void {

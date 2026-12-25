@@ -77,6 +77,7 @@ pub fn accept(listener: Handle, ready: Ready) Error!?Handle {
             errdefer close(s);
             _ = SetHandleInformation(@ptrFromInt(s), HANDLE_FLAG_INHERIT, 0);
             if (WSAEventSelect(s, ready.event, FD_READ | FD_WRITE | FD_CLOSE) != 0) return wsaError("WSAEventSelect");
+            growSendBuffer(s);
             return s;
         }
         const s = c.accept(listener, null, null);
@@ -88,6 +89,7 @@ pub fn accept(listener: Handle, ready: Ready) Error!?Handle {
         errdefer close(s);
         try setCloexec(s);
         try setNonblock(s);
+        growSendBuffer(s);
         return s;
     }
 }
@@ -174,6 +176,23 @@ pub fn unlinkPath(io: Io, path: []const u8) !void {
 }
 
 const backlog = 64;
+const min_send_buffer = 32 * 1024;
+
+fn growSendBuffer(s: Handle) void {
+    var size: c_int = 0;
+    const want: c_int = min_send_buffer;
+    if (is_windows) {
+        var len: c_int = @sizeOf(c_int);
+        if (ws_getsockopt(s, win.ws2_32.SOL.SOCKET, win.ws2_32.SO.SNDBUF, &size, &len) == 0 and size >= want) return;
+        if (ws_setsockopt(s, win.ws2_32.SOL.SOCKET, win.ws2_32.SO.SNDBUF, &want, @sizeOf(c_int)) != 0)
+            log.info("a client's send buffer stays at {d} bytes: Winsock error {d}", .{ size, WSAGetLastError() });
+        return;
+    }
+    var len: c.socklen_t = @sizeOf(c_int);
+    if (c.getsockopt(s, c.SOL.SOCKET, c.SO.SNDBUF, &size, &len) == 0 and size >= want) return;
+    if (c.setsockopt(s, c.SOL.SOCKET, c.SO.SNDBUF, &want, @sizeOf(c_int)) != 0)
+        log.info("a client's send buffer stays at {d} bytes: {t}", .{ size, c.errno(-1) });
+}
 
 fn address(path: []const u8) error{BadPathLength}!sockaddr_un {
     if (path.len == 0 or path.len > max_path) return error.BadPathLength;
@@ -425,6 +444,23 @@ fn exchange(path: []const u8) !void {
         },
         .n => return error.UnexpectedData,
     };
+}
+
+test "an accepted socket takes two frames' events at once from a peer that isn't reading" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: tmp_paths.PathBuf = undefined;
+    const path = tmp_paths.tmpPath(&buf, &tmp, "s.sock");
+    const ready: Ready = try .init();
+    defer ready.deinit();
+    const listener = try listen(path, ready);
+    defer close(listener);
+    const peer = try connect(path, test_timeout);
+    defer close(peer);
+    const s = try acceptOne(listener, ready);
+    defer close(s);
+    const events: [10 * 1024]u8 = @splat('x');
+    for (0..2) |_| try testing.expectEqual(Transfer{ .n = events.len }, write(s, &events));
 }
 
 test "a line each way, and what wakes the loop" {

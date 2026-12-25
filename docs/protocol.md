@@ -45,7 +45,7 @@ Both ways, one JSON object per line, in UTF-8, ended by `\n`.
 
 - A request line is at most 4 MiB. A longer one gets `line_too_long`, and the instance closes the connection.
 - Reply lines can be longer than that, up to 8 MiB.
-- A client that doesn't read is disconnected once 8 MiB of output are waiting for it, not counting [`ram` events](#watch_ram), which are dropped instead. It never slows the game down.
+- A client that doesn't read is disconnected once 8 MiB of output are waiting for it, not counting [`ram`](#watch_ram) and [`audio`](#listen) events, which are dropped instead. It never slows the game down.
 - Up to 16 clients can be connected at once. One more gets `too_many_clients`, and is disconnected.
 - A client may shut down its sending side and still read: it gets the replies to everything it sent, then the connection closes. Once those requests are done it no longer counts as a [client that joined](#join); it stops being a [viewer](#attach) at once, and its [watch](#watch_ram) ends, so keep the sending side open to receive events.
 
@@ -546,9 +546,24 @@ Says that this client has opened a screen over the game (a browser, the controls
 
 `invalid_state` for a connection that hasn't joined. A watch-only instance isn't paused by it.
 
+### `listen`
+
+Says whether this client plays the sound. The instance has no sound device of its own: it sends the core's samples, as [`audio` events](#audio), to one client at a time.
+
+```json
+{"id":38,"cmd":"listen","on":true}
+{"id":38,"ok":true,"result":{"on":true,"sample_rate":32040.5}}
+```
+
+`sample_rate` is the core's, in Hz and not always whole. It is null if the core has none that can be used.
+
+- Of the clients that listen, the one that joined last gets the sound. When it leaves, stops listening or is gone, the one before it does. `sound` in [`status`](#status) says who has it.
+- `invalid_state` for a connection that hasn't joined; `unsupported` for `"on": true` without a usable sample rate.
+- **A client that doesn't keep up loses sound; it never slows the game down.** While more than about 250 ms of sound waits for it, further events are dropped, and it isn't disconnected for them.
+
 ## Events
 
-Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#attach) connections, `ram` to those with a [watch](#watch_ram), `status` to clients that have [joined](#join), and `exit` to all of these.
+Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#attach) connections, `audio` to the client that [has the sound](#listen), `ram` to those with a [watch](#watch_ram), `status` to clients that have [joined](#join), and `exit` to all of these.
 
 ### `frame`
 
@@ -557,6 +572,21 @@ The game shows a new frame, and it is in shared memory. The event is sent as soo
 ```json
 {"event":"frame","transport":"shm","frame":1561,"width":256,"height":224,"slot":1,"seq":2}
 ```
+
+### `audio`
+
+The sound of the frames that have just run, after their `frame` event. It comes only while the game runs at speed 1, not for the frames of a `step`.
+
+```json
+{"event":"audio","frame":1561,"position":833560,"sample_rate":32040.5,"data":"AAAAAAEAAQACAAIA"}
+```
+
+| Field | |
+|---|---|
+| `frame` | The last frame whose sound it holds. Usually the only one, but a game that catches up sends the sound of several frames together. |
+| `position` | How many samples the core had made before these, since the instance started, sent or not. If it isn't the last event's `position` plus its samples, some are missing: they were dropped, or the game ran at another speed or by `step`. |
+| `sample_rate` | As in [`listen`](#listen). |
+| `data` | The samples as the core made them, in base64: 16-bit signed little-endian, left and right in turn, so a sample is 4 bytes. |
 
 ### `ram`
 

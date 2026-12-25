@@ -363,6 +363,56 @@ test "e2e: a player's client that is killed lets go of its button, and the sessi
     try in.expectNoFiles();
 }
 
+fn waitForSound(s: *Session, place: proto.Status.SoundPlace) !void {
+    const d: wait.Deadline = .start(testing.io, "the sound to change hands");
+    while (try s.conn.line()) |l| {
+        switch (try proto.parseMessage(s.arena_state.allocator(), l)) {
+            .event => |e| if (e == .status and e.status.sound == place) return,
+            else => {},
+        }
+        if (d.expired()) return error.TestTimeout;
+    }
+    return error.Disconnected;
+}
+
+fn waitForSamples(s: *Session) !u64 {
+    const d: wait.Deadline = .start(testing.io, "samples");
+    while (try s.conn.line()) |l| {
+        switch (try proto.parseMessage(s.arena_state.allocator(), l)) {
+            .event => |e| if (e == .audio) return e.audio.position,
+            else => {},
+        }
+        if (d.expired()) return error.TestTimeout;
+    }
+    return error.Disconnected;
+}
+
+test "e2e: the sound goes to a second client, and back when that is killed" {
+    const io = testing.io;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    var s: Session = try .open(&in, try in.start(&.{ "--rom", rom, "--playable", "--name", "game" }));
+    defer s.close();
+    _ = try s.ok(.join, .{});
+    try testing.expectEqual(testcore.sample_rate, (try s.ok(.listen, .{ .on = true })).sample_rate.?);
+    const first = try waitForSamples(&s);
+
+    var other = try in.spawnPiped(&.{ "ctl", "game", "raw" }, .pipe);
+    defer other.kill(io);
+    try other.stdin.?.writeStreamingAll(io, "{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"listen\",\"on\":true}\n");
+    try waitForSound(&s, .elsewhere);
+    if (is_windows) other.kill(io) else {
+        try killHard(@intCast(other.id.?));
+        _ = try other.wait(io);
+    }
+    try waitForSound(&s, .here);
+    try testing.expect(try waitForSamples(&s) > first);
+    _ = try s.ok(.leave, .{ .end = true });
+    while (try s.conn.line()) |_| {}
+    try in.expectNoFiles();
+}
+
 test "e2e: a run keeps its saves with --persist, and resumes only when asked" {
     var in: Instances = try .init();
     defer in.deinit();
