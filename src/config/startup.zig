@@ -110,7 +110,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
                 const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), validate_opts);
                 if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = invalid_path orelse l.path, .messages = report.errors });
                 s.warnings = report.warnings;
-                if (opts.command == .run or opts.command == .saves) schema.keepRunKeys(&cfg);
+                if (opts.command == .run or opts.command == .saves) schema.keepRunKeys(&cfg, opts.command == .run and opts.run.playable);
             },
         }
     }
@@ -169,7 +169,7 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
     b.open_last = cfg.roms.open_last;
-    opts.run.saves_dir = cfg.saves.dir;
+    opts.run.saves = cfg.saves;
     opts.saves.dir = cfg.saves.dir;
 }
 
@@ -330,12 +330,38 @@ test "run keeps only the keys every command uses, and saves.dir" {
     try testing.expectEqualStrings("true", try schema.showForTest(&r.cfg, "saves.resume"));
     var opts = cli.parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }).ok;
     applyTo(&r, &opts);
-    try testing.expectEqualStrings(dir_out, opts.run.saves_dir.?);
+    try testing.expectEqualStrings(dir_out, opts.run.saves.dir.?);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("emulation.speed").?]);
     try testing.expectEqualStrings("\"warn\"", try schema.showForTest(&r.cfg, "log.level"));
     var c = (try f.run(&.{ "core", "list" })).ok;
     defer c.deinit();
     try testing.expectEqualStrings("2", try schema.showForTest(&c.cfg, "emulation.speed"));
+}
+
+test "run --playable keeps all of saves, and nothing else that run doesn't read" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.d.write("temui/config.lua", "return { emulation = { speed = 2 }, audio = { step = 30 }, saves = { resume = false, autosave_interval = 3 } }");
+    for ([_][]const [:0]const u8{
+        &.{ "run", "--headless", "--rom", "g", "--playable" },
+        &.{ "ctl", "spawn", "--rom", "g", "--playable" },
+    }) |args| {
+        var r = (try f.run(args)).ok;
+        defer r.deinit();
+        var opts = cli.parse(args).ok;
+        applyTo(&r, &opts);
+        try testing.expect(!opts.run.saves.@"resume");
+        try testing.expectEqual(3, opts.run.saves.autosave_interval);
+        try testing.expect(opts.run.speed.eql(.normal));
+        try testing.expectEqualStrings("1", try schema.showForTest(&r.cfg, "emulation.speed"));
+        try testing.expectEqualStrings("20", try schema.showForTest(&r.cfg, "audio.step"));
+    }
+    const args = [_][:0]const u8{ "run", "--headless", "--rom", "g", "--playable", "--saves.autosave_interval", "7" };
+    var r = (try f.run(&args)).ok;
+    defer r.deinit();
+    var opts = cli.parse(&args).ok;
+    applyTo(&r, &opts);
+    try testing.expectEqual(7, opts.run.saves.autosave_interval);
 }
 
 test "detect and config read no file, but -v still applies" {

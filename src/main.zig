@@ -197,14 +197,14 @@ fn runCommand(init: std.process.Init) !u8 {
             const arena = init.arena.allocator();
             const r = &opts.run;
             r.save_system = .forRom(r.rom, r.core);
-            r.saves_dir = try layout.saveDir(arena, r.saves_dir, init.environ_map);
-            r.persist_dir = layout.persistDir(arena, r.persist, init.environ_map.get(layout.persist_env), r.saves_dir, dirs.homeDir(builtin.os.tag, env), builtin.os.tag) catch |err| {
+            r.saves.dir = try layout.saveDir(arena, r.saves.dir, init.environ_map);
+            r.persist_dir = layout.persistDir(arena, r.persist, init.environ_map.get(layout.persist_env), r.saves.dir, dirs.homeDir(builtin.os.tag, env), builtin.os.tag) catch |err| {
                 const why = layout.persistFailedText(err) orelse return err;
                 try stderr.print("temui: {s}: {s}\n", .{ if (r.persist != null) "option '--persist'" else layout.persist_env, why });
                 try stderr.flush();
                 return 2;
             };
-            if (r.state) |st| switch (try resolveState(init, env, st, r.rom, r.core, r.persist_dir orelse r.saves_dir, stderr)) {
+            if (r.state) |st| switch (try resolveState(init, env, st, r.rom, r.core, r.persist_dir orelse r.saves.dir, stderr)) {
                 .file => |f| r.state_file = f,
                 .exit => |code| return code,
             };

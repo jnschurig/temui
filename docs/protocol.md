@@ -32,7 +32,7 @@ An instance has up to four files there, named by its id:
 
 | File | |
 |---|---|
-| `<id>.json` | Metadata: the `instance` object of the [handshake](#handshake), `socket` included. Written once the socket listens. |
+| `<id>.json` | Metadata: the `instance` object of the [handshake](#handshake), `socket` included. Written once the socket listens, and again when `ending` changes. |
 | `<id>.sock` | The socket. |
 | `<id>.frame` | The [shared-memory frame file](#the-shared-memory-frame-file). |
 | `<id>.lock` | Locked for as long as the instance lives. |
@@ -88,14 +88,14 @@ Opens the connection. `client`, optional, is a name for the instance's log.
 
 ```json
 {"id":1,"cmd":"hello","protocol":1,"client":"my-bot"}
-{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"saves":null,"ending":false,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
 ```
 
 | Result field | |
 |---|---|
 | `protocol` | The version spoken: 1. |
 | `temui` | temui's version. |
-| `instance` | The metadata: only what doesn't change while the instance runs. `kind` is `play`, `run` or `browser`; `name` is from `--name`; `frame_limit` is from `--frames`; `system` is null when temui can't tell; `started` is Unix time in seconds. |
+| `instance` | The metadata: only what doesn't change while the instance runs, except `ending`. `kind` is `play`, `run` or `browser`; `playable` is true for a game that a person plays (`play`, the browser and `run --playable`); `saves` is the SRAM file it saves to, with links resolved, so two instances with the same one share their saves, or null if it saves none; `ending` is true once it writes its last saves; `name` is from `--name`; `frame_limit` is from `--frames`; `system` is null when temui can't tell; `started` is Unix time in seconds. |
 | `commands` | The commands this instance takes. Check here for one that a later temui added. |
 
 ### `info`
@@ -104,11 +104,12 @@ What the instance runs, and how it is doing.
 
 ```json
 {"id":2,"cmd":"info"}
-{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576},{"space":"bus","size":16777216}],"transports":["shm","inline"]}}
+{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576},{"space":"bus","size":16777216}],"transports":["shm","inline"]}}
 ```
 
 | Result field | |
 |---|---|
+| `playable` | Whether a person can play it: true for `play`, the browser and `run --playable`. |
 | `frame_limit`, `progress` | `--frames N`, and how much of it has run, from 0 to 1. Null without one. |
 | `paused` | |
 | `covered` | Another screen (the browser, the controls, the state explorer) is over the game, so it doesn't run. |

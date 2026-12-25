@@ -370,6 +370,58 @@ test "e2e: a run keeps its saves with --persist, and resumes only when asked" {
     try in.expectNone();
 }
 
+test "e2e: a playable run resumes by itself, and says that it is playable and where it saves" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const gpa = testing.allocator;
+    const saves = try Io.Dir.path.join(gpa, &.{ Io.Dir.path.dirname(in.path).?, "saves" });
+    defer gpa.free(saves);
+    const in_state = 0x41;
+    const base = [_][]const u8{ "--rom", rom, "--paused", "--saves.dir", saves };
+    {
+        var s: Session = try .open(&in, try in.start(&base));
+        defer s.close();
+        try testing.expect(!(try s.ok(.info, .{})).playable);
+        const h = try s.ok(.hello, .{ .protocol = proto.version });
+        try testing.expect(!h.instance.playable);
+        try testing.expectEqual(null, h.instance.saves);
+        try s.kill();
+    }
+    {
+        var s: Session = try .open(&in, try in.start(&(base ++ .{"--playable"})));
+        defer s.close();
+        const i = try s.ok(.info, .{});
+        try testing.expect(i.playable and i.speed.value.eql(.normal));
+        _ = try s.ok(.step, .{ .n = 5 });
+        _ = try s.ok(.write_ram, .{ .space = "system_ram", .addr = 0, .data = .{ .bytes = &.{in_state} } });
+        _ = try s.ok(.step, .{ .n = 2 });
+        try s.kill();
+    }
+    const listed = [_][]const u8{ "ctl", "spawn", "--rom", rom, "--paused", "--saves.dir", saves, "--playable", "--kind", "play" };
+    const spawned = try in.run(&listed);
+    defer spawned.deinit();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, spawned.term);
+    try testing.expectStringStartsWith(spawned.stderr, "temui: Resumed");
+    var l = try in.list();
+    defer l.deinit();
+    try testing.expectEqual(1, l.entries.len);
+    const meta = l.entries[0].meta;
+    try testing.expect(meta.playable and !meta.ending);
+    try testing.expectEqual(registry.Kind.play, meta.kind);
+    try testing.expectStringEndsWith(meta.saves.?, "testcore.srm");
+    try Io.Dir.cwd().access(testing.io, meta.saves.?, .{});
+    const table = try in.run(&.{"ls"});
+    defer table.deinit();
+    try testing.expect(std.mem.find(u8, table.stdout, "play (detached)") != null);
+    var s: Session = try .open(&in, l.entries[0].id);
+    defer s.close();
+    try testing.expectEqual(7, testcore.sramFrames(try s.ram(.save_ram, 0, 8)));
+    try testing.expectEqual(in_state, (try s.ram(.system_ram, 0, 1))[0]);
+    try s.kill();
+    try in.expectNone();
+}
+
 fn nobodyConnects(path: []const u8) !bool {
     const refused = 13;
     const r = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{

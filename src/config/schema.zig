@@ -42,6 +42,10 @@ pub const Key = struct {
     pub fn name(k: Key) []const u8 {
         return k.path[std.mem.findScalar(u8, k.path, '.').? + 1 ..];
     }
+
+    pub fn usedByRun(k: Key, playable: bool) bool {
+        return k.all_commands or k.run_too or (playable and std.mem.eql(u8, k.section(), "saves"));
+    }
 };
 
 const Fail = error{ Invalid, OutOfMemory };
@@ -321,9 +325,10 @@ pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, f
     return null;
 }
 
-pub fn keepRunKeys(cfg: *Config) void {
+pub fn keepRunKeys(cfg: *Config, playable: bool) void {
+    @setEvalBranchQuota(10_000);
     const defaults: Config = .{};
-    inline for (keys, 0..) |k, i| if (!k.all_commands and !k.run_too) {
+    inline for (keys, 0..) |k, i| if (!k.usedByRun(playable)) {
         field(k.path, cfg).* = get(k.path, &defaults);
         cfg.source[i] = .default;
     };

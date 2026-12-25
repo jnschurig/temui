@@ -64,6 +64,7 @@ pub const Notice = struct {
 
 const Saving = struct {
     dir: ?[]u8,
+    sram_path: ?[]u8 = null,
     root: ?layout.Root,
     rom: layout.Rom,
     writer: Writer,
@@ -112,12 +113,15 @@ pub fn open(gs: *GameSaves, sc: Config, rom_path: []const u8) error{OutOfMemory}
         gs.off("cannot create {s} in {s}: {t}", .{ sub, dir, err });
         return null;
     };
-    d.close(gs.io);
+    defer d.close(gs.io);
     errdefer root.close();
     const abs = try std.Io.Dir.path.join(gs.gpa, &.{ dir, sub });
     errdefer gs.gpa.free(abs);
+    const sram_path = try gs.resolveSram(d, abs, &rom);
+    errdefer gs.gpa.free(sram_path);
     gs.saving = .{
         .dir = try gs.gpa.dupe(u8, dir),
+        .sram_path = sram_path,
         .root = root,
         .rom = rom,
         .writer = .init(gs.gpa, gs.io, root.dir),
@@ -127,6 +131,20 @@ pub fn open(gs: *GameSaves, sc: Config, rom_path: []const u8) error{OutOfMemory}
     };
     log.info("saves: in {s} as {t}/{s}", .{ dir, sc.system, rom.stem() });
     return abs;
+}
+
+fn resolveSram(gs: *const GameSaves, dir: std.Io.Dir, path: []const u8, rom: *const layout.Rom) error{OutOfMemory}![]u8 {
+    var nb: layout.PathBuf = undefined;
+    const name = rom.sramName(&nb);
+    const real = dir.realPathFileAlloc(gs.io, ".", gs.gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            log.warn("saves: cannot resolve {s}: {t}", .{ path, err });
+            return std.Io.Dir.path.join(gs.gpa, &.{ path, name });
+        },
+    };
+    defer gs.gpa.free(real);
+    return std.Io.Dir.path.join(gs.gpa, &.{ real, name });
 }
 
 fn off(gs: *GameSaves, comptime fmt: []const u8, args: anytype) void {
@@ -166,6 +184,7 @@ pub fn close(gs: *GameSaves) void {
     if (s.states) |*st| st.deinit();
     if (s.root) |*r| r.close();
     if (s.dir) |d| gs.gpa.free(d);
+    if (s.sram_path) |p| gs.gpa.free(p);
     gs.saving = null;
 }
 
@@ -349,6 +368,11 @@ pub fn statePath(gs: *const GameSaves, gpa: std.mem.Allocator, target: layout.St
 pub fn saveDir(gs: *const GameSaves) ?[]const u8 {
     const s = if (gs.saving) |*x| x else return null;
     return if (s.root != null) s.dir else null;
+}
+
+pub fn sramPath(gs: *const GameSaves) ?[]const u8 {
+    const s = if (gs.saving) |*x| x else return null;
+    return s.sram_path;
 }
 
 pub fn readSlots(gs: *GameSaves) void {
@@ -560,6 +584,31 @@ test "a save's token comes back once it is written, or has failed" {
     const r = h.gs.takeResult().?;
     try testing.expectEqual(@as(Token, 43), r.token);
     try testing.expect(r.err != null);
+}
+
+test "two ways to the same save directory give one SRAM path; read-only gives none" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    try h.start(.{ .dir = null, .system = .other });
+    const direct = try testing.allocator.dupe(u8, h.gs.sramPath().?);
+    defer testing.allocator.free(direct);
+    try testing.expect(std.Io.Dir.path.isAbsolute(direct));
+    try testing.expectStringEndsWith(direct, "/d/" ++ test_sram);
+    h.gs.close();
+    try testing.expectEqual(@as(?[]const u8, null), h.gs.sramPath());
+
+    try h.tmp.dir.symLink(testing.io, "d", "link", .{ .is_directory = true });
+    const link = try h.path("link");
+    defer testing.allocator.free(link);
+    const core_dir = (try h.gs.open(.{ .dir = link, .system = .other }, test_rom)).?;
+    defer testing.allocator.free(core_dir);
+    try testing.expectEqualStrings(direct, h.gs.sramPath().?);
+    h.gs.close();
+
+    try h.start(.{ .dir = null, .system = .other, .read_only = true });
+    try testing.expectEqual(@as(?[]const u8, null), h.gs.sramPath());
 }
 
 test "every save under way has room for its result" {

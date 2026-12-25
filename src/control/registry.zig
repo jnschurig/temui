@@ -30,6 +30,9 @@ pub const Metadata = struct {
     pid: u32,
     kind: Kind,
     detached: bool = false,
+    playable: bool = false,
+    saves: ?[]const u8 = null,
+    ending: bool = false,
     frame_limit: ?u64 = null,
     protocol: u32,
     temui: []const u8,
@@ -60,9 +63,6 @@ pub const Claim = struct {
     }
 
     pub fn publish(c: *const Claim, gpa: Allocator, meta: Metadata) !void {
-        std.debug.assert(std.mem.eql(u8, meta.id, &c.id));
-        const json = try std.json.Stringify.valueAlloc(gpa, meta, .{ .whitespace = .indent_2 });
-        defer gpa.free(json);
         const guard: Guard = try .acquire(c.io, c.dir, guard_timeout);
         defer guard.release();
         if (meta.name) |n| {
@@ -70,6 +70,13 @@ pub const Claim = struct {
             defer live.deinit(gpa);
             if (try nameTaken(gpa, c.io, c.dir, live.items, n)) return error.NameTaken;
         }
+        try c.republish(gpa, meta);
+    }
+
+    pub fn republish(c: *const Claim, gpa: Allocator, meta: Metadata) !void {
+        std.debug.assert(std.mem.eql(u8, meta.id, &c.id));
+        const json = try std.json.Stringify.valueAlloc(gpa, meta, .{ .whitespace = .indent_2 });
+        defer gpa.free(json);
         try atomic.writeAtomic(c.io, c.dir, &c.fileName(.json), json, .{});
     }
 
@@ -413,6 +420,48 @@ test "metadata on disk: null fields written, unknown ones ignored" {
     defer logs.restore(lv);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = &c.fileName(.json), .data = "{" });
     try expectLive(tmp.dir, 0);
+}
+
+test "metadata from before playable, saves and ending still parses" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    var c = try claim(gpa, testing.io, tmp.dir, null);
+    defer c.release();
+    const old = try gpa.print(
+        \\{{"version":1,"id":"{s}","name":null,"pid":7,"kind":"play","detached":false,"frame_limit":null,"protocol":1,
+        \\"temui":"0.0.0","rom":"/roms/a.sfc","core":"snes9x","system":"snes","started":1000,"socket":"/r/x.sock"}}
+    , .{c.id});
+    defer gpa.free(old);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = &c.fileName(.json), .data = old });
+    var l = try list(gpa, testing.io, tmp.dir);
+    defer l.deinit();
+    try testing.expectEqual(1, l.entries.len);
+    const m = l.entries[0].meta;
+    try testing.expect(!m.playable and !m.ending);
+    try testing.expectEqual(null, m.saves);
+}
+
+test "republish replaces the metadata of a named entry, while someone holds the guard" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    var c = try claim(gpa, testing.io, tmp.dir, "bot");
+    defer c.release();
+    var meta = testMeta(&c, "bot");
+    meta.playable = true;
+    meta.saves = "/s/saves/snes/a.srm";
+    try c.publish(gpa, meta);
+    meta.ending = true;
+    {
+        const g: Guard = try .acquire(testing.io, tmp.dir, .zero);
+        defer g.release();
+        try c.republish(gpa, meta);
+    }
+    var l = try list(gpa, testing.io, tmp.dir);
+    defer l.deinit();
+    try testing.expectEqual(1, l.entries.len);
+    try testing.expectEqualDeep(meta, l.entries[0].meta);
 }
 
 test "a sweep goes by the lock, not the pid" {

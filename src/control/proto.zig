@@ -617,6 +617,7 @@ pub const Info = struct {
     pid: u32,
     kind: registry.Kind,
     detached: bool,
+    playable: bool = false,
     rom: []const u8,
     core: []const u8,
     system: ?[]const u8,
@@ -1096,13 +1097,14 @@ test "every command's reply: its wire form, and back" {
         .{ .space = "bus", .size = 65536, .source = "core", .ranges = &.{.{ .start = 4096, .len = 2, .read_only = true }} },
     };
     const cases = [_]struct { Result, []const u8 }{
-        .{ .{ .hello = .{ .temui = "0.1.0", .instance = test_meta, .commands = &.{ "hello", "info" } } }, "{\"protocol\":1,\"temui\":\"0.1.0\",\"instance\":{\"version\":1,\"id\":\"abcdef\",\"name\":null,\"pid\":9,\"kind\":\"run\",\"detached\":false,\"frame_limit\":null,\"protocol\":1,\"temui\":\"0.1.0\",\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":null,\"started\":1000,\"socket\":\"/run/abcdef.sock\"},\"commands\":[\"hello\",\"info\"]}" },
+        .{ .{ .hello = .{ .temui = "0.1.0", .instance = test_meta, .commands = &.{ "hello", "info" } } }, "{\"protocol\":1,\"temui\":\"0.1.0\",\"instance\":{\"version\":1,\"id\":\"abcdef\",\"name\":null,\"pid\":9,\"kind\":\"run\",\"detached\":false,\"playable\":false,\"saves\":null,\"ending\":false,\"frame_limit\":null,\"protocol\":1,\"temui\":\"0.1.0\",\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":null,\"started\":1000,\"socket\":\"/run/abcdef.sock\"},\"commands\":[\"hello\",\"info\"]}" },
         .{ .{ .info = .{
             .id = "abcdef",
             .name = "bot",
             .pid = 9,
             .kind = .run,
             .detached = true,
+            .playable = true,
             .rom = "/r/a.sfc",
             .core = "snes9x",
             .system = "snes",
@@ -1119,7 +1121,7 @@ test "every command's reply: its wire form, and back" {
             .persist = null,
             .spaces = &spaces,
             .transports = &.{ "shm", "inline" },
-        } }, "{\"id\":\"abcdef\",\"name\":\"bot\",\"pid\":9,\"kind\":\"run\",\"detached\":true,\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":\"snes\",\"frame\":300,\"frame_limit\":600,\"progress\":0.5,\"paused\":false,\"covered\":false,\"speed\":\"max\",\"fps\":59.5,\"uptime\":5,\"viewers\":1,\"you_attached\":true,\"persist\":null,\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}],\"transports\":[\"shm\",\"inline\"]}" },
+        } }, "{\"id\":\"abcdef\",\"name\":\"bot\",\"pid\":9,\"kind\":\"run\",\"detached\":true,\"playable\":true,\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":\"snes\",\"frame\":300,\"frame_limit\":600,\"progress\":0.5,\"paused\":false,\"covered\":false,\"speed\":\"max\",\"fps\":59.5,\"uptime\":5,\"viewers\":1,\"you_attached\":true,\"persist\":null,\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}],\"transports\":[\"shm\",\"inline\"]}" },
         .{ .{ .pause = .{ .frame = 1 } }, "{\"frame\":1}" },
         .{ .{ .@"resume" = .{ .frame = 1 } }, "{\"frame\":1}" },
         .{ .{ .step = .{ .frame = 61 } }, "{\"frame\":61}" },

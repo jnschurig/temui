@@ -86,7 +86,7 @@ fn rowFor(arena: Allocator, item: *const client.Listed, now: i64) !Row {
     set(&r, "id", ascii(m.id));
     if (m.name) |n| if (try Cell.clean(arena, n, max_name_cells)) |c| set(&r, "name", c);
     set(&r, "pid", ascii(try arena.print("{d}", .{m.pid})));
-    set(&r, "kind", ascii(if (m.detached) try arena.print("{t} (detached)", .{m.kind}) else @tagName(m.kind)));
+    set(&r, "kind", ascii(try arena.print("{f}", .{KindText{ .kind = m.kind, .playable = m.playable, .detached = m.detached }})));
     if (m.system) |s| if (try Cell.clean(arena, s, max_name_cells)) |c| set(&r, "system", c);
     if (try Cell.clean(arena, Io.Dir.path.basename(m.rom), max_name_cells)) |c| set(&r, "rom", c);
     var uptime: f64 = @floatFromInt(@max(now - m.started, 0));
@@ -106,6 +106,22 @@ fn rowFor(arena: Allocator, item: *const client.Listed, now: i64) !Row {
     set(&r, "uptime", ascii(try arena.print("{f}", .{Uptime{ .seconds = uptime }})));
     return r;
 }
+
+pub const KindText = struct {
+    kind: registry.Kind,
+    playable: bool,
+    detached: bool,
+
+    pub fn format(k: KindText, w: *Io.Writer) Io.Writer.Error!void {
+        const playable = k.playable and k.kind == .run;
+        try w.writeAll(@tagName(k.kind));
+        if (playable or k.detached) try w.print(" ({s}{s}{s})", .{
+            if (playable) "playable" else "",
+            if (playable and k.detached) ", " else "",
+            if (k.detached) "detached" else "",
+        });
+    }
+};
 
 pub fn stateText(i: *const proto.Info) []const u8 {
     return if (i.covered) "covered" else if (i.paused) "paused" else "running";
@@ -236,6 +252,16 @@ test "the table: every state" {
 }
 
 const null_rom: []const u8 = "<rom>";
+
+test "the kind says playable only where it isn't given" {
+    for ([_]struct { KindText, []const u8 }{
+        .{ .{ .kind = .run, .playable = false, .detached = false }, "run" },
+        .{ .{ .kind = .run, .playable = true, .detached = false }, "run (playable)" },
+        .{ .{ .kind = .run, .playable = true, .detached = true }, "run (playable, detached)" },
+        .{ .{ .kind = .play, .playable = true, .detached = false }, "play" },
+        .{ .{ .kind = .browser, .playable = true, .detached = true }, "browser (detached)" },
+    }) |c| try testing.expectFmt(c[1], "{f}", .{c[0]});
+}
 
 test "the table: nothing runs" {
     var buf: [256]u8 = undefined;

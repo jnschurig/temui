@@ -223,6 +223,7 @@ fn startServing(g: *Game, sv: Serve, now: i96) error{OutOfMemory}!void {
     var why: host.Diagnostic = .{};
     g.instance.start(g.gpa, g.io, &g.engine, &g.saves, .{
         .kind = sv.kind,
+        .playable = true,
         .system = sv.system,
         .env = sv.env,
         .hooks = .{ .ctx = g, .statusChangedFn = remoteChange, .killFn = remoteKill },
@@ -1171,6 +1172,7 @@ test "a served game: pause and resume reach the modes, a covered one still answe
     defer h.deinit();
     try h.start(.{ .paused = false, .serve = .{ .kind = .browser, .system = .other, .env = in.env() } });
     try testing.expect(h.g.controlServer() != null);
+    try testing.expect(h.g.instance.meta.playable);
     var s: Served = .{ .h = &h };
     var loop: Client.Loop = .{ .server = &h.g.instance.server, .ctx = &s, .turnFn = Served.turn };
     var c: Client = try .open(&loop, h.g.instance.meta.socket);

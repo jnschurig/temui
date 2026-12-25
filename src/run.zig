@@ -41,10 +41,12 @@ pub fn run(
     var notice: GameSaves.Notice = .{};
     var saves: GameSaves = .init(gpa, io, &notice);
     const core_saves = try saves.open(.{
-        .dir = opts.persist_dir orelse opts.saves_dir,
+        .dir = opts.persist_dir orelse opts.saves.dir,
         .system = opts.save_system,
-        .load_resume = false,
-        .read_only = opts.persist_dir == null,
+        .autosave_interval = opts.saves.autosave_interval,
+        .load_resume = opts.playable and opts.saves.@"resume",
+        .write_resume = opts.saves.@"resume",
+        .read_only = opts.persist_dir == null and !opts.playable,
     }, opts.rom);
     defer if (core_saves) |d| gpa.free(d);
     defer saves.close();
@@ -76,8 +78,11 @@ pub fn run(
     };
     r.engine.frame_limit = opts.frames;
     try saves.start(clock.now());
-    if (opts.state_file) |p| try loadState(gpa, io, p, stderr, diag);
-    if (opts.persist_dir != null) if (notice.take()) |n| warn(stderr, "{s}", .{n});
+    if (opts.persist_dir != null or opts.playable) if (notice.take()) |n| warn(stderr, "{s}", .{n});
+    if (opts.playable) {
+        if (opts.state_file) |p| try saves.loadStartState(.{ .path = p, .arg = opts.state.? }, diag) else saves.loadResume();
+        if (notice.take()) |n| stderr.print("temui: {s}\n", .{n}) catch {};
+    } else if (opts.state_file) |p| try loadState(gpa, io, p, stderr, diag);
 
     if (opts.dump_ppm) |path| r.dump = .{
         .io = io,
@@ -94,9 +99,10 @@ pub fn run(
     if (opts.server) {
         var why: host.Diagnostic = .{};
         if (instance.start(gpa, io, &r.engine, &saves, .{
-            .kind = .run,
+            .kind = opts.kind,
             .name = opts.name,
             .detached = detached != null,
+            .playable = opts.playable,
             .system = opts.save_system,
             .env = env,
             .hooks = .{ .ctx = &r, .statusChangedFn = Run.statusChanged, .killFn = Run.kill },
@@ -110,7 +116,7 @@ pub fn run(
                 return error.NameTaken;
             },
             error.CantServe => {
-                if (detached != null) {
+                if (detached != null or opts.playable) {
                     diag.set("no control socket: {s}", .{why.message()});
                     return error.CantServe;
                 }
@@ -505,7 +511,7 @@ test "run saves only with a persist directory: SRAM and the resume state, which 
     opts.rom = d.rom;
     const user = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "user" });
     defer testing.allocator.free(user);
-    opts.saves_dir = user;
+    opts.saves.dir = user;
     try cap.run(&opts);
     try testing.expectEqual(1, try tmp_mod.countEntries(d.tmp.dir));
 
@@ -525,6 +531,49 @@ test "run saves only with a persist directory: SRAM and the resume state, which 
     defer testing.allocator.free(second);
     try testing.expectEqual(8, testcore.sramFrames(second));
     try testing.expectEqual(2, try tmp_mod.countEntries(d.tmp.dir));
+}
+
+test "run --playable saves as play does: SRAM and the resume state come back, also under --persist" {
+    var d: RomDir = try .init();
+    defer d.deinit();
+    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(dir);
+    var cap: Captured = .{};
+    for ([_]bool{ false, true }) |persist| {
+        try d.tmp.dir.deleteTree(testing.io, "p");
+        var opts = testRun(5);
+        opts.rom = d.rom;
+        opts.playable = true;
+        if (persist) opts.persist_dir = dir else opts.saves.dir = dir;
+        try cap.run(&opts);
+        try testing.expectEqualStrings("", cap.err);
+        try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
+
+        opts.frames = 3;
+        try cap.run(&opts);
+        try testing.expectStringStartsWith(cap.err, "temui: Resumed");
+        const sram = try d.sram();
+        defer testing.allocator.free(sram);
+        try testing.expectEqual(8, testcore.sramFrames(sram));
+
+        opts.saves.@"resume" = false;
+        try cap.run(&opts);
+        try testing.expectEqualStrings("", cap.err);
+    }
+}
+
+test "run --playable without a usable runtime directory fails: nobody could play it" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var in: Instances = try .init();
+    defer in.deinit();
+    try in.tmp.dir.writeFile(testing.io, .{ .sub_path = "r", .data = "" });
+    var cap: Captured = .{};
+    var opts = testRun(2);
+    opts.playable = true;
+    try testing.expectError(error.CantServe, cap.runIn(&in, &opts));
+    try testing.expectStringStartsWith(cap.diag.message(), "no control socket: ");
+    try testing.expect(!host.isLoaded());
 }
 
 test "run --persist fails when it can't save there" {

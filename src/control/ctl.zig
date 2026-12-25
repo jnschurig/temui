@@ -685,7 +685,7 @@ fn printInfo(w: *Io.Writer, i: *const proto.Info) Io.Writer.Error!void {
     try w.print("id       {s}\n", .{i.id});
     if (i.name) |n| try w.print("name     {f}\n", .{text.escaped(n)});
     try w.print("pid      {d}\n", .{i.pid});
-    try w.print("kind     {t}{s}\n", .{ i.kind, if (i.detached) " (detached)" else "" });
+    try w.print("kind     {f}\n", .{ls.KindText{ .kind = i.kind, .playable = i.playable, .detached = i.detached }});
     try w.print("rom      {f}\n", .{text.escaped(i.rom)});
     try w.print("core     {f}\n", .{text.escaped(i.core)});
     if (i.system) |s| try w.print("system   {f}\n", .{text.escaped(s)});
