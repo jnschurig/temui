@@ -133,8 +133,8 @@ pub const keys = [_]Key{
     },
     .{
         .path = "video.present_fps",
-        .doc = "Draw at most this many frames per second; nil: the core's fps",
-        .expected = std.fmt.comptimePrint("a number from {d} to {d}", .{ min_number, max_number }),
+        .doc = "Draw at most this many frames per second; nil: the core's fps. Or a table of system = number with an optional default",
+        .expected = present_fps_expected ++ ", or a table of system = number",
         .text = .number,
         .apply = applyPresentFps,
     },
@@ -652,8 +652,30 @@ fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
     ctx.cfg.video.renderer = r;
 }
 
+const present_fps_expected = std.fmt.comptimePrint("a number from {d} to {d}", .{ min_number, max_number });
+const present_fps_keys = [_][]const u8{"default"} ++ @typeInfo(map.System).@"enum".field_names;
+
 fn applyPresentFps(ctx: *Ctx, v: Value) Fail!void {
-    ctx.cfg.video.present_fps = positive(v) orelse return error.Invalid;
+    var p: Config.PresentFps = .{};
+    if (v == .table) {
+        for (v.table) |e| {
+            if (e.key != .string) {
+                try ctx.warn("{s}[{f}]: unknown key, ignored", .{ ctx.path, described(e.key) });
+                continue;
+            }
+            const name = e.key.string;
+            const sys = std.meta.stringToEnum(map.System, name);
+            if (sys == null and !std.mem.eql(u8, name, "default")) {
+                const shown = try ctx.scratch.print("{s}.{s}", .{ ctx.path, name });
+                try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, name, present_fps_keys));
+                continue;
+            }
+            const fps = positive(e.value) orelse
+                return ctx.invalid(try ctx.scratch.print(".{s}", .{name}), present_fps_expected, e.value);
+            if (sys) |s| p.systems.set(s, fps) else p.default = fps;
+        }
+    } else p.default = positive(v) orelse return error.Invalid;
+    ctx.cfg.video.present_fps = p;
 }
 
 fn applySpeed(ctx: *Ctx, v: Value) Fail!void {
@@ -870,6 +892,21 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
         }
         return w.writeAll(" }");
     }
+    if (T == Config.PresentFps) {
+        var sep: []const u8 = "{ ";
+        if (v.default) |fps| {
+            for (v.systems.values) |s| {
+                if (s != null) break;
+            } else return writeValue(w, fps);
+            try w.print("{s}default = {d}", .{ sep, fps });
+            sep = ", ";
+        }
+        for (std.enums.values(map.System)) |s| {
+            try w.print("{s}{t} = {d}", .{ sep, s, v.systems.get(s) orelse continue });
+            sep = ", ";
+        }
+        return w.writeAll(if (sep[0] == '{') "nil" else " }");
+    }
     if (T == map.Mapping) {
         try w.writeAll("{ ");
         for (v.slice(), 0..) |*c, n| {
@@ -1031,6 +1068,10 @@ test "every key: a valid value in the config" {
         .{ "video.renderer", "{ Default = 'ascii' }", "\"ascii\"" },
         .{ "video.present_fps", "30", "30" },
         .{ "video.present_fps", "0.5", "0.5" },
+        .{ "video.present_fps", "{ snes = 60.1, nes = 60.1 }", "{ snes = 60.1, nes = 60.1 }" },
+        .{ "video.present_fps", "{ gb = 30, default = 50, retropad = 20 }", "{ default = 50, gb = 30, retropad = 20 }" },
+        .{ "video.present_fps", "{ default = 50 }", "50" },
+        .{ "video.present_fps", "{}", "nil" },
         .{ "emulation.speed", "2", "2" },
         .{ "emulation.speed", "0.25", "0.25" },
         .{ "emulation.speed", "'max'", "\"max\"" },
@@ -1093,8 +1134,10 @@ test "every key: an invalid value in the config" {
         .{ "video.renderer", "'sixel'", "video.renderer: expected " ++ renderer_names ++ ", or a table of terminal = renderer, got \"sixel\"" },
         .{ "video.renderer", "{ wezterm = 'sixel' }", "video.renderer.wezterm: expected " ++ renderer_names ++ ", got \"sixel\"" },
         .{ "video.renderer", "{ 'kitty' }", "video.renderer[1]: expected a terminal name as the key, got 1" },
-        .{ "video.present_fps", "0", "video.present_fps: expected a number from 0.001 to 1000000, got 0" },
-        .{ "video.present_fps", "'max'", "video.present_fps: expected a number from 0.001 to 1000000, got \"max\"" },
+        .{ "video.present_fps", "0", "video.present_fps: expected a number from 0.001 to 1000000, or a table of system = number, got 0" },
+        .{ "video.present_fps", "{ snes = 60.1, nes = 'max' }", "video.present_fps.nes: expected a number from 0.001 to 1000000, got \"max\"" },
+        .{ "video.present_fps", "{ default = 0 }", "video.present_fps.default: expected a number from 0.001 to 1000000, got 0" },
+        .{ "video.present_fps", "'max'", "video.present_fps: expected a number from 0.001 to 1000000, or a table of system = number, got \"max\"" },
         .{ "emulation.speed", "'fast'", "emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got \"fast\"" },
         .{ "emulation.speed", "-1", "emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got -1" },
         .{ "emulation.speed", "0/0", "emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got nan" },
@@ -1246,6 +1289,7 @@ test "unknown keys are warnings, with the nearest key" {
         \\  audo = {},
         \\  audio = { volum = 50, step = 30, loudness = 1, [1] = 2 },
         \\  status_line = { game = { centre = {}, left = { 'mode' } } },
+        \\  video = { present_fps = { sness = 60, 30 } },
         \\  newthing = { x = 1 },
         \\  'positional',
         \\}
@@ -1259,6 +1303,8 @@ test "unknown keys are warnings, with the nearest key" {
         "audo: unknown key, ignored (did you mean audio?)",
         "newthing: unknown key, ignored",
         "status_line.game.centre: unknown key, ignored (did you mean center?)",
+        "video.present_fps[1]: unknown key, ignored",
+        "video.present_fps.sness: unknown key, ignored (did you mean snes?)",
     });
     try testing.expectEqual(@as(u8, 30), c.cfg.audio.step);
     try testing.expectEqual(@as(usize, 1), c.cfg.status_line.game.left.len);

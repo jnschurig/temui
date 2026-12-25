@@ -243,10 +243,10 @@ pub fn service(i: *Instance, now: i96) void {
 
 pub fn tick(i: *Instance, now: i96) void {
     i.pinned.assertNotMoved();
+    i.sendFrames(now);
     i.settleSteps(.running);
     i.settleSaves();
     i.settleWatches();
-    i.sendFrames(now);
     i.server.flushRam();
     i.tellClients(now);
 }
@@ -453,6 +453,7 @@ fn sendFrames(i: *Instance, now: i96) void {
         i.shown = seq;
         i.server.newPicture();
     }
+    i.server.game_fps = i.engine.pacer.runningRate();
     if (!i.server.frameDue(now)) return;
     const at_slot: ?proto.ShmFrame = i.publish() catch |err| failed: {
         if (!i.publish_failed) log.warn("no frame events: can't put the frame into shared memory: {s}", .{reason.of(err)});
@@ -2325,8 +2326,8 @@ test "attach: frame events until detached, then the rate can't be set" {
     try c.ask("{\"id\":2,\"cmd\":\"attach\",\"fps\":240}", "{\"id\":2,\"ok\":true,\"result\":{\"fps\":240,\"viewers\":1}}");
     try testing.expectEqual(null, f.i.server.nextDeadline());
 
-    try c.ask("{\"id\":3,\"cmd\":\"step\",\"n\":1}", "{\"id\":3,\"ok\":true,\"result\":{\"frame\":1}}");
-    try c.expect("{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":1,\"width\":256,\"height\":224,\"slot\":0,\"seq\":2}");
+    try c.ask("{\"id\":3,\"cmd\":\"step\",\"n\":1}", "{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":1,\"width\":256,\"height\":224,\"slot\":0,\"seq\":2}");
+    try c.expect("{\"id\":3,\"ok\":true,\"result\":{\"frame\":1}}");
     f.fc.t += 1000 * ms;
     try Fixture.turn(&f);
     try testing.expectEqual(null, f.i.server.nextDeadline());
@@ -2352,6 +2353,27 @@ test "attach: a running game's events keep to the rate, and copy no other frame"
     const last = f.i.published.?.at;
     const copies = (last.seq / 2 - 1) * 2 + last.slot + 1;
     try testing.expect(copies <= 11);
+}
+
+test "attach: at the game's rate every frame is announced in the turn that ran it" {
+    var f: Fixture = undefined;
+    try f.init(.{ .paused = false });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    f.ticking = false;
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"attach\",\"fps\":59.5}}", .{}, "\"ok\":true");
+    if (f.engine.frame_number > 0) try c.expect("\"event\":\"frame\"");
+    for (0..60) |_| {
+        f.fc.t = @max(f.fc.t, f.engine.nextDeadline(f.fc.t).?);
+        f.ticking = true;
+        try Fixture.turn(&f);
+        f.ticking = false;
+        var want: [32]u8 = undefined;
+        try testing.expectEqual(f.engine.frame_number, f.i.published.?.at.frame);
+        try c.expect(try std.mem.print(&want, "\"frame\":{d},", .{f.engine.frame_number}));
+    }
+    try testing.expect(f.engine.frame_number >= 60);
 }
 
 test "without a frame file only inline frames work" {

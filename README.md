@@ -335,7 +335,7 @@ return {
 | `audio.volume` | `"last"` | `"last"`: the volume and mute from the last run. A number 0–100: start there, unmuted (changes are still remembered, for `"last"`) |
 | `audio.step` | `20` | Percent per volume up or down press, 1–100; the volume stops at 0 and 100 |
 | `video.renderer` | `"auto"` | `kitty`, `halfblock`, `ascii` or `auto`; or a table of terminal = renderer with an optional `default`, matched case-insensitively on the terminal's name (XTVERSION, else `TERM_PROGRAM`) |
-| `video.present_fps` | the core's fps | Draw at most this many frames per second |
+| `video.present_fps` | the core's fps | Draw at most this many frames per second: a number, or a table of system = number (`snes`, `nes`, `gb`, `retropad`) with an optional `default`, such as `{ snes = 60.1, nes = 60.1 }` |
 | `emulation.speed` | `1` | Starting speed: a multiple such as `0.25` or `4`, or `"max"` |
 | `status_line.icons` | `"auto"` | `"nerdfont"` (󰕾/󰖁 for the audio), `"ascii"`, or `"auto"`: Nerd Font icons in Ghostty, Rex, kitty 0.36+ and WezTerm, which ship the symbols |
 | `status_line.game`, `status_line.browser` | the layouts shown by `config init` | Component lists for `left`, `center` and `right` (a segment left out keeps its default): `mode`, `flags`, `hint`, `game`, `audio`, `counts`, `detailed_stats`, `basic_stats` |

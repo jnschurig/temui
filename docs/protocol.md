@@ -368,7 +368,7 @@ Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game
 {"id":22,"ok":true,"result":{"fps":60,"viewers":1}}
 ```
 
-`viewers` counts all attached connections, this one included. Viewers don't slow the game down: each has its own rate, and one that is behind gets the newest frame, not all it missed. `unsupported` when there is no shared memory.
+`viewers` counts all attached connections, this one included. Viewers don't slow the game down: each has its own rate, and one that is behind gets the newest frame, not all it missed. A rate of at least 99 % of the game's current one (`core_fps` times the speed) gets every frame, so 60 is enough for a game at 60.1; a lower one, or a game at `max` speed, gets the newest frame when it is due. `unsupported` when there is no shared memory.
 
 ### `set_viewer_fps`
 
@@ -489,7 +489,7 @@ Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#
 
 ### `frame`
 
-The game shows a new frame, and it is in shared memory: the fields are those of `grab_frame`'s `shm` result.
+The game shows a new frame, and it is in shared memory. The event is sent as soon as the frame has run, before the reply to a `step` that ran it. The fields are those of `grab_frame`'s `shm` result.
 
 ```json
 {"event":"frame","transport":"shm","frame":1561,"width":256,"height":224,"slot":1,"seq":2}
@@ -667,8 +667,8 @@ Watching it, and ending it. The `sleep`s keep the sending side open, or the conn
 ```console
 $ { echo '{"id":1,"cmd":"attach","fps":5}'; echo '{"id":2,"cmd":"step","n":1}'; sleep 1; echo '{"id":3,"cmd":"kill","force":true}'; sleep 1; } | ask
 {"id":1,"ok":true,"result":{"fps":5,"viewers":1}}
-{"id":2,"ok":true,"result":{"frame":61}}
 {"event":"frame","transport":"shm","frame":61,"width":256,"height":224,"slot":1,"seq":2}
+{"id":2,"ok":true,"result":{"frame":61}}
 {"id":3,"ok":true,"result":{"frame":61}}
 {"event":"exit","reason":"kill","frame":61}
 ```

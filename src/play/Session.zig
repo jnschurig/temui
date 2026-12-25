@@ -40,6 +40,7 @@ pub const Launch = struct {
     panel_layout: statusline.Layout,
     save_dir: ?[]const u8,
     save_system: layout.System,
+    system: map.System,
     kind: registry.Kind,
     env: *const std.process.Environ.Map,
 };
@@ -49,7 +50,7 @@ pub fn gameConfig(l: Launch, t: *const cli.Tuning, term: *Terminal, level: state
         .core_path = l.core,
         .rom_path = l.rom,
         .speed = t.speed,
-        .present_fps = t.present_fps,
+        .present_fps = t.present_fps.of(l.system),
         .detailed_stats = l.overlay,
         .audio = l.audio,
         .volume_step = t.volume_step,

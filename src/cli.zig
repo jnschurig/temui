@@ -3,6 +3,7 @@ const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
 const Speed = @import("play/Pacer.zig").Speed;
+const PresentFps = @import("config/Config.zig").PresentFps;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
 const Reserved = @import("config/keyname.zig").Reserved;
@@ -88,7 +89,7 @@ pub const SavesCmd = struct {
 
 pub const Tuning = struct {
     speed: Speed = .normal,
-    present_fps: ?f64 = null,
+    present_fps: PresentFps = .{},
     keys: Reserved = .{},
     volume_step: u8 = 20,
     volume: ?u8 = null,
@@ -784,7 +785,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --speed <x>         Starting speed: a multiple such as 0.25 or 4, or max (default 1)
         \\                          (--emulation.speed)
         \\      --present-fps <f>   Draw at most <f> frames per second (default: the core's fps)
-        \\                          (--video.present_fps)
+        \\                          (--video.present_fps; the config can set it per system)
         \\      --overlay           Start with the detailed stats in the status line
         \\      --no-audio          Don't open an audio device (play silently)
         \\      --keyboard <mode>   auto (default), kitty or legacy; ignored on Windows
@@ -1261,7 +1262,7 @@ test "play: required arguments and defaults" {
     try testing.expectEqualStrings("c.so", p.core);
     try testing.expectEqualStrings("g.sfc", p.rom);
     try testing.expect(p.tuning.speed.eql(.normal));
-    try testing.expectEqual(null, p.tuning.present_fps);
+    try testing.expectEqual(null, p.tuning.present_fps.of(p.system));
     try testing.expect(!p.overlay);
     try testing.expect(!p.paused);
     try testing.expectEqual(null, p.duration_s);

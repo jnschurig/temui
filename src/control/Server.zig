@@ -25,6 +25,7 @@ const keep_capacity = 256 * 1024;
 const accept_retry_ns = std.time.ns_per_s;
 const refused_ns = std.time.ns_per_s;
 const poll_interval_ns = std.time.ns_per_ms;
+const same_rate = 0.99;
 
 pub const Ref = struct { slot: u8, number: u32 };
 
@@ -49,6 +50,10 @@ const View = struct {
 
     fn period(v: View) i96 {
         return @trunc(std.time.ns_per_s / v.fps);
+    }
+
+    fn takesEvery(v: View, game_fps: ?f64) bool {
+        return v.fps >= (game_fps orelse return false) * same_rate;
     }
 };
 
@@ -138,10 +143,10 @@ const Client = struct {
         return cl.more and cl.deferred == null and !cl.closing;
     }
 
-    fn eventDue(cl: *const Client, picture: u64) ?i96 {
+    fn eventDue(cl: *const Client, picture: u64, game_fps: ?f64) ?i96 {
         const v = cl.view orelse return null;
         if (picture == 0 or cl.dead or cl.closing or v.seen == picture or cl.event_end > cl.sent) return null;
-        return v.next_ns;
+        return if (v.takesEvery(game_fps)) @min(v.next_ns, 0) else v.next_ns;
     }
 };
 
@@ -154,6 +159,7 @@ refused: [max_refused]?Refused = @splat(null),
 connections: u32 = 0,
 accept_after: ?i96 = null,
 picture: u64 = 0,
+game_fps: ?f64 = null,
 poll_after: i96 = 0,
 arena: std.heap.ArenaAllocator,
 
@@ -207,7 +213,7 @@ pub fn nextDeadline(s: *const Server) ?i96 {
     for (&s.clients) |*slot| {
         const cl = &(slot.* orelse continue);
         if (cl.dead or cl.waiting() or (cl.closing and cl.unsent().len == 0)) return 0;
-        if (cl.eventDue(s.picture)) |t| at = @min(at orelse t, t);
+        if (cl.eventDue(s.picture, s.game_fps)) |t| at = @min(at orelse t, t);
     }
     return at;
 }
@@ -484,18 +490,19 @@ pub fn newPicture(s: *Server) void {
 
 pub fn frameDue(s: *const Server, now_ns: i96) bool {
     for (&s.clients) |*slot| if (slot.*) |*cl| {
-        if (cl.eventDue(s.picture)) |t| if (now_ns >= t) return true;
+        if (cl.eventDue(s.picture, s.game_fps)) |t| if (now_ns >= t) return true;
     };
     return false;
 }
 
 pub fn sendFrame(s: *Server, now_ns: i96, frame: ?proto.ShmFrame) void {
     for (&s.clients) |*slot| if (slot.*) |*cl| {
-        const due = cl.eventDue(s.picture) orelse continue;
+        const due = cl.eventDue(s.picture, s.game_fps) orelse continue;
         if (now_ns < due) continue;
         const v = &cl.view.?;
         v.seen = s.picture;
-        v.next_ns = if (now_ns - due < v.period()) due + v.period() else now_ns + v.period();
+        const on_time = !v.takesEvery(s.game_fps) and now_ns - due < v.period();
+        v.next_ns = v.period() + if (on_time) due else now_ns;
         s.queueEvent(cl, .{ .frame = frame orelse continue });
         cl.event_end = cl.queuedEnd();
     };
@@ -968,6 +975,59 @@ test "frame events: at most the rate asked for, and one per picture" {
     try testing.expect(!f.server.attached(ref));
     try testing.expect(!f.server.setFps(ref, 10, f.now));
     try testing.expect(!f.server.frameDue(f.now + std.time.ns_per_s));
+}
+
+test "a client at the game's rate or above gets every frame, whenever it attached" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    try sendAttach(&a, "60");
+    const ref = f.refOf(a.number);
+    const ntsc = 60.09881389744051;
+    const frames = 300;
+    for ([_]struct { fps: f64, game_fps: ?f64, ran_fps: f64, every: bool }{
+        .{ .fps = ntsc, .game_fps = ntsc, .ran_fps = ntsc, .every = true },
+        .{ .fps = 60, .game_fps = ntsc, .ran_fps = ntsc, .every = true },
+        .{ .fps = 240, .game_fps = ntsc, .ran_fps = ntsc, .every = true },
+        .{ .fps = 60, .game_fps = ntsc / 2.0, .ran_fps = ntsc / 2.0, .every = true },
+        .{ .fps = 59, .game_fps = ntsc, .ran_fps = ntsc, .every = false },
+        .{ .fps = 30, .game_fps = ntsc, .ran_fps = ntsc, .every = false },
+        .{ .fps = 60, .game_fps = ntsc * 2.0, .ran_fps = ntsc * 2.0, .every = false },
+        .{ .fps = 60, .game_fps = null, .ran_fps = 2000, .every = false },
+    }) |case| for (0..8) |phase| {
+        errdefer std.debug.print("{any}, phase {d}\n", .{ case, phase });
+        const frame_ns = std.time.ns_per_s / case.ran_fps;
+        const start = f.now + std.time.ns_per_s;
+        f.server.game_fps = case.game_fps;
+        f.server.detach(ref);
+        f.server.attach(ref, case.fps, start - @as(i96, @trunc(frame_ns * @as(f64, @floatFromInt(phase)) / 8)));
+        var sent: usize = 0;
+        for (0..frames) |n| {
+            f.now = start + @as(i96, @trunc(frame_ns * @as(f64, @floatFromInt(n))));
+            f.server.newPicture();
+            const due = f.server.frameDue(f.now);
+            try testing.expectEqual(due, f.server.nextDeadline().? <= f.now);
+            if (!due) continue;
+            f.server.sendFrame(f.now, testFrame(n));
+            try a.expect("\"event\":\"frame\"");
+            sent += 1;
+        }
+        const limited: usize = @trunc(frames * case.fps / case.ran_fps);
+        if (case.every) try testing.expectEqual(frames, sent) else try testing.expect(sent < frames and sent + 1 >= limited and sent <= limited + 2);
+    };
+
+    f.server.game_fps = ntsc;
+    for (0..frames) |n| {
+        f.now += std.time.ns_per_s / 61;
+        f.server.newPicture();
+        f.server.sendFrame(f.now, testFrame(n));
+        try a.expect("\"event\":\"frame\"");
+    }
+    f.server.game_fps = ntsc * 2.0;
+    f.server.newPicture();
+    try testing.expectEqual(f.now + std.time.ns_per_s / 60, f.server.nextDeadline().?);
 }
 
 test "no frame event before the first picture, or for one that can't be had" {

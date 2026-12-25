@@ -52,6 +52,7 @@ pub fn run(
         .panel_layout = opts.status_line.browser,
         .save_dir = save_dir,
         .save_system = p.save_system,
+        .system = p.system,
         .kind = .play,
         .env = env,
     }, &p.tuning, &term, level);

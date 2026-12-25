@@ -467,7 +467,7 @@ test "applyTo: play and the browser get speed, present fps, mode key, quick keys
     defer f.deinit();
     try f.d.write("temui/config.lua",
         \\return {
-        \\  emulation = { speed = 2 }, video = { present_fps = 30, renderer = { wezterm = 'halfblock', default = 'ascii' } },
+        \\  emulation = { speed = 2 }, video = { present_fps = { default = 30, snes = 60.1 }, renderer = { wezterm = 'halfblock', default = 'ascii' } },
         \\  input = { mode_key = 'ctrl-g', quick_save = 'f5', quick_load = 'f9' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
         \\  roms = { dir = '/r/roms', open_last = true },
         \\}
@@ -479,7 +479,8 @@ test "applyTo: play and the browser get speed, present fps, mode key, quick keys
         applyTo(&r, &opts);
         for ([_]cli.Tuning{ opts.play.tuning, opts.browse.tuning }) |t| {
             try testing.expect(t.speed.eql(.{ .x = 2 }));
-            try testing.expectEqual(@as(?f64, 30), t.present_fps);
+            try testing.expectEqual(@as(?f64, 60.1), t.present_fps.of(.snes));
+            try testing.expectEqual(@as(?f64, 30), t.present_fps.of(.nes));
             try testing.expect(t.keys.mode_key.eql(.{ .ctrl = 'g' }));
             try testing.expect(t.keys.quick_save.eql(.{ .function = 5 }));
             try testing.expect(t.keys.quick_load.eql(.{ .function = 9 }));
