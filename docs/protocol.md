@@ -424,7 +424,7 @@ Before the first frame it is `invalid_state`. `shm` is `unsupported` when `info`
 
 ### `attach`
 
-Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game shows a new frame, at most `fps` times a second (0.001 to 240), and an [`exit` event](#exit) when the instance ends. Attaching again changes the rate.
+Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game shows a new frame, at most `fps` times a second (0.001 to 240), and an [`exit` event](#exit) when the instance ends. The first event comes right away with the current picture, if there is one, so a paused game can be shown too. Attaching again changes the rate.
 
 ```json
 {"id":28,"cmd":"attach","fps":60}

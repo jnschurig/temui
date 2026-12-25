@@ -146,50 +146,8 @@ const wait = @import("../testing/wait.zig");
 const logs = @import("../testing/logs.zig");
 const Instances = @import("../testing/Instances.zig");
 const Peer = @import("../testing/Peer.zig");
-const Events = @import("../play/Events.zig");
+const Driven = @import("../testing/Driven.zig");
 const rom = @import("test_options").testcore_rom;
-
-const Driven = struct {
-    r: *Remote,
-    ev: Events,
-
-    fn init(r: *Remote) !Driven {
-        return .{ .r = r, .ev = try .init(testing.io, .{ .in = null, .out = undefined, .link = &r.link }) };
-    }
-
-    fn next(d: *Driven) !Event {
-        const patience: wait.Deadline = .start(testing.io, "an event from the session");
-        while (true) {
-            if (try d.r.next()) |e| return e;
-            if (patience.expired()) return error.TestTimeout;
-            const w = try d.ev.wait(patience.at.nanoseconds);
-            if (w.link) d.r.link.service(Io.Clock.awake.now(testing.io).nanoseconds);
-        }
-    }
-
-    fn until(d: *Driven, comptime tag: std.meta.Tag(Event)) !@FieldType(Event, @tagName(tag)) {
-        while (true) switch (try d.next()) {
-            tag => |v| return v,
-            .ended => |end| {
-                std.debug.print("ended while waiting for {t}: {any}\n", .{ tag, end });
-                return error.TestUnexpectedResult;
-            },
-            else => {},
-        };
-    }
-
-    fn reply(d: *Driven, args: proto.Args) !Link.Reply.Result {
-        const ticket = try d.r.ask(args);
-        while (true) {
-            const got = try d.until(.reply);
-            if (got.ticket == ticket) return got.result;
-        }
-    }
-
-    fn untilStatus(d: *Driven, comptime field: []const u8, want: @FieldType(proto.Status, field)) !void {
-        while (!std.meta.eql(@field(d.r.status.?, field), want)) _ = try d.until(.status);
-    }
-};
 
 test "a player's client of a real session, from joining to the end of it" {
     var in: Instances = try .init();
@@ -202,7 +160,7 @@ test "a player's client of a real session, from joining to the end of it" {
     var r: Remote = try .open(testing.allocator, &entries.entries[0].meta, true, wait.default_timeout, Io.Clock.awake.now(testing.io).nanoseconds);
     defer r.deinit();
     var d: Driven = try .init(&r);
-    defer d.ev.deinit();
+    defer d.deinit();
     try d.until(.ready);
     try testing.expectEqualStrings(&id, r.session.id);
     try testing.expectEqualStrings("mine", r.session.name.?);

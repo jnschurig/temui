@@ -476,6 +476,7 @@ test {
     _ = @import("play/Events.zig");
     _ = @import("client/Link.zig");
     _ = @import("client/Remote.zig");
+    _ = @import("client/Picture.zig");
     _ = @import("control/sock.zig");
     _ = @import("control/rundir.zig");
     _ = @import("control/registry.zig");

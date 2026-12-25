@@ -363,7 +363,7 @@ test "a connection that is lost, after its exit event or without one" {
         if (exits) try testing.expectEqual(End{ .exit = .{ .reason = .frame_limit, .frame = 8 } }, end) else try testing.expectEqual(End.lost, end);
         try testing.expectEqual(null, try f.l.next());
         try testing.expectEqual(null, f.l.nextDeadline());
-        try testing.expectEqual(null, f.l.pollFd());
+        if (is_windows) try testing.expectEqual(null, f.l.waitEvent()) else try testing.expectEqual(null, f.l.pollFd());
         _ = try f.l.request(.{ .pause = .{} });
         try testing.expectEqual(0, f.l.unsent());
     }

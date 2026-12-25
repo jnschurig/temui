@@ -34,7 +34,7 @@ pub const Output = struct {
 };
 
 pub const Config = struct {
-    present_fps: f64,
+    present_fps: ?f64,
     detailed_stats: bool = false,
     window: caps.WinSize,
     layout: statusline.Layout = statusline.default_layout,
@@ -45,7 +45,7 @@ pub const Source = struct {
     frame: Renderer.Frame,
     seq: u64,
     aspect: ?f32,
-    on_schedule: bool,
+    on_schedule: bool = true,
     status: stats_line.State,
     view: Modes.View,
     game: []const u8 = "",
@@ -123,7 +123,7 @@ rect: Rect,
 status_row: ?u32,
 window_cols: u32,
 cell_px: caps.CellPx,
-period_ns: i96,
+period_ns: ?i96,
 next_present_ns: i96,
 presented_seq: u64 = 0,
 force: bool = true,
@@ -144,7 +144,7 @@ dim_buf: std.ArrayList(u8) = .empty,
 buf: std.Io.Writer.Allocating,
 
 pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: time.Clock, output: Output, cfg: Config) !Viewer {
-    std.debug.assert(cfg.present_fps > 0);
+    if (cfg.present_fps) |fps| std.debug.assert(fps > 0);
     var v: Viewer = .{
         .gpa = gpa,
         .renderer = try .init(gpa, io, choice, .{}),
@@ -155,7 +155,7 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: time
         .status_row = undefined,
         .window_cols = undefined,
         .cell_px = choice.cell_px,
-        .period_ns = @intFromFloat(@max(1, @round(std.time.ns_per_s / cfg.present_fps))),
+        .period_ns = if (cfg.present_fps) |fps| periodOf(fps) else null,
         .next_present_ns = clock.now(),
         .detailed_stats = cfg.detailed_stats,
         .status_layout = cfg.layout,
@@ -165,6 +165,10 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, choice: caps.Choice, clock: time
     };
     v.setWindow(cfg.window);
     return v;
+}
+
+pub fn periodOf(fps: f64) i96 {
+    return @intFromFloat(@max(1, @round(std.time.ns_per_s / fps)));
 }
 
 const MenuText = struct {
@@ -258,14 +262,16 @@ fn setWindow(v: *Viewer, ws: caps.WinSize) void {
 fn shouldPresent(p: struct {
     now: i96,
     next_present_ns: i96,
-    period_ns: i96,
+    period_ns: ?i96,
     new_frame: bool,
     on_schedule: bool,
     forced: bool,
 }) bool {
     if (p.forced) return true;
-    if (!p.new_frame or p.now < p.next_present_ns) return false;
-    return p.on_schedule or p.now - p.next_present_ns >= p.period_ns;
+    if (!p.new_frame) return false;
+    const period = p.period_ns orelse return true;
+    if (p.now < p.next_present_ns) return false;
+    return p.on_schedule or p.now - p.next_present_ns >= period;
 }
 
 pub fn nextPresent(next_ns: i96, now: i96, period_ns: i96) i96 {
@@ -276,7 +282,7 @@ pub fn nextPresent(next_ns: i96, now: i96, period_ns: i96) i96 {
 pub fn nextDeadline(v: *const Viewer, src_seq: u64, now: i96) ?i96 {
     if (v.force) return now;
     return time.earliest(
-        if (src_seq != v.presented_seq) v.next_present_ns else null,
+        if (src_seq == v.presented_seq) null else if (v.period_ns == null) now else v.next_present_ns,
         if (v.status_row != null) v.next_status_ns else null,
     );
 }
@@ -375,7 +381,7 @@ pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
             stats.presented(now);
         }
         v.presented_seq = src.seq;
-        v.next_present_ns = nextPresent(v.next_present_ns, now, v.period_ns);
+        if (v.period_ns) |period| v.next_present_ns = nextPresent(v.next_present_ns, now, period);
         v.force = false;
     }
     if (layers_changed) {
@@ -489,6 +495,11 @@ test "present rule" {
     try testing.expect(P.at(150, true, false, false));
     try testing.expect(!P.at(500, false, false, false));
     try testing.expect(P.at(0, false, false, true));
+}
+
+test "without a rate every new frame is presented when it arrives" {
+    for ([_]bool{ false, true }) |new_frame|
+        try testing.expectEqual(new_frame, shouldPresent(.{ .now = 0, .next_present_ns = 100, .period_ns = null, .new_frame = new_frame, .on_schedule = false, .forced = false }));
 }
 
 test "a core that can't keep up is still presented" {
