@@ -478,6 +478,7 @@ test {
     _ = @import("control/LineBuf.zig");
     _ = @import("control/proto.zig");
     _ = @import("control/InputQueue.zig");
+    _ = @import("control/Players.zig");
     _ = @import("control/frame_shm.zig");
     _ = @import("control/Server.zig");
     _ = @import("control/Watch.zig");
