@@ -101,6 +101,7 @@ const Client = struct {
     ram_unflushed: bool = false,
     view: ?View = null,
     watching: bool = false,
+    joined: bool = false,
     eof: bool = false,
     closing: bool = false,
     dead: bool = false,
@@ -313,6 +314,7 @@ fn serve(s: *Server, i: usize, handler: Handler) void {
                 cl.eof = true;
                 cl.view = null;
                 cl.watching = false;
+                cl.joined = false;
                 break;
             },
         }
@@ -405,6 +407,24 @@ pub fn viewers(s: *const Server) u32 {
     return n;
 }
 
+pub fn setJoined(s: *Server, ref: Ref, joined: bool) void {
+    const cl = s.find(ref) orelse return;
+    cl.joined = joined and !cl.eof;
+}
+
+pub fn takesStatus(s: *const Server, ref: Ref) bool {
+    const cl = if (s.clients[ref.slot]) |*cl| cl else return false;
+    return cl.number == ref.number and cl.joined and !cl.dead and !cl.closing and cl.unsent().len == 0;
+}
+
+pub fn sendStatus(s: *Server, ref: Ref, status: proto.Status) void {
+    if (s.takesStatus(ref)) s.queueEvent(s.find(ref).?, .{ .status = status });
+}
+
+pub fn flushAll(s: *Server) void {
+    for (&s.clients) |*slot| if (slot.*) |*cl| cl.flush(s.gpa);
+}
+
 pub fn watch(s: *Server, ref: Ref) void {
     const cl = s.find(ref) orelse return;
     if (!cl.eof) cl.watching = true;
@@ -483,7 +503,7 @@ pub fn sendFrame(s: *Server, now_ns: i96, frame: ?proto.ShmFrame) void {
 
 pub fn farewell(s: *Server, io: Io, exit: proto.Exit, patience: Io.Duration) void {
     for (&s.clients) |*slot| if (slot.*) |*cl| {
-        if ((cl.view != null or cl.watching) and !cl.dead and !cl.closing) s.queueEvent(cl, .{ .exit = exit });
+        if ((cl.view != null or cl.watching or cl.joined) and !cl.dead and !cl.closing) s.queueEvent(cl, .{ .exit = exit });
     };
     const give_up = Io.Clock.awake.now(io).addDuration(patience).nanoseconds;
     while (true) {

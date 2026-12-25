@@ -666,6 +666,8 @@ pub const Info = struct {
     persist: ?[]const u8,
     spaces: []const SpaceInfo,
     transports: []const []const u8,
+    aspect_ratio: ?f64 = null,
+    core_fps: ?f64 = null,
 };
 
 pub const ShmFrame = struct {
@@ -728,7 +730,7 @@ pub const Result = union(Command) {
     set_viewer_fps: Viewing,
     detach: struct { viewers: u32 },
     kill: At,
-    join: struct { mode: ?Mode, paused: bool, clients: u32 },
+    join: struct { mode: ?Mode, paused: bool, clients: u32, aspect_ratio: ?f64 = null, core_fps: ?f64 = null },
     leave: struct { ended: bool, clients: u32 },
     set_mode: struct { mode: Mode, paused: bool },
     hold: At,
@@ -748,12 +750,33 @@ pub const ExitReason = enum {
     @"error",
 };
 
-pub const EventKind = enum { frame, ram, exit };
+pub const EventKind = enum { frame, ram, status, exit };
 
 pub const Event = union(EventKind) {
     frame: ShmFrame,
     ram: Ram,
+    status: Status,
     exit: Exit,
+};
+
+pub const Status = struct {
+    mode: ?Mode = null,
+    paused: bool,
+    paused_by: ?PausedBy = null,
+    speed: Speed,
+    aspect_ratio: ?f64 = null,
+    core_fps: f64,
+    clients: u32,
+    panel_elsewhere: bool,
+    sound: ?SoundPlace = null,
+    saving: ?Saving = null,
+    notice: ?[]const u8 = null,
+    stats: Stats,
+
+    pub const PausedBy = enum { panel, mode, pause };
+    pub const SoundPlace = enum { here, elsewhere };
+    pub const Saving = struct { sram: ?bool = null, state: bool };
+    pub const Stats = struct { frame: u64, fps: f64, rebases: u64 };
 };
 
 pub const Ram = struct {
@@ -798,7 +821,10 @@ pub fn writeEvent(w: *Io.Writer, e: Event) Io.Writer.Error!void {
     try jw.objectField("event");
     try jw.write(@tagName(e));
     switch (e) {
-        inline else => |v| try writeFields(&jw, v),
+        inline else => |v| inline for (@typeInfo(@TypeOf(v)).@"struct".field_names) |name| {
+            try jw.objectField(name);
+            try jw.write(@field(v, name));
+        },
     }
     try jw.endObject();
     try w.writeByte('\n');
@@ -1172,7 +1198,9 @@ test "every command's reply: its wire form, and back" {
             .persist = null,
             .spaces = &spaces,
             .transports = &.{ "shm", "inline" },
-        } }, "{\"id\":\"abcdef\",\"name\":\"bot\",\"pid\":9,\"kind\":\"run\",\"detached\":true,\"playable\":true,\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":\"snes\",\"frame\":300,\"frame_limit\":600,\"progress\":0.5,\"paused\":false,\"covered\":false,\"speed\":\"max\",\"fps\":59.5,\"uptime\":5,\"viewers\":1,\"you_attached\":true,\"persist\":null,\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}],\"transports\":[\"shm\",\"inline\"]}" },
+            .aspect_ratio = 1.25,
+            .core_fps = 60.1,
+        } }, "{\"id\":\"abcdef\",\"name\":\"bot\",\"pid\":9,\"kind\":\"run\",\"detached\":true,\"playable\":true,\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":\"snes\",\"frame\":300,\"frame_limit\":600,\"progress\":0.5,\"paused\":false,\"covered\":false,\"speed\":\"max\",\"fps\":59.5,\"uptime\":5,\"viewers\":1,\"you_attached\":true,\"persist\":null,\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}],\"transports\":[\"shm\",\"inline\"],\"aspect_ratio\":1.25,\"core_fps\":60.1}" },
         .{ .{ .pause = .{ .frame = 1 } }, "{\"frame\":1}" },
         .{ .{ .@"resume" = .{ .frame = 1 } }, "{\"frame\":1}" },
         .{ .{ .step = .{ .frame = 61 } }, "{\"frame\":61}" },
@@ -1194,8 +1222,8 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .set_viewer_fps = .{ .fps = 10, .viewers = 1 } }, "{\"fps\":10,\"viewers\":1}" },
         .{ .{ .detach = .{ .viewers = 0 } }, "{\"viewers\":0}" },
         .{ .{ .kill = .{ .frame = 99 } }, "{\"frame\":99}" },
-        .{ .{ .join = .{ .mode = .game, .paused = false, .clients = 2 } }, "{\"mode\":\"game\",\"paused\":false,\"clients\":2}" },
-        .{ .{ .join = .{ .mode = null, .paused = true, .clients = 1 } }, "{\"mode\":null,\"paused\":true,\"clients\":1}" },
+        .{ .{ .join = .{ .mode = .game, .paused = false, .clients = 2, .aspect_ratio = 1.25, .core_fps = 60.1 } }, "{\"mode\":\"game\",\"paused\":false,\"clients\":2,\"aspect_ratio\":1.25,\"core_fps\":60.1}" },
+        .{ .{ .join = .{ .mode = null, .paused = true, .clients = 1 } }, "{\"mode\":null,\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":null}" },
         .{ .{ .leave = .{ .ended = true, .clients = 0 } }, "{\"ended\":true,\"clients\":0}" },
         .{ .{ .set_mode = .{ .mode = .tui, .paused = true } }, "{\"mode\":\"tui\",\"paused\":true}" },
         .{ .{ .hold = .{ .frame = 100 } }, "{\"frame\":100}" },
@@ -1250,6 +1278,21 @@ test "events: their wire form, and back" {
     for ([_]struct { Event, []const u8 }{
         .{ .{ .frame = test_shm }, "{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":60,\"width\":256,\"height\":224,\"slot\":1,\"seq\":12}\n" },
         .{ .{ .ram = .{ .frame = 61, .skipped = 2, .data = &.{ .{ .bytes = "\x00\x01" }, null } } }, "{\"event\":\"ram\",\"frame\":61,\"skipped\":2,\"data\":[\"AAE=\",null]}\n" },
+        .{ .{ .status = .{
+            .mode = .tui,
+            .paused = true,
+            .paused_by = .mode,
+            .speed = .{ .value = .{ .x = 2 } },
+            .aspect_ratio = 1.25,
+            .core_fps = 60.1,
+            .clients = 2,
+            .panel_elsewhere = false,
+            .sound = .elsewhere,
+            .saving = .{ .sram = true, .state = false },
+            .notice = "Saved slot 3",
+            .stats = .{ .frame = 61, .fps = 59.5, .rebases = 1 },
+        } }, "{\"event\":\"status\",\"mode\":\"tui\",\"paused\":true,\"paused_by\":\"mode\",\"speed\":2,\"aspect_ratio\":1.25,\"core_fps\":60.1,\"clients\":2,\"panel_elsewhere\":false,\"sound\":\"elsewhere\",\"saving\":{\"sram\":true,\"state\":false},\"notice\":\"Saved slot 3\",\"stats\":{\"frame\":61,\"fps\":59.5,\"rebases\":1}}\n" },
+        .{ .{ .status = .{ .paused = false, .speed = .{ .value = .max }, .core_fps = 60, .clients = 1, .panel_elsewhere = false, .stats = .{ .frame = 0, .fps = 0, .rebases = 0 } } }, "{\"event\":\"status\",\"mode\":null,\"paused\":false,\"paused_by\":null,\"speed\":\"max\",\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false,\"sound\":null,\"saving\":null,\"notice\":null,\"stats\":{\"frame\":0,\"fps\":0,\"rebases\":0}}\n" },
         .{ .{ .exit = .{ .reason = .frame_limit, .frame = 600 } }, "{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":600}\n" },
         .{ .{ .exit = .{ .reason = .@"error", .frame = 0 } }, "{\"event\":\"exit\",\"reason\":\"error\",\"frame\":0}\n" },
     }) |c| {

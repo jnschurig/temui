@@ -67,6 +67,14 @@ const Watching = struct {
     watch: Watch,
 };
 
+const Told = struct {
+    from: Server.Ref,
+    status: ?proto.Status = null,
+    stats_at: i96 = 0,
+    notices: u32,
+};
+
+const stats_period_ns = 250 * std.time.ns_per_ms;
 const inline_overhead = 1024;
 
 pinned: Pinned = .{},
@@ -88,6 +96,9 @@ takes_clients: bool,
 steps: [Server.max_clients]?Step = @splat(null),
 state_saves: [Server.max_clients]?Save = @splat(null),
 watches: [Server.max_clients]?Watching = @splat(null),
+told: [Server.max_clients]?Told = @splat(null),
+notice: term_text.Message(256) = .{},
+notices: u32 = 0,
 last_token: GameSaves.Token = 0,
 shown: u64 = 0,
 published: ?struct { seq: u64, at: proto.ShmFrame } = null,
@@ -194,6 +205,13 @@ fn utf8(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(s)});
 }
 
+pub fn beginEnding(i: *Instance) void {
+    if (i.meta.ending) return;
+    i.server.flushAll();
+    i.meta.ending = true;
+    i.claim.republish(i.gpa, i.meta) catch |err| log.warn("instance {s}: can't mark its entry as ending: {s}", .{ i.meta.id, reason.of(err) });
+}
+
 pub fn stop(i: *Instance, why: proto.ExitReason) void {
     i.pinned.assertNotMoved();
     i.settleSteps(.exiting);
@@ -230,6 +248,67 @@ pub fn tick(i: *Instance, now: i96) void {
     i.settleWatches();
     i.sendFrames(now);
     i.server.flushRam();
+    i.tellClients(now);
+}
+
+pub fn nextDeadline(i: *const Instance) ?i96 {
+    const e = i.engine;
+    var at_ns: ?i96 = null;
+    for (i.told) |slot| if (slot) |t| {
+        const old = t.status orelse continue;
+        if (!i.server.takesStatus(t.from)) continue;
+        if (e.paused() and old.stats.frame == e.frame_number and old.stats.fps == 0) continue;
+        at_ns = @min(at_ns orelse t.stats_at, t.stats_at);
+    };
+    return at_ns;
+}
+
+fn tellClients(i: *Instance, now: i96) void {
+    if (!i.takes_clients) return;
+    if (i.saves.notice.take()) |n| {
+        i.notice.set("{f}", .{std.unicode.fmtUtf8(n)});
+        i.notices +%= 1;
+    }
+    for (&i.told) |*slot| if (slot.*) |*t| {
+        if (!i.players.has(t.from)) {
+            slot.* = null;
+            continue;
+        }
+        if (!i.server.takesStatus(t.from)) continue;
+        var new = i.status(t.from, now);
+        const noticed = t.notices != i.notices;
+        if (t.status) |old| {
+            var but_stats = new;
+            but_stats.stats = old.stats;
+            const stats_due = now >= t.stats_at and !std.meta.eql(new.stats, old.stats);
+            if (!noticed and !stats_due and std.meta.eql(but_stats, old)) continue;
+        }
+        t.* = .{ .from = t.from, .status = new, .stats_at = now + stats_period_ns, .notices = i.notices };
+        if (noticed) new.notice = i.notice.message();
+        i.server.sendStatus(t.from, new);
+    };
+}
+
+fn status(i: *const Instance, to: Server.Ref, now: i96) proto.Status {
+    const e = i.engine;
+    const p = &i.players;
+    return .{
+        .mode = i.mode(),
+        .paused = e.paused(),
+        .paused_by = if (!e.paused()) null else if (i.covered) .panel else p.pausedBy() orelse .pause,
+        .speed = .{ .value = e.speed() },
+        .aspect_ratio = e.aspect(),
+        .core_fps = e.pacer.fps,
+        .clients = p.count(),
+        .panel_elsewhere = p.panelElsewhere(to),
+        .sound = if (p.soundOwner()) |owner| if (std.meta.eql(owner, to)) .here else .elsewhere else null,
+        .saving = if (i.saves.automatic()) |a| .{ .sram = a.sram, .state = a.state } else null,
+        .stats = .{ .frame = e.frame_number, .fps = e.stats().rates(now).emulated_fps, .rebases = e.stats().rebases },
+    };
+}
+
+fn mode(i: *const Instance) ?proto.Mode {
+    return if (i.players.playable) i.players.mode else null;
 }
 
 pub fn setCovered(i: *Instance, covered: bool, now: i96) void {
@@ -464,11 +543,16 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             if (!i.takes_clients) return refuse(.unsupported, "this game runs in its player's terminal, so it can't be joined");
             i.players.join(from, a.can_play) catch return refuse(.invalid_state, "the instance is ending");
             log.info("client {d} joined; {d} now", .{ from.number, i.players.count() });
+            i.server.setJoined(from, true);
+            const known = if (i.told[from.slot]) |t| t.from.number == from.number else false;
+            if (!known) i.told[from.slot] = .{ .from = from, .notices = i.notices };
             i.followPlayers();
             return .{ .ok = .{ .join = .{
-                .mode = if (i.players.playable) i.players.mode else null,
+                .mode = i.mode(),
                 .paused = e.paused(),
                 .clients = i.players.count(),
+                .aspect_ratio = e.aspect(),
+                .core_fps = e.pacer.fps,
             } } };
         },
         .leave => |a| {
@@ -476,7 +560,7 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             if (left == .not_joined) return refusePlay(error.NotJoined);
             log.info("client {d} left; {d} still here", .{ from.number, i.players.count() });
             i.followPlayers();
-            if (left == .session_ends) i.hooks.endFn(i.hooks.ctx, .quit);
+            if (left == .session_ends) i.hooks.endFn(i.hooks.ctx, .quit) else i.server.setJoined(from, false);
             return .{ .ok = .{ .leave = .{ .ended = left == .session_ends, .clients = i.players.count() } } };
         },
         .set_mode => |a| {
@@ -695,6 +779,8 @@ fn info(i: *Instance, arena: Allocator, from: Server.Ref) Allocator.Error!proto.
         .persist = if (i.saves.saveDir()) |d| try utf8(arena, d) else null,
         .spaces = try i.spaceSizes(arena),
         .transports = if (i.shm != null) &.{ "shm", "inline" } else &.{"inline"},
+        .aspect_ratio = e.aspect(),
+        .core_fps = e.pacer.fps,
     };
 }
 
@@ -948,6 +1034,7 @@ test "info" {
         .persist = null,
         .spaces = &.{ .{ .space = "save_ram", .size = testcore.sram_size }, .{ .space = "system_ram", .size = testcore.ram_size }, .{ .space = "rom", .size = host.rom().?.len }, .{ .space = "bus", .size = 0x1000000 } },
         .transports = &.{ "shm", "inline" },
+        .core_fps = testcore.fps,
     };
     try testing.expectEqualDeep(want, got);
 
@@ -1162,12 +1249,12 @@ test "join and leave: the count, and the last one that leaves for good ends the 
     var b = try f.client();
     defer b.close();
     try a.ask("{\"id\":1,\"cmd\":\"leave\",\"end\":true}", "{\"id\":1," ++ not_joined);
-    try a.ask("{\"id\":2,\"cmd\":\"join\"}", "{\"id\":2,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1}}");
-    try b.ask("{\"id\":1,\"cmd\":\"join\",\"can_play\":false}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":2}}");
+    try a.ask("{\"id\":2,\"cmd\":\"join\"}", "{\"id\":2,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
+    try b.ask("{\"id\":1,\"cmd\":\"join\",\"can_play\":false}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":2,\"aspect_ratio\":null,\"core_fps\":60}}");
     try a.ask("{\"id\":3,\"cmd\":\"leave\",\"end\":true}", "{\"id\":3,\"ok\":true,\"result\":{\"ended\":false,\"clients\":1}}");
     try b.ask("{\"id\":2,\"cmd\":\"leave\"}", "{\"id\":2,\"ok\":true,\"result\":{\"ended\":false,\"clients\":0}}");
     try testing.expectEqual(0, f.quits);
-    try a.ask("{\"id\":4,\"cmd\":\"join\"}", "{\"id\":4,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1}}");
+    try a.ask("{\"id\":4,\"cmd\":\"join\"}", "{\"id\":4,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
     try a.ask("{\"id\":5,\"cmd\":\"leave\",\"end\":true}", "{\"id\":5,\"ok\":true,\"result\":{\"ended\":true,\"clients\":0}}");
     try testing.expectEqual(1, f.quits);
     try testing.expectEqual(0, f.kills);
@@ -1305,6 +1392,153 @@ test "panel: covers the game until it closes or its client is gone" {
     try testing.expect(!f.engine.paused() and !f.i.isCovered());
 }
 
+const event_start = "{\"event\":\"status\",";
+const told_paused = event_start ++ "\"mode\":\"game\",\"paused\":true,\"paused_by\":\"pause\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":false,\"state\":false},\"notice\":null,\"stats\":{\"frame\":0,\"fps\":0,\"rebases\":0}}";
+
+test "status: sent to a client that joins, and then on every change, to clients only" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var script = try f.client();
+    defer script.close();
+    script.statuses = true;
+    try script.send("{\"id\":1,\"cmd\":\"attach\",\"fps\":60}\n");
+    try script.expect("\"ok\":true");
+    var a = try joined(&f);
+    a.statuses = true;
+    try testing.expectEqualStrings(told_paused, (try a.line()).?);
+    try a.ask("{\"id\":1,\"cmd\":\"join\"}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
+
+    var b = try joined(&f);
+    b.statuses = true;
+    try b.expect("\"clients\":2,\"panel_elsewhere\":false");
+    try a.expect("\"clients\":2,\"panel_elsewhere\":false");
+    try b.send("{\"id\":1,\"cmd\":\"panel\",\"open\":true}\n");
+    try b.expect("\"ok\":true");
+    try b.expect("\"paused_by\":\"panel\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":2,\"panel_elsewhere\":false");
+    try a.expect("\"paused_by\":\"panel\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":2,\"panel_elsewhere\":true");
+    b.close();
+    try a.expect("\"paused_by\":\"pause\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false");
+
+    f.ticking = false;
+    try script.send("{\"id\":2,\"cmd\":\"set_speed\",\"speed\":\"max\"}\n");
+    try script.expect("\"ok\":true");
+    try a.expect("\"speed\":\"max\"");
+    try script.send("{\"id\":3,\"cmd\":\"resume\"}\n");
+    try script.expect("\"ok\":true");
+    try a.expect("\"paused\":false,\"paused_by\":null");
+    try a.send("{\"id\":2,\"cmd\":\"set_mode\",\"mode\":\"tui\"}\n");
+    try a.expect("\"ok\":true");
+    try a.expect("\"mode\":\"tui\",\"paused\":true,\"paused_by\":\"mode\"");
+    try a.send("{\"id\":3,\"cmd\":\"leave\"}\n{\"id\":4,\"cmd\":\"set_speed\",\"speed\":1}\n");
+    try a.expect("\"ended\":false");
+    try a.expect("{\"id\":4,");
+    a.close();
+}
+
+test "status: a notice reaches every client once, and not one that joins later" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .saves = .on });
+    defer f.deinit();
+    f.notice.set("old news", .{});
+    f.i.tick(f.fc.t);
+    var a = try joined(&f);
+    defer a.close();
+    var b = try joined(&f);
+    defer b.close();
+    a.statuses = true;
+    b.statuses = true;
+    try a.expect("\"saving\":{\"sram\":true,\"state\":true},\"notice\":null");
+    try a.expect("\"clients\":2");
+    try b.expect("\"clients\":2");
+    f.notice.set("a\xffb", .{});
+    for ([_]*Client{ &a, &b }) |c| try c.expect("\"notice\":\"a\u{FFFD}b\"");
+    var late = try joined(&f);
+    defer late.close();
+    late.statuses = true;
+    try late.expect("\"notice\":null");
+    try a.expect("\"clients\":3,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":true,\"state\":true},\"notice\":null");
+}
+
+test "status: statistics alone come at most 4 times a second, and stop with a paused game" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.fc.per_read = 0;
+    var c = try joined(&f);
+    defer c.close();
+    const told = &f.i.told[0].?;
+    const begin = f.fc.t;
+    var sent: usize = 0;
+    var last = told.stats_at;
+    while (f.fc.t < begin + 2 * std.time.ns_per_s) {
+        f.fc.t += 10 * ms;
+        try Fixture.turn(&f);
+        if (told.stats_at == last) continue;
+        try testing.expect(told.stats_at >= last + stats_period_ns);
+        last = told.stats_at;
+        sent += 1;
+    }
+    try testing.expectEqual(8, sent);
+    try testing.expectEqual(told.stats_at, f.i.nextDeadline().?);
+
+    try c.send("{\"id\":1,\"cmd\":\"pause\"}\n");
+    try c.expect("\"ok\":true");
+    while (f.i.nextDeadline()) |t| {
+        try testing.expect(t < f.fc.t + 2 * std.time.ns_per_s);
+        f.fc.t = @max(f.fc.t, t);
+        try Fixture.turn(&f);
+        try testing.expect(f.fc.t < begin + 60 * std.time.ns_per_s);
+    }
+    try testing.expectEqual(0, told.status.?.stats.fps);
+    try testing.expectEqual(f.engine.frame_number, told.status.?.stats.frame);
+}
+
+test "status: a client that doesn't read is told only how things are once it does" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    defer a.close();
+    const waiting = &f.i.server.clients[0].?;
+    try waiting.out.appendSlice(testing.allocator, "{\"event\":\"later\"}\n");
+    for (0..20) |n| {
+        f.engine.apply(.{ .set_speed = .{ .x = @floatFromInt(n + 1) } }, f.fc.t);
+        f.i.tick(f.fc.t);
+    }
+    try testing.expectEqualStrings("{\"event\":\"later\"}\n", waiting.out.items[waiting.out_start..]);
+    try testing.expectEqual(null, f.i.nextDeadline());
+    try a.expect("\"later\"");
+    a.statuses = true;
+    try a.expect("\"speed\":20,");
+}
+
+test "the end: clients get the exit event without taking frames, also the one that ended it" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    defer a.close();
+    var b = try joined(&f);
+    defer b.close();
+    try a.send("{\"id\":1,\"cmd\":\"leave\",\"end\":true}\n");
+    try a.expect("\"ended\":false");
+    try b.send("{\"id\":1,\"cmd\":\"leave\",\"end\":true}\n");
+    try b.expect("\"ended\":true");
+    f.i.beginEnding();
+    var l = l: {
+        const dir = try Io.Dir.cwd().openDir(testing.io, f.dir, .{ .iterate = true });
+        defer dir.close(testing.io);
+        break :l try registry.list(testing.allocator, testing.io, dir);
+    };
+    defer l.deinit();
+    try testing.expect(l.entries[0].meta.ending);
+    f.stop(.quit);
+    try b.expect("{\"event\":\"exit\",\"reason\":\"quit\"");
+    try b.expectClosed();
+    try a.expectClosed();
+}
+
 test "a watch-only session can be joined, but not played" {
     var f: Fixture = undefined;
     try f.init(.{ .paused = false });
@@ -1313,7 +1547,7 @@ test "a watch-only session can be joined, but not played" {
     var c = try f.client();
     defer c.close();
     const refused = "\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"this instance is watch-only: it takes no player's input and has no modes\"}}";
-    try c.ask("{\"id\":1,\"cmd\":\"join\"}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":null,\"paused\":false,\"clients\":1}}");
+    try c.ask("{\"id\":1,\"cmd\":\"join\"}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":null,\"paused\":false,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
     try c.ask("{\"id\":2,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"a\"]}", "{\"id\":2," ++ refused);
     try c.ask("{\"id\":3,\"cmd\":\"set_mode\",\"mode\":\"tui\"}", "{\"id\":3," ++ refused);
     try c.ask("{\"id\":4,\"cmd\":\"panel\",\"open\":true}", "{\"id\":4,\"ok\":true,\"result\":{\"open\":true,\"paused\":false}}");

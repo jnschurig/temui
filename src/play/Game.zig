@@ -247,6 +247,7 @@ pub fn stop(g: *Game) void {
     g.sync.deinit();
     g.ex.x.deinit();
     g.ex.out.deinit();
+    if (g.serving) g.instance.beginEnding();
     g.saves.writeSram();
     g.viewer.deinit(g.engine.stats());
     g.closeAudio();
@@ -360,6 +361,7 @@ pub fn quitResumes(g: *const Game) bool {
 
 pub fn writeResume(g: *Game) void {
     g.ending = true;
+    if (g.serving) g.instance.beginEnding();
     g.saves.writeResume();
 }
 

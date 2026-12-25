@@ -35,7 +35,7 @@ pub fn run(
         return error.WaitFailed;
     };
     defer events.deinit();
-    session.enableHeadlessTermination(events.wakeFd());
+    session.enableHeadlessTermination(events.wakeFd(), &host.core_calls);
     defer session.disableHeadlessTermination();
 
     var notice: GameSaves.Notice = .{};
@@ -136,6 +136,7 @@ pub fn run(
         r.finish(.@"error");
         return err;
     };
+    if (r.instance) |i| i.beginEnding();
     saves.writeResume();
     const dumped = if (r.dump) |*d| d.last(&r.engine, diag) else {};
     r.finish(reason);
@@ -173,11 +174,11 @@ const Run = struct {
             if (wake.terminate) return .signal;
             const now = r.clock.now();
             if (r.instance) |i| if (wake.control) i.service(now);
+            if (r.ended) |why| return why;
             r.saves.tick(now);
             const ran = try e.tick(now, if (r.dump == null) turn_budget_ns else 0);
             if (r.instance) |i| i.tick(r.clock.now());
             if (ran > 0) if (r.dump) |*d| try d.ran(e, r.diag);
-            if (r.ended) |why| return why;
             if (e.limitReached()) return .frame_limit;
         }
     }
@@ -192,11 +193,13 @@ const Run = struct {
             };
         }
         var d = time.earliest(e.nextDeadline(now), r.saves.nextCheck());
+        if (r.instance) |i| d = time.earliest(d, i.nextDeadline());
         if (r.saves.writerPending()) d = time.earliest(d, now + writer_poll_ns);
         return r.events.wait(d);
     }
 
     fn finish(r: *Run, why: proto.ExitReason) void {
+        if (r.instance) |i| i.beginEnding();
         r.saves.writeSram();
         r.saves.settle();
         r.events.opts.control = null;
@@ -277,6 +280,8 @@ const tmpPath = tmp_mod.tmpPath;
 const PathBuf = tmp_mod.PathBuf;
 const Instances = @import("testing/Instances.zig");
 const Client = @import("testing/ControlClient.zig");
+const Writer = @import("saves/Writer.zig");
+const wait = @import("testing/wait.zig");
 
 fn testRun(frames: u64) cli.Run {
     const o = @import("test_options");
@@ -755,5 +760,119 @@ test "a signal that comes while a run saves at its end doesn't cut the saving sh
     defer testing.allocator.free(sram);
     try testing.expectEqual(5, testcore.sramFrames(sram));
     try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
+    try in.expectNoFiles();
+}
+
+const Gate = struct {
+    var in: *const Instances = undefined;
+    var saves: std.Io.Dir = undefined;
+    var open: std.atomic.Value(bool) = .init(false);
+
+    fn untilOpen() void {
+        wait.untilSet(testing.io, "the saves to be let through", &open) catch {};
+    }
+
+    fn untilASecondHasPassed() void {
+        const d: wait.Deadline = .start(testing.io, "the first second of saving to pass");
+        while (session.for_tests.secondsWaited() < 1) d.tick() catch return;
+    }
+
+    fn untilEnding() !void {
+        const d: wait.Deadline = .start(testing.io, "the entry to say that the run is ending");
+        while (true) {
+            var l = try in.list();
+            defer l.deinit();
+            if (l.entries.len == 1 and l.entries[0].meta.ending) return;
+            try d.tick();
+        }
+    }
+
+    fn script(c: *Client) !void {
+        defer open.store(true, .release);
+        try c.send("{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"leave\",\"end\":true}\n");
+        try c.expect("\"clients\":1");
+        try c.expect("\"ended\":true");
+        try untilEnding();
+        try testing.expectError(error.FileNotFound, saves.access(testing.io, "p/saves/other/game.srm", .{}));
+        open.store(true, .release);
+        try c.expect("{\"event\":\"exit\",\"reason\":\"quit\"");
+        try saves.access(testing.io, "p/states/other/game/resume.state", .{});
+        try saves.access(testing.io, "p/saves/other/game.srm", .{});
+        try c.expectClosed();
+        try in.expectNone();
+    }
+};
+
+test "the end of a playable run: the reply, the entry's 'ending', the saves, the exit event, and no entry" {
+    var d: RomDir = try .init();
+    defer d.deinit();
+    var in: Instances = try .init();
+    defer in.deinit();
+    const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(persist);
+    var opts = testRun(1);
+    opts.frames = null;
+    opts.rom = d.rom;
+    opts.playable = true;
+    opts.persist_dir = persist;
+    Gate.in = &in;
+    Gate.saves = d.tmp.dir;
+    Gate.open.store(false, .release);
+    Writer.before_write_in_tests = Gate.untilOpen;
+    defer Writer.before_write_in_tests = null;
+    var remote: Remote = .{ .in = &in, .script = Gate.script };
+    const t = try std.Thread.spawn(.{}, Remote.main, .{&remote});
+    var cap: Captured = .{};
+    const res = cap.runIn(&in, &opts);
+    t.join();
+    if (remote.err) |err| return err;
+    try res;
+}
+
+test "a signal doesn't cut saving short when the writes take longer than a core may" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var d: RomDir = try .init();
+    defer d.deinit();
+    const persist = try std.Io.Dir.path.join(testing.allocator, &.{ d.root, "p" });
+    defer testing.allocator.free(persist);
+    var opts = testRun(5);
+    opts.rom = d.rom;
+    opts.persist_dir = persist;
+    opts.option_buf[0] = .{ .key = testcore.serialize_key, .value = "sigterm" };
+    opts.option_len = 1;
+    Writer.before_write_in_tests = Gate.untilASecondHasPassed;
+    defer Writer.before_write_in_tests = null;
+    defer session.for_tests.forgetHeadlessTermination();
+    var cap: Captured = .{};
+    try cap.run(&opts);
+    try testing.expect(session.terminationRequested());
+    try testing.expect(session.for_tests.secondsWaited() >= 1);
+    const sram = try d.sram();
+    defer testing.allocator.free(sram);
+    try testing.expectEqual(5, testcore.sramFrames(sram));
+    try d.tmp.dir.access(testing.io, "p/states/other/game/resume.state", .{});
+}
+
+test "SIGTERM ends a run whose core hangs, and its entry is swept" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var d: RomDir = try .init();
+    defer d.deinit();
+    var in: Instances = try .init();
+    defer in.deinit();
+    var child = try in.spawn(&.{ "run", "--headless", "--rom", d.rom, "--option", testcore.hang_key ++ "=30" });
+    defer child.kill(testing.io);
+    const deadline: wait.Deadline = .start(testing.io, "the core to hang");
+    while (true) {
+        const text = in.tmp.dir.readFileAlloc(testing.io, "temui.log", testing.allocator, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => |e| return e,
+        };
+        defer testing.allocator.free(text);
+        if (std.mem.find(u8, text, "hanging after 30 frames") != null) break;
+        try deadline.tick();
+    }
+    try testing.expectEqual(0, std.c.kill(child.id.?, .TERM));
+    try testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try child.wait(testing.io));
+    try in.expectNone();
     try in.expectNoFiles();
 }

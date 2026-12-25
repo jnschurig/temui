@@ -537,6 +537,7 @@ const Run = struct {
                         break :ended false;
                     },
                     .exit => true,
+                    .status => false,
                     .frame => false,
                 },
                 .reply, .unknown_event => false,

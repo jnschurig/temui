@@ -27,6 +27,7 @@ socket: sock.Handle,
 number: u32,
 lines: LineBuf = .init(proto.max_output),
 got: u64 = 0,
+statuses: bool = false,
 
 pub fn connect(loop: *const Loop, path: []const u8) !ControlClient {
     const server = loop.server.?;
@@ -101,7 +102,10 @@ pub fn send(t: *ControlClient, bytes: []const u8) !void {
 pub fn line(t: *ControlClient) !?[]const u8 {
     const d: wait.Deadline = .start(testing.io, "a line from the server");
     while (true) {
-        if (try t.lines.next()) |l| return l;
+        if (try t.lines.next()) |l| {
+            if (!t.statuses and std.mem.startsWith(u8, l, "{\"event\":\"status\"")) continue;
+            return l;
+        }
         if (t.loop.server) |server| {
             try t.loop.turn();
             const all_read = for (&server.clients) |*slot| {

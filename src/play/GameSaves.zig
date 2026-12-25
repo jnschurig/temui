@@ -74,6 +74,7 @@ const Saving = struct {
     next_check: ?i96 = null,
     load_resume: bool,
     write_resume: bool,
+    can_state: bool = false,
 };
 
 pub fn init(gpa: std.mem.Allocator, io: std.Io, notice: *Notice) GameSaves {
@@ -171,7 +172,8 @@ pub fn start(gs: *GameSaves, now: i96) error{OutOfMemory}!void {
     s.writer.start() catch |err| log.warn("saves: no writer thread ({t}); writing on the loop", .{err});
     if (States.init(gs.gpa, gs.io, if (s.root) |*r| r else null, &s.rom, &s.writer)) |st| {
         s.states = st;
-        if (!States.supported()) log.info("saves: the core doesn't support save states", .{});
+        s.can_state = States.supported();
+        if (!s.can_state) log.info("saves: the core doesn't support save states", .{});
     } else |err| log.warn("saves: no save states: the ROM couldn't be hashed ({t})", .{err});
     if (s.sram != null and s.interval_ns > 0) s.next_check = now + s.interval_ns;
 }
@@ -242,6 +244,17 @@ pub fn writerPending(gs: *const GameSaves) bool {
 pub fn quitResumes(gs: *const GameSaves) bool {
     const s = gs.saving orelse return false;
     return s.write_resume and s.states != null and States.supported();
+}
+
+pub const Automatic = struct {
+    sram: ?bool,
+    state: bool,
+};
+
+pub fn automatic(gs: *const GameSaves) ?Automatic {
+    const s = if (gs.saving) |*x| x else return .{ .sram = if (Sram.memory() == null) null else false, .state = false };
+    if (s.root == null) return null;
+    return .{ .sram = if (Sram.memory() == null) null else s.sram != null, .state = s.write_resume and s.can_state };
 }
 
 fn startResumes(gs: *const GameSaves) bool {

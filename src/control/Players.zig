@@ -3,6 +3,7 @@ const host = @import("../libretro/host.zig");
 const common = @import("../ui/common.zig");
 const InputQueue = @import("InputQueue.zig");
 const Server = @import("Server.zig");
+const proto = @import("proto.zig");
 
 const Players = @This();
 
@@ -78,6 +79,12 @@ pub fn paused(p: *const Players) bool {
 
 pub fn covered(p: *const Players) bool {
     return p.playable and p.anyPanel(null);
+}
+
+pub fn pausedBy(p: *const Players) ?proto.Status.PausedBy {
+    if (p.covered()) return .panel;
+    if (!p.stopped) return null;
+    return if (p.stays_paused) .pause else .mode;
 }
 
 pub fn panelElsewhere(p: *const Players, ref: Server.Ref) bool {
@@ -232,6 +239,22 @@ test "two clients that leave in one pass end the session; a dropped one never do
     try testing.expectEqual(Left.others_stay, p.leave(a, true));
     try testing.expectEqual(Left.last_detached, p.drop(b));
     try testing.expect(!p.ending);
+}
+
+test "what paused the game: a panel before the mode, the mode before a pause of its own" {
+    var p = try withClients(.{}, &.{ a, b });
+    try testing.expectEqual(null, p.pausedBy());
+    _ = try p.setMode(a, .tui);
+    try testing.expectEqual(.mode, p.pausedBy().?);
+    try p.setPanel(b, true);
+    try testing.expectEqual(.panel, p.pausedBy().?);
+    _ = p.drop(b);
+    try p.setStaysPaused(true);
+    try testing.expectEqual(.pause, p.pausedBy().?);
+    _ = try p.setMode(a, .game);
+    try testing.expectEqual(.pause, p.pausedBy().?);
+    try p.unpause();
+    try testing.expectEqual(null, p.pausedBy());
 }
 
 test "buttons of all clients are combined, and a dropped client's are released" {

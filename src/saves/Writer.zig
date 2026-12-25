@@ -168,7 +168,10 @@ fn replaceHeadWithResult(w: *Writer, r: Result) void {
     if (q.jobs.items.len == 0) w.idle.broadcast(w.io);
 }
 
+pub var before_write_in_tests: ?*const fn () void = null;
+
 fn perform(w: *Writer, job: Job) Result {
+    if (builtin.is_test) if (before_write_in_tests) |wait| wait();
     const t0 = Io.Clock.awake.now(w.io);
     var r: Result = .{ .tag = job.tag, .size = job.bytes.len, .duration_ns = 0, .err = null };
     var pw: Io.Writer = .fixed(&r.path_buf);

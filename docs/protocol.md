@@ -104,7 +104,7 @@ What the instance runs, and how it is doing.
 
 ```json
 {"id":2,"cmd":"info"}
-{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576},{"space":"bus","size":16777216}],"transports":["shm","inline"]}}
+{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576},{"space":"bus","size":16777216}],"transports":["shm","inline"],"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051}}
 ```
 
 | Result field | |
@@ -120,6 +120,8 @@ What the instance runs, and how it is doing.
 | `persist` | The directory it saves to. Null for a headless run without `--persist`. |
 | `spaces` | The [`memory`](#memory) spaces, with only their `space` and `size`. |
 | `transports` | How it can hand out frames: `inline`, and `shm` unless the frame file couldn't be created. |
+| `aspect_ratio` | How wide the picture is meant to be for its height. Null when the core doesn't say: its pixels are square then. It may change while the game runs. |
+| `core_fps` | The frames per second that the core asks for: `speed` is relative to it. |
 
 ### `pause`
 
@@ -407,7 +409,7 @@ Makes the connection a **client**: a person's view of the game, not just a scrip
 
 ```json
 {"id":27,"cmd":"join"}
-{"id":27,"ok":true,"result":{"mode":"game","paused":false,"clients":1}}
+{"id":27,"ok":true,"result":{"mode":"game","paused":false,"clients":1,"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051}}
 ```
 
 | Field | |
@@ -419,7 +421,9 @@ Makes the connection a **client**: a person's view of the game, not just a scrip
 | `mode` | `"game"` or `"tui"`: the session's mode, one for all its clients. Null in a watch-only instance (`playable` is false in [`info`](#info)). |
 | `paused` | |
 | `clients` | How many have joined, this one included. |
+| `aspect_ratio`, `core_fps` | As in [`info`](#info). |
 
+- From then on it gets [`status` events](#status), the first one right after this reply, and the [`exit` event](#exit).
 - Joining changes neither the pause nor the mode. Joining again only changes `can_play`.
 - It doesn't send frames: use [`attach`](#attach) for that.
 - `invalid_state` once the last client has ended the instance; `unsupported` for a game that runs in its player's own terminal (`play` and the browser).
@@ -434,7 +438,8 @@ Stops being a client. With `end` true (default false), the instance ends if this
 {"id":28,"ok":true,"result":{"ended":false,"clients":1}}
 ```
 
-`invalid_state` for a connection that hasn't joined.
+- When `ended` is true, the instance goes on to save, sends the [`exit` event](#exit) and closes the connection. Wait for that to know that everything is saved.
+- `invalid_state` for a connection that hasn't joined.
 
 ### `set_mode`
 
@@ -480,7 +485,7 @@ Says that this client has opened a screen over the game (a browser, the controls
 
 ## Events
 
-Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#attach) connections, `ram` to those with a [watch](#watch_ram), and `exit` to both.
+Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#attach) connections, `ram` to those with a [watch](#watch_ram), `status` to clients that have [joined](#join), and `exit` to all of these.
 
 ### `frame`
 
@@ -508,9 +513,28 @@ The watched bytes right after a frame, all from that same frame.
 - When events were dropped and no frame follows, because the game is paused or ends, one more event comes as soon as there is room: with the last frame's number, the values as they are then, and `skipped`, which counts that frame's own event too. It may come after the reply to the `step` that ran the frames, and it comes before `exit`.
 - With `on_change`, the first event after dropped ones is sent even if the values equal the last ones sent, and until then every frame counts as dropped.
 
+### `status`
+
+How the session is doing, for a [client](#join) to show. It always has every field. One comes right after joining, then one for every change. When only `stats` changes, they come at most 4 times a second. A client that is slow to read gets the newest one, not all it missed.
+
+```json
+{"event":"status","mode":"tui","paused":true,"paused_by":"mode","speed":1,"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051,"clients":2,"panel_elsewhere":false,"sound":null,"saving":{"sram":true,"state":true},"notice":"Saved slot 3","stats":{"frame":1561,"fps":60.1,"rebases":0}}
+```
+
+| Field | |
+|---|---|
+| `mode`, `clients`, `aspect_ratio`, `core_fps` | As in [`join`](#join). |
+| `paused`, `paused_by` | Null unless paused: `"panel"` while a client has a [`panel`](#panel) open, `"mode"` when TUI mode paused it and game mode will resume it, and `"pause"` when it stays paused until someone resumes it. |
+| `speed` | As in [`info`](#info). |
+| `panel_elsewhere` | Another client has a panel open. |
+| `sound` | Which client gets the sound: `"here"` for this one, `"elsewhere"`, or null for none. |
+| `saving` | What is saved without being asked: `sram`, the game's own save (null for a game that has none), and `state`, the progress when the game ends. Null for an instance that saves nothing. |
+| `notice` | A message for people about something that has just happened, sent once. Usually null. |
+| `stats` | `frame`, the last frame run; `fps`, as in `info`; and `rebases`, how often the game fell so far behind its speed that it gave up catching up. |
+
 ### `exit`
 
-The last line before the instance closes the connection. A connection that closes without one means that the instance crashed or was killed by the system.
+The last line before the instance closes the connection. It comes once everything is saved. A connection that closes without one means that the instance crashed or was killed by the system.
 
 ```json
 {"event":"exit","reason":"frame_limit","frame":6000}
