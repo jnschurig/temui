@@ -1022,7 +1022,6 @@ test "headless termination: a second signal ends at once" {
     }.body, &buf);
     try expectKilledBy(.INT, second);
     try testing.expectEqualStrings("t|1", wake);
-
 }
 
 test "headless termination: a core that doesn't return ends the process, however long saving may take" {
