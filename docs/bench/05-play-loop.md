@@ -1,6 +1,6 @@
 # Item 05 — Play loop verification
 
-Roadmap item [05](../roadmap/05-play-loop.md). Decisions: [D5](../decisions.md#d5-process-model--hybrid-one-os-process-per-instance-no-daemon), [D7](../decisions.md#d7-rendering--one-renderer-interface-three-backends-auto-selected), [D8](../decisions.md#d8-timing-and-speed--decoupled-emulation-and-presentation), [D13](../decisions.md#d13-observability--file-logs-optional-stats-overlay). Raw data: [`05-data/`](05-data/).
+Roadmap item [05](../roadmap/05-play-loop.md). Decisions: [D5](../decisions.md#d5-process-model--every-game-is-a-session-one-os-process-each-no-daemon), [D7](../decisions.md#d7-rendering--one-renderer-interface-three-backends-auto-selected), [D8](../decisions.md#d8-timing-and-speed--decoupled-emulation-and-presentation), [D13](../decisions.md#d13-observability--file-logs-optional-stats-overlay). Raw data: [`05-data/`](05-data/).
 
 ## Summary
 
