@@ -456,6 +456,7 @@ const App = struct {
             a.gpa.free(rom);
         };
         var diag: host.Diagnostic = .{};
+        const system: map.System = .forRom(rom, a.opts.core);
         const level = a.audio_level orelse a.sess.store.startAudio(a.opts.tuning.volume);
         const started = a.sess.startGame(a.gpa, a.io, Session.gameConfig(.{
             .core = core,
@@ -466,6 +467,7 @@ const App = struct {
             .panel_layout = a.view.frame.layout,
             .save_dir = a.save_dir,
             .save_system = .forRom(rom, a.opts.core),
+            .system = system,
             .kind = .browser,
             .env = a.env,
         }, &a.opts.tuning, a.sess.term, level), &diag) catch |e| {
@@ -478,7 +480,6 @@ const App = struct {
             return e;
         };
         keep = true;
-        const system: map.System = .forRom(rom, a.opts.core);
         a.loaded = .{ .rom = rom, .core = core, .stem = stem, .system = system };
         log.info("launched {f} with {f}{s}", .{ text.escaped(rom), text.escaped(core), if (installed) " (installed just now)" else "" });
         log.info("controls: {t}", .{system});

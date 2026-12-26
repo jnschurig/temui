@@ -7,6 +7,7 @@ const live = @import("live.zig");
 const wake = @import("wake.zig");
 const control = @import("control.zig");
 const memory = @import("memory.zig");
+const delay = @import("delay.zig");
 
 const caps = temui.term.caps;
 const Renderer = temui.render.Renderer;
@@ -30,6 +31,7 @@ const usage_text =
     \\       temui-bench wake [options]
     \\       temui-bench control [options]
     \\       temui-bench memory [options]
+    \\       temui-bench delay [options]
     \\
     \\common:
     \\  --source <s>        scroll (default), sprites or testcore
@@ -62,11 +64,17 @@ const usage_text =
     \\memory:
     \\  --rounds <n>        times each read is measured (default 5)
     \\
+    \\delay (POSIX):
+    \\  --temui <path>      the temui to measure (default: the one built with this bench)
+    \\  --through <cmd>     play (default), or attach: a client of a detached session
+    \\  --rounds <n>        runs without and with audio, in turn (default 5)
+    \\  --presses <n>       key presses per run (default 100)
+    \\
     \\Ctrl-C or q stops a live run; a second Ctrl-C exits at once.
     \\
 ;
 
-const Mode = enum { encode, live, wake, control, memory };
+const Mode = enum { encode, live, wake, control, memory, delay };
 
 const Options = struct {
     mode: Mode,
@@ -83,6 +91,9 @@ const Options = struct {
     transport: ?caps.Transport = null,
     max_inflight: u32 = 8,
     waits: u32 = 500,
+    presses: u32 = 100,
+    temui: ?[:0]const u8 = null,
+    through: delay.Through = .play,
     interval_ms: f64 = 5,
     term_pids: [8]i32 = undefined,
     term_pid_count: usize = 0,
@@ -97,7 +108,7 @@ fn parseDims(s: []const u8) ?[2]u32 {
 }
 
 fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, err: []const u8, help } {
-    if (args.len == 0) return .{ .err = "missing mode (encode, live, wake, control or memory)" };
+    if (args.len == 0) return .{ .err = "missing mode (encode, live, wake, control, memory or delay)" };
     if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .help;
     var o: Options = .{ .mode = std.meta.stringToEnum(Mode, args[0]) orelse
         return .{ .err = std.mem.print(err_buf, "unknown mode '{s}'", .{args[0]}) catch "unknown mode" } };
@@ -142,6 +153,13 @@ fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, e
         } else if (std.mem.eql(u8, a, "--waits")) {
             o.waits = std.fmt.parseInt(u32, v, 10) catch return bad;
             if (o.waits == 0) return bad;
+        } else if (std.mem.eql(u8, a, "--presses")) {
+            o.presses = std.fmt.parseInt(u32, v, 10) catch return bad;
+            if (o.presses == 0) return bad;
+        } else if (std.mem.eql(u8, a, "--temui")) {
+            o.temui = v;
+        } else if (std.mem.eql(u8, a, "--through")) {
+            o.through = std.meta.stringToEnum(delay.Through, v) orelse return bad;
         } else if (std.mem.eql(u8, a, "--interval-ms")) {
             o.interval_ms = std.fmt.parseFloat(f64, v) catch return bad;
             if (!(o.interval_ms > 0 and o.interval_ms <= 1000)) return bad;
@@ -232,6 +250,21 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (opts.mode == .delay) {
+        const file: ?Io.File = if (opts.out) |path| try Io.Dir.cwd().createFile(io, path, .{}) else null;
+        defer if (file) |f| f.close(io);
+        var buf: [1024]u8 = undefined;
+        var fw: ?Io.File.Writer = if (file) |f| f.writer(io, &buf) else null;
+        delay.run(gpa, io, .{ .temui = opts.temui, .through = opts.through, .rounds = opts.rounds, .presses = opts.presses }, stdout, if (fw) |*w| &w.interface else null) catch |err| {
+            try stdout.flush();
+            try stderr.print("temui-bench: delay: {t} (see the log)\n", .{err});
+            try stderr.flush();
+            return 1;
+        };
+        try stdout.flush();
+        return 0;
+    }
+
     var loop = switch (opts.source) {
         .testcore => scene.Loop.initTestCore(gpa, io, .{
             .core_path = bench_options.test_core_path,
@@ -292,7 +325,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ok => if (res.pass) 0 else 1,
             };
         },
-        .wake, .control, .memory => unreachable,
+        .wake, .control, .memory, .delay => unreachable,
     }
 }
 
@@ -432,6 +465,7 @@ test {
     _ = wake;
     _ = control;
     _ = memory;
+    _ = delay;
 }
 
 const testing = std.testing;
@@ -455,7 +489,15 @@ test "parse: modes, options and errors" {
     try testing.expectEqual(3, d.rounds);
     try testing.expectEqual(null, d.frames);
 
+    const e = parse(&.{ "delay", "--presses", "20", "--temui", "/x/temui" }, &buf).ok;
+    try testing.expectEqual(20, e.presses);
+    try testing.expectEqualStrings("/x/temui", e.temui.?);
+    try testing.expectEqual(delay.Through.play, e.through);
+    try testing.expectEqual(delay.Through.attach, parse(&.{ "delay", "--through", "attach" }, &buf).ok.through);
+    try testing.expect(parse(&.{ "delay", "--through", "run" }, &buf) == .err);
+
     try testing.expect(parse(&.{}, &buf) == .err);
+    try testing.expect(parse(&.{ "delay", "--presses", "0" }, &buf) == .err);
     try testing.expect(parse(&.{ "control", "--rounds", "0" }, &buf) == .err);
     try testing.expect(parse(&.{"draw"}, &buf) == .err);
     try testing.expect(parse(&.{ "encode", "--frames" }, &buf) == .err);

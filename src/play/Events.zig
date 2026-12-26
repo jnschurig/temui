@@ -7,6 +7,7 @@ const session = @import("../term/session.zig");
 const keys = @import("../term/keys.zig");
 const console_keys = @import("../term/console_keys.zig");
 const Server = @import("../control/Server.zig");
+const Link = @import("../client/Link.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const c = std.c;
@@ -31,6 +32,7 @@ pub const Options = struct {
     stdio: ?Fd = null,
     handback: ?Handback = null,
     control: ?*const Server = null,
+    link: ?*const Link = null,
 };
 
 pub const Wake = struct {
@@ -40,6 +42,7 @@ pub const Wake = struct {
     resized: bool = false,
     stdio_ready: bool = false,
     control: bool = false,
+    link: bool = false,
     terminate: bool = false,
 };
 
@@ -107,10 +110,16 @@ pub fn wait(self: *Events, deadline_ns: ?i96) !Wake {
     if (session.terminationRequested()) return .{ .terminate = true };
     var deadline = deadline_ns;
     const control_at = if (self.opts.control) |s| s.nextDeadline() else null;
-    if (control_at) |t| deadline = @min(deadline orelse t, t);
+    const link_at = if (self.opts.link) |l| l.nextDeadline() else null;
+    for ([_]?i96{ control_at, link_at }) |at| if (at) |t| {
+        deadline = @min(deadline orelse t, t);
+    };
     var w = try self.waitHandback(deadline);
     if (control_at) |t| if (self.now() >= t) {
         w.control = true;
+    };
+    if (link_at) |t| if (self.now() >= t) {
+        w.link = true;
     };
     w.terminate = session.terminationRequested();
     return w;
@@ -154,7 +163,7 @@ fn pollTimeoutMs(deadline_ns: ?i96, now_ns: i96) c_int {
 }
 
 fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
-    var fds: [3 + Server.max_poll_fds]c.pollfd = undefined;
+    var fds: [4 + Server.max_poll_fds]c.pollfd = undefined;
     var n: usize = 0;
     fds[n] = .{ .fd = self.winch_read, .events = c.POLL.IN, .revents = 0 };
     n += 1;
@@ -170,6 +179,11 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
     }
     const control_i = n;
     if (self.opts.control) |s| n += s.pollFds(fds[control_i..][0..Server.max_poll_fds]);
+    const link_i = n;
+    if (self.opts.link) |l| if (l.pollFd()) |fd| {
+        fds[n] = fd;
+        n += 1;
+    };
 
     const ready = c.poll(&fds, @intCast(n), pollTimeoutMs(deadline_ns, self.now()));
     if (ready < 0) {
@@ -211,8 +225,11 @@ fn waitPosix(self: *Events, deadline_ns: ?i96) !Wake {
         }
     }
     if (self.opts.stdio != null and fds[stdio_i].revents != 0) wake.stdio_ready = true;
-    for (fds[control_i..n]) |fd| if (fd.revents != 0) {
+    for (fds[control_i..link_i]) |fd| if (fd.revents != 0) {
         wake.control = true;
+    };
+    for (fds[link_i..n]) |fd| if (fd.revents != 0) {
+        wake.link = true;
     };
     return wake;
 }
@@ -233,7 +250,7 @@ extern "kernel32" fn GetNumberOfConsoleInputEvents(in: win.HANDLE, n: *win.DWORD
 extern "kernel32" fn ReadConsoleInputW(in: win.HANDLE, records: [*]InputRecord, len: win.DWORD, read: *win.DWORD) callconv(.winapi) win.BOOL;
 
 fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
-    var handles: [4]win.HANDLE = undefined;
+    var handles: [5]win.HANDLE = undefined;
     handles[0] = self.term_event;
     var n: win.DWORD = 1;
     const in_i = n;
@@ -244,6 +261,12 @@ fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
     const control_i = n;
     if (self.opts.control) |s| {
         handles[n] = s.ready.event;
+        n += 1;
+    }
+    const link_i = n;
+    const link_event = if (self.opts.link) |l| l.waitEvent() else null;
+    if (link_event) |h| {
+        handles[n] = h;
         n += 1;
     }
     var ms: win.DWORD = INFINITE;
@@ -263,6 +286,7 @@ fn waitWindows(self: *Events, deadline_ns: ?i96) !Wake {
     if (r == WAIT_TIMEOUT) return .{};
     if (r >= n) return error.WaitFailed;
     if (self.opts.control != null and r == WAIT_OBJECT_0 + control_i) return .{ .control = true };
+    if (link_event != null and r == WAIT_OBJECT_0 + link_i) return .{ .link = true };
     if (self.opts.in == null or r != WAIT_OBJECT_0 + in_i) return .{};
     return self.readConsole(self.opts.in.?);
 }

@@ -93,7 +93,7 @@ pub fn find(k: Key, mappings: *const map.Mappings) Conflicts {
         for (Modes.framerate_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .framerate_menu);
         for (Modes.audio_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .audio_menu);
         for (Modes.state_items) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .state_menu);
-        for (Modes.quit_items_browser) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .quit_menu);
+        for (Modes.quit_items_browser ++ Modes.session_items[Modes.quit_items.len..].*) |item| if (Modes.itemMatches(item, c)) out.add(item.label, .quit_menu);
         for (Browser.menu_items_loaded) |item| if (item.key == c) out.add(item.label, .browser_menu);
     };
     if (Browser.bindingFor(&Browser.browse_keys, e)) |b| out.add(b.label, .browser);

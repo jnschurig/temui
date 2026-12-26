@@ -18,6 +18,9 @@ pub const tone_key = "temui_test_tone";
 pub const sram_key = "temui_test_sram";
 pub const serialize_key = "temui_test_serialize";
 pub const memory_map_key = "temui_test_memory_map";
+pub const flash_key = "temui_test_flash";
+
+pub const flash_rgb = [3]u8{ 254, 1, 254 };
 
 pub const stdout_marker = "temui test core: stdout marker";
 

@@ -16,7 +16,7 @@ pub const socket_name_len = @typeInfo(FileName(.sock)).array.len;
 
 pub const max_name = 32;
 
-const guard_name = "registry.lock";
+pub const guard_name = "registry.lock";
 const guard_timeout: Io.Duration = .fromSeconds(2);
 
 const max_metadata = 64 * 1024;
@@ -30,6 +30,9 @@ pub const Metadata = struct {
     pid: u32,
     kind: Kind,
     detached: bool = false,
+    playable: bool = false,
+    saves: ?[]const u8 = null,
+    ending: bool = false,
     frame_limit: ?u64 = null,
     protocol: u32,
     temui: []const u8,
@@ -60,9 +63,6 @@ pub const Claim = struct {
     }
 
     pub fn publish(c: *const Claim, gpa: Allocator, meta: Metadata) !void {
-        std.debug.assert(std.mem.eql(u8, meta.id, &c.id));
-        const json = try std.json.Stringify.valueAlloc(gpa, meta, .{ .whitespace = .indent_2 });
-        defer gpa.free(json);
         const guard: Guard = try .acquire(c.io, c.dir, guard_timeout);
         defer guard.release();
         if (meta.name) |n| {
@@ -70,6 +70,13 @@ pub const Claim = struct {
             defer live.deinit(gpa);
             if (try nameTaken(gpa, c.io, c.dir, live.items, n)) return error.NameTaken;
         }
+        try c.republish(gpa, meta);
+    }
+
+    pub fn republish(c: *const Claim, gpa: Allocator, meta: Metadata) !void {
+        std.debug.assert(std.mem.eql(u8, meta.id, &c.id));
+        const json = try std.json.Stringify.valueAlloc(gpa, meta, .{ .whitespace = .indent_2 });
+        defer gpa.free(json);
         try atomic.writeAtomic(c.io, c.dir, &c.fileName(.json), json, .{});
     }
 
@@ -140,8 +147,12 @@ pub const List = struct {
 };
 
 pub fn list(gpa: Allocator, io: Io, dir: Io.Dir) !List {
+    return listWithin(gpa, io, dir, guard_timeout);
+}
+
+pub fn listWithin(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration) !List {
     var ids = ids: {
-        const guard: Guard = try .acquire(io, dir, guard_timeout);
+        const guard: Guard = try .acquire(io, dir, timeout);
         defer guard.release();
         break :ids try sweep(gpa, io, dir);
     };
@@ -161,6 +172,15 @@ pub fn list(gpa: Allocator, io: Io, dir: Io.Dir) !List {
         }
     }.older);
     return .{ .arena = arena, .entries = entries.items };
+}
+
+pub fn isLive(gpa: Allocator, io: Io, dir: Io.Dir, id: Id, timeout: Io.Duration) !bool {
+    const guard: Guard = try .acquire(io, dir, timeout);
+    defer guard.release();
+    var live = try sweep(gpa, io, dir);
+    defer live.deinit(gpa);
+    for (live.items) |l| if (std.mem.eql(u8, &l, &id)) return true;
+    return false;
 }
 
 fn readEntry(arena: Allocator, io: Io, dir: Io.Dir, id: Id) !?Entry {
@@ -363,6 +383,23 @@ fn expectLive(dir: Io.Dir, want: usize) !void {
     try testing.expectEqual(want, l.entries.len);
 }
 
+test "isLive: while the lock is held, and one that was abandoned is swept" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var c = try claim(testing.allocator, testing.io, tmp.dir, null);
+    try c.publish(testing.allocator, testMeta(&c, null));
+    try testing.expect(try isLive(testing.allocator, testing.io, tmp.dir, c.id, .zero));
+    try testing.expect(!try isLive(testing.allocator, testing.io, tmp.dir, "zzzzzz".*, .zero));
+    abandon(&c);
+    try testing.expect(!try isLive(testing.allocator, testing.io, tmp.dir, c.id, .zero));
+    try testing.expect(!exists(tmp.dir, &c.fileName(.lock)) and !exists(tmp.dir, &c.fileName(.json)));
+    const guard: Guard = try .acquire(testing.io, tmp.dir, .zero);
+    defer guard.release();
+    try testing.expectError(error.RegistryBusy, isLive(testing.allocator, testing.io, tmp.dir, c.id, .zero));
+}
+
 test "an entry is listed from publish to release" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -413,6 +450,48 @@ test "metadata on disk: null fields written, unknown ones ignored" {
     defer logs.restore(lv);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = &c.fileName(.json), .data = "{" });
     try expectLive(tmp.dir, 0);
+}
+
+test "metadata from before playable, saves and ending still parses" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    var c = try claim(gpa, testing.io, tmp.dir, null);
+    defer c.release();
+    const old = try gpa.print(
+        \\{{"version":1,"id":"{s}","name":null,"pid":7,"kind":"play","detached":false,"frame_limit":null,"protocol":1,
+        \\"temui":"0.0.0","rom":"/roms/a.sfc","core":"snes9x","system":"snes","started":1000,"socket":"/r/x.sock"}}
+    , .{c.id});
+    defer gpa.free(old);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = &c.fileName(.json), .data = old });
+    var l = try list(gpa, testing.io, tmp.dir);
+    defer l.deinit();
+    try testing.expectEqual(1, l.entries.len);
+    const m = l.entries[0].meta;
+    try testing.expect(!m.playable and !m.ending);
+    try testing.expectEqual(null, m.saves);
+}
+
+test "republish replaces the metadata of a named entry, while someone holds the guard" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    var c = try claim(gpa, testing.io, tmp.dir, "bot");
+    defer c.release();
+    var meta = testMeta(&c, "bot");
+    meta.playable = true;
+    meta.saves = "/s/saves/snes/a.srm";
+    try c.publish(gpa, meta);
+    meta.ending = true;
+    {
+        const g: Guard = try .acquire(testing.io, tmp.dir, .zero);
+        defer g.release();
+        try c.republish(gpa, meta);
+    }
+    var l = try list(gpa, testing.io, tmp.dir);
+    defer l.deinit();
+    try testing.expectEqual(1, l.entries.len);
+    try testing.expectEqualDeep(meta, l.entries[0].meta);
 }
 
 test "a sweep goes by the lock, not the pid" {

@@ -405,8 +405,30 @@ pub fn disableGracefulTermination() void {
 const headless_signals = if (is_windows) [_]void{} else [_]posix.SIG{ .INT, .TERM, .HUP, .ALRM };
 var headless_previous: [headless_signals.len]posix.Sigaction = undefined;
 
-pub fn enableHeadlessTermination(wake: Fd) void {
+const CoreCalls = std.atomic.Value(u32);
+const max_saving_s = 10;
+var no_core_calls: CoreCalls = .init(0);
+var core_calls: *const CoreCalls = &no_core_calls;
+var core_calls_seen: CoreCalls = .init(0);
+var saving_s: std.atomic.Value(u32) = .init(0);
+var saving_limit_s: u32 = max_saving_s;
+
+fn startWaiting() void {
+    saving_s.store(0, .release);
+    core_calls_seen.store(core_calls.load(.acquire), .release);
+}
+
+fn waitedLongEnough() bool {
+    const calls = core_calls.load(.acquire);
+    const inside = calls % 2 == 1;
+    const stuck_in_core = inside and core_calls_seen.swap(calls, .acq_rel) == calls;
+    if (!inside) core_calls_seen.store(calls, .release);
+    return saving_s.fetchAdd(1, .acq_rel) + 1 >= saving_limit_s or stuck_in_core;
+}
+
+pub fn enableHeadlessTermination(wake: Fd, calls_odd_inside_the_core: *const CoreCalls) void {
     std.debug.assert(!isActive());
+    core_calls = calls_odd_inside_the_core;
     wake_fd = wake;
     graceful.store(true, .release);
     if (is_windows) {
@@ -416,9 +438,9 @@ pub fn enableHeadlessTermination(wake: Fd) void {
     }
     for (headless_signals, &headless_previous) |sig, *prev| {
         const act: posix.Sigaction = .{
-            .handler = .{ .handler = if (sig == .ALRM) onAlarm else onHeadlessTerminate },
+            .handler = .{ .handler = if (sig == .ALRM) onHeadlessAlarm else onHeadlessTerminate },
             .mask = posix.sigemptyset(),
-            .flags = if (sig == .ALRM) 0 else posix.SA.RESTART,
+            .flags = posix.SA.RESTART,
         };
         posix.sigaction(sig, null, prev);
         if (sig == .ALRM or prev.handler.handler != posix.SIG.IGN) posix.sigaction(sig, &act, null);
@@ -442,8 +464,32 @@ fn onHeadlessTerminate(sig: posix.SIG) callconv(.c) void {
     defer c._errno().* = saved_errno;
     if (!signal_safe.claimTermination(@intCast(@backingInt(sig)))) signal_safe.dieBy(sig);
     _ = c.write(wake_fd, "t", 1);
+    startWaiting();
     _ = alarm(1);
 }
+
+fn onHeadlessAlarm(_: posix.SIG) callconv(.c) void {
+    const saved_errno = c._errno().*;
+    defer c._errno().* = saved_errno;
+    const n = termination.load(.acquire);
+    if (n == 0) return;
+    if (waitedLongEnough()) signal_safe.dieBy(@fromBackingInt(@intCast(n)));
+    _ = alarm(1);
+}
+
+pub const for_tests = struct {
+    pub fn secondsWaited() u32 {
+        return saving_s.load(.acquire);
+    }
+
+    pub fn forgetHeadlessTermination() void {
+        if (is_windows) return;
+        _ = alarm(0);
+        posix.sigaction(.ALRM, &headless_previous[headless_signals.len - 1], null);
+        termination.store(0, .release);
+        saving_s.store(0, .release);
+    }
+};
 
 pub fn terminationRequested() bool {
     return termination.load(.acquire) != 0;
@@ -568,9 +614,10 @@ fn onCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
 
 fn onHeadlessCtrl(ctrl: win.DWORD) callconv(.winapi) win.BOOL {
     if (!signal_safe.claimTermination(ctrl + 1)) return .FALSE;
+    startWaiting();
     _ = SetEvent(wake_fd);
     if (!ctrlTerminates(ctrl)) return .TRUE;
-    if (done_event) |e| _ = WaitForSingleObject(e, 1000);
+    if (done_event) |e| while (WaitForSingleObject(e, 1000) != 0) if (waitedLongEnough()) break;
     return .FALSE;
 }
 
@@ -925,6 +972,8 @@ test "graceful termination disabled: SIGTERM restores and ends at once" {
 
 extern "c" fn pause() c_int;
 
+var test_core_calls: CoreCalls = .init(0);
+
 fn runHeadless(body: *const fn (wake: c.fd_t) void, buf: []u8) !struct { u32, []u8 } {
     var wake: [2]c.fd_t = undefined;
     if (c.pipe(&wake) != 0) return error.PipeFailed;
@@ -934,7 +983,7 @@ fn runHeadless(body: *const fn (wake: c.fd_t) void, buf: []u8) !struct { u32, []
         _ = c.close(wake[0]);
         const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
         for ([_]posix.SIG{ .INT, .TERM, .HUP }) |sig| posix.sigaction(sig, &dfl, null);
-        enableHeadlessTermination(wake[1]);
+        enableHeadlessTermination(wake[1], &test_core_calls);
         body(wake[1]);
         c._exit(3);
     }
@@ -960,7 +1009,7 @@ test "headless termination: SIGINT is recorded and wakes the loop; the re-raise 
     try testing.expectEqualStrings("t|ok", wake);
 }
 
-test "headless termination: a second signal, or a teardown that takes too long, ends at once" {
+test "headless termination: a second signal ends at once" {
     if (is_windows) return error.SkipZigTest;
     var buf: [64]u8 = undefined;
     const second, const wake = try runHeadless(struct {
@@ -973,15 +1022,54 @@ test "headless termination: a second signal, or a teardown that takes too long, 
     }.body, &buf);
     try expectKilledBy(.INT, second);
     try testing.expectEqualStrings("t|1", wake);
+}
 
-    const stuck, _ = try runHeadless(struct {
-        fn body(_: c.fd_t) void {
+test "headless termination: a core that doesn't return ends the process, however long saving may take" {
+    if (is_windows) return error.SkipZigTest;
+    var buf: [64]u8 = undefined;
+    for ([_]*const fn (c.fd_t) void{
+        struct {
+            fn before(_: c.fd_t) void {
+                saving_limit_s = std.math.maxInt(u32);
+                test_core_calls.store(1, .release);
+                _ = c.raise(.TERM);
+                while (true) _ = pause();
+            }
+        }.before,
+        struct {
+            fn after(_: c.fd_t) void {
+                saving_limit_s = std.math.maxInt(u32);
+                _ = c.raise(.TERM);
+                disableHeadlessTermination();
+                test_core_calls.store(1, .release);
+                while (true) _ = pause();
+            }
+        }.after,
+    }) |body| {
+        const stuck, _ = try runHeadless(body, &buf);
+        try expectKilledBy(.TERM, stuck);
+    }
+}
+
+test "headless termination: saving outlives the core's limit, also between core calls, but not its own" {
+    if (is_windows) return error.SkipZigTest;
+    var buf: [64]u8 = undefined;
+    const status, const wake = try runHeadless(struct {
+        fn body(report: c.fd_t) void {
+            saving_limit_s = std.math.maxInt(u32);
+            test_core_calls.store(1, .release);
             _ = c.raise(.TERM);
-            disableHeadlessTermination();
+            test_core_calls.store(3, .release);
+            _ = c.raise(.ALRM);
+            test_core_calls.store(4, .release);
+            for (0..max_saving_s) |_| _ = c.raise(.ALRM);
+            _ = c.write(report, "|alive", 6);
+            saving_limit_s = for_tests.secondsWaited() + 1;
             while (true) _ = pause();
         }
     }.body, &buf);
-    try expectKilledBy(.TERM, stuck);
+    try expectKilledBy(.TERM, status);
+    try testing.expectEqualStrings("t|alive", wake);
 }
 
 test "headless termination, disabled again: the signals do what they did before" {
@@ -993,7 +1081,7 @@ test "headless termination, disabled again: the signals do what they did before"
     };
     var before: [headless_signals.len]posix.Sigaction = undefined;
     for (headless_signals, &before) |sig, *b| posix.sigaction(sig, null, b);
-    enableHeadlessTermination(fds[1]);
+    enableHeadlessTermination(fds[1], &test_core_calls);
     disableHeadlessTermination();
     for (headless_signals, before) |sig, b| {
         var now: posix.Sigaction = undefined;

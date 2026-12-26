@@ -14,6 +14,7 @@ const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
 const browse = @import("browse.zig");
+const App = @import("client/App.zig");
 const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
@@ -123,7 +124,7 @@ fn runCommand(init: std.process.Init) !u8 {
     startup.logStartup(&started);
 
     startup.applyTo(&started, &opts);
-    if (opts.command == .play or opts.command == .browse)
+    if (opts.command == .play or opts.command == .attach or opts.command == .browse)
         opts.startup_notice = try startup.startupNotice(init.arena.allocator(), &started);
 
     const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
@@ -181,6 +182,13 @@ fn runCommand(init: std.process.Init) !u8 {
             try stdout.writeAll(summary.buffered());
             break :blk 0;
         },
+        .attach => blk: {
+            var diag: host.Diagnostic = .{};
+            break :blk App.attach(init.gpa, io, init.environ_map, &opts, stderr, &diag) catch |err| {
+                if (err == error.Interrupted) return 130;
+                return commandFailed(stderr, "attach", &diag, err);
+            };
+        },
         .config => try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{
             .env = env,
             .confirm = try confirmer(io),
@@ -197,14 +205,14 @@ fn runCommand(init: std.process.Init) !u8 {
             const arena = init.arena.allocator();
             const r = &opts.run;
             r.save_system = .forRom(r.rom, r.core);
-            r.saves_dir = try layout.saveDir(arena, r.saves_dir, init.environ_map);
-            r.persist_dir = layout.persistDir(arena, r.persist, init.environ_map.get(layout.persist_env), r.saves_dir, dirs.homeDir(builtin.os.tag, env), builtin.os.tag) catch |err| {
+            r.saves.dir = try layout.saveDir(arena, r.saves.dir, init.environ_map);
+            r.persist_dir = layout.persistDir(arena, r.persist, init.environ_map.get(layout.persist_env), r.saves.dir, dirs.homeDir(builtin.os.tag, env), builtin.os.tag) catch |err| {
                 const why = layout.persistFailedText(err) orelse return err;
                 try stderr.print("temui: {s}: {s}\n", .{ if (r.persist != null) "option '--persist'" else layout.persist_env, why });
                 try stderr.flush();
                 return 2;
             };
-            if (r.state) |st| switch (try resolveState(init, env, st, r.rom, r.core, r.persist_dir orelse r.saves_dir, stderr)) {
+            if (r.state) |st| switch (try resolveState(init, env, st, r.rom, r.core, r.persist_dir orelse r.saves.dir, stderr)) {
                 .file => |f| r.state_file = f,
                 .exit => |code| return code,
             };
@@ -408,6 +416,8 @@ test {
     _ = @import("saves/localtime.zig");
     _ = @import("saves/rom_hash.zig");
     _ = @import("saves/Writer.zig");
+    _ = @import("saves/AutoSave.zig");
+    _ = @import("saves/Guard.zig");
     _ = @import("saves/Sram.zig");
     _ = @import("saves/States.zig");
     _ = @import("saves/Explorer.zig");
@@ -472,12 +482,23 @@ test {
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");
     _ = @import("play/Events.zig");
+    _ = @import("client/Farewell.zig");
+    _ = @import("client/Link.zig");
+    _ = @import("client/Remote.zig");
+    _ = @import("client/Picture.zig");
+    _ = @import("client/Sound.zig");
+    _ = @import("client/Client.zig");
+    _ = @import("client/Player.zig");
+    _ = App;
     _ = @import("control/sock.zig");
     _ = @import("control/rundir.zig");
     _ = @import("control/registry.zig");
+    _ = @import("control/pick.zig");
     _ = @import("control/LineBuf.zig");
     _ = @import("control/proto.zig");
     _ = @import("control/InputQueue.zig");
+    _ = @import("control/Players.zig");
+    _ = @import("control/SameSaves.zig");
     _ = @import("control/frame_shm.zig");
     _ = @import("control/Server.zig");
     _ = @import("control/Watch.zig");
@@ -486,6 +507,7 @@ test {
     _ = @import("control/client.zig");
     _ = @import("control/Sync.zig");
     _ = @import("control/e2e_test.zig");
+    _ = @import("control/process.zig");
     _ = ls;
     _ = ctl;
     _ = detach;

@@ -9,9 +9,12 @@ const map = @import("../controls/map.zig");
 const Pacer = @import("../play/Pacer.zig");
 const layout = @import("../saves/layout.zig");
 const names = @import("../saves/names.zig");
+const AutoSave = @import("../saves/AutoSave.zig");
 const schema = @import("../config/schema.zig");
 const registry = @import("registry.zig");
 const term_text = @import("../term/text.zig");
+
+pub const Mode = @import("../ui/common.zig").Mode;
 
 pub const version: u32 = 1;
 
@@ -34,6 +37,11 @@ pub const Command = enum {
     set_input,
     save_state,
     load_state,
+    list_states,
+    delete_state,
+    reset,
+    export_sram,
+    import_sram,
     memory,
     read_ram,
     write_ram,
@@ -45,6 +53,12 @@ pub const Command = enum {
     set_viewer_fps,
     detach,
     kill,
+    join,
+    leave,
+    set_mode,
+    hold,
+    panel,
+    listen,
 };
 
 pub const ErrorCode = enum {
@@ -65,6 +79,7 @@ pub const ErrorCode = enum {
     line_too_long,
     in_use,
     no_save_dir,
+    exists,
 
     pub fn closes(c: ErrorCode) bool {
         return switch (c) {
@@ -209,6 +224,19 @@ pub const Slot = union(enum) {
             .named => |t| try jw.write(@tagName(t)),
         }
     }
+
+    pub fn jsonParseFromValue(gpa: Allocator, v: Value, _: std.json.ParseOptions) !Slot {
+        return try from(gpa, v) orelse error.UnexpectedToken;
+    }
+
+    pub fn of(w: layout.Which) ?Slot {
+        return switch (w) {
+            .slot => |n| .{ .n = n },
+            .quick => .{ .named = .quick },
+            .@"resume" => .{ .named = .@"resume" },
+            .named => null,
+        };
+    }
 };
 
 pub const Space = Memory.Space;
@@ -242,12 +270,29 @@ pub const Args = union(Command) {
         frame: ?u64 = null,
 
         pub fn check(a: @This()) ?[]const u8 {
-            if (a.port < host.max_ports) return null;
-            return std.fmt.comptimePrint("field 'port' must be from 0 to {d}", .{host.max_ports - 1});
+            return portProblem(a.port);
         }
     },
     save_state: StateRef(.save),
     load_state: StateRef(.load),
+    list_states: Empty,
+    delete_state: StateRef(.delete),
+    reset: Empty,
+    export_sram: struct {
+        path: []const u8,
+        replace: bool = false,
+
+        pub fn check(a: @This()) ?[]const u8 {
+            return pathProblem(a.path);
+        }
+    },
+    import_sram: struct {
+        path: []const u8,
+
+        pub fn check(a: @This()) ?[]const u8 {
+            return pathProblem(a.path);
+        }
+    },
     memory: Empty,
     read_ram: RamRead,
     write_ram: RamBytes,
@@ -259,6 +304,39 @@ pub const Args = union(Command) {
     set_viewer_fps: Fps,
     detach: Empty,
     kill: struct { force: bool = false },
+    join: struct { can_play: bool = true },
+    leave: struct { end: bool = false },
+    set_mode: SetMode,
+    hold: struct {
+        port: u32,
+        buttons: Buttons,
+
+        pub fn check(a: @This()) ?[]const u8 {
+            return portProblem(a.port);
+        }
+    },
+    panel: struct { open: bool },
+    listen: struct { on: bool },
+};
+
+fn portProblem(port: u32) ?[]const u8 {
+    if (port < host.max_ports) return null;
+    return std.fmt.comptimePrint("field 'port' must be from 0 to {d}", .{host.max_ports - 1});
+}
+
+fn pathProblem(path: []const u8) ?[]const u8 {
+    if (!Io.Dir.path.isAbsolute(path)) return "field 'path' must be an absolute path";
+    if (std.mem.findScalar(u8, path, 0) != null) return "field 'path' can't hold a NUL";
+    return null;
+}
+
+pub const SetMode = struct {
+    mode: Mode,
+    stay_paused: ?bool = null,
+
+    pub fn check(a: SetMode) ?[]const u8 {
+        return if (a.mode == .game and a.stay_paused != null) "'stay_paused' goes only with the mode \"tui\"" else null;
+    }
 };
 
 pub const RamRead = struct {
@@ -357,7 +435,7 @@ pub const Fps = struct {
     }
 };
 
-fn StateRef(comptime verb: enum { save, load }) type {
+fn StateRef(comptime verb: enum { save, load, delete }) type {
     return struct {
         slot: ?Slot = null,
         name: ?[]const u8 = null,
@@ -379,15 +457,16 @@ fn StateRef(comptime verb: enum { save, load }) type {
 
         pub fn check(a: Ref) ?[]const u8 {
             const given = @as(u8, @intFromBool(a.slot != null)) + @intFromBool(a.name != null) + @intFromBool(a.path != null);
+            if (verb == .delete and (given != 1 or a.path != null)) return "give either 'slot' or 'name'";
             if (given != 1) return "give one of 'slot', 'name' and 'path'";
             if (a.name) |n| if (names.validate(n)) |p| return p.message();
-            if (a.path) |p| {
-                if (!Io.Dir.path.isAbsolute(p)) return "field 'path' must be an absolute path";
-                if (std.mem.findScalar(u8, p, 0) != null) return "field 'path' can't hold a NUL";
-            }
-            if (verb == .save) if (a.slot) |s| if (s == .named and s.named == .@"resume")
-                return "the resume state is written when the game ends; save to another slot";
-            return null;
+            if (a.path) |p| if (pathProblem(p)) |why| return why;
+            const is_resume = if (a.slot) |s| s == .named and s.named == .@"resume" else false;
+            return switch (verb) {
+                .save => if (is_resume) "the resume state is written when the game ends; save to another slot" else null,
+                .load => null,
+                .delete => if (is_resume) "the resume state can't be deleted: the game writes it when it ends" else null,
+            };
         }
     };
 }
@@ -617,6 +696,7 @@ pub const Info = struct {
     pid: u32,
     kind: registry.Kind,
     detached: bool,
+    playable: bool = false,
     rom: []const u8,
     core: []const u8,
     system: ?[]const u8,
@@ -633,6 +713,8 @@ pub const Info = struct {
     persist: ?[]const u8,
     spaces: []const SpaceInfo,
     transports: []const []const u8,
+    aspect_ratio: ?f64 = null,
+    core_fps: ?f64 = null,
 };
 
 pub const ShmFrame = struct {
@@ -674,6 +756,14 @@ pub const Grab = union(Transport) {
 
 pub const StateFile = struct { path: []const u8, frame: u64 };
 
+pub const StateList = struct {
+    slots: []const InSlot,
+    named: []const Named,
+
+    pub const InSlot = struct { slot: Slot, time: ?i64 };
+    pub const Named = struct { name: []const u8, time: ?i64 };
+};
+
 pub const Result = union(Command) {
     hello: Hello,
     info: Info,
@@ -684,6 +774,11 @@ pub const Result = union(Command) {
     set_input: At,
     save_state: StateFile,
     load_state: StateFile,
+    list_states: StateList,
+    delete_state: struct { path: []const u8 },
+    reset: At,
+    export_sram: StateFile,
+    import_sram: struct { path: []const u8, frame: u64, file_size: u64, sram_size: u64 },
     memory: struct { spaces: []const SpaceInfo },
     read_ram: struct { frame: u64, data: Bytes },
     write_ram: At,
@@ -695,6 +790,12 @@ pub const Result = union(Command) {
     set_viewer_fps: Viewing,
     detach: struct { viewers: u32 },
     kill: At,
+    join: struct { mode: ?Mode, paused: bool, clients: u32, aspect_ratio: ?f64 = null, core_fps: ?f64 = null },
+    leave: struct { ended: bool, clients: u32 },
+    set_mode: struct { mode: Mode, paused: bool },
+    hold: At,
+    panel: struct { open: bool, paused: bool },
+    listen: struct { on: bool, sample_rate: ?f64 },
 };
 
 pub const Viewing = struct {
@@ -710,12 +811,41 @@ pub const ExitReason = enum {
     @"error",
 };
 
-pub const EventKind = enum { frame, ram, exit };
+pub const EventKind = enum { frame, audio, ram, status, exit };
 
 pub const Event = union(EventKind) {
     frame: ShmFrame,
+    audio: Audio,
     ram: Ram,
+    status: Status,
     exit: Exit,
+};
+
+pub const Status = struct {
+    mode: ?Mode = null,
+    paused: bool,
+    paused_by: ?PausedBy = null,
+    speed: Speed,
+    aspect_ratio: ?f64 = null,
+    core_fps: f64,
+    clients: u32,
+    panel_elsewhere: bool,
+    sound: ?SoundPlace = null,
+    saving: ?Saving = null,
+    notice: ?[]const u8 = null,
+    stats: Stats,
+
+    pub const PausedBy = enum { panel, mode, pause };
+    pub const SoundPlace = enum { here, elsewhere };
+    pub const Saving = struct { sram: ?bool = null, state: bool, off: ?AutoSave.Reason = null };
+    pub const Stats = struct { frame: u64, fps: f64, rebases: u64 };
+};
+
+pub const Audio = struct {
+    frame: u64,
+    position: u64,
+    sample_rate: f64,
+    data: Bytes,
 };
 
 pub const Ram = struct {
@@ -760,7 +890,10 @@ pub fn writeEvent(w: *Io.Writer, e: Event) Io.Writer.Error!void {
     try jw.objectField("event");
     try jw.write(@tagName(e));
     switch (e) {
-        inline else => |v| try writeFields(&jw, v),
+        inline else => |v| inline for (@typeInfo(@TypeOf(v)).@"struct".field_names) |name| {
+            try jw.objectField(name);
+            try jw.write(@field(v, name));
+        },
     }
     try jw.endObject();
     try w.writeByte('\n');
@@ -830,6 +963,7 @@ const testing = std.testing;
 const rep = @import("../testing/strings.zig").rep;
 
 const abs_path = if (@import("builtin").os.tag == .windows) "C:\\s\\a.state" else "/s/a.state";
+const abs_json = if (@import("builtin").os.tag == .windows) "\"C:\\\\s\\\\a.state\"" else "\"/s/a.state\"";
 
 fn parsed(arena: Allocator, line: []const u8) !Incoming {
     var hs: Handshake = .done;
@@ -875,6 +1009,12 @@ test "every command's request: its wire form, and back" {
         .{ .{ .save_state = .{ .slot = .{ .named = .quick } } }, "\"save_state\",\"slot\":\"quick\"" },
         .{ .{ .load_state = .{ .slot = .{ .named = .@"resume" } } }, "\"load_state\",\"slot\":\"resume\"" },
         .{ .{ .load_state = .{ .name = "boss" } }, "\"load_state\",\"name\":\"boss\"" },
+        .{ .{ .list_states = .{} }, "\"list_states\"" },
+        .{ .{ .delete_state = .{ .slot = .{ .n = 4 } } }, "\"delete_state\",\"slot\":4" },
+        .{ .{ .delete_state = .{ .name = "boss" } }, "\"delete_state\",\"name\":\"boss\"" },
+        .{ .{ .reset = .{} }, "\"reset\"" },
+        .{ .{ .export_sram = .{ .path = abs_path, .replace = true } }, "\"export_sram\",\"path\":" ++ abs_json ++ ",\"replace\":true" },
+        .{ .{ .import_sram = .{ .path = abs_path } }, "\"import_sram\",\"path\":" ++ abs_json },
         .{ .{ .memory = .{} }, "\"memory\"" },
         .{ .{ .read_ram = .{ .space = "system_ram", .addr = 0, .len = 16 } }, "\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":16" },
         .{ .{ .write_ram = .{ .space = "save_ram", .addr = 9, .data = .{ .bytes = "\x00\xff" } } }, "\"write_ram\",\"space\":\"save_ram\",\"addr\":9,\"data\":\"AP8=\"" },
@@ -892,6 +1032,13 @@ test "every command's request: its wire form, and back" {
         .{ .{ .set_viewer_fps = .{ .fps = 0.5 } }, "\"set_viewer_fps\",\"fps\":0.5" },
         .{ .{ .detach = .{} }, "\"detach\"" },
         .{ .{ .kill = .{ .force = true } }, "\"kill\",\"force\":true" },
+        .{ .{ .join = .{ .can_play = false } }, "\"join\",\"can_play\":false" },
+        .{ .{ .leave = .{ .end = true } }, "\"leave\",\"end\":true" },
+        .{ .{ .set_mode = .{ .mode = .game } }, "\"set_mode\",\"mode\":\"game\"" },
+        .{ .{ .set_mode = .{ .mode = .tui, .stay_paused = false } }, "\"set_mode\",\"mode\":\"tui\",\"stay_paused\":false" },
+        .{ .{ .hold = .{ .port = 1, .buttons = .of(&.{ .a, .up }) } }, "\"hold\",\"port\":1,\"buttons\":[\"up\",\"a\"]" },
+        .{ .{ .panel = .{ .open = true } }, "\"panel\",\"open\":true" },
+        .{ .{ .listen = .{ .on = true } }, "\"listen\",\"on\":true" },
     };
     var seen: std.EnumSet(Command) = .empty;
     for (cases) |c| {
@@ -910,6 +1057,8 @@ test "every command's request: its wire form, and back" {
 test "request fields: other forms and defaults" {
     try expectArgs("{\"id\":1,\"cmd\":\"grab_frame\"}", .{ .grab_frame = .{ .transport = .shm } });
     try expectArgs("{\"id\":1,\"cmd\":\"kill\"}", .{ .kill = .{ .force = false } });
+    try expectArgs("{\"id\":1,\"cmd\":\"join\"}", .{ .join = .{ .can_play = true } });
+    try expectArgs("{\"id\":1,\"cmd\":\"leave\"}", .{ .leave = .{ .end = false } });
     try expectArgs("{\"id\":1,\"cmd\":\"load_state\",\"slot\":null,\"name\":\"a b\"}", .{ .load_state = .{ .name = "a b" } });
     try expectArgs("{\"buttons\":{\"a\":true,\"b\":false},\"port\":7,\"cmd\":\"set_input\",\"id\":\"x\"}\r", .{ .set_input = .{ .port = 7, .buttons = .of(&.{.a}) } });
     try expectArgs("{\"id\":1,\"cmd\":\"set_speed\",\"speed\":2}", .{ .set_speed = .{ .speed = .{ .value = .{ .x = 2 } } } });
@@ -917,7 +1066,7 @@ test "request fields: other forms and defaults" {
 }
 
 test "the checked commands are these, each with a check the decoder can see" {
-    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps });
+    const checked: std.EnumSet(Command) = .initMany(&.{ .step, .set_speed, .set_input, .save_state, .load_state, .delete_state, .export_sram, .import_sram, .read_ram, .write_ram, .batch_ram, .watch_ram, .attach, .set_viewer_fps, .set_mode, .hold });
     inline for (comptime std.enums.values(Command)) |cmd|
         try testing.expectEqual(checked.contains(cmd), @hasDecl(@FieldType(Args, @tagName(cmd)), "check"));
 }
@@ -947,6 +1096,12 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"save_state\",\"slot\":\"resume\"", "the resume state is written when the game ends; save to another slot" },
         .{ "\"save_state\",\"name\":\"../a\"", names.Problem.bad_char.message() },
         .{ "\"load_state\",\"path\":\"a.state\"", "field 'path' must be an absolute path" },
+        .{ "\"delete_state\"", "give either 'slot' or 'name'" },
+        .{ "\"delete_state\",\"path\":\"/a\"", "give either 'slot' or 'name'" },
+        .{ "\"delete_state\",\"slot\":\"resume\"", "the resume state can't be deleted: the game writes it when it ends" },
+        .{ "\"export_sram\"", "missing field 'path'" },
+        .{ "\"export_sram\",\"path\":\"a.srm\"", "field 'path' must be an absolute path" },
+        .{ "\"import_sram\",\"path\":\"\"", "field 'path' must be an absolute path" },
         .{ "\"read_ram\",\"space\":\"system_ram\",\"addr\":0,\"len\":1048577", "field 'len' must be at most 1048576" },
         .{ "\"write_ram\",\"space\":\"system_ram\",\"addr\":0,\"data\":\"A\"", "field 'data' must be base64" },
         .{ "\"batch_ram\"", "give at least one entry in 'expect', 'reads' or 'writes'" },
@@ -969,6 +1124,13 @@ test "wrong fields are invalid requests that say why" {
         .{ "\"attach\",\"fps\":0", "field 'fps' must be from 0.001 to 240" },
         .{ "\"attach\",\"fps\":241", "field 'fps' must be from 0.001 to 240" },
         .{ "\"kill\",\"force\":1", "field 'force' must be true or false" },
+        .{ "\"set_mode\"", "missing field 'mode'" },
+        .{ "\"set_mode\",\"mode\":\"menu\"", "field 'mode' must be \"game\" or \"tui\"" },
+        .{ "\"set_mode\",\"mode\":\"game\",\"stay_paused\":true", "'stay_paused' goes only with the mode \"tui\"" },
+        .{ "\"hold\",\"port\":8,\"buttons\":[]", "field 'port' must be from 0 to 7" },
+        .{ "\"hold\",\"port\":0,\"buttons\":[],\"frame\":3", "unknown field 'frame'" },
+        .{ "\"panel\"", "missing field 'open'" },
+        .{ "\"listen\"", "missing field 'on'" },
     }) |c| {
         const line = try testing.allocator.print("{{\"id\":1,\"cmd\":{s}}}", .{c[0]});
         defer testing.allocator.free(line);
@@ -1096,13 +1258,14 @@ test "every command's reply: its wire form, and back" {
         .{ .space = "bus", .size = 65536, .source = "core", .ranges = &.{.{ .start = 4096, .len = 2, .read_only = true }} },
     };
     const cases = [_]struct { Result, []const u8 }{
-        .{ .{ .hello = .{ .temui = "0.1.0", .instance = test_meta, .commands = &.{ "hello", "info" } } }, "{\"protocol\":1,\"temui\":\"0.1.0\",\"instance\":{\"version\":1,\"id\":\"abcdef\",\"name\":null,\"pid\":9,\"kind\":\"run\",\"detached\":false,\"frame_limit\":null,\"protocol\":1,\"temui\":\"0.1.0\",\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":null,\"started\":1000,\"socket\":\"/run/abcdef.sock\"},\"commands\":[\"hello\",\"info\"]}" },
+        .{ .{ .hello = .{ .temui = "0.1.0", .instance = test_meta, .commands = &.{ "hello", "info" } } }, "{\"protocol\":1,\"temui\":\"0.1.0\",\"instance\":{\"version\":1,\"id\":\"abcdef\",\"name\":null,\"pid\":9,\"kind\":\"run\",\"detached\":false,\"playable\":false,\"saves\":null,\"ending\":false,\"frame_limit\":null,\"protocol\":1,\"temui\":\"0.1.0\",\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":null,\"started\":1000,\"socket\":\"/run/abcdef.sock\"},\"commands\":[\"hello\",\"info\"]}" },
         .{ .{ .info = .{
             .id = "abcdef",
             .name = "bot",
             .pid = 9,
             .kind = .run,
             .detached = true,
+            .playable = true,
             .rom = "/r/a.sfc",
             .core = "snes9x",
             .system = "snes",
@@ -1119,7 +1282,9 @@ test "every command's reply: its wire form, and back" {
             .persist = null,
             .spaces = &spaces,
             .transports = &.{ "shm", "inline" },
-        } }, "{\"id\":\"abcdef\",\"name\":\"bot\",\"pid\":9,\"kind\":\"run\",\"detached\":true,\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":\"snes\",\"frame\":300,\"frame_limit\":600,\"progress\":0.5,\"paused\":false,\"covered\":false,\"speed\":\"max\",\"fps\":59.5,\"uptime\":5,\"viewers\":1,\"you_attached\":true,\"persist\":null,\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}],\"transports\":[\"shm\",\"inline\"]}" },
+            .aspect_ratio = 1.25,
+            .core_fps = 60.1,
+        } }, "{\"id\":\"abcdef\",\"name\":\"bot\",\"pid\":9,\"kind\":\"run\",\"detached\":true,\"playable\":true,\"rom\":\"/r/a.sfc\",\"core\":\"snes9x\",\"system\":\"snes\",\"frame\":300,\"frame_limit\":600,\"progress\":0.5,\"paused\":false,\"covered\":false,\"speed\":\"max\",\"fps\":59.5,\"uptime\":5,\"viewers\":1,\"you_attached\":true,\"persist\":null,\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}],\"transports\":[\"shm\",\"inline\"],\"aspect_ratio\":1.25,\"core_fps\":60.1}" },
         .{ .{ .pause = .{ .frame = 1 } }, "{\"frame\":1}" },
         .{ .{ .@"resume" = .{ .frame = 1 } }, "{\"frame\":1}" },
         .{ .{ .step = .{ .frame = 61 } }, "{\"frame\":61}" },
@@ -1127,6 +1292,11 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .set_input = .{ .frame = 2 } }, "{\"frame\":2}" },
         .{ .{ .save_state = .{ .path = "/s/slot1.state", .frame = 5 } }, "{\"path\":\"/s/slot1.state\",\"frame\":5}" },
         .{ .{ .load_state = .{ .path = "/s/slot1.state", .frame = 5 } }, "{\"path\":\"/s/slot1.state\",\"frame\":5}" },
+        .{ .{ .list_states = .{ .slots = &.{ .{ .slot = .{ .n = 1 }, .time = 1797989871 }, .{ .slot = .{ .named = .quick }, .time = null } }, .named = &.{.{ .name = "boss", .time = 5 }} } }, "{\"slots\":[{\"slot\":1,\"time\":1797989871},{\"slot\":\"quick\",\"time\":null}],\"named\":[{\"name\":\"boss\",\"time\":5}]}" },
+        .{ .{ .delete_state = .{ .path = "/s/slot1.state" } }, "{\"path\":\"/s/slot1.state\"}" },
+        .{ .{ .reset = .{ .frame = 5 } }, "{\"frame\":5}" },
+        .{ .{ .export_sram = .{ .path = "/s/a.srm", .frame = 5 } }, "{\"path\":\"/s/a.srm\",\"frame\":5}" },
+        .{ .{ .import_sram = .{ .path = "/s/a.srm", .frame = 5, .file_size = 4, .sram_size = 8192 } }, "{\"path\":\"/s/a.srm\",\"frame\":5,\"file_size\":4,\"sram_size\":8192}" },
         .{ .{ .memory = .{ .spaces = &spaces } }, "{\"spaces\":[{\"space\":\"system_ram\",\"size\":2048}]}" },
         .{ .{ .memory = .{ .spaces = &all_spaces } }, "{\"spaces\":[{\"space\":\"rom\",\"size\":16,\"read_only\":true},{\"space\":\"bus\",\"size\":65536,\"source\":\"core\",\"ranges\":[{\"start\":4096,\"len\":2,\"read_only\":true}]}]}" },
         .{ .{ .read_ram = .{ .frame = 3, .data = .{ .bytes = "abcd" } } }, "{\"frame\":3,\"data\":\"YWJjZA==\"}" },
@@ -1141,6 +1311,13 @@ test "every command's reply: its wire form, and back" {
         .{ .{ .set_viewer_fps = .{ .fps = 10, .viewers = 1 } }, "{\"fps\":10,\"viewers\":1}" },
         .{ .{ .detach = .{ .viewers = 0 } }, "{\"viewers\":0}" },
         .{ .{ .kill = .{ .frame = 99 } }, "{\"frame\":99}" },
+        .{ .{ .join = .{ .mode = .game, .paused = false, .clients = 2, .aspect_ratio = 1.25, .core_fps = 60.1 } }, "{\"mode\":\"game\",\"paused\":false,\"clients\":2,\"aspect_ratio\":1.25,\"core_fps\":60.1}" },
+        .{ .{ .join = .{ .mode = null, .paused = true, .clients = 1 } }, "{\"mode\":null,\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":null}" },
+        .{ .{ .leave = .{ .ended = true, .clients = 0 } }, "{\"ended\":true,\"clients\":0}" },
+        .{ .{ .set_mode = .{ .mode = .tui, .paused = true } }, "{\"mode\":\"tui\",\"paused\":true}" },
+        .{ .{ .hold = .{ .frame = 100 } }, "{\"frame\":100}" },
+        .{ .{ .panel = .{ .open = true, .paused = true } }, "{\"open\":true,\"paused\":true}" },
+        .{ .{ .listen = .{ .on = true, .sample_rate = 32040.5 } }, "{\"on\":true,\"sample_rate\":32040.5}" },
     };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1190,7 +1367,23 @@ test "events: their wire form, and back" {
     const a = arena.allocator();
     for ([_]struct { Event, []const u8 }{
         .{ .{ .frame = test_shm }, "{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":60,\"width\":256,\"height\":224,\"slot\":1,\"seq\":12}\n" },
+        .{ .{ .audio = .{ .frame = 61, .position = 48000, .sample_rate = 32040.5, .data = .{ .bytes = "\x00\x01\x02\x03" } } }, "{\"event\":\"audio\",\"frame\":61,\"position\":48000,\"sample_rate\":32040.5,\"data\":\"AAECAw==\"}\n" },
         .{ .{ .ram = .{ .frame = 61, .skipped = 2, .data = &.{ .{ .bytes = "\x00\x01" }, null } } }, "{\"event\":\"ram\",\"frame\":61,\"skipped\":2,\"data\":[\"AAE=\",null]}\n" },
+        .{ .{ .status = .{
+            .mode = .tui,
+            .paused = true,
+            .paused_by = .mode,
+            .speed = .{ .value = .{ .x = 2 } },
+            .aspect_ratio = 1.25,
+            .core_fps = 60.1,
+            .clients = 2,
+            .panel_elsewhere = false,
+            .sound = .elsewhere,
+            .saving = .{ .sram = false, .state = false, .off = .other_session },
+            .notice = "Saved slot 3",
+            .stats = .{ .frame = 61, .fps = 59.5, .rebases = 1 },
+        } }, "{\"event\":\"status\",\"mode\":\"tui\",\"paused\":true,\"paused_by\":\"mode\",\"speed\":2,\"aspect_ratio\":1.25,\"core_fps\":60.1,\"clients\":2,\"panel_elsewhere\":false,\"sound\":\"elsewhere\",\"saving\":{\"sram\":false,\"state\":false,\"off\":\"other_session\"},\"notice\":\"Saved slot 3\",\"stats\":{\"frame\":61,\"fps\":59.5,\"rebases\":1}}\n" },
+        .{ .{ .status = .{ .paused = false, .speed = .{ .value = .max }, .core_fps = 60, .clients = 1, .panel_elsewhere = false, .stats = .{ .frame = 0, .fps = 0, .rebases = 0 } } }, "{\"event\":\"status\",\"mode\":null,\"paused\":false,\"paused_by\":null,\"speed\":\"max\",\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false,\"sound\":null,\"saving\":null,\"notice\":null,\"stats\":{\"frame\":0,\"fps\":0,\"rebases\":0}}\n" },
         .{ .{ .exit = .{ .reason = .frame_limit, .frame = 600 } }, "{\"event\":\"exit\",\"reason\":\"frame_limit\",\"frame\":600}\n" },
         .{ .{ .exit = .{ .reason = .@"error", .frame = 0 } }, "{\"event\":\"exit\",\"reason\":\"error\",\"frame\":0}\n" },
     }) |c| {

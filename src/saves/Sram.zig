@@ -3,6 +3,7 @@ const host = @import("../libretro/host.zig");
 const lr = @import("libretro");
 const layout = @import("layout.zig");
 const Writer = @import("Writer.zig");
+const Guard = @import("Guard.zig");
 
 const log = std.log.scoped(.saves);
 
@@ -17,6 +18,8 @@ pending: ?[]u8 = null,
 pending_seq: u24 = 0,
 seq: u24 = 0,
 original: ?[]u8 = null,
+bak_queued: bool = false,
+stale: bool = false,
 
 pub fn memory() ?[]u8 {
     return host.memory(lr.RETRO_MEMORY_SAVE_RAM);
@@ -64,7 +67,8 @@ pub fn deinit(s: *Sram) void {
 
 pub fn changed(s: *const Sram) bool {
     const mem = memory() orelse return false;
-    return !std.mem.eql(u8, mem, s.pending orelse s.saved);
+    if (s.pending) |p| return !std.mem.eql(u8, mem, p);
+    return s.stale or !std.mem.eql(u8, mem, s.saved);
 }
 
 pub fn writeIfChanged(s: *Sram, w: *Writer) error{OutOfMemory}!bool {
@@ -74,32 +78,67 @@ pub fn writeIfChanged(s: *Sram, w: *Writer) error{OutOfMemory}!bool {
 }
 
 fn queueWrite(s: *Sram, w: *Writer) error{OutOfMemory}!void {
+    if (s.original) |orig| if (!s.bak_queued) {
+        var db: layout.PathBuf = undefined;
+        var nb: layout.PathBuf = undefined;
+        try w.submit(.{ .kind = .sram_bak }, s.rom.sramDir(&db), s.rom.sramBakName(&nb), try s.gpa.dupe(u8, orig), false);
+        s.bak_queued = true;
+    };
+    return s.queue(w, .sram, false);
+}
+
+pub fn writeByHand(s: *Sram, w: *Writer) error{OutOfMemory}!void {
+    std.debug.assert(!s.bak_queued);
+    try s.queue(w, .sram_by_hand, s.original != null);
+    s.bak_queued = true;
+}
+
+fn queue(s: *Sram, w: *Writer, kind: Writer.Tag.Kind, keep_bak: bool) error{OutOfMemory}!void {
     const mem = memory() orelse return;
     var db: layout.PathBuf = undefined;
     var nb: layout.PathBuf = undefined;
-    const dir = s.rom.sramDir(&db);
-    if (s.original) |orig| {
-        s.original = null;
-        try w.submit(.{ .kind = .sram_bak }, dir, s.rom.sramBakName(&nb), orig, false);
-    }
     const copy = try s.gpa.dupe(u8, mem);
     errdefer s.gpa.free(copy);
     const out = try s.gpa.dupe(u8, mem);
     s.seq +%= 1;
-    try w.submit(.{ .kind = .sram, .seq = s.seq }, dir, s.rom.sramName(&nb), out, false);
+    try w.submit(.{ .kind = kind, .seq = s.seq }, s.rom.sramDir(&db), s.rom.sramName(&nb), out, keep_bak);
     if (s.pending) |b| s.gpa.free(b);
     s.pending = copy;
     s.pending_seq = s.seq;
 }
 
 pub fn onResult(s: *Sram, r: *const Writer.Result) void {
-    if (r.tag.kind != .sram or s.pending == null or r.tag.seq != s.pending_seq) return;
+    switch (r.tag.kind) {
+        .sram => {},
+        .sram_bak => {
+            s.bak_queued = false;
+            if (r.found == .clear) s.forgetOriginal();
+            return;
+        },
+        .sram_by_hand => {
+            s.bak_queued = false;
+            if (r.written()) s.forgetOriginal();
+        },
+        else => return,
+    }
+    if (s.pending == null or r.tag.seq != s.pending_seq) return;
     const b = s.pending.?;
     s.pending = null;
-    if (r.err == null) {
+    if (r.written()) {
         s.gpa.free(s.saved);
         s.saved = b;
+        s.stale = false;
     } else s.gpa.free(b);
+}
+
+pub fn fileReplaced(s: *Sram) void {
+    s.forgetOriginal();
+    s.stale = true;
+}
+
+fn forgetOriginal(s: *Sram) void {
+    if (s.original) |b| s.gpa.free(b);
+    s.original = null;
 }
 
 const testing = std.testing;
@@ -214,6 +253,42 @@ test "an unreadable file is an error, so it is never overwritten" {
     defer logs.restore(lv);
     try f.tmp.dir.createDirPath(testing.io, "saves/snes/Game.srm");
     try testing.expect(std.meta.isError(load(testing.allocator, &f.root, &f.rom)));
+}
+
+test "a write held back is tried again with its .srm.bak; a replaced file is written over though SRAM is the same" {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    try f.tmp.dir.createDirPath(testing.io, "saves/snes");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/snes/Game.srm", .data = "first" });
+    var s = try load(testing.allocator, &f.root, &f.rom);
+    defer s.deinit();
+    var fake: Guard.FakeOthers = .{};
+    fake.around.store(.busy, .release);
+    var g: Guard = .{ .io = testing.io, .root = f.tmp.dir, .rom = &f.rom, .others = fake.others() };
+    g.learn();
+    f.w.guard = &g;
+    try host.runFrame();
+    try testing.expect(try s.writeIfChanged(&f.w));
+    try testing.expectEqual(2, try f.settle(&s));
+    try testing.expect(s.changed());
+    fake.around.store(.alone, .release);
+    try testing.expect(try s.writeIfChanged(&f.w));
+    try testing.expectEqual(2, try f.settle(&s));
+    const bak = try f.read("saves/snes/Game.srm.bak");
+    defer testing.allocator.free(bak);
+    try testing.expectEqualStrings("first", bak);
+    try testing.expect(!s.changed());
+
+    s.fileReplaced();
+    try testing.expect(try s.writeIfChanged(&f.w));
+    try testing.expect(!s.changed());
+    try testing.expectEqual(1, try f.settle(&s));
+    try testing.expect(!s.changed());
 }
 
 test "a failed write is retried at the next check; an earlier result changes nothing" {

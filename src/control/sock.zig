@@ -77,6 +77,7 @@ pub fn accept(listener: Handle, ready: Ready) Error!?Handle {
             errdefer close(s);
             _ = SetHandleInformation(@ptrFromInt(s), HANDLE_FLAG_INHERIT, 0);
             if (WSAEventSelect(s, ready.event, FD_READ | FD_WRITE | FD_CLOSE) != 0) return wsaError("WSAEventSelect");
+            growSendBuffer(s);
             return s;
         }
         const s = c.accept(listener, null, null);
@@ -88,6 +89,7 @@ pub fn accept(listener: Handle, ready: Ready) Error!?Handle {
         errdefer close(s);
         try setCloexec(s);
         try setNonblock(s);
+        growSendBuffer(s);
         return s;
     }
 }
@@ -113,6 +115,38 @@ pub fn connect(path: []const u8, timeout: Io.Duration) Error!Handle {
         else => |e| return posixCode("connect", e),
     };
     return s;
+}
+
+pub fn dial(path: []const u8, ready: Ready) Error!Handle {
+    const addr = try address(path);
+    const s = try open();
+    errdefer close(s);
+    if (is_windows) {
+        if (WSAEventSelect(s, ready.event, FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE) != 0) return wsaError("WSAEventSelect");
+        if (ws_connect(s, @ptrCast(&addr), @sizeOf(sockaddr_un)) != 0) switch (WSAGetLastError()) {
+            WSAEWOULDBLOCK => {},
+            else => |e| return wsaCode("connect", e),
+        };
+    } else try setNonblock(s);
+    return s;
+}
+
+pub fn dialed(s: Handle, path: []const u8) Error!bool {
+    if (is_windows) {
+        finishConnect(s, 0) catch |err| switch (err) {
+            error.Timeout => return false,
+            else => |e| return e,
+        };
+        return true;
+    }
+    const addr = try address(path);
+    while (c.connect(s, @ptrCast(&addr), @sizeOf(sockaddr_un)) != 0) switch (c.errno(-1)) {
+        .INTR => continue,
+        .ISCONN => return true,
+        .AGAIN, .INPROGRESS, .ALREADY => return false,
+        else => |e| return posixCode("connect", e),
+    };
+    return true;
 }
 
 pub fn setTimeout(s: Handle, timeout: ?Io.Duration) Error!void {
@@ -174,6 +208,23 @@ pub fn unlinkPath(io: Io, path: []const u8) !void {
 }
 
 const backlog = 64;
+const min_send_buffer = 32 * 1024;
+
+fn growSendBuffer(s: Handle) void {
+    var size: c_int = 0;
+    const want: c_int = min_send_buffer;
+    if (is_windows) {
+        var len: c_int = @sizeOf(c_int);
+        if (ws_getsockopt(s, win.ws2_32.SOL.SOCKET, win.ws2_32.SO.SNDBUF, &size, &len) == 0 and size >= want) return;
+        if (ws_setsockopt(s, win.ws2_32.SOL.SOCKET, win.ws2_32.SO.SNDBUF, &want, @sizeOf(c_int)) != 0)
+            log.info("a client's send buffer stays at {d} bytes: Winsock error {d}", .{ size, WSAGetLastError() });
+        return;
+    }
+    var len: c.socklen_t = @sizeOf(c_int);
+    if (c.getsockopt(s, c.SOL.SOCKET, c.SO.SNDBUF, &size, &len) == 0 and size >= want) return;
+    if (c.setsockopt(s, c.SOL.SOCKET, c.SO.SNDBUF, &want, @sizeOf(c_int)) != 0)
+        log.info("a client's send buffer stays at {d} bytes: {t}", .{ size, c.errno(-1) });
+}
 
 fn address(path: []const u8) error{BadPathLength}!sockaddr_un {
     if (path.len == 0 or path.len > max_path) return error.BadPathLength;
@@ -248,6 +299,7 @@ const FIONBIO: c_long = @bitCast(@as(c_ulong, 0x8004667E));
 const FD_READ: c_long = 0x01;
 const FD_WRITE: c_long = 0x02;
 const FD_ACCEPT: c_long = 0x08;
+const FD_CONNECT: c_long = 0x10;
 const FD_CLOSE: c_long = 0x20;
 
 const WSAEINTR = 10004;
@@ -427,6 +479,23 @@ fn exchange(path: []const u8) !void {
     };
 }
 
+test "an accepted socket takes two frames' events at once from a peer that isn't reading" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: tmp_paths.PathBuf = undefined;
+    const path = tmp_paths.tmpPath(&buf, &tmp, "s.sock");
+    const ready: Ready = try .init();
+    defer ready.deinit();
+    const listener = try listen(path, ready);
+    defer close(listener);
+    const peer = try connect(path, test_timeout);
+    defer close(peer);
+    const s = try acceptOne(listener, ready);
+    defer close(s);
+    const events: [10 * 1024]u8 = @splat('x');
+    for (0..2) |_| try testing.expectEqual(Transfer{ .n = events.len }, write(s, &events));
+}
+
 test "a line each way, and what wakes the loop" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -525,6 +594,29 @@ test "connecting gives up when nobody accepts and the queue is full" {
         clients[n] = connect(path, .fromMilliseconds(20)) catch |err| return testing.expectEqual(error.Timeout, err);
     }
     return error.QueueNeverFull;
+}
+
+test "dialing never blocks, and connects once the queue has room" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: tmp_paths.PathBuf = undefined;
+    const path = tmp_paths.tmpPath(&buf, &tmp, "s.sock");
+    const ready: Ready = try .init();
+    defer ready.deinit();
+    const listener = try listen(path, ready);
+    defer close(listener);
+    var clients: [2 * backlog]Handle = undefined;
+    var n: usize = 0;
+    defer for (clients[0..n]) |s| close(s);
+    while (n < clients.len) {
+        clients[n] = try dial(path, ready);
+        n += 1;
+        if (!try dialed(clients[n - 1], path)) break;
+    } else return error.QueueNeverFull;
+    close(try acceptOne(listener, ready));
+    const d: wait.Deadline = .start(testing.io, "room in the queue");
+    while (!try dialed(clients[n - 1], path)) try d.tick();
 }
 
 test "a timeout of zero isn't the system's zero, which waits forever" {

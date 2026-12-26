@@ -11,7 +11,7 @@ pub const State = struct {
 };
 
 pub const Audio = struct {
-    fill_ms: u32,
+    delay_ms: u32,
     underruns: u64,
     overruns: u64,
 };
@@ -53,7 +53,7 @@ fn writeRest(w: *std.Io.Writer, st: State) std.Io.Writer.Error!void {
     try w.writeAll(sep ++ "wr ");
     try writeMs(w, st.rates.write_ns_per_s);
     if (st.audio) |a| try w.print(sep ++ "audio {d} ms" ++ sep ++ "{d} underruns" ++ sep ++ "{d} overruns", .{
-        a.fill_ms, a.underruns, a.overruns,
+        a.delay_ms, a.underruns, a.overruns,
     });
     if (st.rebases > 0) try w.print(sep ++ "lag {d}", .{st.rebases});
 }
@@ -153,13 +153,13 @@ test "lag shows only after a re-base" {
 test "audio shows only with an output, before the lag" {
     try expectLine(
         "emu 60.0 · pres 60.0 · 1× · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · audio 64 ms · 0 underruns · 3 overruns · lag 2",
-        .{ .rates = steady, .speed = .normal, .paused = false, .rebases = 2, .audio = .{ .fill_ms = 64, .underruns = 0, .overruns = 3 } },
+        .{ .rates = steady, .speed = .normal, .paused = false, .rebases = 2, .audio = .{ .delay_ms = 64, .underruns = 0, .overruns = 3 } },
         200,
     );
     try expectWith(
         writeDetailed,
         "pres 60.0 · 2.1 MB/s · enc 1.2 ms/s · wr 3.0 ms/s · audio 12 ms · 5 underruns · 0 overruns",
-        .{ .rates = steady, .speed = .normal, .paused = false, .rebases = 0, .audio = .{ .fill_ms = 12, .underruns = 5, .overruns = 0 } },
+        .{ .rates = steady, .speed = .normal, .paused = false, .rebases = 0, .audio = .{ .delay_ms = 12, .underruns = 5, .overruns = 0 } },
     );
 }
 
@@ -211,7 +211,7 @@ test "extreme values still fit" {
     var buf: [max_len]u8 = undefined;
     const huge: Stats.Rates = .{ .emulated_fps = 1e300, .presented_fps = 1e300, .bytes_per_s = 1e300, .encode_ns_per_s = 1e300, .write_ns_per_s = 1e300 };
     const max = std.math.maxInt(u64);
-    const audio: Audio = .{ .fill_ms = std.math.maxInt(u32), .underruns = max, .overruns = max };
+    const audio: Audio = .{ .delay_ms = std.math.maxInt(u32), .underruns = max, .overruns = max };
     const line = format(&buf, .{ .rates = huge, .speed = .{ .x = 1e300 }, .paused = false, .rebases = max, .audio = audio }, 1000);
     try testing.expect(line.len > 0);
 }

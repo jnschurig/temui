@@ -15,12 +15,15 @@ const temui_log = @import("../log.zig");
 const layout = @import("../saves/layout.zig");
 const States = @import("../saves/States.zig");
 const Engine = @import("../play/Engine.zig");
+const Output = @import("../audio/Output.zig");
 const GameSaves = @import("../play/GameSaves.zig");
 const rundir = @import("rundir.zig");
 const registry = @import("registry.zig");
 const proto = @import("proto.zig");
 const frame_shm = @import("frame_shm.zig");
 const InputQueue = @import("InputQueue.zig");
+const Players = @import("Players.zig");
+const SameSaves = @import("SameSaves.zig");
 const Server = @import("Server.zig");
 const Watch = @import("Watch.zig");
 const term_text = @import("../term/text.zig");
@@ -33,6 +36,8 @@ pub const Config = struct {
     kind: registry.Kind,
     name: ?[]const u8 = null,
     detached: bool = false,
+    playable: bool = false,
+    takes_clients: bool = true,
     system: layout.System,
     env: dirs.Env,
     hooks: Hooks,
@@ -41,7 +46,7 @@ pub const Config = struct {
 pub const Hooks = struct {
     ctx: *anyopaque,
     statusChangedFn: *const fn (ctx: *anyopaque, change: Change) void,
-    killFn: *const fn (ctx: *anyopaque) void,
+    endFn: *const fn (ctx: *anyopaque, why: proto.ExitReason) void,
 };
 
 pub const Change = enum { paused, resumed, stepped, speed };
@@ -53,6 +58,7 @@ const Step = struct {
 };
 
 const Save = struct {
+    what: enum { state, sram },
     from: Server.Ref,
     token: GameSaves.Token,
     path: []const u8,
@@ -64,7 +70,17 @@ const Watching = struct {
     watch: Watch,
 };
 
+const Told = struct {
+    from: Server.Ref,
+    status: ?proto.Status = null,
+    stats_at: i96 = 0,
+    notices: u32,
+};
+
+const stats_period_ns = 250 * std.time.ns_per_ms;
 const inline_overhead = 1024;
+const max_sound_waiting_s = 0.25;
+const ending_patience: Io.Duration = .fromSeconds(10);
 
 pinned: Pinned = .{},
 gpa: Allocator,
@@ -80,15 +96,23 @@ meta: registry.Metadata,
 server: Server,
 shm: ?frame_shm.Writer,
 queue: InputQueue = .{},
+players: Players,
+takes_clients: bool,
 steps: [Server.max_clients]?Step = @splat(null),
-state_saves: [Server.max_clients]?Save = @splat(null),
+file_saves: [Server.max_clients]?Save = @splat(null),
 watches: [Server.max_clients]?Watching = @splat(null),
+told: [Server.max_clients]?Told = @splat(null),
+sound: std.ArrayList(i16) = .empty,
+sound_at: u64 = 0,
+notice: term_text.Message(256) = .{},
+notices: u32 = 0,
 last_token: GameSaves.Token = 0,
 shown: u64 = 0,
 published: ?struct { seq: u64, at: proto.ShmFrame } = null,
 publish_failed: bool = false,
 farewell_patience: Io.Duration = .fromMilliseconds(500),
 covered: bool = false,
+same_saves: SameSaves = undefined,
 started_ns: i96,
 now: i96,
 
@@ -106,6 +130,8 @@ pub fn start(i: *Instance, gpa: Allocator, io: Io, engine: *Engine, saves: *Game
         .meta = undefined,
         .server = undefined,
         .shm = null,
+        .players = .init(.{ .playable = cfg.playable, .paused = engine.paused() }),
+        .takes_clients = cfg.takes_clients,
         .started_ns = now,
         .now = now,
     };
@@ -142,6 +168,8 @@ pub fn start(i: *Instance, gpa: Allocator, io: Io, engine: *Engine, saves: *Game
         .pid = temui_log.pid(),
         .kind = cfg.kind,
         .detached = cfg.detached,
+        .playable = cfg.playable,
+        .saves = if (saves.sramPath()) |p| try utf8(arena, p) else null,
         .frame_limit = engine.frame_limit,
         .protocol = proto.version,
         .temui = build_options.version,
@@ -185,6 +213,27 @@ fn utf8(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(s)});
 }
 
+pub fn governSaves(i: *Instance, interrupted: *const fn () bool) void {
+    i.pinned.assertNotMoved();
+    i.same_saves = .{
+        .gpa = i.gpa,
+        .io = i.io,
+        .dir = i.run.dir,
+        .id = i.claim.id,
+        .saves = i.meta.saves orelse return,
+        .rom = i.meta.rom,
+    };
+    i.saves.govern(i.same_saves.others(), i.same_saves.waitForEnding(ending_patience, interrupted));
+}
+
+pub fn beginEnding(i: *Instance) void {
+    if (i.meta.ending) return;
+    i.server.flushAll();
+    i.saves.beforeEnding();
+    i.meta.ending = true;
+    i.claim.republish(i.gpa, i.meta) catch |err| log.warn("instance {s}: can't mark its entry as ending: {s}", .{ i.meta.id, reason.of(err) });
+}
+
 pub fn stop(i: *Instance, why: proto.ExitReason) void {
     i.pinned.assertNotMoved();
     i.settleSteps(.exiting);
@@ -196,12 +245,15 @@ pub fn stop(i: *Instance, why: proto.ExitReason) void {
     }
     i.server.farewell(i.io, .{ .reason = why, .frame = i.engine.frame_number }, i.farewell_patience);
     i.engine.queue = null;
+    i.engine.after_frame = null;
     i.engine.socket_input = @splat(@splat(false));
+    i.engine.client_input = @splat(@splat(false));
     if (i.shm) |*s| s.close();
     log.info("instance {s}: gone ({t}, frame {d})", .{ i.meta.id, why, i.engine.frame_number });
     i.claim.release();
     i.server.deinit();
     i.queue.deinit(i.gpa);
+    i.sound.deinit(i.gpa);
     i.run.deinit(i.gpa, i.io);
     i.arena.deinit();
     i.* = undefined;
@@ -210,16 +262,78 @@ pub fn stop(i: *Instance, why: proto.ExitReason) void {
 pub fn service(i: *Instance, now: i96) void {
     i.pinned.assertNotMoved();
     i.now = now;
-    i.server.service(now, .{ .ctx = i, .handleFn = handle });
+    i.server.service(now, .{ .ctx = i, .handleFn = handle, .goneFn = clientGone });
 }
 
 pub fn tick(i: *Instance, now: i96) void {
     i.pinned.assertNotMoved();
+    i.sendFrames(now);
+    i.sendSound();
     i.settleSteps(.running);
     i.settleSaves();
     i.settleWatches();
-    i.sendFrames(now);
     i.server.flushRam();
+    i.tellClients(now);
+}
+
+pub fn nextDeadline(i: *const Instance) ?i96 {
+    const e = i.engine;
+    var at_ns: ?i96 = null;
+    for (i.told) |slot| if (slot) |t| {
+        const old = t.status orelse continue;
+        if (!i.server.takesStatus(t.from)) continue;
+        if (e.paused() and old.stats.frame == e.frame_number and old.stats.fps == 0) continue;
+        at_ns = @min(at_ns orelse t.stats_at, t.stats_at);
+    };
+    return at_ns;
+}
+
+fn tellClients(i: *Instance, now: i96) void {
+    if (!i.takes_clients) return;
+    if (i.saves.notice.take()) |n| {
+        i.notice.set("{f}", .{std.unicode.fmtUtf8(n)});
+        i.notices +%= 1;
+    }
+    for (&i.told) |*slot| if (slot.*) |*t| {
+        if (!i.players.has(t.from)) {
+            slot.* = null;
+            continue;
+        }
+        if (!i.server.takesStatus(t.from)) continue;
+        var new = i.status(t.from, now);
+        const noticed = t.notices != i.notices;
+        if (t.status) |old| {
+            var but_stats = new;
+            but_stats.stats = old.stats;
+            const stats_due = now >= t.stats_at and !std.meta.eql(new.stats, old.stats);
+            if (!noticed and !stats_due and std.meta.eql(but_stats, old)) continue;
+        }
+        t.* = .{ .from = t.from, .status = new, .stats_at = now + stats_period_ns, .notices = i.notices };
+        if (noticed) new.notice = i.notice.message();
+        i.server.sendStatus(t.from, new);
+    };
+}
+
+fn status(i: *const Instance, to: Server.Ref, now: i96) proto.Status {
+    const e = i.engine;
+    const p = &i.players;
+    return .{
+        .mode = i.mode(),
+        .paused = e.paused(),
+        .paused_by = if (!e.paused()) null else if (i.covered) .panel else p.pausedBy() orelse .pause,
+        .speed = .{ .value = e.speed() },
+        .aspect_ratio = e.aspect(),
+        .core_fps = e.pacer.fps,
+        .clients = p.count(),
+        .panel_elsewhere = p.panelElsewhere(to),
+        .sound = if (p.soundOwner()) |owner| if (std.meta.eql(owner, to)) .here else .elsewhere else null,
+        .saving = if (i.saves.automatic()) |a| .{ .sram = a.sram, .state = a.state, .off = a.off } else null,
+        .stats = .{ .frame = e.frame_number, .fps = e.stats().rates(now).emulated_fps, .rebases = e.stats().rebases },
+    };
+}
+
+fn mode(i: *const Instance) ?proto.Mode {
+    return if (i.players.playable) i.players.mode else null;
 }
 
 pub fn setCovered(i: *Instance, covered: bool, now: i96) void {
@@ -227,6 +341,31 @@ pub fn setCovered(i: *Instance, covered: bool, now: i96) void {
     if (!covered) return;
     if (i.engine.paused()) i.engine.apply(.pause, now);
     i.settleSteps(.running);
+}
+
+fn isCovered(i: *const Instance) bool {
+    return i.covered or i.players.covered();
+}
+
+fn followPlayers(i: *Instance) void {
+    const e = i.engine;
+    e.client_input = i.players.input();
+    i.followHook();
+    const paused = i.players.paused();
+    const cuts_step = i.players.covered() and e.pacer.step_credit > 0;
+    if (paused == e.paused() and !cuts_step) return;
+    e.apply(if (paused) .pause else .@"resume", i.now);
+    i.settleSteps(.running);
+    i.changed(if (paused) .paused else .resumed);
+}
+
+fn clientGone(ctx: *anyopaque, who: Server.Ref) void {
+    const i: *Instance = @ptrCast(@alignCast(ctx));
+    const left = i.players.drop(who);
+    if (left == .not_joined) return;
+    log.info("client {d} is gone without leaving; {d} left", .{ who.number, i.players.count() });
+    if (left == .last_detached) i.saves.detach();
+    i.followPlayers();
 }
 
 fn settleSteps(i: *Instance, end: enum { running, exiting }) void {
@@ -241,7 +380,7 @@ fn settleSteps(i: *Instance, end: enum { running, exiting }) void {
                 .code = .invalid_state,
                 .message = if (end == .exiting)
                     "the instance exits before the step's last frame"
-                else if (i.covered)
+                else if (i.isCovered())
                     "the game was covered before the step's last frame"
                 else if (e.paused())
                     "the game was paused again before the step's last frame"
@@ -256,7 +395,7 @@ fn settleSteps(i: *Instance, end: enum { running, exiting }) void {
 
 fn settleSaves(i: *Instance) void {
     while (i.saves.takeResult()) |r| {
-        const slot = for (&i.state_saves) |*slot| {
+        const slot = for (&i.file_saves) |*slot| {
             if (slot.*) |s| if (s.token == r.token) break slot;
         } else continue;
         const s = slot.*.?;
@@ -268,16 +407,61 @@ fn settleSaves(i: *Instance) void {
             var buf: [256]u8 = undefined;
             const message = std.mem.print(&buf, "the file couldn't be written: {s}", .{reason.of(err)}) catch "the file couldn't be written";
             i.server.finish(s.from, refuse(.io_error, message));
-        } else i.server.finish(s.from, .{ .ok = .{ .save_state = .{ .path = s.path, .frame = s.frame } } });
+        } else i.server.finish(s.from, .{ .ok = switch (s.what) {
+            .state => .{ .save_state = .{ .path = s.path, .frame = s.frame } },
+            .sram => .{ .export_sram = .{ .path = s.path, .frame = s.frame } },
+        } });
     }
 }
 
-fn afterFrame(ctx: *anyopaque, _: u64) void {
+fn followHook(i: *Instance) void {
+    const wanted = i.players.soundOwner() != null or for (i.watches) |w| {
+        if (w != null) break true;
+    } else false;
+    i.engine.after_frame = if (wanted) .{ .ctx = i, .run = afterFrame } else null;
+}
+
+fn afterFrame(ctx: *anyopaque, ran: Engine.Ran) void {
     const i: *Instance = @ptrCast(@alignCast(ctx));
+    i.keepSound(ran);
     for (&i.watches, 0..) |*slot, n| if (slot.*) |*w| {
         const event = i.sampled(&w.watch);
         if (w.watch.due() and i.queueRam(n, event) == .dropped) w.watch.skipped += 1;
     };
+}
+
+fn keepSound(i: *Instance, ran: Engine.Ran) void {
+    const e = i.engine;
+    if (e.paused() or !e.speed().eql(.normal) or ran.samples.len == 0) return;
+    if (i.players.soundOwner() == null) return;
+    if (i.sound.items.len == 0) i.sound_at = ran.position;
+    i.sound.appendSlice(i.gpa, ran.samples) catch {
+        log.warn("out of memory: {d} samples of sound are lost", .{(i.sound.items.len + ran.samples.len) / 2});
+        i.sound.clearRetainingCapacity();
+    };
+}
+
+fn sendSound(i: *Instance) void {
+    if (i.sound.items.len == 0) return;
+    defer i.sound.clearRetainingCapacity();
+    const owner = i.players.soundOwner() orelse return;
+    const rate = soundRate() orelse return;
+    i.server.sendSound(owner, .{
+        .frame = i.engine.frame_number,
+        .position = i.sound_at,
+        .sample_rate = rate,
+        .data = .{ .bytes = std.mem.sliceAsBytes(i.sound.items) },
+    }, maxSoundWaiting(rate));
+}
+
+fn maxSoundWaiting(rate: f64) usize {
+    const samples: usize = @trunc(@min(rate, std.math.maxInt(u32)) * max_sound_waiting_s);
+    return std.base64.standard.Encoder.calcSize(samples * 2 * @sizeOf(i16));
+}
+
+fn soundRate() ?f64 {
+    const hz = host.avInfo().timing.sample_rate;
+    return if (Output.usableRate(hz)) hz else null;
 }
 
 fn settleWatches(i: *Instance) void {
@@ -290,7 +474,7 @@ fn settleWatches(i: *Instance) void {
     };
 }
 
-fn queueRam(i: *Instance, slot: usize, event: proto.Ram) Server.RamQueued {
+fn queueRam(i: *Instance, slot: usize, event: proto.Ram) Server.Queued {
     const w = &i.watches[slot].?;
     const queued = i.server.queueRam(w.from, .{ .ram = event });
     switch (queued) {
@@ -318,7 +502,7 @@ fn startWatch(i: *Instance, arena: Allocator, from: Server.Ref, a: proto.WatchRa
     new.skipped = i.endWatchOf(from);
     i.watches[from.slot] = .{ .from = from, .watch = new };
     i.server.watch(from);
-    i.engine.after_frame = .{ .ctx = i, .run = afterFrame };
+    i.followHook();
     return .{ .ok = .{ .watch_ram = .{ .frame = i.engine.frame_number, .data = data } } };
 }
 
@@ -332,8 +516,7 @@ fn endWatchOf(i: *Instance, from: Server.Ref) u64 {
 fn endWatch(i: *Instance, slot: usize) void {
     if (i.watches[slot]) |*w| w.watch.deinit(i.gpa) else return;
     i.watches[slot] = null;
-    for (i.watches) |w| if (w != null) return;
-    i.engine.after_frame = null;
+    i.followHook();
 }
 
 fn sendFrames(i: *Instance, now: i96) void {
@@ -342,6 +525,7 @@ fn sendFrames(i: *Instance, now: i96) void {
         i.shown = seq;
         i.server.newPicture();
     }
+    i.server.game_fps = i.engine.pacer.runningRate();
     if (!i.server.frameDue(now)) return;
     const at_slot: ?proto.ShmFrame = i.publish() catch |err| failed: {
         if (!i.publish_failed) log.warn("no frame events: can't put the frame into shared memory: {s}", .{reason.of(err)});
@@ -367,6 +551,7 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
         .hello => return .{ .ok = .{ .hello = .{ .temui = build_options.version, .instance = i.meta } } },
         .info => return .{ .ok = .{ .info = try i.info(arena, from) } },
         .pause => {
+            i.players.pause();
             e.apply(.pause, i.now);
             i.settleSteps(.running);
             i.changed(.paused);
@@ -374,6 +559,7 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
         },
         .@"resume" => {
             if (i.covered) return refuse(.invalid_state, covered_text);
+            i.players.unpause() catch return refuse(.invalid_state, covered_text);
             e.apply(.@"resume", i.now);
             i.settleSteps(.running);
             i.changed(.resumed);
@@ -396,6 +582,15 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
         .kill => |a| return i.kill(arena, from, a.force),
         .save_state => |a| return i.saveState(arena, from, a.target()),
         .load_state => |a| return i.loadState(arena, a.target()),
+        .list_states => return i.listStates(arena),
+        .delete_state => |a| return i.deleteState(arena, a.target()),
+        .reset => {
+            i.saves.writeSram();
+            e.apply(.reset, i.now);
+            return .{ .ok = .{ .reset = i.at() } };
+        },
+        .export_sram => |a| return i.exportSram(arena, from, a.path, a.replace),
+        .import_sram => |a| return i.importSram(arena, a.path),
         .memory => return .{ .ok = .{ .memory = .{ .spaces = try i.listSpaces(arena) } } },
         .read_ram => |a| {
             if (try i.ramProblem(arena, a.space, a.addr, a.len, .read)) |f| return .{ .failed = f };
@@ -426,6 +621,56 @@ fn handle(ctx: *anyopaque, arena: Allocator, from: Server.Ref, args: proto.Args)
             i.server.detach(from);
             return .{ .ok = .{ .detach = .{ .viewers = i.server.viewers() } } };
         },
+        .join => |a| {
+            if (!i.takes_clients) return refuse(.unsupported, "this game runs in its player's terminal, so it can't be joined");
+            i.players.join(from, a.can_play) catch return refuse(.invalid_state, "the instance is ending");
+            log.info("client {d} joined; {d} now", .{ from.number, i.players.count() });
+            i.server.setJoined(from, true);
+            i.saves.attach(i.now);
+            const known = if (i.told[from.slot]) |t| t.from.number == from.number else false;
+            if (!known) i.told[from.slot] = .{ .from = from, .notices = i.notices };
+            i.followPlayers();
+            return .{ .ok = .{ .join = .{
+                .mode = i.mode(),
+                .paused = e.paused(),
+                .clients = i.players.count(),
+                .aspect_ratio = e.aspect(),
+                .core_fps = e.pacer.fps,
+            } } };
+        },
+        .leave => |a| {
+            const left = i.players.leave(from, a.end);
+            if (left == .not_joined) return refusePlay(error.NotJoined);
+            log.info("client {d} left; {d} still here", .{ from.number, i.players.count() });
+            if (left == .last_detached) i.saves.detach();
+            i.followPlayers();
+            if (left == .session_ends) i.hooks.endFn(i.hooks.ctx, .quit) else i.server.setJoined(from, false);
+            return .{ .ok = .{ .leave = .{ .ended = left == .session_ends, .clients = i.players.count() } } };
+        },
+        .set_mode => |a| {
+            _ = i.players.setMode(from, a.mode) catch |err| return refusePlay(err);
+            if (a.stay_paused) |stay| i.players.setStaysPaused(stay) catch
+                return refuse(.invalid_state, "the game was resumed in TUI mode, so there is no pause to keep");
+            i.followPlayers();
+            return .{ .ok = .{ .set_mode = .{ .mode = i.players.mode, .paused = e.paused() } } };
+        },
+        .hold => |a| {
+            i.players.hold(from, @intCast(a.port), a.buttons.down) catch |err| return refusePlay(err);
+            i.followPlayers();
+            return .{ .ok = .{ .hold = .{ .frame = e.frame_number + 1 } } };
+        },
+        .panel => |a| {
+            i.players.setPanel(from, a.open) catch |err| return refusePlay(err);
+            i.followPlayers();
+            return .{ .ok = .{ .panel = .{ .open = a.open, .paused = e.paused() } } };
+        },
+        .listen => |a| {
+            const rate = soundRate();
+            if (a.on and rate == null and i.players.has(from)) return refuse(.unsupported, "the core has no usable sample rate, so there is no sound");
+            i.players.listen(from, a.on) catch |err| return refusePlay(err);
+            i.followPlayers();
+            return .{ .ok = .{ .listen = .{ .on = a.on, .sample_rate = rate } } };
+        },
     }
 }
 
@@ -434,6 +679,15 @@ const no_shm_text = "the instance has no shared-memory frame file; use grab_fram
 
 fn refuse(code: proto.ErrorCode, message: []const u8) Server.Answer {
     return .{ .failed = .{ .code = code, .message = message } };
+}
+
+fn refusePlay(err: (Players.PlayError || error{NotInGameMode})) Server.Answer {
+    return refuse(.invalid_state, switch (err) {
+        error.NotJoined => "this connection hasn't joined",
+        error.WatchOnly => "this instance is watch-only: it takes no player's input and has no modes",
+        error.CantPlay => "this client joined with \"can_play\": false",
+        error.NotInGameMode => "buttons can be held only in game mode",
+    });
 }
 
 fn at(i: *const Instance) proto.At {
@@ -446,7 +700,7 @@ fn changed(i: *Instance, change: Change) void {
 
 fn step(i: *Instance, from: Server.Ref, n: u64) Server.Answer {
     const e = i.engine;
-    if (i.covered) return refuse(.invalid_state, covered_text);
+    if (i.isCovered()) return refuse(.invalid_state, covered_text);
     if (!e.paused()) return refuse(.invalid_state, "the game is running; pause it first");
     const begin = e.frame_number + e.pacer.step_credit;
     const target = @min(begin + n, e.frame_limit orelse std.math.maxInt(u64));
@@ -470,13 +724,76 @@ fn saveState(i: *Instance, arena: Allocator, from: Server.Ref, target: layout.St
         error.OutOfMemory => error.OutOfMemory,
         error.NoSaveDir, error.SavingOff => |e| nowhere(e),
         error.Unsupported => |e| refuse(.unsupported, States.saveFailedReason(e)),
-        error.SerializeFailed, error.NoDirectory => |e| stateFailed(arena, shown_path, States.saveFailedReason(e)),
+        error.SerializeFailed, error.NoDirectory => |e| fileFailed(arena, shown_path, States.saveFailedReason(e)),
     };
-    const slot = &i.state_saves[from.slot];
-    if (slot.*) |old| i.gpa.free(old.path);
-    slot.* = .{ .from = from, .token = i.last_token, .path = shown_path, .frame = i.engine.frame_number };
     kept = true;
+    return i.answerOnceWritten(from, .state, shown_path);
+}
+
+fn answerOnceWritten(i: *Instance, from: Server.Ref, what: @FieldType(Save, "what"), owned_path: []const u8) Server.Answer {
+    const slot = &i.file_saves[from.slot];
+    if (slot.*) |old| i.gpa.free(old.path);
+    slot.* = .{ .what = what, .from = from, .token = i.last_token, .path = owned_path, .frame = i.engine.frame_number };
     return .later;
+}
+
+fn listStates(i: *Instance, arena: Allocator) Allocator.Error!Server.Answer {
+    const l = i.saves.listStates(arena) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir => refuse(.no_save_dir, no_state_dir_text),
+        error.SavingOff => |e| nowhere(e),
+    };
+    var slots: std.ArrayList(proto.StateList.InSlot) = .empty;
+    for (States.unnamed, l.times) |which, t| try slots.append(arena, .{ .slot = proto.Slot.of(which).?, .time = switch (t) {
+        .empty => continue,
+        .saved => |at_s| at_s,
+        .unreadable => null,
+    } });
+    const named = try arena.alloc(proto.StateList.Named, l.named.len);
+    for (named, l.named) |*out, n| out.* = .{ .name = n.name, .time = n.time };
+    return .{ .ok = .{ .list_states = .{ .slots = slots.items, .named = named } } };
+}
+
+fn deleteState(i: *Instance, arena: Allocator, target: layout.StateArg) Allocator.Error!Server.Answer {
+    const file = i.saves.statePath(arena, target) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSaveDir => refuse(.no_save_dir, no_state_dir_text),
+        error.SavingOff => |e| nowhere(e),
+    };
+    const shown_path = try utf8(arena, file);
+    i.saves.deleteState(target.which) catch |err| return switch (err) {
+        error.NoSaveDir => refuse(.no_save_dir, no_state_dir_text),
+        error.SavingOff => nowhere(error.SavingOff),
+        error.Empty => fileFailed(arena, shown_path, States.loadFailedReason(error.Empty)),
+        else => fileFailed(arena, shown_path, reason.of(err)),
+    };
+    return .{ .ok = .{ .delete_state = .{ .path = shown_path } } };
+}
+
+const no_state_dir_text = "this run has no save directory: start it with --persist";
+
+fn exportSram(i: *Instance, arena: Allocator, from: Server.Ref, path: []const u8, replace: bool) Allocator.Error!Server.Answer {
+    const owned_path = try i.gpa.dupe(u8, path);
+    var kept = false;
+    defer if (!kept) i.gpa.free(owned_path);
+    i.last_token += 1;
+    i.saves.exportSram(path, replace, i.last_token) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSram => |e| refuse(.unsupported, GameSaves.exportFailedReason(e)),
+        error.Exists => refuse(.exists, try arena.print("{s} exists already; send \"replace\": true to replace it", .{path})),
+        error.IsDirectory, error.NoDirectory => |e| fileFailed(arena, path, GameSaves.exportFailedReason(e)),
+    };
+    kept = true;
+    return i.answerOnceWritten(from, .sram, owned_path);
+}
+
+fn importSram(i: *Instance, arena: Allocator, path: []const u8) Allocator.Error!Server.Answer {
+    const got = i.saves.importSram(path, i.engine, i.now) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoSram => |e| refuse(.unsupported, GameSaves.importFailedReason(e)),
+        else => |e| fileFailed(arena, path, GameSaves.importFailedReason(e)),
+    };
+    return .{ .ok = .{ .import_sram = .{ .path = path, .frame = i.engine.frame_number, .file_size = got.file_size, .sram_size = got.sram_size } } };
 }
 
 fn loadState(i: *Instance, arena: Allocator, target: layout.StateArg) Allocator.Error!Server.Answer {
@@ -489,7 +806,7 @@ fn loadState(i: *Instance, arena: Allocator, target: layout.StateArg) Allocator.
         error.OutOfMemory => error.OutOfMemory,
         error.NoSaveDir, error.SavingOff => |e| nowhere(e),
         error.Unsupported => |e| refuse(.unsupported, States.loadFailedReason(e)),
-        else => |e| stateFailed(arena, shown_path, States.loadFailedReason(e)),
+        else => |e| fileFailed(arena, shown_path, States.loadFailedReason(e)),
     };
     return .{ .ok = .{ .load_state = .{ .path = shown_path, .frame = i.engine.frame_number } } };
 }
@@ -501,7 +818,7 @@ fn nowhere(err: error{ NoSaveDir, SavingOff }) Server.Answer {
     };
 }
 
-fn stateFailed(arena: Allocator, path: []const u8, why: []const u8) Allocator.Error!Server.Answer {
+fn fileFailed(arena: Allocator, path: []const u8, why: []const u8) Allocator.Error!Server.Answer {
     return refuse(.io_error, try arena.print("{s}: {s}", .{ path, why }));
 }
 
@@ -576,14 +893,17 @@ fn inlineFrame(f: host.Frame, number: u64) Server.Answer {
 }
 
 fn kill(i: *Instance, arena: Allocator, from: Server.Ref, force: bool) Allocator.Error!Server.Answer {
-    const others = i.server.viewers() - @intFromBool(i.server.attached(from));
+    var others: u32 = 0;
+    for (0..Server.max_clients) |slot| {
+        if (slot != from.slot and (i.server.viewing(slot) or i.players.clients[slot] != null)) others += 1;
+    }
     if (others > 0 and !force) return .{ .failed = .{
         .code = .in_use,
         .message = try arena.print("{d} other client{s} watching it; send \"force\": true to end it anyway", .{ others, if (others == 1) " is" else "s are" }),
         .viewers = others,
     } };
     log.info("instance {s}: killed by client {d}", .{ i.meta.id, from.number });
-    i.hooks.killFn(i.hooks.ctx);
+    i.hooks.endFn(i.hooks.ctx, .kill);
     return .{ .ok = .{ .kill = i.at() } };
 }
 
@@ -596,6 +916,7 @@ fn info(i: *Instance, arena: Allocator, from: Server.Ref) Allocator.Error!proto.
         .pid = m.pid,
         .kind = m.kind,
         .detached = m.detached,
+        .playable = m.playable,
         .rom = m.rom,
         .core = m.core,
         .system = m.system,
@@ -603,7 +924,7 @@ fn info(i: *Instance, arena: Allocator, from: Server.Ref) Allocator.Error!proto.
         .frame_limit = e.frame_limit,
         .progress = if (e.frame_limit) |n| progress(e.frame_number, n) else null,
         .paused = e.paused(),
-        .covered = i.covered,
+        .covered = i.isCovered(),
         .speed = .{ .value = e.speed() },
         .fps = e.stats().rates(i.now).emulated_fps,
         .uptime = @as(f64, @floatFromInt(@max(i.now - i.started_ns, 0))) / std.time.ns_per_s,
@@ -612,6 +933,8 @@ fn info(i: *Instance, arena: Allocator, from: Server.Ref) Allocator.Error!proto.
         .persist = if (i.saves.saveDir()) |d| try utf8(arena, d) else null,
         .spaces = try i.spaceSizes(arena),
         .transports = if (i.shm != null) &.{ "shm", "inline" } else &.{"inline"},
+        .aspect_ratio = e.aspect(),
+        .core_fps = e.pacer.fps,
     };
 }
 
@@ -663,9 +986,12 @@ const Fixture = struct {
     diag: host.Diagnostic = .{},
     changes: std.ArrayList(Change) = .empty,
     kills: u32 = 0,
+    quits: u32 = 0,
     ticking: bool = true,
     budget: u64 = 4 * ms,
     system: layout.System = undefined,
+    playable: bool = false,
+    takes_clients: bool = true,
 
     const Options = struct {
         name: ?[]const u8 = null,
@@ -673,6 +999,8 @@ const Fixture = struct {
         frame_limit: ?u64 = null,
         system: layout.System = .snes,
         saves: enum { off, on, read_only } = .off,
+        playable: bool = false,
+        takes_clients: bool = true,
         core: []const env.Override = &.{},
     };
 
@@ -696,6 +1024,8 @@ const Fixture = struct {
             if (core_dir) |d| testing.allocator.free(d);
             try f.saves.start(f.fc.t);
         }
+        f.playable = o.playable;
+        f.takes_clients = o.takes_clients;
         try f.begin(o.name);
     }
 
@@ -703,9 +1033,11 @@ const Fixture = struct {
         try f.i.start(testing.allocator, testing.io, &f.engine, &f.saves, .{
             .kind = .run,
             .name = name,
+            .playable = f.playable,
+            .takes_clients = f.takes_clients,
             .system = f.system,
             .env = .{ .temui_runtime_dir = f.dir },
-            .hooks = .{ .ctx = f, .statusChangedFn = noteChange, .killFn = noteKill },
+            .hooks = .{ .ctx = f, .statusChangedFn = noteChange, .endFn = noteEnd },
         }, f.fc.t, &f.diag);
         f.loop = .{ .server = &f.i.server, .ctx = f, .turnFn = turn };
     }
@@ -729,9 +1061,13 @@ const Fixture = struct {
         f.changes.append(testing.allocator, change) catch @panic("out of memory");
     }
 
-    fn noteKill(ctx: *anyopaque) void {
+    fn noteEnd(ctx: *anyopaque, why: proto.ExitReason) void {
         const f: *Fixture = @ptrCast(@alignCast(ctx));
-        f.kills += 1;
+        switch (why) {
+            .kill => f.kills += 1,
+            .quit => f.quits += 1,
+            else => unreachable,
+        }
     }
 
     fn turn(ctx: *anyopaque) anyerror!void {
@@ -852,6 +1188,7 @@ test "info" {
         .persist = null,
         .spaces = &.{ .{ .space = "save_ram", .size = testcore.sram_size }, .{ .space = "system_ram", .size = testcore.ram_size }, .{ .space = "rom", .size = host.rom().?.len }, .{ .space = "bus", .size = 0x1000000 } },
         .transports = &.{ "shm", "inline" },
+        .core_fps = testcore.fps,
     };
     try testing.expectEqualDeep(want, got);
 
@@ -1039,6 +1376,574 @@ test "kill: refused while another client watches, unless forced" {
     try a.expectClosed();
 }
 
+fn joined(f: *Fixture) !Client {
+    var c = try f.client();
+    errdefer c.close();
+    try c.send("{\"id\":\"j\",\"cmd\":\"join\"}\n");
+    try c.expect("{\"id\":\"j\",\"ok\":true");
+    return c;
+}
+
+fn waitForPlayers(f: *Fixture, n: u32) !void {
+    const d: wait.Deadline = .start(testing.io, "a client's end to be noticed");
+    while (f.i.players.count() != n) {
+        try Fixture.turn(f);
+        if (f.i.players.count() != n) try d.tick();
+    }
+}
+
+const not_joined = "\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"this connection hasn't joined\"}}";
+
+test "join and leave: the count, and the last one that leaves for good ends the session" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try f.client();
+    defer a.close();
+    var b = try f.client();
+    defer b.close();
+    try a.ask("{\"id\":1,\"cmd\":\"leave\",\"end\":true}", "{\"id\":1," ++ not_joined);
+    try a.ask("{\"id\":2,\"cmd\":\"join\"}", "{\"id\":2,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
+    try b.ask("{\"id\":1,\"cmd\":\"join\",\"can_play\":false}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":2,\"aspect_ratio\":null,\"core_fps\":60}}");
+    try a.ask("{\"id\":3,\"cmd\":\"leave\",\"end\":true}", "{\"id\":3,\"ok\":true,\"result\":{\"ended\":false,\"clients\":1}}");
+    try b.ask("{\"id\":2,\"cmd\":\"leave\"}", "{\"id\":2,\"ok\":true,\"result\":{\"ended\":false,\"clients\":0}}");
+    try testing.expectEqual(0, f.quits);
+    try a.ask("{\"id\":4,\"cmd\":\"join\"}", "{\"id\":4,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
+    try a.ask("{\"id\":5,\"cmd\":\"leave\",\"end\":true}", "{\"id\":5,\"ok\":true,\"result\":{\"ended\":true,\"clients\":0}}");
+    try testing.expectEqual(1, f.quits);
+    try testing.expectEqual(0, f.kills);
+    try b.ask("{\"id\":3,\"cmd\":\"join\"}", "{\"id\":3,\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"the instance is ending\"}}");
+}
+
+test "a client that says leave and closes at once ends the session, one that only closes doesn't" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    a.close();
+    try waitForPlayers(&f, 0);
+    try testing.expectEqual(0, f.quits);
+    var b = try joined(&f);
+    try b.send("{\"id\":1,\"cmd\":\"leave\",\"end\":true}\n");
+    b.close();
+    try waitForPlayers(&f, 0);
+    try testing.expectEqual(1, f.quits);
+}
+
+test "set_mode: TUI mode pauses, game mode resumes what it paused, for every client" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var a = try joined(&f);
+    defer a.close();
+    var b = try joined(&f);
+    defer b.close();
+    const tui = "\"ok\":true,\"result\":{\"mode\":\"tui\",\"paused\":true}}";
+    try a.ask("{\"id\":1,\"cmd\":\"set_mode\",\"mode\":\"tui\"}", "{\"id\":1," ++ tui);
+    try testing.expect(f.engine.paused());
+    try b.ask("{\"id\":1,\"cmd\":\"set_mode\",\"mode\":\"game\"}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":false}}");
+    try testing.expect(!f.engine.paused());
+    try a.ask("{\"id\":2,\"cmd\":\"set_mode\",\"mode\":\"tui\",\"stay_paused\":true}", "{\"id\":2," ++ tui);
+    try a.ask("{\"id\":3,\"cmd\":\"set_mode\",\"mode\":\"game\"}", "{\"id\":3,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true}}");
+    try testing.expectEqualSlices(Change, &.{ .paused, .resumed, .paused }, f.changes.items);
+
+    var script = try f.client();
+    defer script.close();
+    try script.ask("{\"id\":1,\"cmd\":\"set_mode\",\"mode\":\"tui\"}", "{\"id\":1," ++ not_joined);
+    try script.ask("{\"id\":2,\"cmd\":\"resume\"}", "{\"id\":2,\"ok\":true,\"result\":{\"frame\":0}}");
+    try a.ask("{\"id\":4,\"cmd\":\"set_mode\",\"mode\":\"tui\"}", "{\"id\":4," ++ tui);
+    try script.ask("{\"id\":3,\"cmd\":\"resume\"}", "{\"id\":3,\"ok\":true,\"result\":{\"frame\":0}}");
+    try a.send("{\"id\":5,\"cmd\":\"set_mode\",\"mode\":\"tui\",\"stay_paused\":true}\n");
+    try a.expect("the game was resumed in TUI mode");
+    try testing.expect(!f.engine.paused());
+    try script.ask("{\"id\":4,\"cmd\":\"pause\"}", "{\"id\":4,\"ok\":true,\"result\":{\"frame\":0}}");
+    try a.ask("{\"id\":6,\"cmd\":\"set_mode\",\"mode\":\"game\"}", "{\"id\":6,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true}}");
+}
+
+test "hold: clients' and a script's buttons are combined, and a client's go with it" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    defer a.close();
+    var b = try joined(&f);
+    var script = try f.client();
+    defer script.close();
+    const up = @as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_UP;
+    const left = @as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_LEFT;
+    const start_btn = @as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_START;
+    const one = "{\"id\":\"s\",\"cmd\":\"step\",\"n\":1}\n";
+    try script.ask("{\"id\":0,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"b\"]}", "{\"id\":0," ++ not_joined);
+    try a.ask("{\"id\":1,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"up\"]}", "{\"id\":1,\"ok\":true,\"result\":{\"frame\":1}}");
+    try b.ask("{\"id\":1,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"up\",\"left\"]}", "{\"id\":1,\"ok\":true,\"result\":{\"frame\":1}}");
+    try script.ask("{\"id\":1,\"cmd\":\"set_input\",\"port\":0,\"buttons\":[\"start\"]}", "{\"id\":1,\"ok\":true,\"result\":{\"frame\":1}}");
+    try script.send(one);
+    try script.expect("\"ok\":true");
+    try testing.expectEqual(up | left | start_btn, Engine.coreButtons(0));
+
+    b.close();
+    try waitForPlayers(&f, 1);
+    try script.send(one);
+    try script.expect("\"ok\":true");
+    try testing.expectEqual(up | start_btn, Engine.coreButtons(0));
+
+    try a.send("{\"id\":2,\"cmd\":\"set_mode\",\"mode\":\"tui\"}\n");
+    try a.expect("\"ok\":true");
+    try script.send(one);
+    try script.expect("\"ok\":true");
+    try testing.expectEqual(start_btn, Engine.coreButtons(0));
+    try a.ask("{\"id\":3,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"up\"]}", "{\"id\":3,\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"buttons can be held only in game mode\"}}");
+}
+
+test "a client gone during its own step gives its buttons back before the step ends" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    try a.send("{\"id\":1,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"a\"]}\n");
+    try a.expect("\"ok\":true");
+    try f.beginStep(&a, "{\"id\":2,\"cmd\":\"step\",\"n\":1000000}");
+    try testing.expect(Engine.coreButtons(0) != 0);
+    a.close();
+    try waitForPlayers(&f, 0);
+    const at_frame = f.engine.frame_number;
+    const d: wait.Deadline = .start(testing.io, "another frame");
+    while (f.engine.frame_number == at_frame) {
+        try Fixture.turn(&f);
+        if (f.engine.frame_number == at_frame) try d.tick();
+    }
+    try testing.expectEqual(0, Engine.coreButtons(0));
+    try testing.expect(f.engine.pacer.step_credit > 0);
+}
+
+test "panel: covers the game until it closes or its client is gone" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    var b = try joined(&f);
+    defer b.close();
+    try f.beginStep(&b, "{\"id\":1,\"cmd\":\"step\",\"n\":1000000}");
+    try a.ask("{\"id\":1,\"cmd\":\"panel\",\"open\":true}", "{\"id\":1,\"ok\":true,\"result\":{\"open\":true,\"paused\":true}}");
+    try b.expect("covered before the step's last frame");
+    const refused = "\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"" ++ covered_text ++ "\"}}";
+    try b.ask("{\"id\":2,\"cmd\":\"resume\"}", "{\"id\":2," ++ refused);
+    try b.ask("{\"id\":3,\"cmd\":\"step\",\"n\":1}", "{\"id\":3," ++ refused);
+    try b.send("{\"id\":4,\"cmd\":\"info\"}\n");
+    try b.expect("\"covered\":true");
+    try a.ask("{\"id\":2,\"cmd\":\"panel\",\"open\":false}", "{\"id\":2,\"ok\":true,\"result\":{\"open\":false,\"paused\":true}}");
+
+    f.ticking = false;
+    try b.send("{\"id\":5,\"cmd\":\"resume\"}\n");
+    try b.expect("\"ok\":true");
+    try testing.expect(!f.engine.paused());
+    try a.send("{\"id\":3,\"cmd\":\"panel\",\"open\":true}\n");
+    try a.expect("\"paused\":true");
+    try testing.expect(f.engine.paused());
+    a.close();
+    try waitForPlayers(&f, 1);
+    try testing.expect(!f.engine.paused() and !f.i.isCovered());
+}
+
+const event_start = "{\"event\":\"status\",";
+const told_paused = event_start ++ "\"mode\":\"game\",\"paused\":true,\"paused_by\":\"pause\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":false,\"state\":false,\"off\":null},\"notice\":null,\"stats\":{\"frame\":0,\"fps\":0,\"rebases\":0}}";
+
+test "status: sent to a client that joins, and then on every change, to clients only" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var script = try f.client();
+    defer script.close();
+    script.statuses = true;
+    try script.send("{\"id\":1,\"cmd\":\"attach\",\"fps\":60}\n");
+    try script.expect("\"ok\":true");
+    var a = try joined(&f);
+    a.statuses = true;
+    try testing.expectEqualStrings(told_paused, (try a.line()).?);
+    try a.ask("{\"id\":1,\"cmd\":\"join\"}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":\"game\",\"paused\":true,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
+
+    var b = try joined(&f);
+    b.statuses = true;
+    try b.expect("\"clients\":2,\"panel_elsewhere\":false");
+    try a.expect("\"clients\":2,\"panel_elsewhere\":false");
+    try b.send("{\"id\":1,\"cmd\":\"panel\",\"open\":true}\n");
+    try b.expect("\"ok\":true");
+    try b.expect("\"paused_by\":\"panel\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":2,\"panel_elsewhere\":false");
+    try a.expect("\"paused_by\":\"panel\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":2,\"panel_elsewhere\":true");
+    b.close();
+    try a.expect("\"paused_by\":\"pause\",\"speed\":1,\"aspect_ratio\":null,\"core_fps\":60,\"clients\":1,\"panel_elsewhere\":false");
+
+    f.ticking = false;
+    try script.send("{\"id\":2,\"cmd\":\"set_speed\",\"speed\":\"max\"}\n");
+    try script.expect("\"ok\":true");
+    try a.expect("\"speed\":\"max\"");
+    try script.send("{\"id\":3,\"cmd\":\"resume\"}\n");
+    try script.expect("\"ok\":true");
+    try a.expect("\"paused\":false,\"paused_by\":null");
+    try a.send("{\"id\":2,\"cmd\":\"set_mode\",\"mode\":\"tui\"}\n");
+    try a.expect("\"ok\":true");
+    try a.expect("\"mode\":\"tui\",\"paused\":true,\"paused_by\":\"mode\"");
+    try a.send("{\"id\":3,\"cmd\":\"leave\"}\n{\"id\":4,\"cmd\":\"set_speed\",\"speed\":1}\n");
+    try a.expect("\"ended\":false");
+    try a.expect("{\"id\":4,");
+    a.close();
+}
+
+test "status: a notice reaches every client once, and not one that joins later" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .saves = .on });
+    defer f.deinit();
+    f.notice.set("old news", .{});
+    f.i.tick(f.fc.t);
+    var a = try joined(&f);
+    defer a.close();
+    var b = try joined(&f);
+    defer b.close();
+    a.statuses = true;
+    b.statuses = true;
+    try a.expect("\"saving\":{\"sram\":true,\"state\":true,\"off\":null},\"notice\":null");
+    try a.expect("\"clients\":2");
+    try b.expect("\"clients\":2");
+    f.notice.set("a\xffb", .{});
+    for ([_]*Client{ &a, &b }) |c| try c.expect("\"notice\":\"a\u{FFFD}b\"");
+    var late = try joined(&f);
+    defer late.close();
+    late.statuses = true;
+    try late.expect("\"notice\":null");
+    try a.expect("\"clients\":3,\"panel_elsewhere\":false,\"sound\":null,\"saving\":{\"sram\":true,\"state\":true,\"off\":null},\"notice\":null");
+}
+
+test "status: statistics alone come at most 4 times a second, and stop with a paused game" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.fc.per_read = 0;
+    var c = try joined(&f);
+    defer c.close();
+    const told = &f.i.told[0].?;
+    const begin = f.fc.t;
+    var sent: usize = 0;
+    var last = told.stats_at;
+    while (f.fc.t < begin + 2 * std.time.ns_per_s) {
+        f.fc.t += 10 * ms;
+        try Fixture.turn(&f);
+        if (told.stats_at == last) continue;
+        try testing.expect(told.stats_at >= last + stats_period_ns);
+        last = told.stats_at;
+        sent += 1;
+    }
+    try testing.expectEqual(8, sent);
+    try testing.expectEqual(told.stats_at, f.i.nextDeadline().?);
+
+    try c.send("{\"id\":1,\"cmd\":\"pause\"}\n");
+    try c.expect("\"ok\":true");
+    while (f.i.nextDeadline()) |t| {
+        try testing.expect(t < f.fc.t + 2 * std.time.ns_per_s);
+        f.fc.t = @max(f.fc.t, t);
+        try Fixture.turn(&f);
+        try testing.expect(f.fc.t < begin + 60 * std.time.ns_per_s);
+    }
+    try testing.expectEqual(0, told.status.?.stats.fps);
+    try testing.expectEqual(f.engine.frame_number, told.status.?.stats.frame);
+}
+
+test "status: a client that doesn't read is told only how things are once it does" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    defer a.close();
+    const waiting = &f.i.server.clients[0].?;
+    try waiting.out.appendSlice(testing.allocator, "{\"event\":\"later\"}\n");
+    for (0..20) |n| {
+        f.engine.apply(.{ .set_speed = .{ .x = @floatFromInt(n + 1) } }, f.fc.t);
+        f.i.tick(f.fc.t);
+    }
+    try testing.expectEqualStrings("{\"event\":\"later\"}\n", waiting.out.items[waiting.out_start..]);
+    try testing.expectEqual(null, f.i.nextDeadline());
+    try a.expect("\"later\"");
+    a.statuses = true;
+    try a.expect("\"speed\":20,");
+}
+
+test "the end: clients get the exit event without taking frames, also the one that ended it" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    defer a.close();
+    var b = try joined(&f);
+    defer b.close();
+    try a.send("{\"id\":1,\"cmd\":\"leave\",\"end\":true}\n");
+    try a.expect("\"ended\":false");
+    try b.send("{\"id\":1,\"cmd\":\"leave\",\"end\":true}\n");
+    try b.expect("\"ended\":true");
+    f.i.beginEnding();
+    var l = l: {
+        const dir = try Io.Dir.cwd().openDir(testing.io, f.dir, .{ .iterate = true });
+        defer dir.close(testing.io);
+        break :l try registry.list(testing.allocator, testing.io, dir);
+    };
+    defer l.deinit();
+    try testing.expect(l.entries[0].meta.ending);
+    f.stop(.quit);
+    try b.expect("{\"event\":\"exit\",\"reason\":\"quit\"");
+    try b.expectClosed();
+    try a.expectClosed();
+}
+
+fn coreSamples(frames: usize) ![]i16 {
+    try host.loadTestCore(&.{});
+    defer host.unload();
+    var all: std.ArrayList(i16) = .empty;
+    errdefer all.deinit(testing.allocator);
+    for (0..frames) |_| {
+        try host.runFrame();
+        try all.appendSlice(testing.allocator, host.drainAudio());
+    }
+    return all.toOwnedSlice(testing.allocator);
+}
+
+fn listening(f: *Fixture) !Client {
+    var c = try joined(f);
+    errdefer c.close();
+    try c.ask("{\"id\":\"l\",\"cmd\":\"listen\",\"on\":true}", "{\"id\":\"l\",\"ok\":true,\"result\":{\"on\":true,\"sample_rate\":48000}}");
+    return c;
+}
+
+fn runDue(f: *Fixture) !void {
+    f.fc.t = @max(f.fc.t, f.engine.nextDeadline(f.fc.t).?);
+    f.ticking = true;
+    defer f.ticking = false;
+    const before = f.engine.frame_number;
+    try Fixture.turn(f);
+    try testing.expect(f.engine.frame_number > before);
+}
+
+test "listen: every sample the core made, after the frame's own event, next to a watch" {
+    const frames = 40;
+    const want = try coreSamples(frames);
+    defer testing.allocator.free(want);
+    try testing.expect(std.mem.findNone(i16, want, &.{0}) != null);
+
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var c = try listening(&f);
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"attach\",\"fps\":60}}", .{}, "\"ok\":true");
+    try f.askf(&c, "{{\"id\":2,{s}}}", .{small_watch}, "\"ok\":true");
+    try testing.expectEqual(0, f.engine.frame_number);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    while (f.engine.frame_number < frames) {
+        try runDue(&f);
+        const n = f.engine.frame_number;
+        var seen: std.EnumSet(proto.EventKind) = .empty;
+        while (!seen.contains(.audio) or !seen.contains(.ram)) {
+            const e = (try proto.parseMessage(arena.allocator(), (try c.line()).?)).event;
+            switch (e) {
+                .frame => |x| try testing.expectEqual(n, x.frame),
+                .audio => |x| {
+                    try testing.expect(seen.contains(.frame));
+                    try testing.expectEqual(n, x.frame);
+                    try testing.expectEqual(48000, x.sample_rate);
+                    try testing.expectEqual(got.items.len / 4, x.position);
+                    try got.appendSlice(testing.allocator, x.data.bytes);
+                },
+                .ram => |x| if (x.frame != n) continue,
+                else => return error.TestUnexpectedResult,
+            }
+            seen.insert(e);
+        }
+    }
+    const all = std.mem.sliceAsBytes(want);
+    try testing.expect(got.items.len >= all.len);
+    try testing.expectEqualSlices(u8, all, got.items[0..all.len]);
+}
+
+const AudioReader = struct {
+    c: *Client,
+    arena: std.heap.ArenaAllocator = .init(testing.allocator),
+
+    fn deinit(r: *AudioReader) void {
+        r.arena.deinit();
+    }
+
+    fn next(r: *AudioReader) !proto.Audio {
+        _ = r.arena.reset(.retain_capacity);
+        const l = try r.c.line() orelse return error.Disconnected;
+        const m = try proto.parseMessage(r.arena.allocator(), try r.arena.allocator().dupe(u8, l));
+        if (m != .event or m.event != .audio) {
+            std.debug.print("not sound: {s}\n", .{l[0..@min(l.len, 200)]});
+            return error.NotAudio;
+        }
+        return m.event.audio;
+    }
+
+    fn end(a: proto.Audio) u64 {
+        return a.position + a.data.bytes.len / 4;
+    }
+};
+
+test "listen: only at 1x and unpaused, and the position tells what is missing" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var c = try listening(&f);
+    defer c.close();
+    var r: AudioReader = .{ .c = &c };
+    defer r.deinit();
+    try runDue(&f);
+    const first = AudioReader.end(try r.next());
+
+    f.engine.apply(.pause, f.fc.t);
+    f.engine.apply(.{ .step_n = 3 }, f.fc.t);
+    f.ticking = true;
+    while (f.engine.pacer.step_credit > 0) try Fixture.turn(&f);
+    f.ticking = false;
+    const stepped = f.engine.sound_position;
+    try testing.expectEqual(first + 3 * testcore.audio_frames, stepped);
+    f.engine.apply(.@"resume", f.fc.t);
+    try runDue(&f);
+    const resumed = try r.next();
+    try testing.expectEqual(stepped, resumed.position);
+
+    f.engine.apply(.{ .set_speed = .{ .x = 2 } }, f.fc.t);
+    try runDue(&f);
+    f.engine.apply(.{ .set_speed = .normal }, f.fc.t);
+    const back = f.engine.sound_position;
+    try testing.expect(back > AudioReader.end(resumed));
+    try runDue(&f);
+    try testing.expectEqual(back, (try r.next()).position);
+
+    try c.ask("{\"id\":1,\"cmd\":\"listen\",\"on\":false}", "{\"id\":1,\"ok\":true,\"result\":{\"on\":false,\"sample_rate\":48000}}");
+    try testing.expectEqual(null, f.engine.after_frame);
+    try runDue(&f);
+    try testing.expect(f.engine.sound_position > back + testcore.audio_frames);
+    try c.ask("{\"id\":2,\"cmd\":\"listen\",\"on\":false}", "{\"id\":2,\"ok\":true,\"result\":{\"on\":false,\"sample_rate\":48000}}");
+}
+
+test "listen: a client that never reads loses sound, and the game goes on" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var c = try listening(&f);
+    defer c.close();
+    const cl = &f.i.server.clients[0].?;
+    const max = maxSoundWaiting(48000);
+    while (cl.sound.waiting <= max) try runDue(&f);
+    const full = cl.sent + cl.out.items.len - cl.out_start;
+    const at_frame = f.engine.frame_number;
+    for (0..600) |_| try runDue(&f);
+    try testing.expect(f.engine.frame_number >= at_frame + 600);
+    try testing.expectEqual(full, cl.sent + cl.out.items.len - cl.out_start);
+    try testing.expect(!cl.dead);
+
+    var r: AudioReader = .{ .c = &c };
+    defer r.deinit();
+    var at_sample: u64 = 0;
+    while (cl.sound.waiting > 0) {
+        const a = try r.next();
+        try testing.expectEqual(at_sample, a.position);
+        at_sample = AudioReader.end(a);
+    }
+    try runDue(&f);
+    while (true) {
+        const a = try r.next();
+        if (a.position == at_sample) {
+            at_sample = AudioReader.end(a);
+            continue;
+        }
+        try testing.expect(a.position >= at_sample + 500 * testcore.audio_frames);
+        break;
+    }
+}
+
+test "listen: the sound goes to the client that joined last, and back when it is gone" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var script = try f.client();
+    defer script.close();
+    try script.ask("{\"id\":1,\"cmd\":\"listen\",\"on\":true}", "{\"id\":1," ++ not_joined);
+    var a = try listening(&f);
+    defer a.close();
+    var ra: AudioReader = .{ .c = &a };
+    defer ra.deinit();
+    try runDue(&f);
+    const first = AudioReader.end(try ra.next());
+
+    var b = try listening(&f);
+    var rb: AudioReader = .{ .c = &b };
+    defer rb.deinit();
+    try runDue(&f);
+    try testing.expectEqual(first, (try rb.next()).position);
+    b.close();
+    try waitForPlayers(&f, 1);
+    const gone_at = f.engine.sound_position;
+    try testing.expect(gone_at > first);
+    try runDue(&f);
+    try testing.expectEqual(gone_at, (try ra.next()).position);
+}
+
+test "a watch-only session can be joined, but not played" {
+    var f: Fixture = undefined;
+    try f.init(.{ .paused = false });
+    defer f.deinit();
+    f.ticking = false;
+    var c = try f.client();
+    defer c.close();
+    const refused = "\"ok\":false,\"error\":{\"code\":\"invalid_state\",\"message\":\"this instance is watch-only: it takes no player's input and has no modes\"}}";
+    try c.ask("{\"id\":1,\"cmd\":\"join\"}", "{\"id\":1,\"ok\":true,\"result\":{\"mode\":null,\"paused\":false,\"clients\":1,\"aspect_ratio\":null,\"core_fps\":60}}");
+    try c.ask("{\"id\":2,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"a\"]}", "{\"id\":2," ++ refused);
+    try c.ask("{\"id\":3,\"cmd\":\"set_mode\",\"mode\":\"tui\"}", "{\"id\":3," ++ refused);
+    try c.ask("{\"id\":4,\"cmd\":\"panel\",\"open\":true}", "{\"id\":4,\"ok\":true,\"result\":{\"open\":true,\"paused\":false}}");
+    try testing.expect(!f.engine.paused());
+    try c.ask("{\"id\":5,\"cmd\":\"pause\"}", "{\"id\":5,\"ok\":true,\"result\":{\"frame\":0}}");
+    try c.ask("{\"id\":6,\"cmd\":\"leave\",\"end\":true}", "{\"id\":6,\"ok\":true,\"result\":{\"ended\":true,\"clients\":0}}");
+}
+
+test "a game in its player's own terminal can't be joined" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true, .takes_clients = false });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try c.send("{\"id\":1,\"cmd\":\"join\"}\n");
+    try c.expect("{\"id\":1,\"ok\":false,\"error\":{\"code\":\"unsupported\"");
+}
+
+test "kill: refused for a client that has joined without taking frames, too" {
+    var f: Fixture = undefined;
+    try f.init(.{ .playable = true });
+    defer f.deinit();
+    var a = try joined(&f);
+    defer a.close();
+    var b = try joined(&f);
+    defer b.close();
+    try b.send("{\"id\":1,\"cmd\":\"attach\",\"fps\":60}\n");
+    try b.expect("\"ok\":true");
+    try a.send("{\"id\":1,\"cmd\":\"kill\"}\n");
+    try a.expect("\"viewers\":1}");
+    try b.send("{\"id\":2,\"cmd\":\"kill\"}\n");
+    try b.expect("\"viewers\":1}");
+    try testing.expectEqual(0, f.kills);
+    try b.send("{\"id\":3,\"cmd\":\"leave\"}\n{\"id\":4,\"cmd\":\"detach\"}\n");
+    try b.expect("\"ended\":false");
+    try b.expect("\"ok\":true");
+    try a.ask("{\"id\":2,\"cmd\":\"kill\"}", "{\"id\":2,\"ok\":true,\"result\":{\"frame\":0}}");
+    try testing.expectEqual(1, f.kills);
+}
+
 test "save_state answers once the file is written; load_state goes back to it" {
     var f: Fixture = undefined;
     try f.init(.{ .saves = .on });
@@ -1126,6 +2031,147 @@ test "states that can't be saved or loaded" {
     }
 }
 
+fn sramFrames() u32 {
+    return testcore.sramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+}
+
+test "list_states and delete_state: what is there, and a deleted one is kept as .bak" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try c.ask("{\"id\":1,\"cmd\":\"list_states\"}", "{\"id\":1,\"ok\":true,\"result\":{\"slots\":[],\"named\":[]}}");
+    for ([_][]const u8{ "\"slot\":2", "\"slot\":\"quick\"", "\"name\":\"boss\"" }) |which|
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"save_state\",{s}}}", .{which}, "\"ok\":true");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/states/snes/Game/slot9.state", .data = "no" });
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try c.send("{\"id\":3,\"cmd\":\"list_states\"}\n");
+    const m = try proto.parseMessage(arena.allocator(), (try c.line()).?);
+    const l = try proto.parseResult(.list_states, arena.allocator(), m.reply.outcome.ok);
+    try testing.expectEqual(3, l.slots.len);
+    try testing.expectEqual(2, l.slots[0].slot.n);
+    try testing.expect(l.slots[0].time.? > 1_700_000_000);
+    try testing.expectEqual(9, l.slots[1].slot.n);
+    try testing.expectEqual(null, l.slots[1].time);
+    try testing.expectEqual(.quick, l.slots[2].slot.named);
+    try testing.expectEqual(1, l.named.len);
+    try testing.expectEqualStrings("boss", l.named[0].name);
+    try testing.expect(l.named[0].time != null);
+
+    for ([_][2][]const u8{ .{ "\"slot\":2", "slot2.state" }, .{ "\"name\":\"boss\"", "named/boss.state" } }) |case| {
+        try f.askf(&c, "{{\"id\":4,\"cmd\":\"delete_state\",{s}}}", .{case[0]}, "\"ok\":true,\"result\":{\"path\":");
+        try f.askf(&c, "{{\"id\":5,\"cmd\":\"delete_state\",{s}}}", .{case[0]}, "\"io_error\"");
+        var buf: [96]u8 = undefined;
+        try f.tmp.dir.access(testing.io, try std.mem.print(&buf, "saves/states/snes/Game/{s}.bak", .{case[1]}), .{});
+    }
+    try f.askf(&c, "{{\"id\":6,\"cmd\":\"list_states\"}}", .{}, "\"named\":[]}");
+}
+
+test "a run without a save directory lists the player's states, and can't delete them" {
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .read_only });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"list_states\"}}", .{}, "\"slots\":[],\"named\":[]");
+    try f.tmp.dir.createDirPath(testing.io, "saves/states/snes/Game");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/states/snes/Game/slot1.state", .data = "no" });
+    try f.askf(&c, "{{\"id\":2,\"cmd\":\"list_states\"}}", .{}, "\"slots\":[{\"slot\":1,\"time\":null}]");
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"delete_state\",\"slot\":1}}", .{}, "\"no_save_dir\"");
+    try f.tmp.dir.access(testing.io, "saves/states/snes/Game/slot1.state", .{});
+}
+
+test "reset: the core starts over, the frame number, the pause and SRAM don't" {
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":3}}", .{}, "\"frame\":3}");
+    const first = try testing.allocator.alloc(u8, host.serializeSize());
+    defer testing.allocator.free(first);
+    try host.serialize(first);
+    try c.ask("{\"id\":2,\"cmd\":\"reset\"}", "{\"id\":2,\"ok\":true,\"result\":{\"frame\":3}}");
+    const after = try testing.allocator.alloc(u8, first.len);
+    defer testing.allocator.free(after);
+    try host.serialize(after);
+    try testing.expect(!std.mem.eql(u8, first, after));
+    try testing.expect(f.engine.paused());
+    try testing.expectEqual(3, sramFrames());
+    f.saves.settle();
+    try f.tmp.dir.access(testing.io, "saves/saves/snes/Game.srm", .{});
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"step\",\"n\":1}}", .{}, "\"frame\":4}");
+}
+
+test "export_sram and import_sram: the core sees the exported bytes after the reset, whatever the run saves" {
+    for ([_]@FieldType(Fixture.Options, "saves"){ .on, .read_only, .off }) |saves| {
+        errdefer std.debug.print("saves {t}\n", .{saves});
+        var f: Fixture = undefined;
+        try f.init(.{ .saves = saves });
+        defer f.deinit();
+        var c = try f.client();
+        defer c.close();
+        const file = try f.jsonPath("my game.sav");
+        defer testing.allocator.free(file);
+        try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":3}}", .{}, "\"frame\":3}");
+        const want = try testing.allocator.print("{{\"id\":2,\"ok\":true,\"result\":{{\"path\":{s},\"frame\":3}}}}", .{file});
+        defer testing.allocator.free(want);
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"export_sram\",\"path\":{s}}}", .{file}, want);
+        const exported = try testing.allocator.dupe(u8, host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+        defer testing.allocator.free(exported);
+        const on_disk = try f.tmp.dir.readFileAlloc(testing.io, "my game.sav", testing.allocator, .limited(1 << 20));
+        defer testing.allocator.free(on_disk);
+        try testing.expectEqualSlices(u8, exported, on_disk);
+
+        try f.askf(&c, "{{\"id\":3,\"cmd\":\"step\",\"n\":4}}", .{}, "\"frame\":7}");
+        try f.askf(&c, "{{\"id\":4,\"cmd\":\"export_sram\",\"path\":{s}}}", .{file}, "\"code\":\"exists\"");
+        try f.askf(&c, "{{\"id\":5,\"cmd\":\"import_sram\",\"path\":{s}}}", .{file}, "\"frame\":7,\"file_size\":8192,\"sram_size\":8192}");
+        try testing.expectEqualSlices(u8, exported, host.memory(lr.RETRO_MEMORY_SAVE_RAM).?);
+        try f.askf(&c, "{{\"id\":6,\"cmd\":\"step\",\"n\":2}}", .{}, "\"frame\":9}");
+        try testing.expectEqual(5, sramFrames());
+        try f.askf(&c, "{{\"id\":7,\"cmd\":\"export_sram\",\"path\":{s},\"replace\":true}}", .{file}, "\"frame\":9}");
+        try testing.expectEqual(null, f.saves.takeResult());
+    }
+}
+
+test "export_sram and import_sram: what they refuse, and a file of another size" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var f: Fixture = undefined;
+    try f.init(.{ .saves = .on });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"step\",\"n\":3}}", .{}, "\"ok\":true");
+    try f.tmp.dir.createDirPath(testing.io, "dir");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "empty", .data = "" });
+    for ([_][3][]const u8{
+        .{ "export_sram", "no/a.srm", "its directory can't be opened" },
+        .{ "export_sram", "dir", "it is a directory" },
+        .{ "import_sram", "none", "there is no such file" },
+        .{ "import_sram", "empty", "the file is empty" },
+        .{ "import_sram", "dir", "couldn't read the file" },
+    }) |case| {
+        const file = try f.jsonPath(case[1]);
+        defer testing.allocator.free(file);
+        try f.askf(&c, "{{\"id\":2,\"cmd\":\"{s}\",\"path\":{s}}}", .{ case[0], file }, case[2]);
+        try testing.expectEqual(3, sramFrames());
+    }
+
+    const short = try f.jsonPath("short");
+    defer testing.allocator.free(short);
+    host.memory(lr.RETRO_MEMORY_SAVE_RAM).?[100] = 7;
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "short", .data = "\x4d\x00\x00\x00" });
+    try f.askf(&c, "{{\"id\":3,\"cmd\":\"import_sram\",\"path\":{s}}}", .{short}, "\"file_size\":4,\"sram_size\":8192}");
+    try testing.expectEqual(77, sramFrames());
+    try testing.expectEqual(0, host.memory(lr.RETRO_MEMORY_SAVE_RAM).?[100]);
+}
+
 test "a save's client may leave before it is written, and is answered though the instance stops" {
     var f: Fixture = undefined;
     try f.init(.{ .saves = .on });
@@ -1147,7 +2193,7 @@ test "a save's client may leave before it is written, and is answered though the
     a.close();
     f.saves.settle();
     f.i.tick(f.fc.t);
-    for (f.i.state_saves) |s| try testing.expectEqual(null, s);
+    for (f.i.file_saves) |s| try testing.expectEqual(null, s);
     var b = try f.client();
     defer b.close();
     try b.send("{\"id\":2,\"cmd\":\"save_state\",\"slot\":2}\n");
@@ -1193,10 +2239,10 @@ test "a save's result is not taken for that of the client that has its slot now"
     try b.send("{\"id\":2,\"cmd\":\"save_state\",\"slot\":2}\n");
     try Late.untilAsked(&f, 2);
     f.i.tick(f.fc.t);
-    try testing.expectEqual(2, f.i.state_saves[0].?.token);
+    try testing.expectEqual(2, f.i.file_saves[0].?.token);
     f.saves.settle();
     f.i.tick(f.fc.t);
-    try testing.expectEqual(null, f.i.state_saves[0]);
+    try testing.expectEqual(null, f.i.file_saves[0]);
     try b.expect("{\"id\":2,\"ok\":true,\"result\":{\"path\":");
 }
 
@@ -1776,8 +2822,8 @@ test "attach: frame events until detached, then the rate can't be set" {
     try c.ask("{\"id\":2,\"cmd\":\"attach\",\"fps\":240}", "{\"id\":2,\"ok\":true,\"result\":{\"fps\":240,\"viewers\":1}}");
     try testing.expectEqual(null, f.i.server.nextDeadline());
 
-    try c.ask("{\"id\":3,\"cmd\":\"step\",\"n\":1}", "{\"id\":3,\"ok\":true,\"result\":{\"frame\":1}}");
-    try c.expect("{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":1,\"width\":256,\"height\":224,\"slot\":0,\"seq\":2}");
+    try c.ask("{\"id\":3,\"cmd\":\"step\",\"n\":1}", "{\"event\":\"frame\",\"transport\":\"shm\",\"frame\":1,\"width\":256,\"height\":224,\"slot\":0,\"seq\":2}");
+    try c.expect("{\"id\":3,\"ok\":true,\"result\":{\"frame\":1}}");
     f.fc.t += 1000 * ms;
     try Fixture.turn(&f);
     try testing.expectEqual(null, f.i.server.nextDeadline());
@@ -1803,6 +2849,27 @@ test "attach: a running game's events keep to the rate, and copy no other frame"
     const last = f.i.published.?.at;
     const copies = (last.seq / 2 - 1) * 2 + last.slot + 1;
     try testing.expect(copies <= 11);
+}
+
+test "attach: at the game's rate every frame is announced in the turn that ran it" {
+    var f: Fixture = undefined;
+    try f.init(.{ .paused = false });
+    defer f.deinit();
+    var c = try f.client();
+    defer c.close();
+    f.ticking = false;
+    try f.askf(&c, "{{\"id\":1,\"cmd\":\"attach\",\"fps\":59.5}}", .{}, "\"ok\":true");
+    if (f.engine.frame_number > 0) try c.expect("\"event\":\"frame\"");
+    for (0..60) |_| {
+        f.fc.t = @max(f.fc.t, f.engine.nextDeadline(f.fc.t).?);
+        f.ticking = true;
+        try Fixture.turn(&f);
+        f.ticking = false;
+        var want: [32]u8 = undefined;
+        try testing.expectEqual(f.engine.frame_number, f.i.published.?.at.frame);
+        try c.expect(try std.mem.print(&want, "\"frame\":{d},", .{f.engine.frame_number}));
+    }
+    try testing.expect(f.engine.frame_number >= 60);
 }
 
 test "without a frame file only inline frames work" {

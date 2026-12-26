@@ -91,6 +91,16 @@ const State = struct {
 
 var state: ?State = null;
 
+pub var core_calls: std.atomic.Value(u32) = .init(0);
+
+fn enterCore() void {
+    _ = core_calls.fetchAdd(1, .acq_rel);
+}
+
+fn leaveCore() void {
+    _ = core_calls.fetchAdd(1, .acq_rel);
+}
+
 pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnostic) LoadError!void {
     if (state != null) {
         diag.set("a core is already loaded", .{});
@@ -120,7 +130,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnosti
     sym.retro_set_audio_sample_batch(&audioSampleBatch);
     sym.retro_set_input_poll(&inputPoll);
     sym.retro_set_input_state(&inputState);
+    enterCore();
     sym.retro_init();
+    leaveCore();
     errdefer sym.retro_deinit();
 
     const game: c.struct_retro_game_info = .{
@@ -129,7 +141,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, config: Config, diag: *Diagnosti
         .size = if (rom_data) |d| d.len else 0,
         .meta = null,
     };
-    if (!sym.retro_load_game(&game)) {
+    enterCore();
+    const took = sym.retro_load_game(&game);
+    leaveCore();
+    if (!took) {
         diag.set("{s} could not load {s} (see the log)", .{ config.core_path, config.rom_path });
         return error.LoadGameFailed;
     }
@@ -274,8 +289,10 @@ fn copyRom(gpa: std.mem.Allocator, io: std.Io, path: []const u8, max: usize) err
 
 pub fn unload() void {
     const s = &(state orelse return);
+    enterCore();
     s.sym.retro_unload_game();
     s.sym.retro_deinit();
+    leaveCore();
     s.lib.close();
     s.deinit();
     state = null;
@@ -286,12 +303,16 @@ pub fn isLoaded() bool {
 }
 
 pub fn reset() void {
+    enterCore();
+    defer leaveCore();
     loaded().sym.retro_reset();
 }
 
 pub fn runFrame() error{OutOfMemory}!void {
     const s = loaded();
+    enterCore();
     s.sym.retro_run();
+    leaveCore();
     try failOnCallbackOom(s);
 }
 
@@ -325,14 +346,20 @@ pub fn memory(id: c_uint) ?[]u8 {
 }
 
 pub fn serializeSize() usize {
+    enterCore();
+    defer leaveCore();
     return loaded().sym.retro_serialize_size();
 }
 
 pub fn serialize(buf: []u8) error{SerializeFailed}!void {
+    enterCore();
+    defer leaveCore();
     if (!loaded().sym.retro_serialize(buf.ptr, buf.len)) return error.SerializeFailed;
 }
 
 pub fn unserialize(buf: []const u8) error{UnserializeFailed}!void {
+    enterCore();
+    defer leaveCore();
     if (!loaded().sym.retro_unserialize(buf.ptr, buf.len)) return error.UnserializeFailed;
 }
 
@@ -769,6 +796,27 @@ test "the test core's tone: a sine by default, silent samples with temui_test_to
         for (a) |s| peak = @max(peak, s);
         if (silent) try testing.expectEqual(0, peak) else try testing.expect(peak > 4000);
     }
+}
+
+test "temui_test_flash=on: one color while A is held, the usual picture otherwise" {
+    var buttons: Buttons = @splat(false);
+    buttons[c.RETRO_DEVICE_ID_JOYPAD_A] = true;
+    for ([_]bool{ false, true }) |on| {
+        try loadTestCore(if (on) &.{.{ .key = testcore.flash_key, .value = "on" }} else &.{});
+        defer unload();
+        setInput(0, buttons);
+        try runFrame();
+        try testing.expectEqual(on, allOf(frame().rgb, testcore.flash_rgb));
+        setInput(0, @splat(false));
+        try runFrame();
+        try testing.expect(!allOf(frame().rgb, testcore.flash_rgb));
+    }
+}
+
+fn allOf(rgb: []const u8, color: [3]u8) bool {
+    var i: usize = 0;
+    while (i < rgb.len) : (i += 3) if (!std.mem.eql(u8, rgb[i..][0..3], &color)) return false;
+    return true;
 }
 
 test "held button lights its box and appears in SRAM" {

@@ -3,7 +3,9 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
 const client = @import("client.zig");
+const process = @import("process.zig");
 const proto = @import("proto.zig");
+const AutoSave = @import("../saves/AutoSave.zig");
 const registry = @import("registry.zig");
 const frame_shm = @import("frame_shm.zig");
 const Instances = @import("../testing/Instances.zig");
@@ -325,6 +327,107 @@ test "e2e: a run someone else watches is killed only by force" {
     try in.expectNone();
 }
 
+test "e2e: a process that is ended from outside leaves an entry that the next look sweeps" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const id = try in.start(&.{ "--rom", rom, "--paused" });
+    var dir = try Io.Dir.cwd().openDir(testing.io, in.path, .{ .iterate = true });
+    defer dir.close(testing.io);
+    try testing.expect(try registry.isLive(testing.allocator, testing.io, dir, id, wait.default_timeout));
+    try process.end(try pidOf(&in, &id));
+    const d: wait.Deadline = .start(testing.io, "the process to end");
+    while (try registry.isLive(testing.allocator, testing.io, dir, id, wait.default_timeout)) try d.tick();
+    try in.expectNoFiles();
+}
+
+fn waitForButtons(s: *Session, want: u16) !void {
+    const d: wait.Deadline = .start(testing.io, "the core to see the buttons");
+    while (testcore.sramButtons(try s.ram(.save_ram, 0, testcore.sram_size), 0) != want) try d.tick();
+}
+
+test "e2e: a player's client that is killed lets go of its button, and the session plays on" {
+    const io = testing.io;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    var s: Session = try .open(&in, try in.start(&.{ "--rom", rom, "--playable", "--name", "game" }));
+    defer s.close();
+    try testing.expectEqual(1, (try s.ok(.join, .{})).clients);
+    _ = try s.ok(.hold, .{ .port = 0, .buttons = .of(&.{.b}) });
+    const mine = heldAt(&.{.{ .port = 0, .frame = 0, .buttons = .of(&.{.b}) }}, 0, 0);
+    const both = heldAt(&.{.{ .port = 0, .frame = 0, .buttons = .of(&.{ .a, .b }) }}, 0, 0);
+
+    var other = try in.spawnPiped(&.{ "ctl", "game", "raw" }, .pipe);
+    defer other.kill(io);
+    try other.stdin.?.writeStreamingAll(io, "{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"hold\",\"port\":0,\"buttons\":[\"a\"]}\n");
+    try waitForButtons(&s, both);
+    if (is_windows) other.kill(io) else {
+        try killHard(@intCast(other.id.?));
+        _ = try other.wait(io);
+    }
+    try waitForButtons(&s, mine);
+
+    const now = try s.ok(.info, .{});
+    try testing.expect(!now.paused);
+    const d: wait.Deadline = .start(io, "the session to go on");
+    while ((try s.ok(.info, .{})).frame <= now.frame) try d.tick();
+    const left = try s.ok(.leave, .{ .end = true });
+    try testing.expect(left.ended and left.clients == 0);
+    while (try s.conn.line()) |_| {}
+    try in.expectNoFiles();
+}
+
+fn waitForSound(s: *Session, place: proto.Status.SoundPlace) !void {
+    const d: wait.Deadline = .start(testing.io, "the sound to change hands");
+    while (try s.conn.line()) |l| {
+        switch (try proto.parseMessage(s.arena_state.allocator(), l)) {
+            .event => |e| if (e == .status and e.status.sound == place) return,
+            else => {},
+        }
+        if (d.expired()) return error.TestTimeout;
+    }
+    return error.Disconnected;
+}
+
+fn waitForSamples(s: *Session) !u64 {
+    const d: wait.Deadline = .start(testing.io, "samples");
+    while (try s.conn.line()) |l| {
+        switch (try proto.parseMessage(s.arena_state.allocator(), l)) {
+            .event => |e| if (e == .audio) return e.audio.position,
+            else => {},
+        }
+        if (d.expired()) return error.TestTimeout;
+    }
+    return error.Disconnected;
+}
+
+test "e2e: the sound goes to a second client, and back when that is killed" {
+    const io = testing.io;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    var s: Session = try .open(&in, try in.start(&.{ "--rom", rom, "--playable", "--name", "game" }));
+    defer s.close();
+    _ = try s.ok(.join, .{});
+    try testing.expectEqual(testcore.sample_rate, (try s.ok(.listen, .{ .on = true })).sample_rate.?);
+    const first = try waitForSamples(&s);
+
+    var other = try in.spawnPiped(&.{ "ctl", "game", "raw" }, .pipe);
+    defer other.kill(io);
+    try other.stdin.?.writeStreamingAll(io, "{\"id\":1,\"cmd\":\"join\"}\n{\"id\":2,\"cmd\":\"listen\",\"on\":true}\n");
+    try waitForSound(&s, .elsewhere);
+    if (is_windows) other.kill(io) else {
+        try killHard(@intCast(other.id.?));
+        _ = try other.wait(io);
+    }
+    try waitForSound(&s, .here);
+    try testing.expect(try waitForSamples(&s) > first);
+    _ = try s.ok(.leave, .{ .end = true });
+    while (try s.conn.line()) |_| {}
+    try in.expectNoFiles();
+}
+
 test "e2e: a run keeps its saves with --persist, and resumes only when asked" {
     var in: Instances = try .init();
     defer in.deinit();
@@ -368,6 +471,170 @@ test "e2e: a run keeps its saves with --persist, and resumes only when asked" {
         try s.kill();
     }
     try in.expectNone();
+}
+
+test "e2e: a playable run resumes by itself, and says that it is playable and where it saves" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const gpa = testing.allocator;
+    const saves = try Io.Dir.path.join(gpa, &.{ Io.Dir.path.dirname(in.path).?, "saves" });
+    defer gpa.free(saves);
+    const in_state = 0x41;
+    const base = [_][]const u8{ "--rom", rom, "--paused", "--saves.dir", saves };
+    {
+        var s: Session = try .open(&in, try in.start(&base));
+        defer s.close();
+        try testing.expect(!(try s.ok(.info, .{})).playable);
+        const h = try s.ok(.hello, .{ .protocol = proto.version });
+        try testing.expect(!h.instance.playable);
+        try testing.expectEqual(null, h.instance.saves);
+        try s.kill();
+    }
+    {
+        var s: Session = try .open(&in, try in.start(&(base ++ .{"--playable"})));
+        defer s.close();
+        const i = try s.ok(.info, .{});
+        try testing.expect(i.playable and i.speed.value.eql(.normal));
+        _ = try s.ok(.join, .{});
+        _ = try s.ok(.step, .{ .n = 5 });
+        _ = try s.ok(.write_ram, .{ .space = "system_ram", .addr = 0, .data = .{ .bytes = &.{in_state} } });
+        _ = try s.ok(.step, .{ .n = 2 });
+        try s.kill();
+    }
+    const listed = [_][]const u8{ "ctl", "spawn", "--rom", rom, "--paused", "--saves.dir", saves, "--playable", "--kind", "play" };
+    const spawned = try in.run(&listed);
+    defer spawned.deinit();
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, spawned.term);
+    try testing.expectStringStartsWith(spawned.stderr, "temui: Resumed");
+    var l = try in.list();
+    defer l.deinit();
+    try testing.expectEqual(1, l.entries.len);
+    const meta = l.entries[0].meta;
+    try testing.expect(meta.playable and !meta.ending);
+    try testing.expectEqual(registry.Kind.play, meta.kind);
+    try testing.expectStringEndsWith(meta.saves.?, "testcore.srm");
+    try Io.Dir.cwd().access(testing.io, meta.saves.?, .{});
+    const table = try in.run(&.{"ls"});
+    defer table.deinit();
+    try testing.expect(std.mem.find(u8, table.stdout, "play (detached)") != null);
+    var s: Session = try .open(&in, l.entries[0].id);
+    defer s.close();
+    try testing.expectEqual(7, testcore.sramFrames(try s.ram(.save_ram, 0, 8)));
+    try testing.expectEqual(in_state, (try s.ram(.system_ram, 0, 1))[0]);
+    try s.kill();
+    try in.expectNone();
+}
+
+fn savingOff(in: *const Instances, id: registry.Id) !?AutoSave.Reason {
+    var s: Session = try .open(in, id);
+    defer s.close();
+    _ = try s.ok(.join, .{ .can_play = false });
+    while (try s.conn.line()) |l| switch (try proto.parseMessage(s.arena_state.allocator(), l)) {
+        .event => |e| if (e == .status) {
+            _ = try s.ok(.leave, .{});
+            return e.status.saving.?.off;
+        },
+        else => {},
+    };
+    return error.Disconnected;
+}
+
+fn waitForSavingOff(in: *const Instances, id: registry.Id, want: ?AutoSave.Reason) !void {
+    const d: wait.Deadline = .start(testing.io, "automatic saving to change");
+    while (try savingOff(in, id) != want) try d.tick();
+}
+
+const SaveDir = struct {
+    path: []u8,
+
+    const sram = "saves/saves/other/testcore.srm";
+    const progress = "saves/states/other/testcore/resume.state";
+
+    fn init(in: *const Instances) !SaveDir {
+        return .{ .path = try Io.Dir.path.join(testing.allocator, &.{ Io.Dir.path.dirname(in.path).?, "saves" }) };
+    }
+
+    fn deinit(d: SaveDir) void {
+        testing.allocator.free(d.path);
+    }
+
+    fn start(d: SaveDir, in: *const Instances) !registry.Id {
+        return in.start(&.{ "--rom", rom, "--paused", "--playable", "--saves.dir", d.path, "--saves.autosave_interval", "1" });
+    }
+};
+
+fn sramFramesIn(in: *const Instances) !?u32 {
+    const b = in.tmp.dir.readFileAlloc(testing.io, SaveDir.sram, testing.allocator, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |e| return e,
+    };
+    defer testing.allocator.free(b);
+    return testcore.sramFrames(b);
+}
+
+test "e2e: two sessions of one ROM don't save by themselves; the one left does again after a save by hand" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const saves: SaveDir = try .init(&in);
+    defer saves.deinit();
+    const a_id = try saves.start(&in);
+    var a: Session = try .open(&in, a_id);
+    defer a.close();
+    _ = try a.ok(.join, .{});
+    try testing.expectEqual(null, try savingOff(&in, a_id));
+
+    const b_id = try saves.start(&in);
+    var b: Session = try .open(&in, b_id);
+    defer b.close();
+    _ = try b.ok(.join, .{});
+    try testing.expectEqual(.other_session, try savingOff(&in, b_id));
+    try waitForSavingOff(&in, a_id, .other_session);
+    _ = try a.ok(.step, .{ .n = 2 });
+    _ = try b.ok(.step, .{ .n = 4 });
+    try a.kill();
+    try testing.expectEqual(null, try sramFramesIn(&in));
+    try testing.expectError(error.FileNotFound, in.tmp.dir.access(testing.io, SaveDir.progress, .{}));
+
+    try testing.expectEqual(.other_session, try savingOff(&in, b_id));
+    _ = try b.ok(.save_state, .{ .slot = .{ .n = 1 } });
+    try waitForSavingOff(&in, b_id, null);
+    try testing.expect((try b.ok(.leave, .{ .end = true })).ended);
+    while (try b.conn.line()) |_| {}
+    try testing.expectEqual(4, try sramFramesIn(&in));
+    try in.tmp.dir.access(testing.io, SaveDir.progress, .{});
+}
+
+test "e2e: a detached session saves once, then leaves the saves of one that came and went alone" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const saves: SaveDir = try .init(&in);
+    defer saves.deinit();
+    const a_id = try saves.start(&in);
+    var a: Session = try .open(&in, a_id);
+    defer a.close();
+    _ = try a.ok(.join, .{});
+    _ = try a.ok(.step, .{ .n = 3 });
+    try testing.expect(!(try a.ok(.leave, .{})).ended);
+    const d: wait.Deadline = .start(testing.io, "the write at the detach");
+    while (try sramFramesIn(&in) != 3) try d.tick();
+    _ = try a.ok(.step, .{ .n = 5 });
+
+    var b: Session = try .open(&in, try saves.start(&in));
+    defer b.close();
+    try b.kill();
+    var theirs: [testcore.sram_size]u8 = @splat(0);
+    testcore.setSramFrames(&theirs, 500);
+    try in.tmp.dir.writeFile(testing.io, .{ .sub_path = SaveDir.sram, .data = &theirs });
+
+    _ = try a.ok(.join, .{});
+    const off: wait.Deadline = .start(testing.io, "automatic saving to go off");
+    while (try savingOff(&in, a_id) == null) try off.tick();
+    try a.kill();
+    try testing.expectEqual(500, try sramFramesIn(&in));
+    try testing.expectError(error.FileNotFound, in.tmp.dir.access(testing.io, SaveDir.progress ++ ".bak", .{}));
 }
 
 fn nobodyConnects(path: []const u8) !bool {

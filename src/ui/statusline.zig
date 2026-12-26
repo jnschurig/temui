@@ -14,6 +14,7 @@ pub const Label = enum {
     tui,
     controls,
     states,
+    watching,
 
     pub fn fromMode(m: common.Mode) Label {
         return switch (m) {
@@ -144,6 +145,7 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
             .path => "PATH",
             .controls => "CONTROLS",
             .states => "STATES",
+            .watching => "watching",
         }),
         .flags => try w.writeAll(switch (st.flag) {
             .none => "",
@@ -164,7 +166,7 @@ fn writeComponent(w: *std.Io.Writer, st: State, c: Component) std.Io.Writer.Erro
                 first = false;
             }
         } else switch (st.mode) {
-            .tui => try w.print("{f}: menu", .{leader.fmt(st.leader)}),
+            .tui, .watching => try w.print("{f}: menu", .{leader.fmt(st.leader)}),
             .browse => try w.print("?: help  {f}: menu", .{leader.fmt(st.leader)}),
             .controls, .states => try w.print("?: help  Esc: back  {f}: close", .{leader.fmt(st.leader)}),
             .game, .search, .path => {},

@@ -4,21 +4,25 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cli = @import("../cli.zig");
 const dirs = @import("../fs/dirs.zig");
+const fs_path = @import("../fs/path.zig");
 const reason = @import("../fs/reason.zig");
 const ppm = @import("../ppm.zig");
 const schema = @import("../config/schema.zig");
 const map = @import("../controls/map.zig");
 const host = @import("../libretro/host.zig");
 const layout = @import("../saves/layout.zig");
+const localtime = @import("../saves/localtime.zig");
 const text = @import("../term/text.zig");
 const client = @import("client.zig");
 const ls = @import("ls.zig");
+const pick = @import("pick.zig");
 const proto = @import("proto.zig");
 const registry = @import("registry.zig");
 const rundir = @import("rundir.zig");
 const sock = @import("sock.zig");
 const frame_shm = @import("frame_shm.zig");
 const Interrupt = @import("Interrupt.zig");
+const Which = pick.Which;
 
 const timeout_s = 5;
 const timeout: Io.Duration = .fromSeconds(timeout_s);
@@ -32,6 +36,11 @@ pub const Sub = enum {
     input,
     @"save-state",
     @"load-state",
+    @"list-states",
+    @"delete-state",
+    reset,
+    @"export-sram",
+    @"import-sram",
     memory,
     @"read-ram",
     @"write-ram",
@@ -52,6 +61,8 @@ pub const Action = union(enum) {
     write_ram: struct { space: []const u8, addr: u64, hex: []const u8 },
     grab_frame: struct { out: []const u8, transport: proto.Transport },
     watch_ram: Watched,
+    export_sram: struct { file: []const u8, replace: bool },
+    import_sram: struct { file: []const u8 },
     raw,
 };
 
@@ -74,6 +85,7 @@ pub const Parsed = struct {
 
 pub const Result = union(enum) { ok: Parsed, err: cli.Error };
 
+const kept_states = "1-9, quick or a state name";
 const states = "1-9, quick, a state name or an absolute path";
 const button_names = text.joinList(@typeInfo(map.Button).@"enum".field_names, " or ");
 
@@ -143,7 +155,7 @@ const Parser = struct {
                 p.out.ctl.json = true;
                 return;
             }
-            if (eql(name, "--force") and sub == .kill) {
+            if (eql(name, "--force") and (sub == .kill or sub == .@"export-sram")) {
                 p.force = true;
                 return;
             }
@@ -183,8 +195,8 @@ const Parser = struct {
 
     fn positional(p: *Parser, sub: Sub, arg: []const u8) Fail!void {
         const most: usize = switch (sub) {
-            .info, .pause, .@"resume", .memory, .@"grab-frame", .kill, .raw => 0,
-            .step, .speed, .@"save-state", .@"load-state" => 1,
+            .info, .pause, .@"resume", .@"list-states", .reset, .memory, .@"grab-frame", .kill, .raw => 0,
+            .step, .speed, .@"save-state", .@"load-state", .@"delete-state", .@"export-sram", .@"import-sram" => 1,
             .@"read-ram", .@"write-ram" => 3,
             .@"watch-ram" => return p.watch(arg),
             .input => {
@@ -233,6 +245,8 @@ const Parser = struct {
             .info => return .{ .ask = .{ .info = .{} } },
             .pause => return .{ .ask = .{ .pause = .{} } },
             .@"resume" => return .{ .ask = .{ .@"resume" = .{} } },
+            .@"list-states" => return .{ .ask = .{ .list_states = .{} } },
+            .reset => return .{ .ask = .{ .reset = .{} } },
             .memory => return .{ .ask = .{ .memory = .{} } },
             .kill => return .{ .ask = .{ .kill = .{ .force = p.force } } },
             .raw => return if (p.out.ctl.json) p.fail(.{ .kind = .unknown_option, .arg = "--json" }) else .raw,
@@ -269,6 +283,13 @@ const Parser = struct {
                 const r = stateRef(@FieldType(proto.Args, "load_state"), p.pos[0]) orelse return p.bad("<state>", p.pos[0], "resume, " ++ states);
                 return .{ .ask = .{ .load_state = r } };
             },
+            .@"delete-state" => {
+                if (p.given == 0) return p.missing("<state>", "ctl delete-state");
+                const r = stateRef(@FieldType(proto.Args, "delete_state"), p.pos[0]) orelse return p.bad("<state>", p.pos[0], kept_states);
+                return .{ .ask = .{ .delete_state = r } };
+            },
+            .@"export-sram" => return .{ .export_sram = .{ .file = try p.file("ctl export-sram"), .replace = p.force } },
+            .@"import-sram" => return .{ .import_sram = .{ .file = try p.file("ctl import-sram") } },
             .@"read-ram" => {
                 const at = try p.place("ctl read-ram", "<length>");
                 const len = number(p.pos[2]) orelse 0;
@@ -308,6 +329,11 @@ const Parser = struct {
 
     fn address(p: *Parser, arg: []const u8) Fail!u64 {
         return number(arg) orelse p.bad("<address>", arg, "an offset or a bus address, such as 16 or 0x7E0000");
+    }
+
+    fn file(p: *Parser, command: []const u8) Fail![]const u8 {
+        if (p.given == 0 or p.pos[0].len == 0) return p.missing("<file>", command);
+        return p.pos[0];
     }
 
     fn missing(p: *Parser, what: []const u8, command: []const u8) Fail {
@@ -404,35 +430,31 @@ const Run = struct {
                     },
                 },
             },
+            .export_sram => |x| .{ .export_sram = .{ .path = try r.absolute(x.file), .replace = x.replace } },
+            .import_sram => |x| .{ .import_sram = .{ .path = try r.absolute(x.file) } },
             .grab_frame, .watch_ram, .raw => unreachable,
         };
-        if (args == .step or args == .save_state) c.setTimeout(null) catch |err| return r.lost(err);
+        if (args == .step or args == .save_state or args == .export_sram) c.setTimeout(null) catch |err| return r.lost(err);
         const v = try r.ask(&c, args) orelse return;
         switch (args) {
-            inline .info, .pause, .@"resume", .step, .set_speed, .set_input, .save_state, .load_state, .memory, .read_ram, .write_ram, .kill => |a, t| {
+            inline .info, .pause, .@"resume", .step, .set_speed, .set_input, .save_state, .load_state, .list_states, .delete_state, .reset, .export_sram, .import_sram, .memory, .read_ram, .write_ram, .kill => |a, t| {
                 const result = proto.parseResult(t, r.arena, v) catch |err| return r.lost(err);
                 try print(r.stdout, t, a, result);
             },
-            .hello, .batch_ram, .watch_ram, .unwatch_ram, .grab_frame, .attach, .set_viewer_fps, .detach => unreachable,
+            .hello, .batch_ram, .watch_ram, .unwatch_ram, .grab_frame, .attach, .set_viewer_fps, .detach, .join, .leave, .set_mode, .hold, .panel, .listen => unreachable,
         }
     }
 
+    fn absolute(r: *Run, file: []const u8) ![]const u8 {
+        const cwd = std.process.currentPathAlloc(r.io, r.arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return r.fail("can't tell the current directory: {s}", .{reason.of(err)}),
+        };
+        return fs_path.join(r.arena, cwd, file, builtin.os.tag);
+    }
+
     fn find(r: *Run, entries: []const registry.Entry) !*const registry.Entry {
-        const ref = text.escaped(r.ctl.instance);
-        switch (try registry.resolve(r.arena, entries, r.ctl.instance)) {
-            .one => |e| return e,
-            .many => |many| {
-                try r.stderr.print("temui: '{f}' could be ", .{ref});
-                for (many, 0..) |e, i| try r.stderr.print("{s}{f}", .{ if (i > 0) " or " else "", Which{ .meta = &e.meta } });
-            },
-            .none => {
-                if (entries.len == 0) return r.fail("no instance '{f}': none are running", .{ref});
-                try r.stderr.print("temui: no instance '{f}'; running: ", .{ref});
-                for (entries, 0..) |*e, i| try r.stderr.print("{s}{f}", .{ if (i > 0) ", " else "", Which{ .meta = &e.meta } });
-            },
-        }
-        try r.stderr.writeByte('\n');
-        return error.Failed;
+        return try pick.one(r.arena, entries, r.ctl.instance, "instance", r.stderr) orelse error.Failed;
     }
 
     fn ask(r: *Run, c: *client.Conn, args: proto.Args) !?std.json.Value {
@@ -454,6 +476,8 @@ const Run = struct {
         const what = Which{ .meta = r.meta };
         if (f.known() == .in_use) if (f.viewers) |n|
             return r.fail("{d} other client{s} watching {f}; --force kills it anyway", .{ n, if (n == 1) " is" else "s are", what });
+        if (f.known() == .exists) if (r.ctl.action == .export_sram)
+            return r.fail("{f} exists already; --force replaces it", .{text.escaped(r.ctl.action.export_sram.file)});
         return r.fail("{f}: {f}", .{ what, text.escaped(if (f.message.len > 0) f.message else f.code) });
     }
 
@@ -537,7 +561,7 @@ const Run = struct {
                         break :ended false;
                     },
                     .exit => true,
-                    .frame => false,
+                    .status, .frame, .audio => false,
                 },
                 .reply, .unknown_event => false,
             };
@@ -631,15 +655,6 @@ const Lines = struct {
     }
 };
 
-const Which = struct {
-    meta: *const registry.Metadata,
-
-    pub fn format(w: Which, out: *Io.Writer) Io.Writer.Error!void {
-        try out.writeAll(w.meta.id);
-        if (w.meta.name) |n| try out.print(" ({f})", .{text.escaped(n)});
-    }
-};
-
 fn writePpm(io: Io, path: []const u8, frame: host.Frame) !void {
     const file = try Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
@@ -659,6 +674,27 @@ fn print(w: *Io.Writer, comptime cmd: proto.Command, args: @FieldType(proto.Args
         .set_input => try w.print("in effect from frame {d}\n", .{v.frame}),
         .save_state => try w.print("saved frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) }),
         .load_state => try w.print("loaded at frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) }),
+        .list_states => {
+            if (v.slots.len + v.named.len == 0) try w.writeAll("no saved states\n");
+            for (v.slots) |s| {
+                try printTime(w, s.time);
+                switch (s.slot) {
+                    .n => |n| try w.print("  {d}\n", .{n}),
+                    .named => |n| try w.print("  {t}\n", .{n}),
+                }
+            }
+            for (v.named) |n| {
+                try printTime(w, n.time);
+                try w.print("  {f}\n", .{text.escaped(n.name)});
+            }
+        },
+        .delete_state => try w.print("deleted, and kept as .bak: {f}\n", .{text.escaped(v.path)}),
+        .reset => try w.print("reset after frame {d}\n", .{v.frame}),
+        .export_sram => try w.print("exported SRAM of frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) }),
+        .import_sram => {
+            try w.print("imported SRAM and reset after frame {d}: {f}\n", .{ v.frame, text.escaped(v.path) });
+            if (v.file_size != v.sram_size) try w.print("warning: the file has {d} bytes, but the game's SRAM {d}\n", .{ v.file_size, v.sram_size });
+        },
         .memory => {
             if (v.spaces.len == 0) try w.writeAll("no memory spaces\n");
             for (v.spaces) |*s| try printSpace(w, s);
@@ -668,6 +704,11 @@ fn print(w: *Io.Writer, comptime cmd: proto.Command, args: @FieldType(proto.Args
         .kill => try w.print("killed at frame {d}\n", .{v.frame}),
         else => comptime unreachable,
     }
+}
+
+fn printTime(w: *Io.Writer, unix_s: ?i64) Io.Writer.Error!void {
+    var buf: localtime.Buf = undefined;
+    try w.writeAll(localtime.format(&buf, unix_s orelse -1));
 }
 
 fn printSpace(w: *Io.Writer, s: *const proto.SpaceInfo) Io.Writer.Error!void {
@@ -685,7 +726,7 @@ fn printInfo(w: *Io.Writer, i: *const proto.Info) Io.Writer.Error!void {
     try w.print("id       {s}\n", .{i.id});
     if (i.name) |n| try w.print("name     {f}\n", .{text.escaped(n)});
     try w.print("pid      {d}\n", .{i.pid});
-    try w.print("kind     {t}{s}\n", .{ i.kind, if (i.detached) " (detached)" else "" });
+    try w.print("kind     {f}\n", .{ls.KindText{ .kind = i.kind, .playable = i.playable, .detached = i.detached }});
     try w.print("rom      {f}\n", .{text.escaped(i.rom)});
     try w.print("core     {f}\n", .{text.escaped(i.core)});
     if (i.system) |s| try w.print("system   {f}\n", .{text.escaped(s)});
@@ -771,6 +812,13 @@ test "parse: every command" {
     try expectAction(&.{ "bot", "save-state", "before boss" }, .{ .ask = .{ .save_state = .{ .name = "before boss" } } });
     try expectAction(&.{ "bot", "load-state", "resume" }, .{ .ask = .{ .load_state = .{ .slot = .{ .named = .@"resume" } } } });
     try expectAction(&.{ "bot", "load-state", abs_state }, .{ .ask = .{ .load_state = .{ .path = abs_state } } });
+    try expectAction(&.{ "bot", "list-states" }, .{ .ask = .{ .list_states = .{} } });
+    try expectAction(&.{ "bot", "delete-state", "quick" }, .{ .ask = .{ .delete_state = .{ .slot = .{ .named = .quick } } } });
+    try expectAction(&.{ "bot", "delete-state", "boss" }, .{ .ask = .{ .delete_state = .{ .name = "boss" } } });
+    try expectAction(&.{ "bot", "reset" }, .{ .ask = .{ .reset = .{} } });
+    try expectAction(&.{ "bot", "export-sram", "a.srm" }, .{ .export_sram = .{ .file = "a.srm", .replace = false } });
+    try expectAction(&.{ "bot", "export-sram", "--force", "a.srm" }, .{ .export_sram = .{ .file = "a.srm", .replace = true } });
+    try expectAction(&.{ "bot", "import-sram", "a.srm" }, .{ .import_sram = .{ .file = "a.srm" } });
     try expectAction(&.{ "bot", "read-ram", "system_ram", "0x10", "16" }, .{ .ask = .{ .read_ram = .{ .space = "system_ram", .addr = 16, .len = 16 } } });
     try expectAction(&.{ "bot", "write-ram", "save_ram", "8", "00fF" }, .{ .write_ram = .{ .space = "save_ram", .addr = 8, .hex = "00fF" } });
     var watched: Watched = .{ .len = 2, .on_change = true };
@@ -825,6 +873,13 @@ test "parse: usage errors" {
         .{ &.{ "bot", "save-state", "a/b" }, "<state> must be 1-9, quick, " },
         .{ &.{ "bot", "save-state", "resume" }, "<state> must be 1-9, quick, " },
         .{ &.{ "bot", "load-state" }, "ctl load-state requires '<state>'" },
+        .{ &.{ "bot", "delete-state" }, "ctl delete-state requires '<state>'" },
+        .{ &.{ "bot", "delete-state", "resume" }, "<state> must be 1-9, quick or a state name; got 'resume'" },
+        .{ &.{ "bot", "delete-state", abs_state }, "<state> must be 1-9, quick or a state name; got '" },
+        .{ &.{ "bot", "reset", "1" }, "unexpected argument '1'" },
+        .{ &.{ "bot", "export-sram" }, "ctl export-sram requires '<file>'" },
+        .{ &.{ "bot", "import-sram", "--force", "a" }, "unknown option '--force'" },
+        .{ &.{ "bot", "import-sram", "" }, "ctl import-sram requires '<file>'" },
         .{ &.{ "bot", "read-ram", "rtc" }, "ctl read-ram requires '<address>'" },
         .{ &.{ "bot", "read-ram", "rtc", "x", "1" }, "<address> must be an offset or a bus address, " },
         .{ &.{ "bot", "read-ram", "rtc", "0", "1048577" }, "<length> must be 1 to 1048576; got '1048577'" },
@@ -956,6 +1011,47 @@ test "ctl and ls: drive a run from the command line" {
     try in.expectRun(&.{ "ctl", "bot", "kill", "--force" }, 0, "killed at frame 5\n", "");
     try viewer.expectLast("\"kill\"");
     try in.expectNone();
+}
+
+test "ctl: states, reset, and SRAM out and in" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const root = Io.Dir.path.dirname(in.path).?;
+    const saves = try Io.Dir.path.join(testing.allocator, &.{ root, "saves" });
+    defer testing.allocator.free(saves);
+    const file = try Io.Dir.path.join(testing.allocator, &.{ root, "x.srm" });
+    defer testing.allocator.free(file);
+    try spawnBot(&in, &.{ "--persist", saves });
+    try in.expectRun(&.{ "ctl", "bot", "list-states" }, 0, "no saved states\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "step", "5" }, 0, "frame 5\n", "");
+    for ([_][]const u8{ "3", "boss" }) |state| {
+        const r = try in.run(&.{ "ctl", "bot", "save-state", state });
+        defer r.deinit();
+        try testing.expectStringStartsWith(r.stdout, "saved frame 5: ");
+    }
+    {
+        const r = try in.run(&.{ "ctl", "bot", "list-states" });
+        defer r.deinit();
+        try testing.expect(std.mem.find(u8, r.stdout, "  3\n") != null);
+        try testing.expectStringEndsWith(r.stdout, "  boss\n");
+        const deleted = try in.run(&.{ "ctl", "bot", "delete-state", "boss" });
+        defer deleted.deinit();
+        try testing.expectStringStartsWith(deleted.stdout, "deleted, and kept as .bak: ");
+    }
+    try in.expectRun(&.{ "ctl", "bot", "delete-state", "boss" }, 1, "", "boss.state: there is no such file\n");
+
+    const exported = try testing.allocator.print("exported SRAM of frame 5: {s}\n", .{file});
+    defer testing.allocator.free(exported);
+    const imported = try testing.allocator.print("imported SRAM and reset after frame 7: {s}\n", .{file});
+    defer testing.allocator.free(imported);
+    try in.expectRun(&.{ "ctl", "bot", "export-sram", file }, 0, exported, "");
+    try in.expectRun(&.{ "ctl", "bot", "export-sram", file }, 1, "", "x.srm exists already; --force replaces it\n");
+    try in.expectRun(&.{ "ctl", "bot", "export-sram", file, "--force" }, 0, exported, "");
+    try in.expectRun(&.{ "ctl", "bot", "step", "2" }, 0, "frame 7\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "import-sram", file }, 0, imported, "");
+    try in.expectRun(&.{ "ctl", "bot", "read-ram", "save_ram", "0", "4" }, 0, "00000000  05 00 00 00 " ++ comptime rep("   ", 12) ++ "  |....|\n", "");
+    try in.expectRun(&.{ "ctl", "bot", "reset" }, 0, "reset after frame 7\n", "");
 }
 
 test "ctl: the bus, through the core's map" {
@@ -1216,19 +1312,4 @@ test "ctl watch-ram: an instance that goes without an exit event" {
     }
     try w.end(1);
     try w.expect("0  00\n", "(bot) has ended, or closed the connection\n");
-}
-
-test "ctl: an ambiguous instance" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const meta: registry.Metadata = .{ .id = "abcdef", .name = "bot", .pid = 1, .kind = .run, .protocol = 1, .temui = "", .rom = "", .core = "", .started = 0, .socket = "" };
-    var other = meta;
-    other.id = "abcxyz";
-    other.name = null;
-    const entries = [_]registry.Entry{ .{ .id = "abcdef".*, .meta = meta }, .{ .id = "abcxyz".*, .meta = other } };
-    var buf: [256]u8 = undefined;
-    var w: Io.Writer = .fixed(&buf);
-    var r: Run = .{ .arena = arena.allocator(), .io = testing.io, .ctl = &.{ .instance = "abc" }, .stdout = undefined, .stderr = &w };
-    try testing.expectError(error.Failed, r.find(&entries));
-    try testing.expectEqualStrings("temui: 'abc' could be abcdef (bot) or abcxyz\n", w.buffered());
 }

@@ -1,6 +1,6 @@
 # Item 09 — Audio verification
 
-Roadmap item [09](../roadmap/09-audio.md). Decisions: [D8](../decisions.md#d8-timing-and-speed--decoupled-emulation-and-presentation), [D10](../decisions.md#d10-audio--miniaudio-one-audible-process). Raw data: [`09-data/`](09-data/).
+Roadmap item [09](../roadmap/09-audio.md). Decisions: [D8](../decisions.md#d8-timing-and-speed--decoupled-emulation-and-presentation), [D10](../decisions.md#d10-audio--miniaudio-one-audible-client-per-session). Raw data: [`09-data/`](09-data/).
 
 ## Summary
 

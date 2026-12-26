@@ -110,7 +110,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
                 const report = try schema.validateLayered(&cfg, arena, l.value, l.controls, l.requires(load.controls_module), validate_opts);
                 if (report.errors.len > 0) return fail(&cfg, .{ .kind = .invalid, .path = invalid_path orelse l.path, .messages = report.errors });
                 s.warnings = report.warnings;
-                if (opts.command == .run or opts.command == .saves) schema.keepRunKeys(&cfg);
+                if (opts.command == .run or opts.command == .saves) schema.keepRunKeys(&cfg, opts.command == .run and opts.run.playable);
             },
         }
     }
@@ -138,7 +138,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
 }
 
 fn playsGames(c: cli.Command) bool {
-    return c == .play or c == .browse or c == .run;
+    return c == .play or c == .attach or c == .browse or c == .run;
 }
 
 fn fail(cfg: *Config, f: Failure) Result {
@@ -156,6 +156,8 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
         .speed = cfg.emulation.speed,
         .present_fps = cfg.video.present_fps,
         .keys = cfg.input,
+        .audio_buffer_ms = cfg.audio.buffer_ms,
+        .audio_period_ms = cfg.audio.period_ms,
         .volume_step = cfg.audio.step,
         .volume = switch (cfg.audio.volume) {
             .last => null,
@@ -164,12 +166,13 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
         .saves = cfg.saves,
     };
     opts.play.tuning = tuning;
+    opts.attach.tuning = tuning;
     const b = &opts.browse;
     b.tuning = tuning;
     b.buildbot_url = cfg.cores.buildbot_url;
     b.roms_dir = cfg.roms.dir;
     b.open_last = cfg.roms.open_last;
-    opts.run.saves_dir = cfg.saves.dir;
+    opts.run.saves = cfg.saves;
     opts.saves.dir = cfg.saves.dir;
 }
 
@@ -330,12 +333,38 @@ test "run keeps only the keys every command uses, and saves.dir" {
     try testing.expectEqualStrings("true", try schema.showForTest(&r.cfg, "saves.resume"));
     var opts = cli.parse(&.{ "run", "--headless", "--rom", "g", "--frames", "1" }).ok;
     applyTo(&r, &opts);
-    try testing.expectEqualStrings(dir_out, opts.run.saves_dir.?);
+    try testing.expectEqualStrings(dir_out, opts.run.saves.dir.?);
     try testing.expectEqual(Config.Source.default, r.cfg.source[schema.find("emulation.speed").?]);
     try testing.expectEqualStrings("\"warn\"", try schema.showForTest(&r.cfg, "log.level"));
     var c = (try f.run(&.{ "core", "list" })).ok;
     defer c.deinit();
     try testing.expectEqualStrings("2", try schema.showForTest(&c.cfg, "emulation.speed"));
+}
+
+test "run --playable keeps all of saves, and nothing else that run doesn't read" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.d.write("temui/config.lua", "return { emulation = { speed = 2 }, audio = { step = 30 }, saves = { resume = false, autosave_interval = 3 } }");
+    for ([_][]const [:0]const u8{
+        &.{ "run", "--headless", "--rom", "g", "--playable" },
+        &.{ "ctl", "spawn", "--rom", "g", "--playable" },
+    }) |args| {
+        var r = (try f.run(args)).ok;
+        defer r.deinit();
+        var opts = cli.parse(args).ok;
+        applyTo(&r, &opts);
+        try testing.expect(!opts.run.saves.@"resume");
+        try testing.expectEqual(3, opts.run.saves.autosave_interval);
+        try testing.expect(opts.run.speed.eql(.normal));
+        try testing.expectEqualStrings("1", try schema.showForTest(&r.cfg, "emulation.speed"));
+        try testing.expectEqualStrings("20", try schema.showForTest(&r.cfg, "audio.step"));
+    }
+    const args = [_][:0]const u8{ "run", "--headless", "--rom", "g", "--playable", "--saves.autosave_interval", "7" };
+    var r = (try f.run(&args)).ok;
+    defer r.deinit();
+    var opts = cli.parse(&args).ok;
+    applyTo(&r, &opts);
+    try testing.expectEqual(7, opts.run.saves.autosave_interval);
 }
 
 test "detect and config read no file, but -v still applies" {
@@ -436,14 +465,14 @@ test "help and version: valid flags apply, bad ones don't stop them" {
     try testing.expectEqualStrings("1", try schema.showForTest(&h.cfg, "emulation.speed"));
 }
 
-test "applyTo: play and the browser get speed, present fps, mode key, quick keys, renderer, buildbot URL and the roms keys" {
+test "applyTo: play and the browser get speed, present fps, sound buffer, mode key, quick keys, renderer, buildbot URL and the roms keys" {
     var f: Fixture = try .init();
     defer f.deinit();
     try f.d.write("temui/config.lua",
         \\return {
-        \\  emulation = { speed = 2 }, video = { present_fps = 30, renderer = { wezterm = 'halfblock', default = 'ascii' } },
+        \\  emulation = { speed = 2 }, video = { present_fps = { default = 30, snes = 60.1 }, renderer = { wezterm = 'halfblock', default = 'ascii' } },
         \\  input = { mode_key = 'ctrl-g', quick_save = 'f5', quick_load = 'f9' }, cores = { buildbot_url = 'https://mirror.example/nightly' },
-        \\  roms = { dir = '/r/roms', open_last = true },
+        \\  roms = { dir = '/r/roms', open_last = true }, audio = { buffer_ms = 20, period_ms = 3 },
         \\}
     );
     for ([_][]const [:0]const u8{ &.{ "play", "g" }, &.{} }) |args| {
@@ -451,9 +480,12 @@ test "applyTo: play and the browser get speed, present fps, mode key, quick keys
         defer r.deinit();
         var opts = cli.parse(args).ok;
         applyTo(&r, &opts);
-        for ([_]cli.Tuning{ opts.play.tuning, opts.browse.tuning }) |t| {
+        for ([_]cli.Tuning{ opts.play.tuning, opts.attach.tuning, opts.browse.tuning }) |t| {
             try testing.expect(t.speed.eql(.{ .x = 2 }));
-            try testing.expectEqual(@as(?f64, 30), t.present_fps);
+            try testing.expectEqual(@as(?f64, 60.1), t.present_fps.of(.snes));
+            try testing.expectEqual(@as(?f64, 30), t.present_fps.of(.nes));
+            try testing.expectEqual(20, t.audio_buffer_ms);
+            try testing.expectEqual(3, t.audio_period_ms);
             try testing.expect(t.keys.mode_key.eql(.{ .ctrl = 'g' }));
             try testing.expect(t.keys.quick_save.eql(.{ .function = 5 }));
             try testing.expect(t.keys.quick_load.eql(.{ .function = 9 }));

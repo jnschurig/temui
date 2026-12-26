@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Backend = @import("../term/caps.zig").Backend;
 const Speed = @import("../play/Pacer.zig").Speed;
+const pace = @import("../audio/pace.zig");
 const statusline = @import("../ui/statusline.zig");
 const keyname = @import("keyname.zig");
 const map = @import("../controls/map.zig");
@@ -36,6 +37,8 @@ pub const Roms = struct {
 pub const Audio = struct {
     volume: Volume = .last,
     step: u8 = 20,
+    buffer_ms: u8 = pace.default_buffer_ms,
+    period_ms: u8 = pace.default_period_ms,
 };
 
 pub const Volume = union(enum) {
@@ -45,7 +48,16 @@ pub const Volume = union(enum) {
 
 pub const Video = struct {
     renderer: Renderer = .{},
-    present_fps: ?f64 = null,
+    present_fps: PresentFps = .{},
+};
+
+pub const PresentFps = struct {
+    default: ?f64 = null,
+    systems: std.EnumArray(map.System, ?f64) = .initFill(null),
+
+    pub fn of(p: *const PresentFps, s: map.System) ?f64 {
+        return p.systems.get(s) orelse p.default;
+    }
 };
 
 pub const Renderer = struct {
@@ -178,7 +190,7 @@ test "the defaults are today's behavior" {
     try std.testing.expectEqual(@as(u32, 10), c.saves.autosave_interval);
     try std.testing.expect(c.saves.@"resume");
     try std.testing.expect(c.emulation.speed.eql(.normal));
-    try std.testing.expectEqual(null, c.video.present_fps);
+    for (std.enums.values(map.System)) |s| try std.testing.expectEqual(null, c.video.present_fps.of(s));
     try std.testing.expectEqual(null, c.video.renderer.default);
     try std.testing.expectEqual(std.log.Level.info, c.log.level);
     try std.testing.expectEqual(@as(u8, 20), c.audio.step);

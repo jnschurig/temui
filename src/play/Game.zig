@@ -16,6 +16,7 @@ const common = @import("../ui/common.zig");
 const stats_line = @import("stats_line.zig");
 const stdio = @import("stdio.zig");
 const Output = @import("../audio/Output.zig");
+const pace = @import("../audio/pace.zig");
 const state = @import("../state.zig");
 const layout = @import("../saves/layout.zig");
 const States = @import("../saves/States.zig");
@@ -46,6 +47,8 @@ pub const Config = struct {
     present_fps: ?f64 = null,
     detailed_stats: bool = false,
     audio: bool = true,
+    audio_buffer_ms: u8 = pace.default_buffer_ms,
+    audio_period_ms: u8 = pace.default_period_ms,
     volume_step: u8 = 20,
     volume: u8 = 100,
     muted: bool = false,
@@ -223,9 +226,11 @@ fn startServing(g: *Game, sv: Serve, now: i96) error{OutOfMemory}!void {
     var why: host.Diagnostic = .{};
     g.instance.start(g.gpa, g.io, &g.engine, &g.saves, .{
         .kind = sv.kind,
+        .playable = true,
+        .takes_clients = false,
         .system = sv.system,
         .env = sv.env,
-        .hooks = .{ .ctx = g, .statusChangedFn = remoteChange, .killFn = remoteKill },
+        .hooks = .{ .ctx = g, .statusChangedFn = remoteChange, .endFn = remoteEnd },
     }, now, &why) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NameTaken, error.CantServe => {
@@ -245,6 +250,7 @@ pub fn stop(g: *Game) void {
     g.sync.deinit();
     g.ex.x.deinit();
     g.ex.out.deinit();
+    if (g.serving) g.instance.beginEnding();
     g.saves.writeSram();
     g.viewer.deinit(g.engine.stats());
     g.closeAudio();
@@ -347,7 +353,7 @@ fn remoteChange(ctx: *anyopaque, change: Instance.Change) void {
     g.viewer.statusChanged();
 }
 
-fn remoteKill(ctx: *anyopaque) void {
+fn remoteEnd(ctx: *anyopaque, _: proto.ExitReason) void {
     const g: *Game = @ptrCast(@alignCast(ctx));
     g.remote.kill = g.instance.meta.kind;
 }
@@ -358,6 +364,7 @@ pub fn quitResumes(g: *const Game) bool {
 
 pub fn writeResume(g: *Game) void {
     g.ending = true;
+    if (g.serving) g.instance.beginEnding();
     g.saves.writeResume();
 }
 
@@ -392,7 +399,11 @@ fn openAudio(g: *Game, cfg: Config, now: i96) error{OutOfMemory}!void {
         return;
     }
     var why: Output.Reason = undefined;
-    const o = Output.open(g.gpa, host.avInfo().timing.sample_rate, &why) catch |e| switch (e) {
+    const o = Output.open(g.gpa, .{
+        .core_rate = host.avInfo().timing.sample_rate,
+        .buffer_ms = cfg.audio_buffer_ms,
+        .period_ms = cfg.audio_period_ms,
+    }, &why) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoAudio => {
             g.no_audio = .{ .failed = why };
@@ -547,6 +558,7 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         .open_browser => out.open_browser = true,
         .close_game => out.close_game = true,
         .open_controls => out.open_controls = true,
+        .set_mode, .can_play, .end_session, .end_for_all, .detach => unreachable,
     };
     return out;
 }
@@ -625,7 +637,7 @@ fn deleteNamed(g: *Game, name: []const u8) void {
     const st = &g.saves.saving.?.states.?;
     var mb: States.Notice = undefined;
     var w: std.Io.Writer = .fixed(&mb);
-    if (st.deleteNamed(name)) {
+    if (st.delete(.{ .named = name })) {
         w.print("Deleted '{s}'", .{name}) catch {};
     } else |err| switch (err) {
         error.Empty => w.print("'{s}' was already gone", .{name}) catch {},
@@ -724,7 +736,7 @@ pub fn status(g: *Game, now: i96) stats_line.State {
         .paused = g.engine.paused(),
         .rebases = g.engine.stats().rebases,
         .audio = if (g.audio) |o| .{
-            .fill_ms = @intCast(@min(o.fillNs() / std.time.ns_per_ms, std.math.maxInt(u32))),
+            .delay_ms = @intCast(@min(o.delayNs() / std.time.ns_per_ms, std.math.maxInt(u32))),
             .underruns = o.shared.underruns.load(.monotonic),
             .overruns = o.main.overruns,
         } else null,
@@ -1171,6 +1183,7 @@ test "a served game: pause and resume reach the modes, a covered one still answe
     defer h.deinit();
     try h.start(.{ .paused = false, .serve = .{ .kind = .browser, .system = .other, .env = in.env() } });
     try testing.expect(h.g.controlServer() != null);
+    try testing.expect(h.g.instance.meta.playable);
     var s: Served = .{ .h = &h };
     var loop: Client.Loop = .{ .server = &h.g.instance.server, .ctx = &s, .turnFn = Served.turn };
     var c: Client = try .open(&loop, h.g.instance.meta.socket);

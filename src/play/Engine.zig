@@ -38,7 +38,13 @@ pub const PortInput = struct {
 
 pub const Hook = struct {
     ctx: *anyopaque,
-    run: *const fn (ctx: *anyopaque, frame_number: u64) void,
+    run: *const fn (ctx: *anyopaque, ran: Ran) void,
+};
+
+pub const Ran = struct {
+    number: u64,
+    samples: []const i16,
+    position: u64,
 };
 
 const fallback_fps = 60;
@@ -54,8 +60,10 @@ frame_limit: ?u64 = null,
 on_schedule: bool = true,
 input: InputQueue.Ports = @splat(@splat(false)),
 socket_input: InputQueue.Ports = @splat(@splat(false)),
+client_input: InputQueue.Ports = @splat(@splat(false)),
 queue: ?*InputQueue = null,
 after_frame: ?Hook = null,
+sound_position: u64 = 0,
 audio: ?*Output = null,
 audio_paced: bool = false,
 refilling: bool = false,
@@ -174,14 +182,15 @@ fn runOne(e: *Engine) error{OutOfMemory}![]const i16 {
     if (e.queue) |q| q.take(e.frame_number + 1, &e.socket_input);
     const samples = try e.runCore();
     e.frame_number += 1;
-    if (e.after_frame) |h| h.run(h.ctx, e.frame_number);
+    if (e.after_frame) |h| h.run(h.ctx, .{ .number = e.frame_number, .samples = samples, .position = e.sound_position });
+    e.sound_position += samples.len / 2;
     return samples;
 }
 
 fn runCore(e: *Engine) error{OutOfMemory}![]const i16 {
-    for (e.input, e.socket_input, 0..) |player, socket, port| {
+    for (e.input, e.socket_input, e.client_input, 0..) |player, socket, clients, port| {
         var b = player;
-        for (&b, socket) |*down, s| down.* = down.* or s;
+        for (&b, socket, clients) |*down, s, held| down.* = down.* or s or held;
         host.setInput(@intCast(port), b);
     }
     try host.runFrame();
@@ -196,7 +205,7 @@ fn finish(e: *Engine, ran: u64, end: i96) void {
 
 fn tickAudio(e: *Engine, now: i96, budget_ns: u64) error{OutOfMemory}!u64 {
     const o = e.audio.?;
-    const tgt = pace.target(o.rate);
+    const tgt = o.target;
     var ran: u64 = 0;
     var end = now;
     var cut_short = false;
@@ -229,7 +238,7 @@ pub fn nextDeadline(e: *const Engine, now: i96) ?i96 {
     if (e.pacer.step_credit > 0) return now;
     if (e.audio_paced) {
         const o = e.audio.?;
-        return pace.deadline(now, o.fillFrames(), pace.target(o.rate), o.rate);
+        return pace.deadline(now, o.fillFrames(), o.target, o.rate);
     }
     return e.pacer.nextDeadline();
 }
@@ -299,7 +308,7 @@ test "N steps while paused advance the core's frame counter by exactly N" {
     try testing.expectEqual(null, e.nextDeadline(fc.t));
 }
 
-test "reset zeroes the test core's frame counter and keeps the pause" {
+test "reset starts the test core over from its SRAM and keeps the pause" {
     try host.loadTestCore(&.{});
     defer host.unload();
     var fc: FakeClock = .{};
@@ -310,11 +319,12 @@ test "reset zeroes the test core's frame counter and keeps the pause" {
     }
     const before = coreFrames();
     try testing.expect(before >= 5);
+    testcore.setSramFrames(host.memory(lr.RETRO_MEMORY_SAVE_RAM).?, 40);
     e.apply(.reset, fc.t);
     try testing.expect(e.paused());
     e.apply(.step, fc.t);
     try testing.expectEqual(1, try e.tick(fc.t, no_budget));
-    try testing.expectEqual(1, coreFrames());
+    try testing.expectEqual(41, coreFrames());
     try testing.expect(e.paused());
 }
 
@@ -414,9 +424,11 @@ test "set_input reaches the core on the next frame and stays until changed" {
     try testing.expectEqual(mask, coreButtons(0));
 
     e.apply(.{ .set_input = .{ .port = 0, .buttons = @splat(false) } }, fc.t);
+    e.client_input[1][lr.RETRO_DEVICE_ID_JOYPAD_A] = true;
     e.apply(.step, fc.t);
     _ = try e.tick(fc.t, no_budget);
     try testing.expectEqual(0, coreButtons(0));
+    try testing.expectEqual(@as(u16, 1) << lr.RETRO_DEVICE_ID_JOYPAD_A, coreButtons(1));
 }
 
 test "set_input on port 1 reaches the core's port 1, and zeroing it reads 0" {
@@ -596,15 +608,18 @@ const HookLog = struct {
     calls: u64 = 0,
     in_step: bool = true,
     core_offset: u32 = 0,
+    position: u64 = 0,
 
     fn hook(l: *HookLog) Hook {
         return .{ .ctx = l, .run = note };
     }
 
-    fn note(ctx: *anyopaque, n: u64) void {
+    fn note(ctx: *anyopaque, ran: Ran) void {
         const l: *HookLog = @ptrCast(@alignCast(ctx));
         l.calls += 1;
-        if (n != l.calls or coreFrames() != n + l.core_offset) l.in_step = false;
+        if (ran.number != l.calls or coreFrames() != ran.number + l.core_offset) l.in_step = false;
+        if (ran.position != l.position or ran.samples.len != 2 * testcore.audio_frames) l.in_step = false;
+        l.position += ran.samples.len / 2;
     }
 
     fn expectFrames(l: *const HookLog, n: u64) !void {
@@ -687,7 +702,7 @@ const Sim = struct {
 
     fn init(s: *Sim, cfg: Config) !void {
         var failure: @import("../audio/ma.zig").Failure = undefined;
-        s.o = try Output.init(testing.allocator, host.avInfo().timing.sample_rate, device_rate, &failure);
+        s.o = try Output.init(testing.allocator, .{ .core_rate = host.avInfo().timing.sample_rate }, device_rate, &failure);
         s.e = .init(s.fc.clock(), cfg);
         s.e.setAudio(&s.o, s.fc.t);
     }
@@ -736,7 +751,7 @@ test "120 s at 1x, audio-paced: no underruns, steady fill, fps within 0.1 %" {
 
     try testing.expectEqual(underruns, s.o.shared.underruns.load(.monotonic));
     try testing.expectEqual(0, s.o.main.overruns);
-    const tgt = pace.target(device_rate);
+    const tgt = s.o.target;
     const per_frame = device_rate / 60;
     try testing.expect(s.min_fill >= tgt - period);
     try testing.expect(s.max_fill <= tgt + per_frame + period);

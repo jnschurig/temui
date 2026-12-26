@@ -32,7 +32,7 @@ An instance has up to four files there, named by its id:
 
 | File | |
 |---|---|
-| `<id>.json` | Metadata: the `instance` object of the [handshake](#handshake), `socket` included. Written once the socket listens. |
+| `<id>.json` | Metadata: the `instance` object of the [handshake](#handshake), `socket` included. Written once the socket listens, and again when `ending` changes. |
 | `<id>.sock` | The socket. |
 | `<id>.frame` | The [shared-memory frame file](#the-shared-memory-frame-file). |
 | `<id>.lock` | Locked for as long as the instance lives. |
@@ -45,9 +45,9 @@ Both ways, one JSON object per line, in UTF-8, ended by `\n`.
 
 - A request line is at most 4 MiB. A longer one gets `line_too_long`, and the instance closes the connection.
 - Reply lines can be longer than that, up to 8 MiB.
-- A client that doesn't read is disconnected once 8 MiB of output are waiting for it, not counting [`ram` events](#watch_ram), which are dropped instead. It never slows the game down.
+- A client that doesn't read is disconnected once 8 MiB of output are waiting for it, not counting [`ram`](#watch_ram) and [`audio`](#listen) events, which are dropped instead. It never slows the game down.
 - Up to 16 clients can be connected at once. One more gets `too_many_clients`, and is disconnected.
-- A client may shut down its sending side and still read: it gets the replies to everything it sent, then the connection closes. It stops being a [viewer](#attach) at that moment, though, and its [watch](#watch_ram) ends, so keep the sending side open to receive events.
+- A client may shut down its sending side and still read: it gets the replies to everything it sent, then the connection closes. Once those requests are done it no longer counts as a [client that joined](#join); it stops being a [viewer](#attach) at once, and its [watch](#watch_ram) ends, so keep the sending side open to receive events.
 
 ## Handshake
 
@@ -73,7 +73,7 @@ Its reply has the same `id`, `ok`, and either `result` or `error`:
 
 - `code` is one of the [error codes](#error-codes); `message` is for people, and may change.
 - `id` is `null` in an error whose request had no readable `id`.
-- Each connection gets its replies in the order of its requests. A client needn't wait for a reply before sending the next request. `step` and `save_state` are answered when they are done, and that connection's later requests wait until then; other connections' don't.
+- Each connection gets its replies in the order of its requests. A client needn't wait for a reply before sending the next request. `step`, `save_state` and `export_sram` are answered when they are done, and that connection's later requests wait until then; other connections' don't.
 - Commands run between two frames, never during one.
 
 ### Frame numbers
@@ -88,14 +88,14 @@ Opens the connection. `client`, optional, is a name for the instance's log.
 
 ```json
 {"id":1,"cmd":"hello","protocol":1,"client":"my-bot"}
-{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill"]}}
+{"id":1,"ok":true,"result":{"protocol":1,"temui":"0.0.0","instance":{"version":1,"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"saves":null,"ending":false,"frame_limit":null,"protocol":1,"temui":"0.0.0","rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","started":1797989871,"socket":"/run/user/1000/temui/l6tvho.sock"},"commands":["hello","info","pause","resume","step","set_speed","set_input","save_state","load_state","list_states","delete_state","reset","export_sram","import_sram","memory","read_ram","write_ram","batch_ram","watch_ram","unwatch_ram","grab_frame","attach","set_viewer_fps","detach","kill","join","leave","set_mode","hold","panel","listen"]}}
 ```
 
 | Result field | |
 |---|---|
 | `protocol` | The version spoken: 1. |
 | `temui` | temui's version. |
-| `instance` | The metadata: only what doesn't change while the instance runs. `kind` is `play`, `run` or `browser`; `name` is from `--name`; `frame_limit` is from `--frames`; `system` is null when temui can't tell; `started` is Unix time in seconds. |
+| `instance` | The metadata: only what doesn't change while the instance runs, except `ending`. `kind` is `play`, `run` or `browser`; `playable` is true for a game that a person plays (`play`, the browser and `run --playable`); `saves` is the SRAM file it saves to, with links resolved, so two instances with the same one share their saves, or null if it saves none; `ending` is true once it writes its last saves; `name` is from `--name`; `frame_limit` is from `--frames`; `system` is null when temui can't tell; `started` is Unix time in seconds. |
 | `commands` | The commands this instance takes. Check here for one that a later temui added. |
 
 ### `info`
@@ -104,14 +104,15 @@ What the instance runs, and how it is doing.
 
 ```json
 {"id":2,"cmd":"info"}
-{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576},{"space":"bus","size":16777216}],"transports":["shm","inline"]}}
+{"id":2,"ok":true,"result":{"id":"l6tvho","name":"bot","pid":435726,"kind":"run","detached":true,"playable":false,"rom":"/roms/snes/Game.sfc","core":"Snes9x","system":"snes","frame":1500,"frame_limit":6000,"progress":0.25,"paused":false,"covered":false,"speed":"max","fps":2391.4,"uptime":0.63,"viewers":1,"you_attached":false,"persist":null,"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576},{"space":"bus","size":16777216}],"transports":["shm","inline"],"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051}}
 ```
 
 | Result field | |
 |---|---|
+| `playable` | Whether a person can play it: true for `play`, the browser and `run --playable`. |
 | `frame_limit`, `progress` | `--frames N`, and how much of it has run, from 0 to 1. Null without one. |
 | `paused` | |
-| `covered` | Another screen (the browser, the controls, the state explorer) is over the game, so it doesn't run. |
+| `covered` | Another screen (the browser, the controls, the state explorer) is over the game, or a client has a [`panel`](#panel) open, so it doesn't run. |
 | `speed` | A multiple of the normal speed, or `"max"`: as fast as it can. |
 | `fps` | Frames run per second, measured. |
 | `uptime` | Seconds since the game started. |
@@ -119,6 +120,8 @@ What the instance runs, and how it is doing.
 | `persist` | The directory it saves to. Null for a headless run without `--persist`. |
 | `spaces` | The [`memory`](#memory) spaces, with only their `space` and `size`. |
 | `transports` | How it can hand out frames: `inline`, and `shm` unless the frame file couldn't be created. |
+| `aspect_ratio` | How wide the picture is meant to be for its height. Null when the core doesn't say: its pixels are square then. It may change while the game runs. |
+| `core_fps` | The frames per second that the core asks for: `speed` is relative to it. |
 
 ### `pause`
 
@@ -183,7 +186,7 @@ Sets which buttons a controller holds from a frame on, until that port's next in
 - The result's `frame` is the first frame the input is in effect for.
 - A frame that has run already is `frame_in_past`. Inputs may be sent in any order; one for the same port and frame replaces the earlier one.
 - Up to 4096 inputs can wait for their frames; one more is `queue_full`.
-- In `play` and the browser, a button is down when either the player or a client holds it.
+- A button is down when anyone holds it: a script with `set_input`, a player's client with [`hold`](#hold), or the player of `play` and the browser.
 
 ### `save_state`
 
@@ -217,13 +220,76 @@ Loads a state: the same fields as `save_state`, and the slot `"resume"`, written
 - In a paused game, `grab_frame` gives the loaded state's picture right away, still under the old frame number.
 - A missing or unusable file is `io_error`.
 
+### `list_states`
+
+Lists the saved states, with the Unix time in seconds at which each was saved; null for a file that isn't a readable state.
+
+```json
+{"id":12,"cmd":"list_states"}
+{"id":12,"ok":true,"result":{"slots":[{"slot":1,"time":1797989871},{"slot":"quick","time":1797990012}],"named":[{"name":"before the boss","time":1797989990}]}}
+```
+
+- `slots` has only those that aren't empty: 1 to 9, `"quick"` and `"resume"`. `named` comes newest first.
+- They are the states that [`load_state`](#load_state) loads. A headless run without `--persist` lists the player's own.
+
+### `delete_state`
+
+Deletes a state, by `slot` (1 to 9, or `"quick"`) or by `name`. The file is kept beside it as `.bak`, replacing an earlier one.
+
+```json
+{"id":13,"cmd":"delete_state","name":"before the boss"}
+{"id":13,"ok":true,"result":{"path":"/home/me/.local/share/temui/runs/bot/states/snes/Game/named/before the boss.state"}}
+```
+
+`io_error` when there is no such state; `no_save_dir` for a headless run without `--persist`, which can't delete the player's.
+
+### `reset`
+
+Presses the console's reset button. The game's SRAM is kept, and `frame` doesn't change.
+
+```json
+{"id":14,"cmd":"reset"}
+{"id":14,"ok":true,"result":{"frame":1560}}
+```
+
+A paused game stays paused, and shows its old picture until the next frame: `step` to see the new one.
+
+### `export_sram`
+
+Writes the game's SRAM, its own save, to a file as raw bytes, and replies when it is written. `path` is an absolute path, with any file name, in a directory that exists.
+
+```json
+{"id":15,"cmd":"export_sram","path":"/home/me/backup.srm"}
+{"id":15,"ok":false,"error":{"code":"exists","message":"/home/me/backup.srm exists already; send \"replace\": true to replace it"}}
+{"id":16,"cmd":"export_sram","path":"/home/me/backup.srm","replace":true}
+{"id":16,"ok":true,"result":{"path":"/home/me/backup.srm","frame":1560}}
+```
+
+- An existing file is `exists`, unless `replace` is true (default false).
+- The game's normal save, `saves` in [`hello`](#hello)'s `instance`, needs no `replace`. The file that was there before this instance first wrote it is kept as `.bak`.
+- It counts as saving by hand, so it can turn [automatic saving](#status) back on.
+- It works in every instance, also in one that saves nothing by itself. `unsupported` for a game without SRAM; a file that can't be written is `io_error`.
+
+### `import_sram`
+
+Replaces the game's SRAM with a file's bytes, and resets the game. `path` is an absolute path. There is no way back, so export first.
+
+```json
+{"id":17,"cmd":"import_sram","path":"/home/me/backup.srm"}
+{"id":17,"ok":true,"result":{"path":"/home/me/backup.srm","frame":1560,"file_size":8192,"sram_size":8192}}
+```
+
+- When `file_size` and `sram_size` differ, the file is probably from another game or core. As much as fits is used, and the rest of the SRAM is zero.
+- The normal save isn't written by this, only later, as after any other change.
+- `unsupported` for a game without SRAM; a missing, empty or unreadable file, or one over 16 MiB, is `io_error`.
+
 ### `memory`
 
 Lists the memory spaces there are for this game.
 
 ```json
-{"id":12,"cmd":"memory"}
-{"id":12,"ok":true,"result":{"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576,"read_only":true},{"space":"bus","size":16777216,"source":"fallback","ranges":[{"start":0,"len":8192,"read_only":false},{"start":8257536,"len":131072,"read_only":false}]}]}}
+{"id":18,"cmd":"memory"}
+{"id":18,"ok":true,"result":{"spaces":[{"space":"save_ram","size":8192},{"space":"system_ram","size":131072},{"space":"rom","size":1048576,"read_only":true},{"space":"bus","size":16777216,"source":"fallback","ranges":[{"start":0,"len":8192,"read_only":false},{"start":8257536,"len":131072,"read_only":false}]}]}}
 ```
 
 | Space | `addr` is |
@@ -270,8 +336,8 @@ SNES cartridge ROM and RAM aren't on it, as their place depends on the cartridge
 Reads `len` bytes (at most 1 MiB) at `addr` of a [space](#memory). `data` is base64 (the standard alphabet, padded).
 
 ```json
-{"id":13,"cmd":"read_ram","space":"bus","addr":8257552,"len":4}
-{"id":13,"ok":true,"result":{"frame":1560,"data":"AAH/EA=="}}
+{"id":19,"cmd":"read_ram","space":"bus","addr":8257552,"len":4}
+{"id":19,"ok":true,"result":{"frame":1560,"data":"AAH/EA=="}}
 ```
 
 A space that isn't listed is `unsupported`. Reaching past the end of one is `out_of_range`, except on `bus`, where any address with nothing behind it is `unmapped`; the message names the first.
@@ -281,10 +347,10 @@ A space that isn't listed is `unsupported`. Reaching past the end of one is `out
 Writes `data` (base64, at most 1 MiB of bytes) at `addr` of a space. The next frame sees it. Errors as `read_ram`, and `read_only` for `rom` and the read-only parts of `bus`; nothing is written then.
 
 ```json
-{"id":14,"cmd":"write_ram","space":"system_ram","addr":16,"data":"/w=="}
-{"id":14,"ok":true,"result":{"frame":1560}}
-{"id":15,"cmd":"write_ram","space":"rom","addr":16,"data":"/w=="}
-{"id":15,"ok":false,"error":{"code":"read_only","message":"rom is read-only at 0x10"}}
+{"id":20,"cmd":"write_ram","space":"system_ram","addr":16,"data":"/w=="}
+{"id":20,"ok":true,"result":{"frame":1560}}
+{"id":21,"cmd":"write_ram","space":"rom","addr":16,"data":"/w=="}
+{"id":21,"ok":false,"error":{"code":"read_only","message":"rom is read-only at 0x10"}}
 ```
 
 ### `batch_ram`
@@ -298,10 +364,10 @@ Compares, reads and writes several places at once, between the same two frames. 
 | `writes` | Optional: a list of `space`, `addr` and `data`, as in `write_ram`. |
 
 ```json
-{"id":16,"cmd":"batch_ram","expect":[{"space":"bus","addr":8257536,"data":"AQ=="}],"reads":[{"space":"save_ram","addr":0,"len":2}],"writes":[{"space":"bus","addr":8257540,"data":"/w=="}]}
-{"id":16,"ok":true,"result":{"frame":1560,"matched":true,"data":["AAE="]}}
-{"id":17,"cmd":"batch_ram","expect":[{"space":"bus","addr":8257536,"data":"Ag=="}],"writes":[{"space":"bus","addr":8257540,"data":"/w=="}]}
-{"id":17,"ok":true,"result":{"frame":1560,"matched":false}}
+{"id":22,"cmd":"batch_ram","expect":[{"space":"bus","addr":8257536,"data":"AQ=="}],"reads":[{"space":"save_ram","addr":0,"len":2}],"writes":[{"space":"bus","addr":8257540,"data":"/w=="}]}
+{"id":22,"ok":true,"result":{"frame":1560,"matched":true,"data":["AAE="]}}
+{"id":23,"cmd":"batch_ram","expect":[{"space":"bus","addr":8257536,"data":"Ag=="}],"writes":[{"space":"bus","addr":8257540,"data":"/w=="}]}
+{"id":23,"ok":true,"result":{"frame":1560,"matched":false}}
 ```
 
 - `matched` is false when an expected byte differs. That isn't an error; there is no `data` then.
@@ -319,8 +385,8 @@ Sends the bytes of chosen places to this connection after every frame the game r
 | `on_change` | Optional, default false: send an event only when a byte differs from the last values sent. |
 
 ```json
-{"id":18,"cmd":"watch_ram","reads":[{"space":"bus","addr":8257536,"len":2},{"space":"save_ram","addr":0,"len":4}]}
-{"id":18,"ok":true,"result":{"frame":1560,"data":["AAE=","AAAAAA=="]}}
+{"id":24,"cmd":"watch_ram","reads":[{"space":"bus","addr":8257536,"len":2},{"space":"save_ram","addr":0,"len":4}]}
+{"id":24,"ok":true,"result":{"frame":1560,"data":["AAE=","AAAAAA=="]}}
 ```
 
 - The result has the values as they are now, one for each of `reads`. Every frame after it has its event, at any speed.
@@ -336,8 +402,8 @@ Sends the bytes of chosen places to this connection after every frame the game r
 Ends the watch. `skipped` is how many events were dropped since the last one sent, usually 0. Without a watch it does nothing.
 
 ```json
-{"id":19,"cmd":"unwatch_ram"}
-{"id":19,"ok":true,"result":{"frame":1560,"skipped":0}}
+{"id":25,"cmd":"unwatch_ram"}
+{"id":25,"ok":true,"result":{"frame":1560,"skipped":0}}
 ```
 
 ### `grab_frame`
@@ -348,32 +414,32 @@ The last frame the game showed, as RGB24: three bytes a pixel, rows from the top
 - `inline` puts it into the reply, as base64 in `data`. That needs no shared memory, but costs far more. A frame too big for a reply line is `unsupported`.
 
 ```json
-{"id":20,"cmd":"grab_frame"}
-{"id":20,"ok":true,"result":{"transport":"shm","frame":1560,"width":256,"height":224,"slot":0,"seq":2}}
-{"id":21,"cmd":"grab_frame","transport":"inline"}
-{"id":21,"ok":true,"result":{"transport":"inline","frame":1560,"width":2,"height":1,"data":"/wAAAP8A"}}
+{"id":26,"cmd":"grab_frame"}
+{"id":26,"ok":true,"result":{"transport":"shm","frame":1560,"width":256,"height":224,"slot":0,"seq":2}}
+{"id":27,"cmd":"grab_frame","transport":"inline"}
+{"id":27,"ok":true,"result":{"transport":"inline","frame":1560,"width":2,"height":1,"data":"/wAAAP8A"}}
 ```
 
 Before the first frame it is `invalid_state`. `shm` is `unsupported` when `info`'s `transports` doesn't have it.
 
 ### `attach`
 
-Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game shows a new frame, at most `fps` times a second (0.001 to 240), and an [`exit` event](#exit) when the instance ends. Attaching again changes the rate.
+Makes the connection a *viewer*: it gets a [`frame` event](#frame) when the game shows a new frame, at most `fps` times a second (0.001 to 240), and an [`exit` event](#exit) when the instance ends. The first event comes right away with the current picture, if there is one, so a paused game can be shown too. Attaching again changes the rate.
 
 ```json
-{"id":22,"cmd":"attach","fps":60}
-{"id":22,"ok":true,"result":{"fps":60,"viewers":1}}
+{"id":28,"cmd":"attach","fps":60}
+{"id":28,"ok":true,"result":{"fps":60,"viewers":1}}
 ```
 
-`viewers` counts all attached connections, this one included. Viewers don't slow the game down: each has its own rate, and one that is behind gets the newest frame, not all it missed. `unsupported` when there is no shared memory.
+`viewers` counts all attached connections, this one included. Viewers don't slow the game down: each has its own rate, and one that is behind gets the newest frame, not all it missed. A rate of at least 99 % of the game's current one (`core_fps` times the speed) gets every frame, so 60 is enough for a game at 60.1; a lower one, or a game at `max` speed, gets the newest frame when it is due. `unsupported` when there is no shared memory.
 
 ### `set_viewer_fps`
 
 Changes the rate of an attached connection; `invalid_state` for one that isn't.
 
 ```json
-{"id":23,"cmd":"set_viewer_fps","fps":10}
-{"id":23,"ok":true,"result":{"fps":10,"viewers":1}}
+{"id":29,"cmd":"set_viewer_fps","fps":10}
+{"id":29,"ok":true,"result":{"fps":10,"viewers":1}}
 ```
 
 ### `detach`
@@ -381,8 +447,8 @@ Changes the rate of an attached connection; `invalid_state` for one that isn't.
 Ends the events. `viewers` is how many are left.
 
 ```json
-{"id":24,"cmd":"detach"}
-{"id":24,"ok":true,"result":{"viewers":0}}
+{"id":30,"cmd":"detach"}
+{"id":30,"ok":true,"result":{"viewers":0}}
 ```
 
 ### `kill`
@@ -390,27 +456,137 @@ Ends the events. `viewers` is how many are left.
 Ends the instance as a normal exit does, saving what it saves then. In the browser it closes the game, and the browser stays open.
 
 ```json
-{"id":25,"cmd":"kill"}
-{"id":25,"ok":false,"error":{"code":"in_use","message":"1 other client is watching it; send \"force\": true to end it anyway","viewers":1}}
-{"id":26,"cmd":"kill","force":true}
-{"id":26,"ok":true,"result":{"frame":1560}}
+{"id":31,"cmd":"kill"}
+{"id":31,"ok":false,"error":{"code":"in_use","message":"1 other client is watching it; send \"force\": true to end it anyway","viewers":1}}
+{"id":32,"cmd":"kill","force":true}
+{"id":32,"ok":true,"result":{"frame":1560}}
 ```
 
-While other connections are attached it is `in_use`, with their number in the error's `viewers`, unless `force` is true. **A script that owns its instance should always send `force`**, or a person who happens to be watching keeps it from cleaning up. Without `force` it is for tools that let a person end something others may be looking at.
+While other connections are attached or have [joined](#join) it is `in_use`, with their number in the error's `viewers`, unless `force` is true. **A script that owns its instance should always send `force`**, or a person who happens to be watching keeps it from cleaning up. Without `force` it is for tools that let a person end something others may be looking at.
 
 The reply comes before the end. The connection closes once the instance has saved and removed its files.
 
+### `join`
+
+Makes the connection a **client**: a person's view of the game, not just a script's. The commands from here on are for programs that let someone play. Scripts don't need them: a connection that hasn't joined can use everything above, and joining changes nothing about those commands.
+
+```json
+{"id":33,"cmd":"join"}
+{"id":33,"ok":true,"result":{"mode":"game","paused":false,"clients":1,"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051}}
+```
+
+| Field | |
+|---|---|
+| `can_play` | Optional, default true. False for a client that can't tell when a key is released: it may watch and open panels, but not `hold` or `set_mode`. |
+
+| Result field | |
+|---|---|
+| `mode` | `"game"` or `"tui"`: the session's mode, one for all its clients. Null in a watch-only instance (`playable` is false in [`info`](#info)). |
+| `paused` | |
+| `clients` | How many have joined, this one included. |
+| `aspect_ratio`, `core_fps` | As in [`info`](#info). |
+
+- From then on it gets [`status` events](#status), the first one right after this reply, and the [`exit` event](#exit).
+- Joining changes neither the pause nor the mode. Joining again only changes `can_play`.
+- It doesn't send frames: use [`attach`](#attach) for that.
+- `invalid_state` once the last client has ended the instance; `unsupported` for a game that runs in its player's own terminal (`play` and the browser).
+- **A connection that ends without `leave`,** however it does, leaves without `end`: its buttons are released, its panel closes, and the game goes on.
+
+### `leave`
+
+Stops being a client. With `end` true (default false), the instance ends if this was its last client, as after a `kill`, with the exit reason `quit`. The instance decides that, as it alone knows who is there: `ended` says what it did, and `clients` how many are left.
+
+```json
+{"id":34,"cmd":"leave","end":true}
+{"id":34,"ok":true,"result":{"ended":false,"clients":1}}
+```
+
+- When `ended` is true, the instance goes on to save, sends the [`exit` event](#exit) and closes the connection. Wait for that to know that everything is saved.
+- `invalid_state` for a connection that hasn't joined.
+
+### `set_mode`
+
+Switches between game mode, in which clients hold buttons, and TUI mode, which pauses the game. The mode is the same for all clients.
+
+```json
+{"id":35,"cmd":"set_mode","mode":"tui","stay_paused":true}
+{"id":35,"ok":true,"result":{"mode":"tui","paused":true}}
+```
+
+| Field | |
+|---|---|
+| `mode` | `"game"` or `"tui"`. |
+| `stay_paused` | Optional, only with `"tui"`: whether the game stays paused when it returns to game mode. Without it, a game that TUI mode paused resumes then, and one that was paused before doesn't. |
+
+- A switch releases the buttons of all clients.
+- [`pause`](#pause) and [`resume`](#resume) act at once in either mode. A `pause` lasts into game mode; after a `resume` in TUI mode there is no pause to keep, so `stay_paused` is `invalid_state`.
+- `invalid_state` for a connection that hasn't joined or joined with `can_play` false, and in a watch-only instance.
+
+### `hold`
+
+Sets which buttons this client holds, from the next frame on, until its next `hold` for that port. `port` and `buttons` are those of [`set_input`](#set_input), and `frame` is the first frame it is in effect for.
+
+```json
+{"id":36,"cmd":"hold","port":0,"buttons":["right","a"]}
+{"id":36,"ok":true,"result":{"frame":1561}}
+```
+
+- It doesn't replace what other clients hold or a script has set with `set_input`: a button is down while anyone holds it.
+- The buttons are released when the mode changes, when this client opens a panel, and when it leaves or its connection ends.
+- `invalid_state` in TUI mode, and in the cases listed for `set_mode`.
+
+### `panel`
+
+Says that this client has opened a screen over the game (a browser, the controls), or closed it. While any client has one open the game is paused and `covered`: it refuses `resume` and `step`. When the last one closes, the game goes on unless something else paused it.
+
+```json
+{"id":37,"cmd":"panel","open":true}
+{"id":37,"ok":true,"result":{"open":true,"paused":true}}
+```
+
+`invalid_state` for a connection that hasn't joined. A watch-only instance isn't paused by it.
+
+### `listen`
+
+Says whether this client plays the sound. The instance has no sound device of its own: it sends the core's samples, as [`audio` events](#audio), to one client at a time.
+
+```json
+{"id":38,"cmd":"listen","on":true}
+{"id":38,"ok":true,"result":{"on":true,"sample_rate":32040.5}}
+```
+
+`sample_rate` is the core's, in Hz and not always whole. It is null if the core has none that can be used.
+
+- Of the clients that listen, the one that joined last gets the sound. When it leaves, stops listening or is gone, the one before it does. `sound` in [`status`](#status) says who has it.
+- `invalid_state` for a connection that hasn't joined; `unsupported` for `"on": true` without a usable sample rate.
+- **A client that doesn't keep up loses sound; it never slows the game down.** While more than about 250 ms of sound waits for it, further events are dropped, and it isn't disconnected for them.
+
 ## Events
 
-Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#attach) connections, `ram` to those with a [watch](#watch_ram), and `exit` to both.
+Lines with an `event` and no `id`, sent between replies: `frame` to [attached](#attach) connections, `audio` to the client that [has the sound](#listen), `ram` to those with a [watch](#watch_ram), `status` to clients that have [joined](#join), and `exit` to all of these.
 
 ### `frame`
 
-The game shows a new frame, and it is in shared memory: the fields are those of `grab_frame`'s `shm` result.
+The game shows a new frame, and it is in shared memory. The event is sent as soon as the frame has run, before the reply to a `step` that ran it. The fields are those of `grab_frame`'s `shm` result.
 
 ```json
 {"event":"frame","transport":"shm","frame":1561,"width":256,"height":224,"slot":1,"seq":2}
 ```
+
+### `audio`
+
+The sound of the frames that have just run, after their `frame` event. It comes only while the game runs at speed 1, not for the frames of a `step`.
+
+```json
+{"event":"audio","frame":1561,"position":833560,"sample_rate":32040.5,"data":"AAAAAAEAAQACAAIA"}
+```
+
+| Field | |
+|---|---|
+| `frame` | The last frame whose sound it holds. Usually the only one, but a game that catches up sends the sound of several frames together. |
+| `position` | How many samples the core had made before these, since the instance started, sent or not. If it isn't the last event's `position` plus its samples, some are missing: they were dropped, or the game ran at another speed or by `step`. |
+| `sample_rate` | As in [`listen`](#listen). |
+| `data` | The samples as the core made them, in base64: 16-bit signed little-endian, left and right in turn, so a sample is 4 bytes. |
 
 ### `ram`
 
@@ -430,9 +606,28 @@ The watched bytes right after a frame, all from that same frame.
 - When events were dropped and no frame follows, because the game is paused or ends, one more event comes as soon as there is room: with the last frame's number, the values as they are then, and `skipped`, which counts that frame's own event too. It may come after the reply to the `step` that ran the frames, and it comes before `exit`.
 - With `on_change`, the first event after dropped ones is sent even if the values equal the last ones sent, and until then every frame counts as dropped.
 
+### `status`
+
+How the session is doing, for a [client](#join) to show. It always has every field. One comes right after joining, then one for every change. When only `stats` changes, they come at most 4 times a second. A client that is slow to read gets the newest one, not all it missed.
+
+```json
+{"event":"status","mode":"tui","paused":true,"paused_by":"mode","speed":1,"aspect_ratio":1.306122448979592,"core_fps":60.09881389744051,"clients":2,"panel_elsewhere":false,"sound":null,"saving":{"sram":true,"state":true,"off":null},"notice":"Saved slot 3","stats":{"frame":1561,"fps":60.1,"rebases":0}}
+```
+
+| Field | |
+|---|---|
+| `mode`, `clients`, `aspect_ratio`, `core_fps` | As in [`join`](#join). |
+| `paused`, `paused_by` | Null unless paused: `"panel"` while a client has a [`panel`](#panel) open, `"mode"` when TUI mode paused it and game mode will resume it, and `"pause"` when it stays paused until someone resumes it. |
+| `speed` | As in [`info`](#info). |
+| `panel_elsewhere` | Another client has a panel open. |
+| `sound` | Which client gets the sound: `"here"` for this one, `"elsewhere"`, or null for none. |
+| `saving` | What is saved without being asked: `sram`, the game's own save (null for a game that has none), and `state`, the progress when the game ends. Null for an instance that saves nothing. `off` says why a [playable](#join) instance saves neither at the moment, or is null: `"detached"`, nobody has joined; `"other_session"`, another instance saves to the same files; `"files_changed"`, the files aren't the ones this instance last read or wrote. The last two stay until someone saves by hand, with `save_state` or `export_sram`, while no other such instance is left. |
+| `notice` | A message for people about something that has just happened, sent once. Usually null. |
+| `stats` | `frame`, the last frame run; `fps`, as in `info`; and `rebases`, how often the game fell so far behind its speed that it gave up catching up. |
+
 ### `exit`
 
-The last line before the instance closes the connection. A connection that closes without one means that the instance crashed or was killed by the system.
+The last line before the instance closes the connection. It comes once everything is saved. A connection that closes without one means that the instance crashed or was killed by the system.
 
 ```json
 {"event":"exit","reason":"frame_limit","frame":6000}
@@ -467,6 +662,7 @@ The last line before the instance closes the connection. A connection that close
 | `line_too_long` | Closes the connection. |
 | `in_use` | A `kill` while others watch; `viewers` says how many. |
 | `no_save_dir` | A slot or name in a run without `--persist`. |
+| `exists` | An `export_sram` to a file that is there already, without `replace`. |
 
 ## Compatibility
 
@@ -565,8 +761,8 @@ Watching it, and ending it. The `sleep`s keep the sending side open, or the conn
 ```console
 $ { echo '{"id":1,"cmd":"attach","fps":5}'; echo '{"id":2,"cmd":"step","n":1}'; sleep 1; echo '{"id":3,"cmd":"kill","force":true}'; sleep 1; } | ask
 {"id":1,"ok":true,"result":{"fps":5,"viewers":1}}
-{"id":2,"ok":true,"result":{"frame":61}}
 {"event":"frame","transport":"shm","frame":61,"width":256,"height":224,"slot":1,"seq":2}
+{"id":2,"ok":true,"result":{"frame":61}}
 {"id":3,"ok":true,"result":{"frame":61}}
 {"event":"exit","reason":"kill","frame":61}
 ```

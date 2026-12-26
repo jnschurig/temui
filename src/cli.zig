@@ -2,7 +2,9 @@ const std = @import("std");
 const env = @import("libretro/env.zig");
 const Backend = @import("term/caps.zig").Backend;
 const schema = @import("config/schema.zig");
+const pace = @import("audio/pace.zig");
 const Speed = @import("play/Pacer.zig").Speed;
+const PresentFps = @import("config/Config.zig").PresentFps;
 const VideoRenderer = @import("config/Config.zig").Renderer;
 const StatusLine = @import("config/Config.zig").StatusLine;
 const Reserved = @import("config/keyname.zig").Reserved;
@@ -18,7 +20,7 @@ const builtin = @import("builtin");
 const term_text = @import("term/text.zig");
 const System = map.System;
 
-pub const Command = enum { none, help, version, browse, run, detect, play, core, config, saves, ls, ctl };
+pub const Command = enum { none, help, version, browse, run, detect, play, attach, core, config, saves, ls, ctl };
 
 pub const CoreSub = enum { install, list, update, remove };
 
@@ -52,6 +54,7 @@ pub const Options = struct {
     json: bool = false,
     run: Run = .{},
     play: Play = .{},
+    attach: Attach = .{},
     core: Core = .{},
     browse: Browse = .{},
     config: ConfigCmd = .{},
@@ -66,7 +69,7 @@ pub const Options = struct {
 
     pub fn readsConfig(self: *const Options) bool {
         return switch (self.command) {
-            .browse, .play, .run, .core, .saves => true,
+            .browse, .play, .attach, .run, .core, .saves => true,
             .none, .help, .version, .detect, .config, .ls, .ctl => false,
         };
     }
@@ -88,8 +91,10 @@ pub const SavesCmd = struct {
 
 pub const Tuning = struct {
     speed: Speed = .normal,
-    present_fps: ?f64 = null,
+    present_fps: PresentFps = .{},
     keys: Reserved = .{},
+    audio_buffer_ms: u8 = pace.default_buffer_ms,
+    audio_period_ms: u8 = pace.default_period_ms,
     volume_step: u8 = 20,
     volume: ?u8 = null,
     saves: SavesConfig = .{},
@@ -104,6 +109,14 @@ pub const Browse = struct {
     buildbot_url: ?[]const u8 = null,
     roms_dir: ?[]const u8 = null,
     open_last: bool = false,
+};
+
+pub const Attach = struct {
+    session: []const u8 = "",
+    overlay: bool = false,
+    audio: bool = true,
+    keyboard: Keyboard = .auto,
+    tuning: Tuning = .{},
 };
 
 pub const Core = struct {
@@ -148,6 +161,8 @@ pub const Run = struct {
     server: bool = true,
     detach: bool = false,
     detached_child: bool = false,
+    playable: bool = false,
+    kind: registry.Kind = .run,
     persist: ?[]const u8 = null,
     persist_dir: ?[]const u8 = null,
     save_system: SaveSystem = .other,
@@ -155,7 +170,7 @@ pub const Run = struct {
     dump_every: u64 = 1,
     system_dir: ?[]const u8 = null,
     save_dir: ?[]const u8 = null,
-    saves_dir: ?[]const u8 = null,
+    saves: SavesConfig = .{},
     state: ?StateArg = null,
     state_file: ?[]const u8 = null,
     option_buf: [max_core_options]env.Override = undefined,
@@ -202,6 +217,7 @@ pub const Error = struct {
         run_only,
         detect_only,
         play_only,
+        attach_only,
         core_only,
         config_only,
         invalid_subcommand,
@@ -210,6 +226,7 @@ pub const Error = struct {
         key_not_used,
         too_many_sets,
         invalid_choice,
+        invalid_kind,
         headless_required,
         missing_required,
         invalid_number,
@@ -230,8 +247,9 @@ pub const Error = struct {
             .unknown_option => try w.print("temui: unknown option '{s}'\n", .{e.arg}),
             .missing_value => try w.print("temui: option '{s}' requires a value\n", .{e.arg}),
             .unexpected_argument => try w.print("temui: unexpected argument '{s}'\n", .{e.arg}),
-            .run_only, .detect_only, .play_only, .core_only, .config_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
+            .run_only, .detect_only, .play_only, .attach_only, .core_only, .config_only => try w.print("temui: option '{s}' is only valid with {s}\n", .{ e.arg, validWith(e.arg) }),
             .invalid_choice => try w.print("temui: option '{s}' needs one of " ++ comptime term_text.joinList(@typeInfo(Backend).@"enum".field_names ++ .{"auto"}, ", ") ++ "; got '{s}'\n", .{ e.arg, e.value }),
+            .invalid_kind => try w.print("temui: option '{s}' needs one of " ++ comptime term_text.joinList(@typeInfo(registry.Kind).@"enum".field_names, ", ") ++ "; got '{s}'\n", .{ e.arg, e.value }),
             .invalid_subcommand => {
                 const subs = if (eql(e.arg, "config")) subList(ConfigSub) else if (eql(e.arg, "saves")) subList(SavesSub) else if (eql(e.arg, "ctl")) subList(ctl_cmd.Sub) else subList(CoreSub);
                 if (e.value.len == 0)
@@ -274,7 +292,7 @@ pub const Result = union(enum) {
     err: Error,
 };
 
-const Opt = enum { headless, json, overlay, paused, no_audio, allow_unsigned, allow_downgrade, check, force, no_config, log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, duration, keyboard, mode_key, state, name, persist, detach, detached_child, no_server };
+const Opt = enum { headless, json, overlay, paused, no_audio, allow_unsigned, allow_downgrade, check, force, no_config, log_file, config, renderer, core, rom, frames, dump_ppm, dump_every, option, system_dir, save_dir, speed, present_fps, fps, duration, keyboard, mode_key, state, name, persist, detach, detached_child, kind, playable, no_server };
 
 const OptInfo = struct {
     valued: bool = false,
@@ -284,9 +302,9 @@ const OptInfo = struct {
 const opt_table: std.EnumArray(Opt, OptInfo) = .init(.{
     .headless = .{ .where = .run },
     .json = .{ .where = .detect_ls },
-    .overlay = .{ .where = .play_browse },
+    .overlay = .{ .where = .play_attach_browse },
     .paused = .{ .where = .run_play },
-    .no_audio = .{ .where = .play_browse },
+    .no_audio = .{ .where = .play_attach_browse },
     .allow_unsigned = .{ .where = .core_install_update },
     .allow_downgrade = .{ .where = .core_update },
     .check = .{ .where = .core_update },
@@ -294,7 +312,7 @@ const opt_table: std.EnumArray(Opt, OptInfo) = .init(.{
     .no_config = .{ .where = .reads_config },
     .log_file = .{ .valued = true, .where = null },
     .config = .{ .valued = true, .where = .config_path },
-    .renderer = .{ .valued = true, .where = .detect_play_browse },
+    .renderer = .{ .valued = true, .where = .detect_play_attach_browse },
     .core = .{ .valued = true, .where = .run_play_browse },
     .rom = .{ .valued = true, .where = .run },
     .frames = .{ .valued = true, .where = .run },
@@ -305,14 +323,17 @@ const opt_table: std.EnumArray(Opt, OptInfo) = .init(.{
     .save_dir = .{ .valued = true, .where = .run_play },
     .speed = .{ .valued = true, .where = .run_play_browse },
     .present_fps = .{ .valued = true, .where = .play_browse },
+    .fps = .{ .valued = true, .where = .attach },
     .duration = .{ .valued = true, .where = .play },
-    .keyboard = .{ .valued = true, .where = .play_browse },
-    .mode_key = .{ .valued = true, .where = .play_browse },
+    .keyboard = .{ .valued = true, .where = .play_attach_browse },
+    .mode_key = .{ .valued = true, .where = .play_attach_browse },
     .state = .{ .valued = true, .where = .run_play },
     .name = .{ .valued = true, .where = .run },
     .persist = .{ .valued = true, .where = .run },
     .detach = .{ .where = .run },
     .detached_child = .{ .where = .run },
+    .kind = .{ .valued = true, .where = .run },
+    .playable = .{ .where = .run },
     .no_server = .{ .where = .run },
 });
 
@@ -330,11 +351,13 @@ const opt_names: std.EnumArray(Opt, []const u8) = blk: {
 const Where = enum {
     run,
     play,
+    attach,
     play_browse,
+    play_attach_browse,
     run_play,
     run_play_browse,
     detect_ls,
-    detect_play_browse,
+    detect_play_attach_browse,
     core_install_update,
     core_update,
     force,
@@ -345,15 +368,17 @@ const Where = enum {
         return switch (w) {
             .run => c == .run,
             .play => c == .play,
+            .attach => c == .attach,
             .play_browse => c == .play or c == .none,
+            .play_attach_browse => c == .play or c == .attach or c == .none,
             .run_play => c == .run or c == .play,
             .run_play_browse => c == .run or c == .play or c == .none,
             .detect_ls => c == .detect or c == .ls,
-            .detect_play_browse => c == .detect or c == .play or c == .none,
+            .detect_play_attach_browse => c == .detect or c == .play or c == .attach or c == .none,
             .core_install_update, .core_update => c == .core,
             .force => c == .config or c == .saves,
-            .config_path => c == .none or c == .play or c == .run or c == .core or c == .config or c == .saves,
-            .reads_config => c == .none or c == .play or c == .run or c == .core or c == .saves,
+            .config_path => c == .none or c == .play or c == .attach or c == .run or c == .core or c == .config or c == .saves,
+            .reads_config => c == .none or c == .play or c == .attach or c == .run or c == .core or c == .saves,
         };
     }
 
@@ -368,8 +393,9 @@ const Where = enum {
     fn misplaced(w: Where) Error.Kind {
         return switch (w) {
             .run, .run_play, .run_play_browse => .run_only,
-            .play, .play_browse => .play_only,
-            .detect_ls, .detect_play_browse => .detect_only,
+            .play, .play_browse, .play_attach_browse => .play_only,
+            .attach => .attach_only,
+            .detect_ls, .detect_play_attach_browse => .detect_only,
             .core_install_update, .core_update => .core_only,
             .config_path, .reads_config, .force => .config_only,
         };
@@ -385,15 +411,17 @@ fn validWith(name: []const u8) []const u8 {
     return switch (whereOf(name) orelse return "another command") {
         .run => "'run'",
         .play => "'play'",
+        .attach => "'attach'",
         .play_browse => "'play' or bare 'temui'",
+        .play_attach_browse => "'play', 'attach' or bare 'temui'",
         .run_play => "'run' or 'play'",
         .run_play_browse => "'run', 'play' or bare 'temui'",
         .detect_ls => "'detect', 'ls' or 'ctl'",
-        .detect_play_browse => "'detect', 'play' or bare 'temui'",
+        .detect_play_attach_browse => "'detect', 'play', 'attach' or bare 'temui'",
         .core_install_update => "'core install' or 'core update'",
         .core_update => "'core update'",
-        .config_path => "'play', 'run', 'core', 'config', 'saves' or bare 'temui'",
-        .reads_config => "'play', 'run', 'core', 'saves' or bare 'temui'",
+        .config_path => "'play', 'attach', 'run', 'core', 'config', 'saves' or bare 'temui'",
+        .reads_config => "'play', 'attach', 'run', 'core', 'saves' or bare 'temui'",
         .force => "'config init' or 'saves import'",
     };
 }
@@ -438,6 +466,9 @@ pub fn parse(args: []const [:0]const u8) Result {
                 .force => force = true,
                 .detach => opts.run.detach = true,
                 .detached_child => opts.run.detached_child = true,
+                .kind => opts.run.kind = std.meta.stringToEnum(registry.Kind, value) orelse
+                    return .{ .err = .{ .kind = .invalid_kind, .arg = name, .value = value } },
+                .playable => opts.run.playable = true,
                 .no_server => opts.run.server = false,
                 .persist => opts.run.persist = value,
                 .name => {
@@ -480,7 +511,7 @@ pub fn parse(args: []const [:0]const u8) Result {
                     opts.run.option_len += 1;
                 },
                 .speed => if (addSet(&opts, comptime schema.find("emulation.speed").?, value, name)) |e| return .{ .err = e },
-                .present_fps => if (addSet(&opts, comptime schema.find("video.present_fps").?, value, name)) |e| return .{ .err = e },
+                .present_fps, .fps => if (addSet(&opts, comptime schema.find("video.present_fps").?, value, name)) |e| return .{ .err = e },
                 .mode_key => if (addSet(&opts, comptime schema.find("input.mode_key").?, value, name)) |e| return .{ .err = e },
                 .duration => opts.play.duration_s = schema.positiveText(value) orelse
                     return .{ .err = .{ .kind = .invalid_positive, .arg = name, .value = value } },
@@ -523,7 +554,7 @@ pub fn parse(args: []const [:0]const u8) Result {
             if (p.verbose) if (addSet(&opts, key_log_level, "debug", "--verbose")) |e| return .{ .err = e };
             if (p.log_file) |f| opts.log_file = f;
             break;
-        } else if (cmd == .none and (eql(arg, "ls") or eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "core") or eql(arg, "config") or eql(arg, "saves"))) {
+        } else if (cmd == .none and (eql(arg, "ls") or eql(arg, "run") or eql(arg, "detect") or eql(arg, "play") or eql(arg, "attach") or eql(arg, "core") or eql(arg, "config") or eql(arg, "saves"))) {
             cmd = std.meta.stringToEnum(Command, arg).?;
             continue;
         } else if (cmd == .saves and saves_sub == null) {
@@ -554,6 +585,9 @@ pub fn parse(args: []const [:0]const u8) Result {
         } else if (cmd == .play and opts.play.rom.len == 0) {
             opts.play.rom = arg;
             continue;
+        } else if (cmd == .attach and opts.attach.session.len == 0) {
+            opts.attach.session = arg;
+            continue;
         } else {
             return .{ .err = .{ .kind = .unexpected_argument, .arg = arg } };
         }
@@ -573,7 +607,7 @@ pub fn parse(args: []const [:0]const u8) Result {
     if (misplaced) |m| return .{ .err = .{ .kind = m[0].misplaced(), .arg = m[1].name } };
     for (opts.sets()) |st| {
         if (std.mem.findScalar(u8, st.flag, '.') == null) continue;
-        if (!keyUsedBy(cmd, st.key)) return .{ .err = .{ .kind = .key_not_used, .arg = st.flag, .value = @tagName(cmd) } };
+        if (!keyUsedBy(cmd, opts.run.playable, st.key)) return .{ .err = .{ .kind = .key_not_used, .arg = st.flag, .value = @tagName(cmd) } };
     }
 
     switch (cmd) {
@@ -595,6 +629,8 @@ pub fn parse(args: []const [:0]const u8) Result {
             if (!headless) return .{ .err = .{ .kind = .headless_required, .arg = "run" } };
             if (opts.run.rom.len == 0) return missingRequired("--rom", "run");
             if (opts.run.detach and !opts.run.server) return .{ .err = .{ .kind = .conflict, .arg = "--detach", .value = "--no-server" } };
+            if (opts.run.playable and !opts.run.server) return .{ .err = .{ .kind = .conflict, .arg = "--playable", .value = "--no-server" } };
+            if (opts.run.playable) opts.run.speed = .normal;
             if (takeRunSpeed(&opts)) |e| return .{ .err = e };
             opts.command = .run;
         },
@@ -610,6 +646,14 @@ pub fn parse(args: []const [:0]const u8) Result {
             @memcpy(p.option_buf[0..p.option_len], opts.run.options());
             opts.run = .{};
             opts.command = .play;
+        },
+        .attach => {
+            if (opts.attach.session.len == 0) return missingRequired("<session>", "attach");
+            opts.attach.overlay = opts.play.overlay;
+            opts.attach.audio = opts.play.audio;
+            opts.attach.keyboard = opts.play.keyboard;
+            opts.play = .{};
+            opts.command = .attach;
         },
         .core => {
             const c = &opts.core;
@@ -675,10 +719,12 @@ fn takeRunSpeed(opts: *Options) ?Error {
     return null;
 }
 
-fn keyUsedBy(cmd: Command, key: usize) bool {
+fn keyUsedBy(cmd: Command, playable: bool, key: usize) bool {
     return switch (cmd) {
         .none, .play => true,
-        .run, .saves => schema.keys[key].all_commands or schema.keys[key].run_too,
+        .attach => schema.keys[key].usedByAttach(),
+        .run => schema.keys[key].usedByRun(playable),
+        .saves => schema.keys[key].usedByRun(false),
         .core => schema.keys[key].all_commands,
         .help, .version, .browse, .detect, .config, .ls, .ctl => false,
     };
@@ -690,7 +736,7 @@ const run_flags = flagList(true);
 fn flagList(comptime run: bool) []const u8 {
     comptime {
         var names: []const []const u8 = &.{};
-        for (schema.keys) |k| if (k.all_commands or (run and k.run_too)) {
+        for (schema.keys) |k| if (if (run) k.usedByRun(false) else k.all_commands) {
             names = names ++ &[_][]const u8{"--" ++ k.path};
         };
         return term_text.joinList(names, " and ");
@@ -733,6 +779,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\
         \\Usage: temui [--core <name|path>] [browser options]
         \\       temui play <rom> [--core <name|path>] [play options]
+        \\       temui attach <session> [--fps <f>] [attach options]
         \\       temui run --headless [--core <name|path>] --rom <path> [--frames <N>] [run options]
         \\       temui ls [--json]
         \\       temui ctl <instance> <command> [args] [--json]
@@ -750,8 +797,8 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\  -V, --version           Show the version and exit
         \\  -v, --verbose           Log at debug level (--log.level debug)
         \\      --log-file <path>   Log to <path> instead of the log directory
-        \\      --renderer <name>   kitty, halfblock, ascii or auto (default); 'play', 'detect'
-        \\                          and the browser (--video.renderer)
+        \\      --renderer <name>   kitty, halfblock, ascii or auto (default); 'play', 'attach',
+        \\                          'detect' and the browser (--video.renderer)
         \\      --config <file>     Read this config file instead of the default
         \\      --no-config         Read no config file: built-in defaults
         \\      --<key> <value>     Set a config key, overriding the file: --emulation.speed 2
@@ -772,7 +819,7 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --speed <x>         Starting speed: a multiple such as 0.25 or 4, or max (default 1)
         \\                          (--emulation.speed)
         \\      --present-fps <f>   Draw at most <f> frames per second (default: the core's fps)
-        \\                          (--video.present_fps)
+        \\                          (--video.present_fps; the config can set it per system)
         \\      --overlay           Start with the detailed stats in the status line
         \\      --no-audio          Don't open an audio device (play silently)
         \\      --keyboard <mode>   auto (default), kitty or legacy; ignored on Windows
@@ -807,6 +854,15 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\holds its button for 100 ms; resend to keep holding. A paste is ignored,
         \\except on Windows, where it arrives as key presses.
         \\
+        \\Attach options (show a session that is already running in this terminal; <session>
+        \\is its id, the start of its id, its name or its pid, as 'ls' lists them):
+        \\      --fps <f>           Draw at most <f> frames per second (default: the core's fps)
+        \\                          (--video.present_fps)
+        \\      --no-audio          Don't take the game's sound
+        \\      --overlay, --keyboard, --mode-key   As for 'play'
+        \\Attaching changes nothing about the game: a paused one stays paused. Exit status: 0
+        \\when the session ends or temui is closed; 1 when it can't be reached, fails or is lost.
+        \\
         \\Detect options (show what temui would use in this terminal):
         \\      --json              Print the result as JSON
         \\
@@ -818,12 +874,14 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --frames <N>        Run N frames, then exit (default: run until killed; Ctrl-C ends it)
         \\      --speed <x>         A multiple such as 1 or 4, or max (default): as fast as
         \\                          possible, which keeps one CPU core busy; try --speed 1
+        \\      --playable          A game for a person: it runs at 1x unless --speed is given,
+        \\                          and loads and saves as 'play' does, by the config's saves.*
         \\      --paused            Start paused, before the first frame
         \\      --name <name>       A name for the instance besides its id: a-z, 0-9, _ and -
         \\      --persist <name|dir>  Load and save the game's SRAM, states and resume state
         \\                          there: a directory, or a name for runs/<name> under the
         \\                          save directory. Default: $TEMUI_PERSIST, else nothing is
-        \\                          saved. It resumes only with --state resume
+        \\                          saved. It resumes only with --state resume, or --playable
         \\      --detach            Run in the background: print the instance's id once it is
         \\                          listening, and exit. Ends by --frames or a kill
         \\      --no-server         Don't register the run or open its control socket
@@ -849,6 +907,12 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --frame <n>         From this frame on (default: the next one)
         \\  save-state <state>      Save to 1-9, quick, a name or an absolute path
         \\  load-state <state>      Load one of these, or resume
+        \\  list-states             The saved states, with their times
+        \\  delete-state <state>    Delete 1-9, quick or a name (kept as .bak)
+        \\  reset                   Press the console's reset button
+        \\  export-sram <file>      Write the game's SRAM to a file of any name
+        \\      --force             Replace a file other than the game's normal save
+        \\  import-sram <file>      Replace the game's SRAM with a file's, and reset the game
         \\  memory                  List its memory spaces: sizes, and what is mapped on the bus
         \\  read-ram <space> <address> <length>
         \\  write-ram <space> <address> <hex>
@@ -891,7 +955,9 @@ pub fn usage(w: *std.Io.Writer, log_dir: []const u8, cores_dir: []const u8, conf
         \\      --force             Replace an existing save without asking (kept as .srm.bak)
         \\
         \\Config keys as flags ('play' and bare 'temui' take every key; 'run' and
-        \\'saves' take {s}; 'core' takes {s}):
+        \\'saves' take {s}; 'core' takes {s};
+        \\'run --playable' takes all of saves.* too; 'attach' takes those about the
+        \\picture, sound, keys and status line):
         \\
     , .{ run_flags, core_flags });
     for (schema.keys) |k| {
@@ -1080,6 +1146,30 @@ test "run: the instance's options" {
     try expectUsageHas(&.{ "--rom <path> [--frames <N>]", "try --speed 1", "--persist <name|dir>", "--detach ", "--no-server" });
 }
 
+test "attach: a session and the options of a client" {
+    const a = (try expectCommand(&.{ "attach", "mine" }, .attach)).attach;
+    try testing.expectEqualStrings("mine", a.session);
+    try testing.expect(a.audio and !a.overlay and a.keyboard == .auto);
+    const o = try expectCommand(&.{ "attach", "--fps", "30", "--no-audio", "--overlay", "--keyboard=kitty", "l6t", "--audio.volume", "40", "--renderer", "ascii" }, .attach);
+    try testing.expectEqualStrings("l6t", o.attach.session);
+    try testing.expect(!o.attach.audio and o.attach.overlay and o.attach.keyboard == .kitty);
+    try testing.expectEqualStrings("30", setText(&o, "video.present_fps").?);
+    try testing.expectEqualStrings("40", setText(&o, "audio.volume").?);
+
+    try expectErr(&.{"attach"}, .missing_required, "<session>");
+    try expectErr(&.{ "attach", "a", "b" }, .unexpected_argument, "b");
+    try expectErr(&.{ "attach", "a", "--speed", "2" }, .run_only, "--speed");
+    try expectErr(&.{ "attach", "a", "--paused" }, .run_only, "--paused");
+    try expectErr(&.{ "play", "g", "--fps", "30" }, .attach_only, "--fps");
+    for ([_][:0]const u8{ "--emulation.speed", "--saves.resume", "--roms.open_last" }) |key|
+        try expectErr(&.{ "attach", "a", key, "2" }, .key_not_used, key);
+    try expectMessages(&.{
+        .{ .{ .kind = .attach_only, .arg = "--fps" }, "temui: option '--fps' is only valid with 'attach'\n" },
+        .{ .{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "attach" }, "temui: option '--emulation.speed' has no effect with 'attach'\n" },
+    });
+    try expectUsageHas(&.{ "temui attach <session> [--fps <f>]", "      --fps <f> " });
+}
+
 test "--state: run and play take a slot, quick, a name or an absolute path" {
     var a = base_run ++ [_][:0]const u8{ "--state", "" };
     a[a.len - 1] = "3";
@@ -1246,7 +1336,7 @@ test "play: required arguments and defaults" {
     try testing.expectEqualStrings("c.so", p.core);
     try testing.expectEqualStrings("g.sfc", p.rom);
     try testing.expect(p.tuning.speed.eql(.normal));
-    try testing.expectEqual(null, p.tuning.present_fps);
+    try testing.expectEqual(null, p.tuning.present_fps.of(p.system));
     try testing.expect(!p.overlay);
     try testing.expect(!p.paused);
     try testing.expectEqual(null, p.duration_s);
@@ -1365,11 +1455,11 @@ test "play: error messages" {
         .{ .{ .kind = .missing_required, .arg = "--core", .value = "run" }, "temui: run requires '--core'\n" },
         .{ .{ .kind = .play_only, .arg = "--duration" }, "temui: option '--duration' is only valid with 'play'\n" },
         .{ .{ .kind = .run_only, .arg = "--paused" }, "temui: option '--paused' is only valid with 'run' or 'play'\n" },
-        .{ .{ .kind = .play_only, .arg = "--overlay" }, "temui: option '--overlay' is only valid with 'play' or bare 'temui'\n" },
+        .{ .{ .kind = .play_only, .arg = "--overlay" }, "temui: option '--overlay' is only valid with 'play', 'attach' or bare 'temui'\n" },
         .{ .{ .kind = .run_only, .arg = "--option" }, "temui: option '--option' is only valid with 'run' or 'play'\n" },
         .{ .{ .kind = .run_only, .arg = "--core" }, "temui: option '--core' is only valid with 'run', 'play' or bare 'temui'\n" },
         .{ .{ .kind = .run_only, .arg = "--frames" }, "temui: option '--frames' is only valid with 'run'\n" },
-        .{ .{ .kind = .detect_only, .arg = "--renderer" }, "temui: option '--renderer' is only valid with 'detect', 'play' or bare 'temui'\n" },
+        .{ .{ .kind = .detect_only, .arg = "--renderer" }, "temui: option '--renderer' is only valid with 'detect', 'play', 'attach' or bare 'temui'\n" },
         .{ .{ .kind = .detect_only, .arg = "--json" }, "temui: option '--json' is only valid with 'detect', 'ls' or 'ctl'\n" },
         .{ .{ .kind = .invalid_positive, .arg = "--duration", .value = "x" }, "temui: option '--duration' needs a number from 0.001 to 1000000, got 'x'\n" },
         .{ .{ .kind = .invalid_keyboard, .arg = "--keyboard", .value = "x" }, "temui: option '--keyboard' needs one of auto, kitty, legacy; got 'x'\n" },
@@ -1611,7 +1701,7 @@ test "dotted config flag messages" {
         .{ .{ .kind = .key_not_used, .arg = "--emulation.speed", .value = "run" }, "temui: option '--emulation.speed' has no effect with 'run', which takes only --log.level, --cores.buildbot_url and --saves.dir\n" },
         .{ .{ .kind = .key_not_used, .arg = "--saves.dir", .value = "core" }, "temui: option '--saves.dir' has no effect with 'core', which takes only --log.level and --cores.buildbot_url\n" },
         .{ .{ .kind = .key_not_used, .arg = "--log.level", .value = "detect" }, "temui: option '--log.level' has no effect with 'detect'\n" },
-        .{ .{ .kind = .config_only, .arg = "--no-config" }, "temui: option '--no-config' is only valid with 'play', 'run', 'core', 'saves' or bare 'temui'\n" },
+        .{ .{ .kind = .config_only, .arg = "--no-config" }, "temui: option '--no-config' is only valid with 'play', 'attach', 'run', 'core', 'saves' or bare 'temui'\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "config" }, "temui: config needs one of path, check or init\n" },
         .{ .{ .kind = .invalid_subcommand, .arg = "config", .value = "x" }, "temui: unknown config command 'x'; expected path, check or init\n" },
     };
@@ -1720,10 +1810,33 @@ test "ls and ctl" {
     try expectOk(&.{ "--version", "ctl", "bot", "info" }, .{ .command = .version });
 }
 
+test "run --playable: 1x unless --speed, a socket always, and every saves key" {
+    const base = [_][:0]const u8{ "run", "--headless", "--rom", "g" };
+    const plain = (try expectCommand(&base, .run)).run;
+    try testing.expect(!plain.playable and plain.speed == .max);
+    try testing.expectEqual(registry.Kind.run, plain.kind);
+    const p = (try expectCommand(&(base ++ .{"--playable"}), .run)).run;
+    try testing.expect(p.playable and p.speed.eql(.normal));
+    try testing.expect((try expectCommand(&(base ++ .{ "--speed", "max", "--playable" }), .run)).run.speed == .max);
+    try testing.expect((try expectCommand(&(base ++ .{ "--playable", "--speed=2" }), .run)).run.speed.eql(.{ .x = 2 }));
+    try expectErr(&(base ++ .{ "--playable", "--no-server" }), .conflict, "--playable");
+    try testing.expect(parse(&(base ++ .{ "--saves.resume", "false", "--playable" })) == .ok);
+    try expectErr(&(base ++ .{ "--playable", "--audio.step", "5" }), .key_not_used, "--audio.step");
+    try expectErr(&.{ "play", "g", "--playable" }, .run_only, "--playable");
+    try testing.expectEqual(registry.Kind.browser, (try expectCommand(&(base ++ .{ "--playable", "--kind", "browser" }), .run)).run.kind);
+    try expectErr(&(base ++ .{ "--kind", "x" }), .invalid_kind, "--kind");
+    try expectMessages(&.{
+        .{ .{ .kind = .conflict, .arg = "--playable", .value = "--no-server" }, "temui: option '--playable' can't be used with '--no-server'\n" },
+        .{ .{ .kind = .invalid_kind, .arg = "--kind", .value = "x" }, "temui: option '--kind' needs one of play, run, browser; got 'x'\n" },
+    });
+    try expectUsageHas(&.{"--playable "});
+}
+
 test "ctl spawn is run --headless --detach" {
     const r = (try expectCommand(&.{ "ctl", "spawn", "--rom", "g.sfc", "--name", "bot" }, .run)).run;
     try testing.expect(r.detach and !r.detached_child);
     try testing.expectEqualStrings("bot", r.name.?);
+    try testing.expect((try expectCommand(&.{ "ctl", "spawn", "--rom", "g.sfc", "--playable" }, .run)).run.playable);
     try expectErr(&.{ "ctl", "spawn" }, .missing_required, "--rom");
 }
 

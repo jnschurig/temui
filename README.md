@@ -44,6 +44,7 @@ zig build lint                            # every linter; comments are banned, e
 zig build bench                           # benchmarks: zig-out/bin/temui-bench
 zig build bench-control                   # what the control server costs (about two minutes)
 zig build bench-memory                    # what reads by bus address cost (seconds)
+zig build bench-delay                     # key press to drawn frame (about a minute and a half)
 ```
 
 The two macOS targets need the macOS SDK (for Core Audio's headers, used by miniaudio), so they build only on a Mac; `cross-macos` builds just those. Linux and Windows build from any host.
@@ -124,7 +125,7 @@ Browsing, launching, switching between snes9x and gambatte in one process, insta
 
 ## Playing a game
 
-`temui play` loads a core and a ROM and draws the game in the current terminal, using the renderer `temui detect` would pick, and plays its sound on the system's default output device. At 1× emulation is paced by the audio buffer (about 64 ms of it), so it follows the sound card's clock and never crackles from drift; paused, at other speeds, or with no audio, a wall-clock timer paces it. Drawing is decoupled from emulation, so at high speed temui emulates every frame but draws at most `--present-fps` of them.
+`temui play` loads a core and a ROM and draws the game in the current terminal, using the renderer `temui detect` would pick, and plays its sound on the system's default output device. At 1× emulation is paced by the audio buffer (about 64 ms of it, set by `audio.buffer_ms`), so it follows the sound card's clock and never crackles from drift; paused, at other speeds, or with no audio, a wall-clock timer paces it. Drawing is decoupled from emulation, so at high speed temui emulates every frame but draws at most `--present-fps` of them.
 
 ```sh
 temui play game.sfc                       # the installed core for .sfc (snes)
@@ -138,7 +139,7 @@ temui play testdata/testcore.rom --core zig-out/lib/temui_test_libretro.dylib --
 | `--core <name\|path>` | The core: an installed core or system (`snes9x`, `snes`), or a library path (anything containing `/` or `\`, or ending in `.so`, `.dylib` or `.dll`), used as is. Default: the system for the ROM's extension (`.sfc`/`.smc`, `.nes`, `.gb`, `.gbc`). An installed core is checked against its pinned hash before it loads |
 | `--speed <x>` | Starting speed: a multiple such as `0.25` or `4`, or `max` for unthrottled (default 1) |
 | `--present-fps <f>` | Draw at most `<f>` frames per second (default: the core's fps) |
-| `--overlay` | Start with the detailed stats in the status line: presented fps, bytes/s, encode and write time per second, lag, and buffered audio with its underrun and overrun counts |
+| `--overlay` | Start with the detailed stats in the status line: presented fps, bytes/s, encode and write time per second, lag, and the estimated sound delay with its underrun and overrun counts |
 | `--no-audio` | Don't open an audio device: play silently, paced by the wall clock |
 | `--paused` | Start paused, showing the first frame |
 | `--duration <s>` | Quit after `<s>` seconds |
@@ -333,8 +334,10 @@ return {
 | `input.quick_save`, `input.quick_load` | `"ctrl-s"`, `"ctrl-l"` | Quick save and quick load, in game and TUI mode: a Ctrl chord or `f1`–`f12`, different from the leader, the mode key and each other |
 | `audio.volume` | `"last"` | `"last"`: the volume and mute from the last run. A number 0–100: start there, unmuted (changes are still remembered, for `"last"`) |
 | `audio.step` | `20` | Percent per volume up or down press, 1–100; the volume stops at 0 and 100 |
+| `audio.buffer_ms` | `64` | Milliseconds of sound kept buffered, 1–200. Less is a shorter delay; more survives longer hiccups. If the detailed stats count underruns, raise it. Below about half of `audio.period_ms` the sound can't play without gaps |
+| `audio.period_ms` | `10` | Milliseconds of sound the device is asked to take at a time, 1–20; it may take another amount |
 | `video.renderer` | `"auto"` | `kitty`, `halfblock`, `ascii` or `auto`; or a table of terminal = renderer with an optional `default`, matched case-insensitively on the terminal's name (XTVERSION, else `TERM_PROGRAM`) |
-| `video.present_fps` | the core's fps | Draw at most this many frames per second |
+| `video.present_fps` | the core's fps | Draw at most this many frames per second: a number, or a table of system = number (`snes`, `nes`, `gb`, `retropad`) with an optional `default`, such as `{ snes = 60.1, nes = 60.1 }` |
 | `emulation.speed` | `1` | Starting speed: a multiple such as `0.25` or `4`, or `"max"` |
 | `status_line.icons` | `"auto"` | `"nerdfont"` (󰕾/󰖁 for the audio), `"ascii"`, or `"auto"`: Nerd Font icons in Ghostty, Rex, kitty 0.36+ and WezTerm, which ship the symbols |
 | `status_line.game`, `status_line.browser` | the layouts shown by `config init` | Component lists for `left`, `center` and `right` (a segment left out keeps its default): `mode`, `flags`, `hint`, `game`, `audio`, `counts`, `detailed_stats`, `basic_stats` |
@@ -377,13 +380,20 @@ temui run --headless --core snes9x --rom game.sfc --frames 600 \
 
 While it runs it listens on a control socket in a per-user runtime directory (`--name` gives it a name there, `--paused` starts it before the first frame, `--no-server` turns this off). Without a usable runtime directory it warns and runs on; a name that another live instance has is an error.
 
+`temui attach <session>` shows a running instance in the current terminal, with its sound; `temui ls` lists them, and `<session>` is an id, the start of one, a name or a pid. It changes nothing about the game: a paused one stays paused. `--fps N` limits how often it draws. Ctrl-C twice closes it, and the game goes on. The keys don't reach the game yet.
+
+```sh
+temui run --headless --detach --playable --name mine --rom game.sfc
+temui attach mine
+```
+
 By default it saves nothing. `--persist <name|dir>` (or `TEMUI_PERSIST`) gives it saves of its own, in a directory or in `runs/<name>` under the save directory: it loads and saves SRAM there, and writes a resume state when it ends. It resumes only with `--state resume`, so that runs start alike. `--state <state>` starts it in a save state, as for `play`; without `--persist` it finds yours by name, and never writes them.
 
 It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
 
 ## Detecting the terminal
 
-`temui detect` asks the terminal what it supports (kitty graphics and which of its transports work, truecolor, cell size) and prints the renderer temui would use: kitty graphics, half-block, or ASCII. `--json` prints the same as JSON. `--renderer kitty|halfblock|ascii|auto` overrides the choice (`detect` and `play` accept it).
+`temui detect` asks the terminal what it supports (kitty graphics and which of its transports work, truecolor, cell size) and prints the renderer temui would use: kitty graphics, half-block, or ASCII. `--json` prints the same as JSON. `--renderer kitty|halfblock|ascii|auto` overrides the choice (`detect`, `play` and `attach` accept it).
 
 ```sh
 temui detect

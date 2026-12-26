@@ -520,6 +520,7 @@ fn listedAndPaused(in: *const Instances) !void {
     const listed = try in.run(&.{ "ls", "--json" });
     defer listed.deinit();
     try expectContains(listed.stdout, "\"kind\": \"play\"");
+    try expectContains(listed.stdout, "\"playable\": true");
     try expectContains(listed.stdout, "\"paused\": false");
     try in.expectCtl(&.{ "info", "--json" }, 0, "\"covered\":false");
     try in.expectCtl(&.{"pause"}, 0, "");

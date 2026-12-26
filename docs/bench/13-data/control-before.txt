@@ -1,0 +1,25 @@
+temui-bench control (fast): test core, 20000 frames per run, 5 rounds
+
+Cost per frame against no server: median (min to max) of the rounds, in %
+one instance          frames/s  events/s  time                   cycles                 instructions           target
+no server                 9352         -  0.00 (0.00 to 0.00)    0.00 (0.00 to 0.00)    0.00 (0.00 to 0.00)    
+no server, again          9349         -  0.13 (-0.09 to 0.74)   0.15 (-0.08 to 0.70)   0.00 (0.00 to 0.01)    
+server, no clients        9341         -  0.21 (0.00 to 1.67)    0.18 (-0.02 to 1.71)   0.02 (0.01 to 0.04)    time <= 1: ok
+one viewer, 60 fps        9337      60.2  0.24 (0.08 to 0.88)    0.27 (0.03 to 0.77)    0.05 (0.04 to 0.05)    time <= 5: ok
+one viewer, 240 fps       9308     239.8  0.42 (0.34 to 0.81)    0.38 (0.35 to 0.70)    0.08 (0.08 to 0.09)    
+one watcher               9280    9267.1  0.81 (0.70 to 1.19)    0.78 (0.65 to 1.10)    0.46 (0.45 to 0.46)    0 of 100000 events dropped
+
+side by side              total    slowest    fastest  scaling   (12 CPUs)
+1                          9356       9356       9356     100%
+2                         18697       9341       9356     100%
+4                         37758       9369       9525     101%
+8                         66134       8212       8344      88%
+
+paused                      CPU
+no clients              0.0000%  < 0.1%: ok
+one viewer, 60 fps      0.0000%  < 0.1%: ok
+
+60 fps                      CPU   (16 reads per frame, 903 events, 0 dropped)
+no watcher               0.682%
+one watcher              0.703%
+difference               0.019%  (0.016 to 0.027)  <= 1%: ok

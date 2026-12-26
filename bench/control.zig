@@ -537,7 +537,7 @@ fn eventsFor(b: *Bench, conn: *client.Conn, s: ?f64, events: *Events) !void {
                     events.seen += 1;
                     events.dropped += ram.skipped;
                 },
-                .exit => {},
+                .status, .audio, .exit => {},
             },
             else => {},
         }

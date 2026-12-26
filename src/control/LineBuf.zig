@@ -53,6 +53,10 @@ pub fn next(l: *LineBuf) error{LineTooLong}!?[]const u8 {
     return line;
 }
 
+pub fn hasLine(l: *const LineBuf) bool {
+    return std.mem.findScalarPos(u8, l.buf.items, l.searched, '\n') != null;
+}
+
 pub fn pending(l: *const LineBuf) usize {
     return l.buf.items.len - l.start;
 }

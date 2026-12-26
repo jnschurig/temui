@@ -42,6 +42,15 @@ pub const Key = struct {
     pub fn name(k: Key) []const u8 {
         return k.path[std.mem.findScalar(u8, k.path, '.').? + 1 ..];
     }
+
+    pub fn usedByRun(k: Key, playable: bool) bool {
+        return k.all_commands or k.run_too or (playable and std.mem.eql(u8, k.section(), "saves"));
+    }
+
+    pub fn usedByAttach(k: Key) bool {
+        for ([_][]const u8{ "emulation", "saves", "roms", "cores" }) |of_the_session| if (std.mem.eql(u8, k.section(), of_the_session)) return false;
+        return true;
+    }
 };
 
 const Fail = error{ Invalid, OutOfMemory };
@@ -122,6 +131,20 @@ pub const keys = [_]Key{
         .apply = applyStep,
     },
     .{
+        .path = "audio.buffer_ms",
+        .doc = "Milliseconds of sound kept buffered: less is a shorter delay, more survives longer hiccups",
+        .expected = "an integer from 1 to 200",
+        .text = .number,
+        .apply = applyBufferMs,
+    },
+    .{
+        .path = "audio.period_ms",
+        .doc = "Milliseconds of sound the device is asked to take at a time; it may take another amount",
+        .expected = "an integer from 1 to 20",
+        .text = .number,
+        .apply = applyPeriodMs,
+    },
+    .{
         .path = "video.renderer",
         .doc = "A renderer, or a table of terminal = renderer with an optional default",
         .expected = renderer_names ++ ", or a table of terminal = renderer",
@@ -129,8 +152,8 @@ pub const keys = [_]Key{
     },
     .{
         .path = "video.present_fps",
-        .doc = "Draw at most this many frames per second; nil: the core's fps",
-        .expected = std.fmt.comptimePrint("a number from {d} to {d}", .{ min_number, max_number }),
+        .doc = "Draw at most this many frames per second; nil: the core's fps. Or a table of system = number with an optional default",
+        .expected = present_fps_expected ++ ", or a table of system = number",
         .text = .number,
         .apply = applyPresentFps,
     },
@@ -321,9 +344,10 @@ pub fn applyText(cfg: *Config, scratch: Allocator, i: usize, text: []const u8, f
     return null;
 }
 
-pub fn keepRunKeys(cfg: *Config) void {
+pub fn keepRunKeys(cfg: *Config, playable: bool) void {
+    @setEvalBranchQuota(10_000);
     const defaults: Config = .{};
-    inline for (keys, 0..) |k, i| if (!k.all_commands and !k.run_too) {
+    inline for (keys, 0..) |k, i| if (!k.usedByRun(playable)) {
         field(k.path, cfg).* = get(k.path, &defaults);
         cfg.source[i] = .default;
     };
@@ -612,6 +636,14 @@ fn applyStep(ctx: *Ctx, v: Value) Fail!void {
     ctx.cfg.audio.step = @intCast(integer(v, 1, 100) orelse return error.Invalid);
 }
 
+fn applyBufferMs(ctx: *Ctx, v: Value) Fail!void {
+    ctx.cfg.audio.buffer_ms = @intCast(integer(v, 1, 200) orelse return error.Invalid);
+}
+
+fn applyPeriodMs(ctx: *Ctx, v: Value) Fail!void {
+    ctx.cfg.audio.period_ms = @intCast(integer(v, 1, 20) orelse return error.Invalid);
+}
+
 const once = "each terminal name, and default, once (case is ignored)";
 
 fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
@@ -647,8 +679,30 @@ fn applyRenderer(ctx: *Ctx, v: Value) Fail!void {
     ctx.cfg.video.renderer = r;
 }
 
+const present_fps_expected = std.fmt.comptimePrint("a number from {d} to {d}", .{ min_number, max_number });
+const present_fps_keys = [_][]const u8{"default"} ++ @typeInfo(map.System).@"enum".field_names;
+
 fn applyPresentFps(ctx: *Ctx, v: Value) Fail!void {
-    ctx.cfg.video.present_fps = positive(v) orelse return error.Invalid;
+    var p: Config.PresentFps = .{};
+    if (v == .table) {
+        for (v.table) |e| {
+            if (e.key != .string) {
+                try ctx.warn("{s}[{f}]: unknown key, ignored", .{ ctx.path, described(e.key) });
+                continue;
+            }
+            const name = e.key.string;
+            const sys = std.meta.stringToEnum(map.System, name);
+            if (sys == null and !std.mem.eql(u8, name, "default")) {
+                const shown = try ctx.scratch.print("{s}.{s}", .{ ctx.path, name });
+                try ctx.warnings.append(ctx.scratch, try unknownKey(ctx.scratch, shown, name, present_fps_keys));
+                continue;
+            }
+            const fps = positive(e.value) orelse
+                return ctx.invalid(try ctx.scratch.print(".{s}", .{name}), present_fps_expected, e.value);
+            if (sys) |s| p.systems.set(s, fps) else p.default = fps;
+        }
+    } else p.default = positive(v) orelse return error.Invalid;
+    ctx.cfg.video.present_fps = p;
 }
 
 fn applySpeed(ctx: *Ctx, v: Value) Fail!void {
@@ -865,6 +919,21 @@ fn writeValue(w: *Writer, v: anytype) Writer.Error!void {
         }
         return w.writeAll(" }");
     }
+    if (T == Config.PresentFps) {
+        var sep: []const u8 = "{ ";
+        if (v.default) |fps| {
+            for (v.systems.values) |s| {
+                if (s != null) break;
+            } else return writeValue(w, fps);
+            try w.print("{s}default = {d}", .{ sep, fps });
+            sep = ", ";
+        }
+        for (std.enums.values(map.System)) |s| {
+            try w.print("{s}{t} = {d}", .{ sep, s, v.systems.get(s) orelse continue });
+            sep = ", ";
+        }
+        return w.writeAll(if (sep[0] == '{') "nil" else " }");
+    }
     if (T == map.Mapping) {
         try w.writeAll("{ ");
         for (v.slice(), 0..) |*c, n| {
@@ -977,6 +1046,8 @@ test "every key: its default" {
         .{ "input.quick_load", "\"ctrl-l\"" },
         .{ "audio.volume", "\"last\"" },
         .{ "audio.step", "20" },
+        .{ "audio.buffer_ms", "64" },
+        .{ "audio.period_ms", "10" },
         .{ "video.renderer", "\"auto\"" },
         .{ "video.present_fps", "nil" },
         .{ "emulation.speed", "1" },
@@ -1019,6 +1090,10 @@ test "every key: a valid value in the config" {
         .{ "audio.volume", "'last'", "\"last\"" },
         .{ "audio.step", "30", "30" },
         .{ "audio.step", "1", "1" },
+        .{ "audio.buffer_ms", "1", "1" },
+        .{ "audio.buffer_ms", "200", "200" },
+        .{ "audio.period_ms", "1", "1" },
+        .{ "audio.period_ms", "20", "20" },
         .{ "video.renderer", "'halfblock'", "\"halfblock\"" },
         .{ "video.renderer", "'auto'", "\"auto\"" },
         .{ "video.renderer", "{ WezTerm = 'halfblock', default = 'ascii', ['my term'] = 'auto' }", "{ default = \"ascii\", [\"my term\"] = \"auto\", wezterm = \"halfblock\" }" },
@@ -1026,6 +1101,10 @@ test "every key: a valid value in the config" {
         .{ "video.renderer", "{ Default = 'ascii' }", "\"ascii\"" },
         .{ "video.present_fps", "30", "30" },
         .{ "video.present_fps", "0.5", "0.5" },
+        .{ "video.present_fps", "{ snes = 60.1, nes = 60.1 }", "{ snes = 60.1, nes = 60.1 }" },
+        .{ "video.present_fps", "{ gb = 30, default = 50, retropad = 20 }", "{ default = 50, gb = 30, retropad = 20 }" },
+        .{ "video.present_fps", "{ default = 50 }", "50" },
+        .{ "video.present_fps", "{}", "nil" },
         .{ "emulation.speed", "2", "2" },
         .{ "emulation.speed", "0.25", "0.25" },
         .{ "emulation.speed", "'max'", "\"max\"" },
@@ -1084,12 +1163,18 @@ test "every key: an invalid value in the config" {
         .{ "audio.volume", "50.5", "audio.volume: expected \"last\" or an integer from 0 to 100, got 50.5" },
         .{ "audio.volume", "'loud'", "audio.volume: expected \"last\" or an integer from 0 to 100, got \"loud\"" },
         .{ "audio.step", "0", "audio.step: expected an integer from 1 to 100, got 0" },
+        .{ "audio.buffer_ms", "0", "audio.buffer_ms: expected an integer from 1 to 200, got 0" },
+        .{ "audio.buffer_ms", "201", "audio.buffer_ms: expected an integer from 1 to 200, got 201" },
+        .{ "audio.period_ms", "0", "audio.period_ms: expected an integer from 1 to 20, got 0" },
+        .{ "audio.period_ms", "21", "audio.period_ms: expected an integer from 1 to 20, got 21" },
         .{ "audio.step", "true", "audio.step: expected an integer from 1 to 100, got true" },
         .{ "video.renderer", "'sixel'", "video.renderer: expected " ++ renderer_names ++ ", or a table of terminal = renderer, got \"sixel\"" },
         .{ "video.renderer", "{ wezterm = 'sixel' }", "video.renderer.wezterm: expected " ++ renderer_names ++ ", got \"sixel\"" },
         .{ "video.renderer", "{ 'kitty' }", "video.renderer[1]: expected a terminal name as the key, got 1" },
-        .{ "video.present_fps", "0", "video.present_fps: expected a number from 0.001 to 1000000, got 0" },
-        .{ "video.present_fps", "'max'", "video.present_fps: expected a number from 0.001 to 1000000, got \"max\"" },
+        .{ "video.present_fps", "0", "video.present_fps: expected a number from 0.001 to 1000000, or a table of system = number, got 0" },
+        .{ "video.present_fps", "{ snes = 60.1, nes = 'max' }", "video.present_fps.nes: expected a number from 0.001 to 1000000, got \"max\"" },
+        .{ "video.present_fps", "{ default = 0 }", "video.present_fps.default: expected a number from 0.001 to 1000000, got 0" },
+        .{ "video.present_fps", "'max'", "video.present_fps: expected a number from 0.001 to 1000000, or a table of system = number, got \"max\"" },
         .{ "emulation.speed", "'fast'", "emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got \"fast\"" },
         .{ "emulation.speed", "-1", "emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got -1" },
         .{ "emulation.speed", "0/0", "emulation.speed: expected a number from 0.001 to 1000000, or \"max\", got nan" },
@@ -1241,6 +1326,7 @@ test "unknown keys are warnings, with the nearest key" {
         \\  audo = {},
         \\  audio = { volum = 50, step = 30, loudness = 1, [1] = 2 },
         \\  status_line = { game = { centre = {}, left = { 'mode' } } },
+        \\  video = { present_fps = { sness = 60, 30 } },
         \\  newthing = { x = 1 },
         \\  'positional',
         \\}
@@ -1254,6 +1340,8 @@ test "unknown keys are warnings, with the nearest key" {
         "audo: unknown key, ignored (did you mean audio?)",
         "newthing: unknown key, ignored",
         "status_line.game.centre: unknown key, ignored (did you mean center?)",
+        "video.present_fps[1]: unknown key, ignored",
+        "video.present_fps.sness: unknown key, ignored (did you mean snes?)",
     });
     try testing.expectEqual(@as(u8, 30), c.cfg.audio.step);
     try testing.expectEqual(@as(usize, 1), c.cfg.status_line.game.left.len);

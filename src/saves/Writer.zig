@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const atomic = @import("../fs/atomic.zig");
 const layout = @import("layout.zig");
+const Guard = @import("Guard.zig");
 
 const log = std.log.scoped(.saves);
 
@@ -12,7 +13,24 @@ pub const Tag = packed struct(u32) {
     kind: Kind,
     seq: u24 = 0,
 
-    pub const Kind = enum(u8) { sram, sram_bak, state };
+    pub const Kind = enum(u8) {
+        sram,
+        sram_bak,
+        sram_by_hand,
+        sram_export,
+        state,
+        @"resume",
+        look,
+        check,
+        adopt,
+
+        pub fn isQuestion(k: Kind) bool {
+            return switch (k) {
+                .look, .check, .adopt => true,
+                .sram, .sram_bak, .sram_by_hand, .sram_export, .state, .@"resume" => false,
+            };
+        }
+    };
 };
 
 const Job = struct {
@@ -21,6 +39,7 @@ const Job = struct {
     name: []u8,
     bytes: []u8,
     keep_bak: bool,
+    patience: ?Io.Duration,
 
     fn deinit(j: Job, gpa: std.mem.Allocator) void {
         gpa.free(j.dir);
@@ -36,6 +55,12 @@ pub const Result = struct {
     size: usize,
     duration_ns: u64,
     err: ?anyerror,
+    found: Guard.Found = .clear,
+    sram_replaced: bool = false,
+
+    pub fn written(r: *const Result) bool {
+        return r.err == null and r.found == .clear;
+    }
 
     pub fn path(r: *const Result) []const u8 {
         return r.path_buf[0..r.path_len];
@@ -49,6 +74,9 @@ shared: Shared = .{},
 work: Io.Condition = .init,
 idle: Io.Condition = .init,
 thread: ?std.Thread = null,
+guard: ?*Guard = null,
+patience: ?Io.Duration = .zero,
+bak_found: Guard.Found = .clear,
 
 const Shared = struct {
     mutex: Io.Mutex = .init,
@@ -85,7 +113,7 @@ pub fn submit(w: *Writer, tag: Tag, dir: []const u8, name: []const u8, bytes: []
     errdefer w.gpa.free(d);
     const n = try w.gpa.dupe(u8, name);
     errdefer w.gpa.free(n);
-    const job: Job = .{ .tag = tag, .dir = d, .name = n, .bytes = bytes, .keep_bak = keep_bak };
+    const job: Job = .{ .tag = tag, .dir = d, .name = n, .bytes = bytes, .keep_bak = keep_bak, .patience = w.patience };
     if (w.thread == null) {
         {
             const q = w.shared.lock(w.io);
@@ -105,6 +133,11 @@ pub fn submit(w: *Writer, tag: Tag, dir: []const u8, name: []const u8, bytes: []
     try q.results.ensureUnusedCapacity(w.gpa, q.jobs.items.len + 1);
     q.jobs.appendAssumeCapacity(job);
     w.work.signal(w.io);
+}
+
+pub fn ask(w: *Writer, kind: Tag.Kind) error{OutOfMemory}!void {
+    std.debug.assert(kind.isQuestion() and w.guard != null);
+    return w.submit(.{ .kind = kind }, "", "", &.{}, false);
 }
 
 pub fn poll(w: *Writer) ?Result {
@@ -168,14 +201,29 @@ fn replaceHeadWithResult(w: *Writer, r: Result) void {
     if (q.jobs.items.len == 0) w.idle.broadcast(w.io);
 }
 
+pub var before_write_in_tests: ?*const fn () void = null;
+
 fn perform(w: *Writer, job: Job) Result {
+    if (job.tag.kind.isQuestion()) return w.answer(job);
+    if (builtin.is_test) if (before_write_in_tests) |wait| wait();
     const t0 = Io.Clock.awake.now(w.io);
     var r: Result = .{ .tag = job.tag, .size = job.bytes.len, .duration_ns = 0, .err = null };
     var pw: Io.Writer = .fixed(&r.path_buf);
     pw.print("{s}/{s}", .{ job.dir, job.name }) catch {};
     r.path_len = pw.end;
-    if (atomic.writeAtomicIn(w.io, w.root, job.dir, job.name, job.bytes, .{ .keep_bak = job.keep_bak })) {
+    r.found = w.refusal(job);
+    if (r.found != .clear) {
+        log.info("not writing {s}: {t}", .{ r.path(), r.found });
+        return r;
+    }
+    const replaces_unknown = if (w.guard) |g| job.tag.kind == .sram_by_hand and !g.isKnown(.sram) else false;
+    if (atomic.writeAtomicIn(w.io, w.root, job.dir, job.name, job.bytes, .{ .keep_bak = job.keep_bak or replaces_unknown })) {
         r.duration_ns = elapsed(w.io, t0);
+        if (w.guard) |g| switch (job.tag.kind) {
+            .sram, .sram_by_hand => g.wrote(.sram, job.bytes),
+            .@"resume" => g.wrote(.@"resume", job.bytes),
+            else => {},
+        };
         log.info("wrote {s} ({d} bytes) in {d:.1} ms", .{ r.path(), r.size, @as(f64, @floatFromInt(r.duration_ns)) / std.time.ns_per_ms });
     } else |err| {
         r.duration_ns = elapsed(w.io, t0);
@@ -183,6 +231,38 @@ fn perform(w: *Writer, job: Job) Result {
         log.warn("could not write {s} ({d} bytes): {t}", .{ r.path(), r.size, err });
     }
     return r;
+}
+
+fn answer(w: *Writer, job: Job) Result {
+    const g = w.guard.?;
+    var r: Result = .{ .tag = job.tag, .size = 0, .duration_ns = 0, .err = null };
+    switch (job.tag.kind) {
+        .look => r.found = g.look(job.patience),
+        .check => r.found = g.check(job.patience),
+        .adopt => {
+            const a = g.adopt(w.gpa, job.patience);
+            r.found = a.found;
+            r.sram_replaced = a.sram_replaced;
+        },
+        else => unreachable,
+    }
+    return r;
+}
+
+fn refusal(w: *Writer, job: Job) Guard.Found {
+    const g = w.guard orelse return .clear;
+    switch (job.tag.kind) {
+        .sram_bak => {
+            w.bak_found = g.check(job.patience);
+            return w.bak_found;
+        },
+        .sram => {
+            defer w.bak_found = .clear;
+            return if (w.bak_found != .clear) w.bak_found else g.check(job.patience);
+        },
+        .@"resume" => return g.check(job.patience),
+        else => return .clear,
+    }
 }
 
 fn elapsed(io: Io, t0: Io.Timestamp) u64 {
@@ -302,6 +382,50 @@ test "drain waits for pending jobs" {
     const st = try tmp.dir.statFile(testing.io, "s/big.state", .{});
     try testing.expectEqual(@as(u64, 4 << 20), st.size);
     try testing.expectEqual(testTag(7), w.poll().?.tag);
+}
+
+test "a guard holds back automatic writes only, and an SRAM write whose .srm.bak was held back" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rom: layout.Rom = try .init("/r/G.sfc", .snes);
+    var fake: Guard.FakeOthers = .{};
+    var g: Guard = .{ .io = testing.io, .root = tmp.dir, .rom = &rom, .others = fake.others() };
+    var w: Writer = .init(testing.allocator, testing.io, tmp.dir);
+    w.guard = &g;
+    defer w.deinit();
+    const Once = struct {
+        var f: *Guard.FakeOthers = undefined;
+        fn look(_: *anyopaque, _: Io.Duration) Guard.Around {
+            return if (f.looks.fetchAdd(1, .acq_rel) == 0) .busy else .alone;
+        }
+    };
+    Once.f = &fake;
+    g.others.lookFn = Once.look;
+    try w.submit(.{ .kind = .sram_bak }, "saves/snes", "G.srm.bak", try dupe("old"), false);
+    try w.submit(.{ .kind = .sram }, "saves/snes", "G.srm", try dupe("new"), false);
+    try testing.expectEqual(.busy, w.poll().?.found);
+    try testing.expectEqual(.busy, w.poll().?.found);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "saves", .{}));
+
+    try w.submit(.{ .kind = .sram }, "saves/snes", "G.srm", try dupe("new"), false);
+    try testing.expect(w.poll().?.written());
+    try w.submit(.{ .kind = .@"resume" }, "states/snes/G", "resume.state", try dupe("at"), true);
+    try testing.expect(w.poll().?.written());
+    try w.ask(.check);
+    try testing.expectEqual(.clear, w.poll().?.found);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/snes/G.srm", .data = "theirs" });
+    try w.submit(.{ .kind = .@"resume" }, "states/snes/G", "resume.state", try dupe("later"), true);
+    try testing.expectEqual(.files_changed, w.poll().?.found);
+    try w.submit(testTag(1), "states/snes/G", "slot1.state", try dupe("mine"), true);
+    try testing.expect(w.poll().?.written());
+    try expectFile(tmp.dir, "states/snes/G/resume.state", "at");
+    try w.ask(.adopt);
+    const adopted = w.poll().?;
+    try testing.expect(adopted.found == .clear and adopted.sram_replaced);
+    try expectFile(tmp.dir, "saves/snes/G.srm.bak", "theirs");
 }
 
 test "without a thread, submit writes at once" {

@@ -67,6 +67,10 @@ fn rate(p: *const Pacer) ?f64 {
     };
 }
 
+pub fn runningRate(p: *const Pacer) ?f64 {
+    return if (p.paused) null else p.rate();
+}
+
 fn deadline(p: *const Pacer, k: u64, r: f64) i96 {
     const off: f64 = @as(f64, @floatFromInt(k)) * std.time.ns_per_s / r;
     return p.base_ns + @as(i96, @intFromFloat(@floor(off)));
