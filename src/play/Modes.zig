@@ -35,6 +35,7 @@ pub const Config = struct {
     browser: bool = false,
     paused: bool = false,
     quit_resumes: bool = false,
+    of_session: bool = false,
 };
 
 const default_mapping = map.System.retropad.defaults();
@@ -58,11 +59,17 @@ pub const Effect = union(enum) {
     recheck_keyboard,
     open_browser,
     close_game,
+    set_mode: SetMode,
+    can_play: bool,
+    end_session,
+    detach,
     open_controls,
     audio: AudioCmd,
     state: StateCmd,
     sync: Sync.Op,
 };
+
+pub const SetMode = struct { mode: Mode, stay_paused: ?bool = null };
 
 pub const AudioCmd = enum { toggle_mute, volume_up, volume_down };
 
@@ -79,7 +86,7 @@ pub const StateCmd = union(enum) {
 
 pub const Effects = effects.Effects(Effect, map.max_controllers + 16);
 
-pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, framerate_menu, sync_menu, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit_menu, quit, close_game, mute, volume_up, volume_down, slot, named_states };
+pub const Action = enum { toggle_pause, step, faster, slower, reset_speed, toggle_stats, framerate_menu, sync_menu, audio_menu, controls, save_menu, load_menu, game, browser, reset, quit_menu, quit, close_game, end_session, detach, mute, volume_up, volume_down, slot, named_states };
 
 const Menu = enum { leader, framerate, sync, audio, save, load, quit };
 
@@ -124,6 +131,18 @@ pub const menu_items = menuFor(false, false)[0..].*;
 pub const menu_items_disabled = menuFor(false, true)[0..].*;
 const menu_items_browser = menuFor(true, false)[0..].*;
 const menu_items_browser_disabled = menuFor(true, true)[0..].*;
+const menu_items_watching = blk: {
+    var out: [all_items.len]MenuItem = undefined;
+    var n: usize = 0;
+    for (all_items) |item| switch (item.action) {
+        .toggle_pause, .step, .framerate_menu, .toggle_stats, .audio_menu, .quit_menu => {
+            out[n] = item;
+            n += 1;
+        },
+        else => {},
+    };
+    break :blk out[0..n].*;
+};
 pub const sync_items = [_]MenuItem{
     .{ .key = '+', .label = "faster", .action = .faster, .direct = false },
     .{ .key = '-', .label = "slower", .action = .slower, .direct = false },
@@ -156,7 +175,11 @@ pub const quit_items = [_]MenuItem{
 pub const quit_items_browser = quit_items ++ [_]MenuItem{
     .{ .key = 'r', .label = "close ROM", .action = .close_game, .direct = false },
 };
-pub const max_menu_items = @max(all_items.len, framerate_items.len, audio_items.len, state_items.len, quit_items_browser.len);
+pub const session_items = quit_items ++ [_]MenuItem{
+    .{ .key = 'x', .label = "end the session", .action = .end_session, .direct = false },
+    .{ .key = 'd', .label = "detach: it keeps running", .action = .detach, .direct = false },
+};
+pub const max_menu_items = @max(all_items.len, framerate_items.len, audio_items.len, state_items.len, quit_items_browser.len, session_items.len);
 
 const game_disabled_text = [_][]const u8{
     "Game input needs the kitty keyboard protocol",
@@ -187,6 +210,7 @@ pub const View = struct {
     leader: leader.Key = .space,
     notice: ?[]const u8 = null,
     held_pause: bool = false,
+    watching: bool = false,
 };
 
 const max_held = 16;
@@ -204,6 +228,7 @@ held_len: usize = 0,
 hold: FixedHold = .{},
 sent: [map.max_controllers]host.Buttons = @splat(@splat(false)),
 rechecking: bool = false,
+watching: bool = false,
 reset_buf: [160]u8 = undefined,
 reset_lines: [2][]const u8 = undefined,
 
@@ -231,13 +256,35 @@ pub fn prepareLaunch(m: *Modes, game_name: []const u8, mapping: *const map.Mappi
     log.info("new game: {t} mode", .{m.mode});
 }
 
+pub fn watch(m: *Modes) void {
+    m.watching = true;
+    m.mode = .tui;
+    m.releaseAll();
+    m.sent = @splat(@splat(false));
+}
+
+pub fn follow(m: *Modes, mode: Mode, held_pause: bool) void {
+    m.held_pause = held_pause;
+    if (m.watching or m.path == .disabled or m.mode == mode) return;
+    log.info("mode: {t}, as the session is", .{mode});
+    m.mode = mode;
+    m.releaseAll();
+    m.sent = @splat(@splat(false));
+}
+
 pub fn switchToDisabled(m: *Modes, paused: bool, out: *Effects) void {
     if (!m.path.hasReleases()) return;
-    log.warn("the terminal stopped reporting key releases: game input disabled, game paused", .{});
+    log.warn("the terminal stopped reporting key releases: game input disabled{s}", .{if (m.config.of_session) "" else ", game paused"});
     m.path = .disabled;
     m.mode = .tui;
-    m.held_pause = true;
-    if (!paused) out.push(.{ .engine = .pause });
+    if (m.config.of_session) {
+        m.sent = @splat(@splat(false));
+        out.push(.{ .can_play = false });
+        if (m.watching) return m.releaseAll();
+    } else {
+        m.held_pause = true;
+        if (!paused) out.push(.{ .engine = .pause });
+    }
     const ctrl_c = if (m.transient) |t| t.kind == .ctrl_c else false;
     if (ctrl_c) {
         m.releaseAll();
@@ -308,7 +355,7 @@ pub fn view(m: *const Modes) View {
     };
     return .{
         .mode = m.mode,
-        .flag = switch (m.path) {
+        .flag = if (m.watching) .none else switch (m.path) {
             .kitty, .console => .none,
             .legacy => .legacy,
             .disabled => .game_disabled,
@@ -335,7 +382,8 @@ pub fn view(m: *const Modes) View {
         .box = box,
         .leader = m.config.keys.leader,
         .notice = if (m.notice) |n| n.text else null,
-        .held_pause = m.held_pause,
+        .held_pause = m.held_pause and !m.watching,
+        .watching = m.watching,
     };
 }
 
@@ -344,16 +392,19 @@ pub fn buttons(m: *const Modes, port: u8) host.Buttons {
 }
 
 fn quitItems(m: *const Modes) []const MenuItem {
+    if (m.config.of_session) return &session_items;
     return if (m.config.browser) &quit_items_browser else &quit_items;
 }
 
 fn menu(m: *const Modes) []const MenuItem {
+    if (m.watching) return &menu_items_watching;
     const no_game_item = m.path == .disabled or m.mode == .game;
     if (m.config.browser) return if (no_game_item) &menu_items_browser_disabled else &menu_items_browser;
     return if (no_game_item) &menu_items_disabled else &menu_items;
 }
 
 fn directItems(m: *const Modes) []const MenuItem {
+    if (m.watching) return &menu_items_watching;
     return if (m.config.browser) &menu_items_browser else &menu_items;
 }
 
@@ -586,8 +637,9 @@ fn quick(cmd: StateCmd, out: *Effects) void {
 fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
     log.debug("action: {t}", .{a});
     switch (a) {
-        .toggle_pause => if (m.mode == .tui and m.path != .disabled and paused) {
+        .toggle_pause => if (m.mode == .tui and m.path != .disabled and !m.watching and paused) {
             m.held_pause = !m.held_pause;
+            if (m.config.of_session) out.push(.{ .set_mode = .{ .mode = .tui, .stay_paused = m.held_pause } });
             log.info("pause {s} game mode", .{if (m.held_pause) "held into" else "released for"});
         } else {
             m.held_pause = !paused;
@@ -627,8 +679,16 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
             log.info("quit menu opened", .{});
         },
         .quit => {
-            log.info("quit ({s})", .{if (m.config.quit_resumes) "the game resumes next time" else "no resume state"});
+            if (m.config.of_session) log.info("quit", .{}) else log.info("quit ({s})", .{if (m.config.quit_resumes) "the game resumes next time" else "no resume state"});
             out.push(.quit);
+        },
+        .end_session => {
+            log.info("end the session", .{});
+            out.push(.end_session);
+        },
+        .detach => {
+            log.info("detach", .{});
+            out.push(.detach);
         },
         .close_game => {
             log.info("close the game{s}", .{if (m.config.quit_resumes) " (it resumes next time)" else ""});
@@ -636,7 +696,7 @@ fn run(m: *Modes, a: Action, paused: bool, out: *Effects) void {
         },
     }
     switch (a) {
-        .game, .browser, .controls, .reset, .quit, .close_game => {},
+        .game, .browser, .controls, .reset, .quit, .close_game, .end_session, .detach => {},
         else => out.push(.layers_changed),
     }
 }
@@ -665,6 +725,7 @@ fn isModeKey(m: *const Modes, e: keys.Event) bool {
 }
 
 fn enterGame(m: *Modes, paused: bool, out: *Effects) void {
+    if (m.watching) return;
     if (m.path != .disabled) return m.setMode(.game, paused, out);
     if (m.rechecking) return;
     log.info("game mode asked for: asking the terminal for the kitty keyboard protocol again", .{});
@@ -678,6 +739,7 @@ pub fn recheckDone(m: *Modes, active: bool, paused: bool, now: i96, out: *Effect
     if (!active) return m.refuseGame(now, out);
     log.info("the kitty keyboard protocol is active: game input enabled", .{});
     m.path = .kitty;
+    if (m.config.of_session) out.push(.{ .can_play = true });
     out.push(.layers_changed);
     if (m.modal == .none) m.setMode(.game, paused, out);
 }
@@ -695,7 +757,10 @@ fn setMode(m: *Modes, mode: Mode, paused: bool, out: *Effects) void {
     m.mode = mode;
     m.menu_open = null;
     log.info("mode: {t}", .{mode});
-    switch (mode) {
+    if (m.config.of_session) {
+        m.sent = @splat(@splat(false));
+        out.push(.{ .set_mode = .{ .mode = mode } });
+    } else switch (mode) {
         .tui => if (!paused) out.push(.{ .engine = .pause }),
         .game => if (paused and !m.held_pause) out.push(.{ .engine = .@"resume" }),
     }
@@ -2377,4 +2442,73 @@ test "quick keys: configurable; a modal box or an open menu takes them" {
     defer logs.restore(lv);
     var d: Harness = .init(.{ .path = .disabled });
     try testing.expectEqual(StateCmd.quick_save, stateFx(d.key(ctrl('s'), 0)).?);
+}
+
+const of_session: Config = .{ .path = .kitty, .of_session = true };
+
+test "of a session: a switch asks for the mode, and pauses nothing by itself" {
+    var h: Harness = .init(of_session);
+    _ = h.key(press('l'), 0);
+    try testing.expect(h.down(.a));
+    var fx = h.key(named(.escape), 1);
+    try testing.expect(has(fx, .{ .set_mode = .{ .mode = .tui } }) and !Effects.hasTag(fx, .engine));
+    try testing.expect(!h.anyDown());
+    h.paused = true;
+    fx = h.key(press('p'), 2);
+    try testing.expect(has(fx, .{ .set_mode = .{ .mode = .tui, .stay_paused = true } }) and !Effects.hasTag(fx, .engine));
+    fx = h.key(press('p'), 3);
+    try testing.expect(has(fx, .{ .set_mode = .{ .mode = .tui, .stay_paused = false } }));
+    fx = h.key(press('i'), 4);
+    try testing.expect(has(fx, .{ .set_mode = .{ .mode = .game } }) and !Effects.hasTag(fx, .engine));
+}
+
+test "of a session: another client's switch releases the keys, which act once pressed again" {
+    var h: Harness = .init(of_session);
+    _ = h.key(press('l'), 0);
+    h.m.follow(.tui, false);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    try testing.expect(!h.anyDown());
+    h.m.follow(.game, true);
+    try testing.expect(h.m.view().mode == .game and h.m.view().held_pause);
+    try testing.expectEqual(0, h.key(kind('l', .repeat), 1).len);
+    try testing.expectEqual(0, h.key(kind('l', .release), 2).len);
+    _ = h.key(press('l'), 3);
+    try testing.expect(h.down(.a));
+}
+
+test "of a session: without key releases it stays in TUI mode, whatever the session's is" {
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var h: Harness = .init(.{ .path = .disabled, .of_session = true });
+    h.m.follow(.game, false);
+    try testing.expectEqual(Mode.tui, h.m.view().mode);
+    try testing.expect(has(h.key(press('p'), 0), .{ .engine = .pause }));
+
+    h = .init(of_session);
+    h.out.clear();
+    h.m.switchToDisabled(false, &h.out);
+    try testing.expect(has(h.out.slice(), .{ .can_play = false }) and !has(h.out.slice(), .{ .engine = .pause }));
+    _ = h.key(press('z'), 1);
+    h.recheck = true;
+    const fx = h.key(press('i'), 2);
+    try testing.expect(has(fx, .{ .can_play = true }) and has(fx, .{ .set_mode = .{ .mode = .game } }));
+}
+
+test "watching: no game mode, no key for the core, and only what applies in the menu" {
+    var h: Harness = .init(of_session);
+    h.m.watch();
+    h.m.follow(.game, true);
+    for ([_]keys.Event{ press('l'), press('i'), named(.enter), named(.escape), ctrl(']') }) |e| try testing.expectEqual(0, h.key(e, 0).len);
+    try testing.expect(h.m.view().watching and !h.m.view().held_pause);
+    try testing.expect(has(h.key(press('p'), 1), .{ .engine = .pause }));
+    try testing.expect(has(h.key(press('p'), 2), .{ .engine = .@"resume" }));
+    _ = h.key(press(' '), 3);
+    try testing.expect(!h.paused);
+    for (h.m.view().menu.?) |item| try testing.expect(item.action != .game and item.action != .controls and item.action != .save_menu and item.action != .reset);
+    _ = h.key(press('q'), 4);
+    try testing.expectEqual(session_items.len, h.m.view().menu.?.len);
+    try testing.expect(has(h.key(press('x'), 5), .end_session));
+    _ = h.key(press(' '), 6);
+    _ = h.key(press('q'), 7);
+    try testing.expect(has(h.key(press('d'), 8), .detach));
 }

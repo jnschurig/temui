@@ -18,7 +18,10 @@ const press_timeout_ns = 5 * std.time.ns_per_s;
 const retry_ns = 500 * ms;
 const warmup = 10;
 
+pub const Through = enum { play, attach };
+
 pub const Options = struct {
+    through: Through = .play,
     temui: ?[:0]const u8 = null,
     rounds: u32 = 5,
     presses: u32 = 100,
@@ -27,6 +30,7 @@ pub const Options = struct {
 pub const Result = struct {
     type: []const u8 = "delay",
     optimize: []const u8 = bench_options.optimize,
+    through: Through,
     audio: bool,
     device_opened: bool,
     rounds: u32,
@@ -67,8 +71,8 @@ pub fn run(gpa: Allocator, io: Io, o: Options, out: *Io.Writer, jw: ?*Io.Writer)
     try Io.Dir.cwd().createDirPath(io, root);
     defer Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("cannot remove {s}: {t}", .{ root, err });
 
-    try out.print("temui-bench delay ({s}): key press to drawn frame, test core at {d} fps, ascii on a pty, {d} rounds of {d} presses\n\n", .{
-        bench_options.optimize, testcore.fps, o.rounds, o.presses,
+    try out.print("temui-bench delay ({s}): key press to drawn frame through '{t}', test core at {d} fps, ascii on a pty, {d} rounds of {d} presses\n\n", .{
+        bench_options.optimize, o.through, testcore.fps, o.rounds, o.presses,
     });
     try out.print("{s:<10} {s:>8} {s:>8} {s:>8} {s:>8}   {s}\n", .{ "ms", "min", "median", "p95", "max", "medians of the rounds" });
     try out.flush();
@@ -88,7 +92,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options, out: *Io.Writer, jw: ?*Io.Writer)
             const audio = (round + k) % 2 == 1;
             const i = @intFromBool(audio);
             const mine = samples[i][round * o.presses ..][0..o.presses];
-            opened[i] = try measure(gpa, io, .{ .exe = exe, .root = root, .audio = audio }, mine) and opened[i];
+            opened[i] = try measure(gpa, io, .{ .exe = exe, .root = root, .audio = audio, .through = o.through }, mine) and opened[i];
             const sorted = try gpa.dupe(i96, mine);
             defer gpa.free(sorted);
             std.mem.sortUnstable(i96, sorted, {}, std.sort.asc(i96));
@@ -105,6 +109,7 @@ pub fn run(gpa: Allocator, io: Io, o: Options, out: *Io.Writer, jw: ?*Io.Writer)
             high = @max(high, m[i]);
         }
         const res: Result = .{
+            .through = o.through,
             .audio = i == 1,
             .device_opened = i == 1 and opened[1],
             .rounds = o.rounds,
@@ -129,13 +134,17 @@ pub fn run(gpa: Allocator, io: Io, o: Options, out: *Io.Writer, jw: ?*Io.Writer)
     }
 }
 
-const Target = struct { exe: [:0]const u8, root: []const u8, audio: bool };
+const Target = struct { exe: [:0]const u8, root: []const u8, audio: bool, through: Through };
 
 fn measure(gpa: Allocator, io: Io, t: Target, out: []i96) !bool {
     const log_path = try gpa.printSentinel("{s}/temui.log", .{t.root}, 0);
     defer gpa.free(log_path);
     Io.Dir.cwd().deleteFile(io, log_path) catch |err| if (err != error.FileNotFound) return err;
-    var pty: Pty = try .start(gpa, io, t, log_path);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const session: ?Session = if (t.through == .attach) try .start(arena_state.allocator(), io, t) else null;
+    defer if (session) |s| s.end();
+    var pty: Pty = try .start(gpa, io, t, if (session) |s| s.id else null, log_path);
     measurePresses(&pty, out) catch |err| {
         pty.end();
         logRun(gpa, io, log_path);
@@ -146,6 +155,43 @@ fn measure(gpa: Allocator, io: Io, t: Target, out: []i96) !bool {
     defer gpa.free(text);
     return std.mem.find(u8, text, "info(audio): opened ") != null;
 }
+
+const Session = struct {
+    arena: Allocator,
+    io: Io,
+    t: Target,
+    environ: *const std.process.Environ.Map,
+    id: [:0]const u8,
+
+    fn start(arena: Allocator, io: Io, t: Target) !Session {
+        const environ = try arena.create(std.process.Environ.Map);
+        environ.* = .init(arena);
+        try environ.put("TEMUI_RUNTIME_DIR", try arena.print("{s}/r", .{t.root}));
+        var s: Session = .{ .arena = arena, .io = io, .t = t, .environ = environ, .id = "" };
+        const log_path = try arena.print("{s}/session.log", .{t.root});
+        const out = try s.temui(&.{
+            "run",    "--headless",               "--detach",                  "--playable",                 "--no-config",
+            "--rom",  bench_options.testcore_rom, "--core",                    bench_options.test_core_path, "--log-file",
+            log_path, "--option",                 testcore.flash_key ++ "=on", "--option",                   testcore.tone_key ++ "=off",
+        });
+        s.id = try arena.dupeSentinel(u8, std.mem.trim(u8, out, "\n"), 0);
+        return s;
+    }
+
+    fn end(s: *const Session) void {
+        _ = s.temui(&.{ "ctl", s.id, "kill", "--force" }) catch |err| std.log.warn("cannot end session {s}: {t}", .{ s.id, err });
+    }
+
+    fn temui(s: *const Session, args: []const []const u8) ![]const u8 {
+        const r = try std.process.run(s.arena, s.io, .{
+            .argv = try std.mem.concat(s.arena, []const u8, &.{ &.{s.t.exe}, args }),
+            .environ_map = s.environ,
+        });
+        if (r.term == .exited and r.term.exited == 0) return r.stdout;
+        std.log.err("temui {s} failed: {s}", .{ args[0], r.stderr });
+        return error.TemuiFailed;
+    }
+};
 
 fn logRun(gpa: Allocator, io: Io, log_path: []const u8) void {
     const text = Io.Dir.cwd().readFileAlloc(io, log_path, gpa, .limited(16 << 20)) catch |err| {
@@ -198,20 +244,18 @@ const Pty = struct {
     pid: c.pid_t,
     scanner: Scanner = .{},
 
-    fn start(gpa: Allocator, io: Io, t: Target, log_path: [:0]const u8) !Pty {
+    fn start(gpa: Allocator, io: Io, t: Target, session: ?[:0]const u8, log_path: [:0]const u8) !Pty {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const core = try Io.Dir.cwd().realPathFileAlloc(io, bench_options.test_core_path, arena);
         const rom = try Io.Dir.cwd().realPathFileAlloc(io, bench_options.testcore_rom, arena);
-        const args = [_][:0]const u8{
-            t.exe,                       "play",                      rom,
-            "--core",                    core,                        "--renderer",
-            "ascii",                     "--keyboard",                "kitty",
-            "--no-config",               "--log-file",                log_path,
-            "--option",                  testcore.flash_key ++ "=on", "--option",
-            testcore.tone_key ++ "=off",
+        const what: []const [:0]const u8 = if (session) |id| &.{ "attach", id } else &.{
+            "play", rom, "--core", core, "--option", testcore.flash_key ++ "=on", "--option", testcore.tone_key ++ "=off",
         };
+        const args = try std.mem.concat(arena, [:0]const u8, &.{
+            &.{t.exe}, what, &.{ "--renderer", "ascii", "--keyboard", "kitty", "--no-config", "--log-file", log_path },
+        });
         const argv = try arena.allocSentinel(?[*:0]const u8, args.len + @intFromBool(!t.audio), null);
         for (args, argv[0..args.len]) |a, *p| p.* = a.ptr;
         if (!t.audio) argv[args.len] = "--no-audio";

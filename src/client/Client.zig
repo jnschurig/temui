@@ -31,7 +31,6 @@ remote: Remote,
 picture: Picture,
 sound: Sound,
 present_fps: PresentFps,
-can_play: bool,
 label: []const u8 = "",
 drawn: bool = false,
 
@@ -44,7 +43,6 @@ pub fn open(gpa: Allocator, io: Io, meta: *const registry.Metadata, clock: time.
         .picture = try .init(gpa, io, cfg.choice, clock, cfg.output, cfg.picture),
         .sound = .init(gpa, io, cfg.sound),
         .present_fps = cfg.present_fps,
-        .can_play = cfg.can_play,
     };
 }
 
@@ -74,7 +72,7 @@ fn ready(c: *Client) Allocator.Error!void {
 pub fn update(c: *Client, modes: Modes.View, now: i96) !void {
     try c.sound.update(&c.remote);
     try c.picture.update(&c.remote, .{
-        .view = c.shown(modes),
+        .view = modes,
         .game = c.label,
         .audio = c.sound.status(),
         .sound = c.sound.stats(),
@@ -82,14 +80,6 @@ pub fn update(c: *Client, modes: Modes.View, now: i96) !void {
     if (c.drawn or c.picture.seq == 0) return;
     c.drawn = true;
     log.info("first picture: frame {d}, {d}x{d}", .{ c.picture.number, c.picture.frame.width, c.picture.frame.height });
-}
-
-fn shown(c: *const Client, modes: Modes.View) Modes.View {
-    const st = c.remote.status orelse return modes;
-    var v = modes;
-    v.mode = if (c.remote.watchOnly()) .game else if (!c.can_play) .tui else st.mode orelse .game;
-    v.held_pause = st.paused_by == .pause;
-    return v;
 }
 
 pub fn stats(c: *const Client, now: i96) ?stats_line.State {
@@ -144,10 +134,6 @@ test "a client shows a paused session's picture, in the session's mode, and leav
         try testing.expectEqual(7, c.picture.number);
         try testing.expect(c.picture.frame.width > 0);
         try testing.expect(std.mem.startsWith(u8, c.label, "testcore · "));
-        const v = c.shown(modes.view());
-        try testing.expect(v.mode == .game and v.held_pause);
-        c.can_play = false;
-        try testing.expectEqual(.tui, c.shown(modes.view()).mode);
         try testing.expect(c.stats(clock.now()).?.paused);
     }
     try in.expectCtl(&.{"info"}, 0, "paused");

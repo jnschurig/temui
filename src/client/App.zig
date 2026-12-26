@@ -16,13 +16,13 @@ const proto = @import("../control/proto.zig");
 const registry = @import("../control/registry.zig");
 const rundir = @import("../control/rundir.zig");
 const Events = @import("../play/Events.zig");
-const Modes = @import("../play/Modes.zig");
 const Terminal = @import("../play/Terminal.zig");
 const Viewer = @import("../play/Viewer.zig");
 const stats_line = @import("../play/stats_line.zig");
 const stdio = @import("../play/stdio.zig");
 const Client = @import("Client.zig");
 const Link = @import("Link.zig");
+const Player = @import("Player.zig");
 
 const log = std.log.scoped(.client);
 const is_windows = builtin.os.tag == .windows;
@@ -35,11 +35,22 @@ const max_notice = 512;
 term: *Terminal,
 store: *state.Store,
 client: *Client,
-modes: Modes,
+player: Player,
+leaving: ?Leaving = null,
 clock: time.Clock,
 diag: *host.Diagnostic,
 next_log: i96,
 notice: [max_notice]u8 = undefined,
+
+const Leaving = struct { how: Player.Leave, ticket: Link.Ticket };
+
+const Closed = union(enum) {
+    ended: Link.End,
+    silently,
+    detached,
+    others_stay: u32,
+    still_saving,
+};
 
 pub fn attach(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, opts: *const cli.Options, stderr: *Io.Writer, diag: *host.Diagnostic) !u8 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -57,10 +68,27 @@ pub fn attach(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, opts:
     const running = try registry.list(arena, io, dir.dir);
     const entry = try pick.one(arena, running.entries, opts.attach.session, "session", stderr) orelse return 1;
 
-    const end: Link.End = if (entry.meta.protocol != proto.version)
-        .other_protocol
+    const closed: Closed = if (entry.meta.protocol != proto.version)
+        .{ .ended = .other_protocol }
     else
-        try show(gpa, arena, io, env, &entry.meta, dir.dir, opts, diag) orelse return 0;
+        try show(gpa, arena, io, env, &entry.meta, dir.dir, opts, diag);
+    const which: pick.Which = .{ .meta = &entry.meta };
+    const end = switch (closed) {
+        .ended => |end| end,
+        .silently => return 0,
+        .detached => {
+            try stderr.print("temui: detached from session {f}; it keeps running\n", .{which});
+            return 0;
+        },
+        .others_stay => |n| {
+            try stderr.print("temui: session {f} keeps running: {d} other client{s} it\n", .{ which, n, if (n == 1) " shows" else "s show" });
+            return 0;
+        },
+        .still_saving => {
+            try stderr.print("temui: session {f} is still saving\n", .{which});
+            return 0;
+        },
+    };
     const ending: Ending = .{ .meta = &entry.meta, .end = end };
     if (ending.code() == 0) log.info("{f}", .{ending}) else log.err("{f}", .{ending});
     try stderr.print("temui: {f}\n", .{ending});
@@ -76,7 +104,7 @@ fn show(
     dir: Io.Dir,
     opts: *const cli.Options,
     diag: *host.Diagnostic,
-) !?Link.End {
+) !Closed {
     const o = &opts.attach;
     const t = &o.tuning;
     var term: Terminal = undefined;
@@ -121,16 +149,16 @@ fn show(
         .term = &term,
         .store = &store,
         .client = &client,
-        .modes = .init(.{ .path = term.path, .keys = t.keys }),
+        .player = .init(.{ .path = term.path, .keys = t.keys }, &opts.controls),
         .clock = clock,
         .diag = diag,
         .next_log = clock.now(),
     };
-    if (opts.startup_notice.len > 0) a.modes.showNotice(opts.startup_notice, clock.now());
+    if (opts.startup_notice.len > 0) a.player.modes.showNotice(opts.startup_notice, clock.now());
     return a.run() catch |err| {
         if (!session.endRequested()) return err;
         log.info("{t}: the terminal is gone, or a termination signal came", .{err});
-        return null;
+        return .silently;
     };
 }
 
@@ -138,19 +166,23 @@ fn writeTerminal(_: ?*anyopaque, bytes: []const u8) error{WriteFailed}!void {
     return session.writeOut(bytes);
 }
 
-fn run(a: *App) !?Link.End {
+fn run(a: *App) !Closed {
     while (true) {
         if (session.terminationRequested()) {
             log.info("termination signal; closing", .{});
-            return null;
+            return .silently;
         }
         const now = a.clock.now();
-        while (try a.client.next(now)) |e| switch (e) {
-            .status => |s| if (s.notice) |n| a.showNotice(n, now),
-            .ended => |end| return end,
-            else => {},
-        };
-        a.client.update(a.modes.view(), now) catch |err| {
+        while (try a.client.next(now)) |e| {
+            a.player.take(&a.client.remote, e);
+            switch (e) {
+                .status => |s| if (s.notice) |n| a.showNotice(n, now),
+                .reply => |reply| if (a.answered(reply, now)) |closed| return closed,
+                .ended => |end| return if (a.leaving != null and end == .exit and end.exit.reason != .@"error") .silently else .{ .ended = end },
+                else => {},
+            }
+        }
+        a.client.update(a.player.modes.view(), now) catch |err| {
             a.diag.set("drawing failed: {t}", .{err});
             return err;
         };
@@ -158,20 +190,19 @@ fn run(a: *App) !?Link.End {
         a.logStats(now);
         a.store.tick(now);
 
-        const wake = try a.wait() orelse return null;
+        const wake = try a.wait() orelse return .silently;
         if (wake.link) a.client.remote.link.service(a.clock.now());
         if (wake.resized) try a.resize();
         const t = a.clock.now();
-        if (a.feedKeys(wake, t)) return null;
-        var fx: Modes.Effects = .{};
-        a.modes.tick(t, &fx);
-        if (a.apply(&fx)) return null;
+        if (try a.feedKeys(wake, t)) |closed| return closed;
+        _ = a.term.afterKeys(&a.player.modes, a.player.paused(&a.client.remote), t, &a.player.fx);
+        if (try a.act(try a.player.tick(&a.client.remote, t), t)) |closed| return closed;
     }
 }
 
 fn wait(a: *App) !?Events.Wake {
     const now = a.clock.now();
-    var deadline = time.earliest(a.client.nextDeadline(now), a.modes.nextDeadline());
+    var deadline = time.earliest(a.client.nextDeadline(now), a.player.modes.nextDeadline());
     deadline = time.earliest(deadline, a.store.deadline());
     deadline = time.earliest(deadline, a.next_log);
     if (!is_windows) deadline = time.earliest(deadline, a.term.decoder.deadline());
@@ -196,37 +227,89 @@ fn resize(a: *App) !void {
     };
 }
 
-fn feedKeys(a: *App, wake: Events.Wake, t: i96) bool {
+fn feedKeys(a: *App, wake: Events.Wake, t: i96) !?Closed {
     if (is_windows) {
-        for (wake.keys) |in| if (a.key(in, t)) return true;
-        return false;
+        for (wake.keys) |in| if (try a.key(in, t)) |closed| return closed;
+        return null;
     }
     var it = a.term.decoder.feed(wake.input, t);
-    while (it.next()) |in| if (a.key(in, t)) return true;
-    if (a.term.decoder.expire(t)) |in| if (a.key(in, t)) return true;
-    return false;
+    while (it.next()) |in| if (try a.key(in, t)) |closed| return closed;
+    if (a.term.decoder.expire(t)) |in| if (try a.key(in, t)) |closed| return closed;
+    return null;
 }
 
-fn key(a: *App, in: keys.Input, t: i96) bool {
-    if (in != .key or !in.key.isCtrlC()) return false;
-    var fx: Modes.Effects = .{};
-    a.modes.handle(in, t, false, &fx);
-    return a.apply(&fx);
+fn key(a: *App, in: keys.Input, t: i96) !?Closed {
+    if (a.leaving != null) {
+        if (in != .key or !in.key.isCtrlC() or in.key.kind != .press) return null;
+        log.info("Ctrl-C: not waiting for the session any longer", .{});
+        return .still_saving;
+    }
+    return a.act(try a.player.handle(&a.client.remote, in, t), t);
 }
 
-fn apply(a: *App, fx: *const Modes.Effects) bool {
-    for (fx.slice()) |e| switch (e) {
-        .quit => return true,
-        .layers_changed => a.client.picture.viewer.statusChanged(),
-        else => {},
+fn act(a: *App, o: Player.Outcome, t: i96) !?Closed {
+    const v = &a.client.picture.viewer;
+    if (o.toggle_stats) v.toggleStats();
+    if (o.force_present) v.forcePresent();
+    if (o.redraw) v.statusChanged();
+    if (o.recheck_keyboard and !is_windows) a.term.recheckKeyboard(t);
+    if (o.unavailable) a.showNotice("Not available in 'attach' yet", t);
+    return if (o.leave) |how| a.startLeaving(how) else null;
+}
+
+fn startLeaving(a: *App, how: Player.Leave) !?Closed {
+    const r = &a.client.remote;
+    if (!r.joined and how != .end) return if (how == .detach) .detached else .silently;
+    const ticket = r.ask(switch (how) {
+        .quit => .{ .leave = .{ .end = true } },
+        .detach => .{ .leave = .{ .end = false } },
+        .end => .{ .kill = .{} },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.Unsupported => return .silently,
     };
-    return false;
+    a.leaving = .{ .how = how, .ticket = ticket };
+    return null;
+}
+
+fn answered(a: *App, reply: Link.Reply, now: i96) ?Closed {
+    if (a.leaving) |l| if (l.ticket == reply.ticket) switch (reply.result) {
+        .ok => |ok| {
+            if (ok != .leave or ok.leave.ended) return null;
+            return if (l.how == .detach) .detached else .{ .others_stay = ok.leave.clients };
+        },
+        .failed => |f| {
+            if (l.how != .end) {
+                log.warn("the session refused to let this client leave: {s}", .{f.message});
+                return .silently;
+            }
+            a.leaving = null;
+        },
+    };
+    const f = switch (reply.result) {
+        .ok => return null,
+        .failed => |f| f,
+    };
+    switch (reply.cmd) {
+        .kill, .pause, .@"resume", .step, .set_speed, .reset => {
+            var buf: [max_notice]u8 = undefined;
+            var w: Io.Writer = .fixed(&buf);
+            w.print("Can't {s}: {s}", .{ switch (reply.cmd) {
+                .kill => "end the session",
+                .set_speed => "change the speed",
+                else => |c| @tagName(c),
+            }, f.message }) catch {};
+            a.showNotice(w.buffered(), now);
+        },
+        else => log.debug("{t} refused: {s}", .{ reply.cmd, f.message }),
+    }
+    return null;
 }
 
 fn showNotice(a: *App, notice: []const u8, now: i96) void {
     const cut = text.utf8Cut(notice, a.notice.len);
     @memcpy(a.notice[0..cut.len], cut);
-    a.modes.showNotice(a.notice[0..cut.len], now);
+    a.player.modes.showNotice(a.notice[0..cut.len], now);
 }
 
 fn logStats(a: *App, now: i96) void {
@@ -274,6 +357,7 @@ const Ending = struct {
 
 const testing = std.testing;
 const pty = @import("../testing/pty.zig");
+const Deadline = @import("../testing/wait.zig").Deadline;
 const Instances = @import("../testing/Instances.zig");
 const TestScreen = @import("../testing/TestScreen.zig");
 const testcore = @import("testcore_spec");
@@ -319,6 +403,10 @@ const Attached = struct {
     r: pty.Run,
 
     fn run(in: *const Instances, id: *const registry.Id, extra: []const [:0]const u8, script: []const pty.Step) !Attached {
+        return runIn(in, id, extra, &.{}, script);
+    }
+
+    fn runIn(in: *const Instances, id: *const registry.Id, extra: []const [:0]const u8, env: []const [:0]const u8, script: []const pty.Step) !Attached {
         const gpa = testing.allocator;
         const log_path = try Io.Dir.path.joinZ(gpa, &.{ Io.Dir.path.dirname(in.path).?, "attach.log" });
         defer gpa.free(log_path);
@@ -326,11 +414,15 @@ const Attached = struct {
         defer gpa.free(runtime);
         const ref = try gpa.dupeSentinel(u8, id, 0);
         defer gpa.free(ref);
+        var envs: std.ArrayList([:0]const u8) = .empty;
+        defer envs.deinit(gpa);
+        try envs.append(gpa, runtime);
+        try envs.appendSlice(gpa, env);
         var args: std.ArrayList([:0]const u8) = .empty;
         defer args.deinit(gpa);
         try args.appendSlice(gpa, &.{ "attach", ref, "--renderer", "ascii", "--no-config", "--log-file", log_path });
         try args.appendSlice(gpa, extra);
-        return .{ .in = in, .r = try pty.runTemui(gpa, .{ .args = args.items, .log_path = log_path, .env = &.{runtime} }, script) };
+        return .{ .in = in, .r = try pty.runTemui(gpa, .{ .args = args.items, .log_path = log_path, .env = envs.items }, script) };
     }
 
     fn deinit(a: *Attached) void {
@@ -410,14 +502,15 @@ test "attach: a paused session shows its picture, and closing the client leaves 
     const id = try in.start(&.{ "--playable", "--paused", "--rom", rom });
     try in.expectCtl(&.{ "step", "5" }, 0, "frame 5");
     var a: Attached = try .run(&in, &id, &.{ "--no-audio", "--keyboard", "kitty" }, &.{
-        .{ .bytes = "\x03", .log = first_picture ++ "5, " },
-        .{ .bytes = "\x03", .out = "Press Ctrl-C again to quit" },
+        .{ .bytes = "\x1b[32u", .log = first_picture ++ "5, " },
+        .{ .bytes = "\x1b[113u", .out = "quit / close" },
+        .{ .bytes = "\x1b[100u", .out = "detach: it keeps running" },
     });
     defer a.deinit();
-    try a.r.expectExit(0);
+    try a.expectEnd(0, "it keeps running");
     const out = a.r.out.items;
     const from = std.mem.find(u8, out, "\x1b[?1049h").?;
-    const to = std.mem.find(u8, out, "Press Ctrl-C again").?;
+    const to = std.mem.find(u8, out, "pause / resume").?;
     var screen: TestScreen = .init(80, 24);
     try screen.feed(out[from..std.mem.findScalarLast(u8, out[0..to], 0x1b).?]);
     var drawn: usize = 0;
@@ -426,6 +519,132 @@ test "attach: a paused session shows its picture, and closing the client leaves 
     try pty.expectBetween(out, from, out.len, "paused");
     try in.expectCtl(&.{"info"}, 0, "paused");
     try in.expectCtl(&.{ "step", "1" }, 0, "frame 6");
+}
+
+const Keys = struct {
+    const esc = "\x1b[27u";
+    const space = "\x1b[32u";
+    const a_down = "\x1b[108u";
+    const a_up = "\x1b[108;1:3u";
+
+    fn typed(comptime c: u8) []const u8 {
+        return std.fmt.comptimePrint("\x1b[{d}u", .{c});
+    }
+};
+
+const menu_shown = "quit / close";
+const session_menu_shown = "detach: it keeps running";
+
+const Info = struct { frame: u64, paused: bool, speed: f64 };
+
+fn info(in: *const Instances, id: *const registry.Id) !Info {
+    const r = try in.run(&.{ "ctl", id, "info", "--json" });
+    defer r.deinit();
+    const got = try std.json.parseFromSlice(struct { result: Info }, testing.allocator, r.stdout, .{ .ignore_unknown_fields = true });
+    defer got.deinit();
+    return got.value.result;
+}
+
+test "attach: detaching and attaching again keep the frame, pause, speed and mode" {
+    if (is_windows) return error.SkipZigTest;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const id = try in.start(&.{ "--playable", "--rom", rom });
+    const quiet: []const [:0]const u8 = &.{ "--no-audio", "--keyboard", "kitty" };
+    {
+        var a: Attached = try .run(&in, &id, quiet, &.{
+            .{ .bytes = Keys.typed('+'), .log = first_picture },
+            .{ .bytes = Keys.space, .out = "2×" },
+            .{ .bytes = Keys.typed('q'), .out = menu_shown },
+            .{ .bytes = Keys.typed('d'), .out = session_menu_shown },
+        });
+        defer a.deinit();
+        try a.expectEnd(0, "temui: detached from session ");
+    }
+    const running = try info(&in, &id);
+    try testing.expect(!running.paused);
+    try testing.expectEqual(2, running.speed);
+    const d: Deadline = .start(testing.io, "the detached session to run on");
+    while ((try info(&in, &id)).frame <= running.frame) try d.tick();
+
+    {
+        var a: Attached = try .run(&in, &id, quiet, &.{
+            .{ .bytes = Keys.esc, .out = "GAME" },
+            .{ .bytes = Keys.space, .out = "paused" },
+            .{ .bytes = Keys.typed('q'), .out = menu_shown },
+            .{ .bytes = Keys.typed('d'), .out = session_menu_shown },
+        });
+        defer a.deinit();
+        try a.expectEnd(0, "temui: detached from session ");
+    }
+    const stopped = try info(&in, &id);
+    try testing.expect(stopped.paused and stopped.frame > running.frame);
+    try testing.expectEqual(2, stopped.speed);
+
+    var a: Attached = try .run(&in, &id, quiet, &.{
+        .{ .bytes = Keys.typed('i'), .out = "TUI" },
+        .{ .bytes = Keys.space, .out = "GAME" },
+        .{ .bytes = Keys.typed('q'), .out = menu_shown },
+        .{ .bytes = Keys.typed('x'), .out = session_menu_shown },
+    });
+    defer a.deinit();
+    try a.r.expectExit(0);
+    var buf: [64]u8 = undefined;
+    try pty.expectContains(a.r.log_text, try std.mem.print(&buf, first_picture ++ "{d}, ", .{stopped.frame}));
+    try in.waitForNone();
+}
+
+test "attach: Ctrl-C twice and Space q q end the session with its last client" {
+    if (is_windows) return error.SkipZigTest;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    for ([_][]const pty.Step{
+        &.{
+            .{ .bytes = "\x1b[99;5u", .log = first_picture },
+            .{ .bytes = "\x1b[99;5u", .out = "Press Ctrl-C again to quit" },
+        },
+        &.{
+            .{ .bytes = Keys.space, .log = first_picture },
+            .{ .bytes = Keys.typed('q'), .out = menu_shown },
+            .{ .bytes = Keys.typed('q'), .out = session_menu_shown },
+        },
+    }) |script| {
+        const id = try in.start(&.{ "--playable", "--rom", rom });
+        var a: Attached = try .run(&in, &id, &.{ "--no-audio", "--keyboard", "kitty" }, script);
+        defer a.deinit();
+        try a.r.expectExit(0);
+        try in.waitForNone();
+        try in.expectNoFiles();
+    }
+}
+
+test "attach: a key reaches a playable core, and none reaches a watch-only one" {
+    if (is_windows) return error.SkipZigTest;
+    const flash = std.fmt.comptimePrint("\x1b[38;2;{d};{d};{d}m", .{ testcore.flash_rgb[0], testcore.flash_rgb[1], testcore.flash_rgb[2] });
+    for ([_]bool{ true, false }) |playable| {
+        var in: Instances = try .init();
+        defer in.deinit();
+        defer in.killAll();
+        const args: []const []const u8 = &.{ "--speed", "1", "--rom", rom, "--option", testcore.flash_key ++ "=on", "--playable" };
+        const id = try in.start(args[0 .. args.len - @intFromBool(!playable)]);
+        const leave_by: []const pty.Step = &.{
+            .{ .bytes = Keys.a_down, .log = first_picture },
+            .{ .bytes = Keys.a_up ++ Keys.space, .out = if (playable) flash else "watching" },
+            .{ .bytes = Keys.typed('q'), .out = menu_shown },
+            .{ .bytes = Keys.typed('d'), .out = session_menu_shown },
+        };
+        var a: Attached = try .runIn(&in, &id, &.{ "--no-audio", "--keyboard", "kitty" }, &.{"COLORTERM=truecolor"}, leave_by);
+        defer a.deinit();
+        try a.expectEnd(0, "temui: detached from session ");
+        try testing.expectEqual(playable, std.mem.find(u8, a.r.out.items, flash) != null);
+        if (!playable) {
+            try testing.expect(std.mem.find(u8, a.r.out.items, "GAME") == null);
+            try testing.expect(std.mem.find(u8, a.r.out.items, "save state") == null);
+            try testing.expect(!(try info(&in, &id)).paused);
+        }
+    }
 }
 
 test "attach: with sound it plays the session's, or says why there is none" {

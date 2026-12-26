@@ -66,6 +66,7 @@ const usage_text =
     \\
     \\delay (POSIX):
     \\  --temui <path>      the temui to measure (default: the one built with this bench)
+    \\  --through <cmd>     play (default), or attach: a client of a detached session
     \\  --rounds <n>        runs without and with audio, in turn (default 5)
     \\  --presses <n>       key presses per run (default 100)
     \\
@@ -92,6 +93,7 @@ const Options = struct {
     waits: u32 = 500,
     presses: u32 = 100,
     temui: ?[:0]const u8 = null,
+    through: delay.Through = .play,
     interval_ms: f64 = 5,
     term_pids: [8]i32 = undefined,
     term_pid_count: usize = 0,
@@ -156,6 +158,8 @@ fn parse(args: []const [:0]const u8, err_buf: []u8) union(enum) { ok: Options, e
             if (o.presses == 0) return bad;
         } else if (std.mem.eql(u8, a, "--temui")) {
             o.temui = v;
+        } else if (std.mem.eql(u8, a, "--through")) {
+            o.through = std.meta.stringToEnum(delay.Through, v) orelse return bad;
         } else if (std.mem.eql(u8, a, "--interval-ms")) {
             o.interval_ms = std.fmt.parseFloat(f64, v) catch return bad;
             if (!(o.interval_ms > 0 and o.interval_ms <= 1000)) return bad;
@@ -251,7 +255,7 @@ pub fn main(init: std.process.Init) !u8 {
         defer if (file) |f| f.close(io);
         var buf: [1024]u8 = undefined;
         var fw: ?Io.File.Writer = if (file) |f| f.writer(io, &buf) else null;
-        delay.run(gpa, io, .{ .temui = opts.temui, .rounds = opts.rounds, .presses = opts.presses }, stdout, if (fw) |*w| &w.interface else null) catch |err| {
+        delay.run(gpa, io, .{ .temui = opts.temui, .through = opts.through, .rounds = opts.rounds, .presses = opts.presses }, stdout, if (fw) |*w| &w.interface else null) catch |err| {
             try stdout.flush();
             try stderr.print("temui-bench: delay: {t} (see the log)\n", .{err});
             try stderr.flush();
@@ -488,6 +492,9 @@ test "parse: modes, options and errors" {
     const e = parse(&.{ "delay", "--presses", "20", "--temui", "/x/temui" }, &buf).ok;
     try testing.expectEqual(20, e.presses);
     try testing.expectEqualStrings("/x/temui", e.temui.?);
+    try testing.expectEqual(delay.Through.play, e.through);
+    try testing.expectEqual(delay.Through.attach, parse(&.{ "delay", "--through", "attach" }, &buf).ok.through);
+    try testing.expect(parse(&.{ "delay", "--through", "run" }, &buf) == .err);
 
     try testing.expect(parse(&.{}, &buf) == .err);
     try testing.expect(parse(&.{ "delay", "--presses", "0" }, &buf) == .err);

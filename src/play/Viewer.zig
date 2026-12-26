@@ -108,7 +108,7 @@ const Layers = struct {
 
 const menu_line_len = 48;
 comptime {
-    for (Modes.all_items ++ Modes.framerate_items ++ Modes.audio_items ++ Modes.state_items ++ Modes.quit_items_browser) |item| {
+    for (Modes.all_items ++ Modes.framerate_items ++ Modes.audio_items ++ Modes.state_items ++ Modes.quit_items_browser ++ Modes.session_items) |item| {
         std.debug.assert("k  ".len + item.label.len <= menu_line_len);
     }
 }
@@ -338,7 +338,7 @@ fn place(v: *Viewer, src: Source, image: Rect) Layers {
 
 pub fn update(v: *Viewer, src: Source, stats: *Stats, now: i96) !void {
     const new_frame = src.seq != v.presented_seq;
-    const dim_wanted = src.view.mode == .tui;
+    const dim_wanted = src.view.mode == .tui and !src.view.watching;
     const dim_changed = if (v.dimmed) |d| d != dim_wanted else false;
     var present = shouldPresent(.{
         .now = now,
@@ -441,7 +441,7 @@ fn drawStatus(v: *Viewer, w: *std.Io.Writer, src: Source, overflow: []const []co
     v.next_status_ns = now + status_period_ns;
     var tmp: [statusline.max_len]u8 = undefined;
     const row_text = statusline.format(&tmp, .{
-        .mode = .fromMode(src.view.mode),
+        .mode = if (src.view.watching) .watching else .fromMode(src.view.mode),
         .flag = src.view.flag,
         .leader = src.view.leader,
         .message = if (overflow.len > 0) overflow else if (src.view.notice) |*n| @as(*const [1][]const u8, n) else &.{},
@@ -683,6 +683,18 @@ test "TUI mode dims the picture, game mode restores it; a switch redraws a pause
     try testing.expectEqual(3, h.stats.totals.presented);
     try testing.expectEqual(@as(?bool, false), v.dimmed);
     try testing.expect(std.meta.eql(bright, h.screen.at(5, 20)));
+}
+
+test "watching: the picture isn't dimmed, and the status line says so" {
+    var h: Harness = .{};
+    defer h.deinit();
+    var v = try h.viewer(false);
+    defer v.deinit(&h.stats);
+    try v.update(viewSource(1, .{ .mode = .tui, .watching = true, .menu = null, .box = null }), &h.stats, 0);
+    _ = h.take();
+    try testing.expectEqual(@as(?bool, false), v.dimmed);
+    var buf: [512]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, h.row(&buf, 12), " watching  Space: menu"));
 }
 
 test "the bottom row is the status line's" {

@@ -487,6 +487,7 @@ test {
     _ = @import("client/Picture.zig");
     _ = @import("client/Sound.zig");
     _ = @import("client/Client.zig");
+    _ = @import("client/Player.zig");
     _ = App;
     _ = @import("control/sock.zig");
     _ = @import("control/rundir.zig");
