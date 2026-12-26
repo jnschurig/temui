@@ -67,6 +67,10 @@ pub const System = enum {
         };
     }
 
+    pub fn named(name: ?[]const u8) System {
+        return fromCatalog(std.meta.stringToEnum(catalog.System, name orelse return .retropad) orelse return .retropad);
+    }
+
     pub fn forRom(rom: []const u8, core_arg: []const u8) System {
         return if (catalog.placeRom(rom, core_arg)) |c| fromCatalog(c) else .retropad;
     }

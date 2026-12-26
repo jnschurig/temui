@@ -14,6 +14,7 @@ const detect_cmd = @import("detect_cmd.zig");
 const detect = @import("term/detect.zig");
 const play = @import("play.zig");
 const browse = @import("browse.zig");
+const App = @import("client/App.zig");
 const CoreContext = @import("cores/Context.zig");
 const core_commands = @import("cores/commands.zig");
 const core_resolve = @import("cores/resolve.zig");
@@ -123,7 +124,7 @@ fn runCommand(init: std.process.Init) !u8 {
     startup.logStartup(&started);
 
     startup.applyTo(&started, &opts);
-    if (opts.command == .play or opts.command == .browse)
+    if (opts.command == .play or opts.command == .attach or opts.command == .browse)
         opts.startup_notice = try startup.startupNotice(init.arena.allocator(), &started);
 
     const config_path = try config_load.resolvePath(init.arena.allocator(), .{ .explicit = opts.config_path, .env = env });
@@ -180,6 +181,13 @@ fn runCommand(init: std.process.Init) !u8 {
             };
             try stdout.writeAll(summary.buffered());
             break :blk 0;
+        },
+        .attach => blk: {
+            var diag: host.Diagnostic = .{};
+            break :blk App.attach(init.gpa, io, init.environ_map, &opts, stderr, &diag) catch |err| {
+                if (err == error.Interrupted) return 130;
+                return commandFailed(stderr, "attach", &diag, err);
+            };
         },
         .config => try config_command.run(io, init.gpa, init.arena.allocator(), &opts, .{
             .env = env,
@@ -478,9 +486,12 @@ test {
     _ = @import("client/Remote.zig");
     _ = @import("client/Picture.zig");
     _ = @import("client/Sound.zig");
+    _ = @import("client/Client.zig");
+    _ = App;
     _ = @import("control/sock.zig");
     _ = @import("control/rundir.zig");
     _ = @import("control/registry.zig");
+    _ = @import("control/pick.zig");
     _ = @import("control/LineBuf.zig");
     _ = @import("control/proto.zig");
     _ = @import("control/InputQueue.zig");

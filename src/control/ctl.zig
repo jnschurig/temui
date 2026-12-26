@@ -15,12 +15,14 @@ const localtime = @import("../saves/localtime.zig");
 const text = @import("../term/text.zig");
 const client = @import("client.zig");
 const ls = @import("ls.zig");
+const pick = @import("pick.zig");
 const proto = @import("proto.zig");
 const registry = @import("registry.zig");
 const rundir = @import("rundir.zig");
 const sock = @import("sock.zig");
 const frame_shm = @import("frame_shm.zig");
 const Interrupt = @import("Interrupt.zig");
+const Which = pick.Which;
 
 const timeout_s = 5;
 const timeout: Io.Duration = .fromSeconds(timeout_s);
@@ -452,21 +454,7 @@ const Run = struct {
     }
 
     fn find(r: *Run, entries: []const registry.Entry) !*const registry.Entry {
-        const ref = text.escaped(r.ctl.instance);
-        switch (try registry.resolve(r.arena, entries, r.ctl.instance)) {
-            .one => |e| return e,
-            .many => |many| {
-                try r.stderr.print("temui: '{f}' could be ", .{ref});
-                for (many, 0..) |e, i| try r.stderr.print("{s}{f}", .{ if (i > 0) " or " else "", Which{ .meta = &e.meta } });
-            },
-            .none => {
-                if (entries.len == 0) return r.fail("no instance '{f}': none are running", .{ref});
-                try r.stderr.print("temui: no instance '{f}'; running: ", .{ref});
-                for (entries, 0..) |*e, i| try r.stderr.print("{s}{f}", .{ if (i > 0) ", " else "", Which{ .meta = &e.meta } });
-            },
-        }
-        try r.stderr.writeByte('\n');
-        return error.Failed;
+        return try pick.one(r.arena, entries, r.ctl.instance, "instance", r.stderr) orelse error.Failed;
     }
 
     fn ask(r: *Run, c: *client.Conn, args: proto.Args) !?std.json.Value {
@@ -664,15 +652,6 @@ const Lines = struct {
             .closed => return false,
         };
         return true;
-    }
-};
-
-const Which = struct {
-    meta: *const registry.Metadata,
-
-    pub fn format(w: Which, out: *Io.Writer) Io.Writer.Error!void {
-        try out.writeAll(w.meta.id);
-        if (w.meta.name) |n| try out.print(" ({f})", .{text.escaped(n)});
     }
 };
 
@@ -1333,19 +1312,4 @@ test "ctl watch-ram: an instance that goes without an exit event" {
     }
     try w.end(1);
     try w.expect("0  00\n", "(bot) has ended, or closed the connection\n");
-}
-
-test "ctl: an ambiguous instance" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const meta: registry.Metadata = .{ .id = "abcdef", .name = "bot", .pid = 1, .kind = .run, .protocol = 1, .temui = "", .rom = "", .core = "", .started = 0, .socket = "" };
-    var other = meta;
-    other.id = "abcxyz";
-    other.name = null;
-    const entries = [_]registry.Entry{ .{ .id = "abcdef".*, .meta = meta }, .{ .id = "abcxyz".*, .meta = other } };
-    var buf: [256]u8 = undefined;
-    var w: Io.Writer = .fixed(&buf);
-    var r: Run = .{ .arena = arena.allocator(), .io = testing.io, .ctl = &.{ .instance = "abc" }, .stdout = undefined, .stderr = &w };
-    try testing.expectError(error.Failed, r.find(&entries));
-    try testing.expectEqualStrings("temui: 'abc' could be abcdef (bot) or abcxyz\n", w.buffered());
 }

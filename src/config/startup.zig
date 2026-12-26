@@ -138,7 +138,7 @@ pub fn resolve(io: Io, gpa: Allocator, arena: Allocator, opts: *const cli.Option
 }
 
 fn playsGames(c: cli.Command) bool {
-    return c == .play or c == .browse or c == .run;
+    return c == .play or c == .attach or c == .browse or c == .run;
 }
 
 fn fail(cfg: *Config, f: Failure) Result {
@@ -166,6 +166,7 @@ pub fn applyTo(s: *const Startup, opts: *cli.Options) void {
         .saves = cfg.saves,
     };
     opts.play.tuning = tuning;
+    opts.attach.tuning = tuning;
     const b = &opts.browse;
     b.tuning = tuning;
     b.buildbot_url = cfg.cores.buildbot_url;
@@ -479,7 +480,7 @@ test "applyTo: play and the browser get speed, present fps, sound buffer, mode k
         defer r.deinit();
         var opts = cli.parse(args).ok;
         applyTo(&r, &opts);
-        for ([_]cli.Tuning{ opts.play.tuning, opts.browse.tuning }) |t| {
+        for ([_]cli.Tuning{ opts.play.tuning, opts.attach.tuning, opts.browse.tuning }) |t| {
             try testing.expect(t.speed.eql(.{ .x = 2 }));
             try testing.expectEqual(@as(?f64, 60.1), t.present_fps.of(.snes));
             try testing.expectEqual(@as(?f64, 30), t.present_fps.of(.nes));

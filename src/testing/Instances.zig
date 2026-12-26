@@ -123,7 +123,9 @@ const Command = struct {
         try c.argv.appendSlice(gpa, args);
         const drives = std.mem.eql(u8, args[0], "ls") or
             (std.mem.eql(u8, args[0], "ctl") and !(args.len > 1 and std.mem.eql(u8, args[1], "spawn")));
-        if (!drives) try c.argv.appendSlice(gpa, &.{ "--core", o.test_core_path, "--no-config", "--log-file", c.log_path });
+        const attaches = std.mem.eql(u8, args[0], "attach");
+        if (!drives and !attaches) try c.argv.appendSlice(gpa, &.{ "--core", o.test_core_path });
+        if (!drives) try c.argv.appendSlice(gpa, &.{ "--no-config", "--log-file", c.log_path });
         try c.environ.put("TEMUI_RUNTIME_DIR", in.path);
         if (is_windows) {
             const root = try testing.environ.getAlloc(gpa, "SystemRoot");

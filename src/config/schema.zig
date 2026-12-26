@@ -46,6 +46,11 @@ pub const Key = struct {
     pub fn usedByRun(k: Key, playable: bool) bool {
         return k.all_commands or k.run_too or (playable and std.mem.eql(u8, k.section(), "saves"));
     }
+
+    pub fn usedByAttach(k: Key) bool {
+        for ([_][]const u8{ "emulation", "saves", "roms", "cores" }) |of_the_session| if (std.mem.eql(u8, k.section(), of_the_session)) return false;
+        return true;
+    }
 };
 
 const Fail = error{ Invalid, OutOfMemory };

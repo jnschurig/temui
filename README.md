@@ -380,13 +380,20 @@ temui run --headless --core snes9x --rom game.sfc --frames 600 \
 
 While it runs it listens on a control socket in a per-user runtime directory (`--name` gives it a name there, `--paused` starts it before the first frame, `--no-server` turns this off). Without a usable runtime directory it warns and runs on; a name that another live instance has is an error.
 
+`temui attach <session>` shows a running instance in the current terminal, with its sound; `temui ls` lists them, and `<session>` is an id, the start of one, a name or a pid. It changes nothing about the game: a paused one stays paused. `--fps N` limits how often it draws. Ctrl-C twice closes it, and the game goes on. The keys don't reach the game yet.
+
+```sh
+temui run --headless --detach --playable --name mine --rom game.sfc
+temui attach mine
+```
+
 By default it saves nothing. `--persist <name|dir>` (or `TEMUI_PERSIST`) gives it saves of its own, in a directory or in `runs/<name>` under the save directory: it loads and saves SRAM there, and writes a resume state when it ends. It resumes only with `--state resume`, so that runs start alike. `--state <state>` starts it in a save state, as for `play`; without `--persist` it finds yours by name, and never writes them.
 
 It prints one summary line (core name and version, frames run, final geometry, pixel format). `temui --help` lists every option. `zig build` also builds a small test core, `zig-out/lib/temui_test_libretro.{dylib,so}` (`zig-out/bin/temui_test_libretro.dll` on Windows), which runs with `--rom testdata/testcore.rom`.
 
 ## Detecting the terminal
 
-`temui detect` asks the terminal what it supports (kitty graphics and which of its transports work, truecolor, cell size) and prints the renderer temui would use: kitty graphics, half-block, or ASCII. `--json` prints the same as JSON. `--renderer kitty|halfblock|ascii|auto` overrides the choice (`detect` and `play` accept it).
+`temui detect` asks the terminal what it supports (kitty graphics and which of its transports work, truecolor, cell size) and prints the renderer temui would use: kitty graphics, half-block, or ASCII. `--json` prints the same as JSON. `--renderer kitty|halfblock|ascii|auto` overrides the choice (`detect`, `play` and `attach` accept it).
 
 ```sh
 temui detect

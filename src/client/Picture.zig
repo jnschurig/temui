@@ -37,6 +37,7 @@ pub const Around = struct {
     view: Modes.View,
     game: []const u8 = "",
     audio: Viewer.AudioStatus,
+    sound: ?stats_line.Audio = null,
     slots: *const [9]States.Slot = &no_slots,
 
     const no_slots: [9]States.Slot = @splat(.empty);
@@ -228,7 +229,7 @@ pub fn update(p: *Picture, r: *Remote, around: Around, now: i96) !void {
         .frame = p.frame,
         .seq = p.seq,
         .aspect = if (p.aspect) |a| @floatCast(a) else null,
-        .status = p.statusAt(status, now),
+        .status = p.statusAt(status, around.sound, now),
         .view = around.view,
         .game = around.game,
         .audio = around.audio,
@@ -236,7 +237,7 @@ pub fn update(p: *Picture, r: *Remote, around: Around, now: i96) !void {
     }, &p.stats, now);
 }
 
-fn statusAt(p: *const Picture, status: proto.Status, now: i96) stats_line.State {
+pub fn statusAt(p: *const Picture, status: proto.Status, sound: ?stats_line.Audio, now: i96) stats_line.State {
     var rates = p.stats.rates(now);
     rates.emulated_fps = status.stats.fps;
     return .{
@@ -244,6 +245,7 @@ fn statusAt(p: *const Picture, status: proto.Status, now: i96) stats_line.State 
         .speed = status.speed.value,
         .paused = status.paused,
         .rebases = status.stats.rebases,
+        .audio = sound,
     };
 }
 
