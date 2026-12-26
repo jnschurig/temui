@@ -13,7 +13,7 @@ const log = std.log.scoped(.client);
 
 const Player = @This();
 
-pub const Leave = enum { quit, end, detach };
+pub const Leave = enum { quit, end, end_for_all, detach };
 
 pub const Outcome = struct {
     leave: ?Leave = null,
@@ -118,6 +118,7 @@ pub fn apply(p: *Player, r: *Remote) Allocator.Error!Outcome {
         .recheck_keyboard => out.recheck_keyboard = true,
         .quit => out.leave = .quit,
         .end_session => out.leave = .end,
+        .end_for_all => out.leave = .end_for_all,
         .detach => out.leave = .detach,
         .state => |s| if (s != .read_slots) {
             out.unavailable = true;

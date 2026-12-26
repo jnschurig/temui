@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
 const client = @import("client.zig");
+const process = @import("process.zig");
 const proto = @import("proto.zig");
 const AutoSave = @import("../saves/AutoSave.zig");
 const registry = @import("registry.zig");
@@ -324,6 +325,20 @@ test "e2e: a run someone else watches is killed only by force" {
     _ = try owner.ok(.kill, .{ .force = true });
     for ([_]*Session{ &viewer, &owner }) |s| try testing.expectEqual(proto.Exit{ .reason = .kill, .frame = 3 }, try s.exit());
     try in.expectNone();
+}
+
+test "e2e: a process that is ended from outside leaves an entry that the next look sweeps" {
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const id = try in.start(&.{ "--rom", rom, "--paused" });
+    var dir = try Io.Dir.cwd().openDir(testing.io, in.path, .{ .iterate = true });
+    defer dir.close(testing.io);
+    try testing.expect(try registry.isLive(testing.allocator, testing.io, dir, id, wait.default_timeout));
+    try process.end(try pidOf(&in, &id));
+    const d: wait.Deadline = .start(testing.io, "the process to end");
+    while (try registry.isLive(testing.allocator, testing.io, dir, id, wait.default_timeout)) try d.tick();
+    try in.expectNoFiles();
 }
 
 fn waitForButtons(s: *Session, want: u16) !void {

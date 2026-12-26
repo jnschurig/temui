@@ -174,6 +174,15 @@ pub fn listWithin(gpa: Allocator, io: Io, dir: Io.Dir, timeout: Io.Duration) !Li
     return .{ .arena = arena, .entries = entries.items };
 }
 
+pub fn isLive(gpa: Allocator, io: Io, dir: Io.Dir, id: Id, timeout: Io.Duration) !bool {
+    const guard: Guard = try .acquire(io, dir, timeout);
+    defer guard.release();
+    var live = try sweep(gpa, io, dir);
+    defer live.deinit(gpa);
+    for (live.items) |l| if (std.mem.eql(u8, &l, &id)) return true;
+    return false;
+}
+
 fn readEntry(arena: Allocator, io: Io, dir: Io.Dir, id: Id) !?Entry {
     const name = nameOf(id, .json);
     const bytes = dir.readFileAlloc(io, &name, arena, .limited(max_metadata)) catch |err| switch (err) {
@@ -372,6 +381,23 @@ fn expectLive(dir: Io.Dir, want: usize) !void {
     var l = try list(testing.allocator, testing.io, dir);
     defer l.deinit();
     try testing.expectEqual(want, l.entries.len);
+}
+
+test "isLive: while the lock is held, and one that was abandoned is swept" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const lv = logs.quiet();
+    defer logs.restore(lv);
+    var c = try claim(testing.allocator, testing.io, tmp.dir, null);
+    try c.publish(testing.allocator, testMeta(&c, null));
+    try testing.expect(try isLive(testing.allocator, testing.io, tmp.dir, c.id, .zero));
+    try testing.expect(!try isLive(testing.allocator, testing.io, tmp.dir, "zzzzzz".*, .zero));
+    abandon(&c);
+    try testing.expect(!try isLive(testing.allocator, testing.io, tmp.dir, c.id, .zero));
+    try testing.expect(!exists(tmp.dir, &c.fileName(.lock)) and !exists(tmp.dir, &c.fileName(.json)));
+    const guard: Guard = try .acquire(testing.io, tmp.dir, .zero);
+    defer guard.release();
+    try testing.expectError(error.RegistryBusy, isLive(testing.allocator, testing.io, tmp.dir, c.id, .zero));
 }
 
 test "an entry is listed from publish to release" {

@@ -482,6 +482,7 @@ test {
     _ = @import("play/Modes.zig");
     _ = @import("play/stdio.zig");
     _ = @import("play/Events.zig");
+    _ = @import("client/Farewell.zig");
     _ = @import("client/Link.zig");
     _ = @import("client/Remote.zig");
     _ = @import("client/Picture.zig");
@@ -506,6 +507,7 @@ test {
     _ = @import("control/client.zig");
     _ = @import("control/Sync.zig");
     _ = @import("control/e2e_test.zig");
+    _ = @import("control/process.zig");
     _ = ls;
     _ = ctl;
     _ = detach;

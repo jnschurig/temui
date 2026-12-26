@@ -12,6 +12,7 @@ const session = @import("../term/session.zig");
 const text = @import("../term/text.zig");
 const state = @import("../state.zig");
 const pick = @import("../control/pick.zig");
+const process = @import("../control/process.zig");
 const proto = @import("../control/proto.zig");
 const registry = @import("../control/registry.zig");
 const rundir = @import("../control/rundir.zig");
@@ -21,6 +22,7 @@ const Viewer = @import("../play/Viewer.zig");
 const stats_line = @import("../play/stats_line.zig");
 const stdio = @import("../play/stdio.zig");
 const Client = @import("Client.zig");
+const Farewell = @import("Farewell.zig");
 const Link = @import("Link.zig");
 const Player = @import("Player.zig");
 
@@ -31,25 +33,42 @@ const App = @This();
 
 const connect_timeout_s = 5;
 const max_notice = 512;
+const last_words: Io.Duration = .fromMilliseconds(500);
+const gone_within: Io.Duration = .fromSeconds(2);
+const poll: Io.Duration = .fromMilliseconds(5);
 
 term: *Terminal,
 store: *state.Store,
 client: *Client,
 player: Player,
-leaving: ?Leaving = null,
+gpa: Allocator,
+io: Io,
+dir: Io.Dir,
+meta: *const registry.Metadata,
+leaving: ?Farewell = null,
 clock: time.Clock,
 diag: *host.Diagnostic,
 next_log: i96,
 notice: [max_notice]u8 = undefined,
 
-const Leaving = struct { how: Player.Leave, ticket: Link.Ticket };
-
 const Closed = union(enum) {
     ended: Link.End,
-    silently,
+    as_asked,
+    terminal_gone,
     detached,
     others_stay: u32,
     still_saving,
+    stopped,
+    told_to_stop,
+    unanswered,
+
+    fn sessionIsOver(c: Closed) bool {
+        return switch (c) {
+            .as_asked, .stopped => true,
+            .ended => |end| end == .exit or end == .lost,
+            else => false,
+        };
+    }
 };
 
 pub fn attach(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, opts: *const cli.Options, stderr: *Io.Writer, diag: *host.Diagnostic) !u8 {
@@ -72,10 +91,11 @@ pub fn attach(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, opts:
         .{ .ended = .other_protocol }
     else
         try show(gpa, arena, io, env, &entry.meta, dir.dir, opts, diag);
+    if (closed.sessionIsOver()) waitUntilGone(gpa, io, dir.dir, entry.id);
     const which: pick.Which = .{ .meta = &entry.meta };
     const end = switch (closed) {
         .ended => |end| end,
-        .silently => return 0,
+        .as_asked, .terminal_gone => return 0,
         .detached => {
             try stderr.print("temui: detached from session {f}; it keeps running\n", .{which});
             return 0;
@@ -88,11 +108,31 @@ pub fn attach(gpa: Allocator, io: Io, env: *const std.process.Environ.Map, opts:
             try stderr.print("temui: session {f} is still saving\n", .{which});
             return 0;
         },
+        .stopped => {
+            try stderr.print("temui: session {f} didn't answer, so it was stopped; what it hadn't saved is lost\n", .{which});
+            return 1;
+        },
+        .told_to_stop => {
+            try stderr.print("temui: session {f} hasn't answered; it was told to stop\n", .{which});
+            return 1;
+        },
+        .unanswered => {
+            try stderr.print("temui: session {f} hasn't answered, so it may still be running\n", .{which});
+            return 1;
+        },
     };
     const ending: Ending = .{ .meta = &entry.meta, .end = end };
     if (ending.code() == 0) log.info("{f}", .{ending}) else log.err("{f}", .{ending});
     try stderr.print("temui: {f}\n", .{ending});
     return ending.code();
+}
+
+fn waitUntilGone(gpa: Allocator, io: Io, dir: Io.Dir, id: registry.Id) void {
+    const give_up = Io.Clock.awake.now(io).addDuration(gone_within);
+    while (registry.isLive(gpa, io, dir, id, .zero) catch |err| err == error.RegistryBusy) {
+        if (Io.Clock.awake.now(io).nanoseconds >= give_up.nanoseconds) return log.warn("session {s} still has its entry", .{id});
+        io.sleep(poll, .awake) catch return;
+    }
 }
 
 fn show(
@@ -146,6 +186,10 @@ fn show(
     defer client.deinit();
 
     var a: App = .{
+        .gpa = gpa,
+        .io = io,
+        .dir = dir,
+        .meta = meta,
         .term = &term,
         .store = &store,
         .client = &client,
@@ -155,11 +199,13 @@ fn show(
         .next_log = clock.now(),
     };
     if (opts.startup_notice.len > 0) a.player.modes.showNotice(opts.startup_notice, clock.now());
-    return a.run() catch |err| {
+    const closed = a.run() catch |err| closed: {
         if (!session.endRequested()) return err;
         log.info("{t}: the terminal is gone, or a termination signal came", .{err});
-        return .silently;
+        break :closed .terminal_gone;
     };
+    if (closed == .terminal_gone) a.leaveAtOnce();
+    return closed;
 }
 
 fn writeTerminal(_: ?*anyopaque, bytes: []const u8) error{WriteFailed}!void {
@@ -170,18 +216,19 @@ fn run(a: *App) !Closed {
     while (true) {
         if (session.terminationRequested()) {
             log.info("termination signal; closing", .{});
-            return .silently;
+            return .terminal_gone;
         }
         const now = a.clock.now();
         while (try a.client.next(now)) |e| {
             a.player.take(&a.client.remote, e);
             switch (e) {
-                .status => |s| if (s.notice) |n| a.showNotice(n, now),
+                .status => |s| if (a.leaving == null) if (s.notice) |n| a.showNotice(n, now),
                 .reply => |reply| if (a.answered(reply, now)) |closed| return closed,
-                .ended => |end| return if (a.leaving != null and end == .exit and end.exit.reason != .@"error") .silently else .{ .ended = end },
+                .ended => |end| return a.over(end),
                 else => {},
             }
         }
+        if (try a.keepWaiting(now)) |closed| return closed;
         a.client.update(a.player.modes.view(), now) catch |err| {
             a.diag.set("drawing failed: {t}", .{err});
             return err;
@@ -190,7 +237,7 @@ fn run(a: *App) !Closed {
         a.logStats(now);
         a.store.tick(now);
 
-        const wake = try a.wait() orelse return .silently;
+        const wake = try a.wait() orelse return .terminal_gone;
         if (wake.link) a.client.remote.link.service(a.clock.now());
         if (wake.resized) try a.resize();
         const t = a.clock.now();
@@ -205,6 +252,7 @@ fn wait(a: *App) !?Events.Wake {
     var deadline = time.earliest(a.client.nextDeadline(now), a.player.modes.nextDeadline());
     deadline = time.earliest(deadline, a.store.deadline());
     deadline = time.earliest(deadline, a.next_log);
+    if (a.leaving) |*l| deadline = time.earliest(deadline, l.nextDeadline());
     if (!is_windows) deadline = time.earliest(deadline, a.term.decoder.deadline());
     a.term.events.opts.link = &a.client.remote.link;
     try a.term.armWatchdog(a.diag);
@@ -242,7 +290,7 @@ fn key(a: *App, in: keys.Input, t: i96) !?Closed {
     if (a.leaving != null) {
         if (in != .key or !in.key.isCtrlC() or in.key.kind != .press) return null;
         log.info("Ctrl-C: not waiting for the session any longer", .{});
-        return .still_saving;
+        return a.stopWaiting();
     }
     return a.act(try a.player.handle(&a.client.remote, in, t), t);
 }
@@ -254,36 +302,128 @@ fn act(a: *App, o: Player.Outcome, t: i96) !?Closed {
     if (o.redraw) v.statusChanged();
     if (o.recheck_keyboard and !is_windows) a.term.recheckKeyboard(t);
     if (o.unavailable) a.showNotice("Not available in 'attach' yet", t);
-    return if (o.leave) |how| a.startLeaving(how) else null;
+    return if (o.leave) |how| a.startLeaving(how, t) else null;
 }
 
-fn startLeaving(a: *App, how: Player.Leave) !?Closed {
+fn startLeaving(a: *App, how: Player.Leave, now: i96) !?Closed {
     const r = &a.client.remote;
-    if (!r.joined and how != .end) return if (how == .detach) .detached else .silently;
+    const ends_by_kill = how == .end or how == .end_for_all;
+    if (!r.joined and !ends_by_kill) return .detached;
     const ticket = r.ask(switch (how) {
         .quit => .{ .leave = .{ .end = true } },
         .detach => .{ .leave = .{ .end = false } },
         .end => .{ .kill = .{} },
+        .end_for_all => .{ .kill = .{ .force = true } },
     }) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        error.Unsupported => return .silently,
+        error.Unsupported => return .detached,
     };
-    a.leaving = .{ .how = how, .ticket = ticket };
+    a.leaving = .init(how, ticket, now);
     return null;
+}
+
+fn over(a: *const App, end: Link.End) Closed {
+    const l = a.leaving orelse return .{ .ended = end };
+    if (end == .exit and end.exit.reason != .@"error") return .as_asked;
+    return if (l.stopped and end == .lost) .stopped else .{ .ended = end };
+}
+
+fn keepWaiting(a: *App, now: i96) !?Closed {
+    if (a.leaving == null) return null;
+    const l = &a.leaving.?;
+    switch (l.due(now)) {
+        .nothing => {},
+        .show => {
+            a.player.modes.holdNotice(l.text());
+            a.client.picture.viewer.statusChanged();
+        },
+        .stop => {
+            if (l.how == .detach) return .detached;
+            if (!a.mayStop()) return .unanswered;
+            a.stopSession() catch |err| switch (err) {
+                error.RegistryBusy => l.tryAgain(now),
+                else => return .unanswered,
+            };
+        },
+    }
+    return null;
+}
+
+fn mayStop(a: *const App) bool {
+    const l = a.leaving orelse return false;
+    if (l.how == .end_for_all) return true;
+    const r = &a.client.remote;
+    const alone = if (r.status) |s| s.clients <= 1 else false;
+    return r.joined and alone;
+}
+
+fn stopSession(a: *App) !void {
+    const id = a.meta.id;
+    if (!try registry.isLive(a.gpa, a.io, a.dir, id[0..registry.id_len].*, .zero)) return a.leaving.?.tryAgain(a.clock.now());
+    log.warn("session {s} doesn't answer; stopping its process, {d}", .{ id, a.meta.pid });
+    process.end(a.meta.pid) catch |err| {
+        log.warn("cannot stop process {d}: {t}", .{ a.meta.pid, err });
+        return err;
+    };
+    a.leaving.?.stop();
+}
+
+fn stopWaiting(a: *App) Closed {
+    const l = a.leaving.?;
+    if (l.answered) return .still_saving;
+    if (l.how == .detach) return .detached;
+    if (l.stopped) return .told_to_stop;
+    return if (a.stopIfGraceful()) .told_to_stop else .unanswered;
+}
+
+fn stopIfGraceful(a: *App) bool {
+    if (!process.ends_gracefully or !a.mayStop()) return false;
+    a.stopSession() catch return false;
+    return true;
+}
+
+fn leaveAtOnce(a: *App) void {
+    const r = &a.client.remote;
+    if (a.leaving == null) {
+        if (!r.joined) return;
+        const ticket = r.ask(.{ .leave = .{ .end = true } }) catch return;
+        a.leaving = .init(.quit, ticket, a.clock.now());
+    }
+    const l = &a.leaving.?;
+    if (!l.unanswered() or l.how == .detach and r.link.unsent() == 0) return;
+    const give_up = a.clock.now() + last_words.nanoseconds;
+    while (a.clock.now() < give_up) {
+        r.link.service(a.clock.now());
+        while (r.next() catch return) |e| switch (e) {
+            .ended => return,
+            .reply => |reply| if (reply.ticket == l.ticket) return log.info("the session heard that this client leaves", .{}),
+            else => {},
+        };
+        a.io.sleep(poll, .awake) catch break;
+    }
+    if (l.how != .detach) _ = a.stopIfGraceful();
 }
 
 fn answered(a: *App, reply: Link.Reply, now: i96) ?Closed {
     if (a.leaving) |l| if (l.ticket == reply.ticket) switch (reply.result) {
         .ok => |ok| {
-            if (ok != .leave or ok.leave.ended) return null;
+            if (ok != .leave or ok.leave.ended) {
+                a.leaving.?.answer();
+                return null;
+            }
             return if (l.how == .detach) .detached else .{ .others_stay = ok.leave.clients };
         },
         .failed => |f| {
-            if (l.how != .end) {
+            if (l.how == .quit or l.how == .detach) {
                 log.warn("the session refused to let this client leave: {s}", .{f.message});
-                return .silently;
+                return .detached;
             }
             a.leaving = null;
+            a.player.modes.holdNotice(null);
+            if (f.known() == .in_use) {
+                a.player.modes.askEndForAll(f.viewers orelse 1, &a.player.fx);
+                return null;
+            }
         },
     };
     const f = switch (reply.result) {
@@ -620,6 +760,205 @@ test "attach: Ctrl-C twice and Space q q end the session with its last client" {
     }
 }
 
+const quiet_kitty: []const [:0]const u8 = &.{ "--no-audio", "--keyboard", "kitty" };
+
+fn sessionMenuThen(comptime last: []const u8) [3]pty.Step {
+    return .{
+        .{ .bytes = Keys.space, .log = first_picture },
+        .{ .bytes = Keys.typed('q'), .out = menu_shown },
+        .{ .bytes = last, .out = session_menu_shown },
+    };
+}
+
+fn isListed(in: *const Instances, id: *const registry.Id) !bool {
+    var l = try in.list();
+    defer l.deinit();
+    for (l.entries) |*e| if (std.mem.eql(u8, &e.id, id)) return true;
+    return false;
+}
+
+fn waitUntilUnlisted(in: *const Instances, id: *const registry.Id) !void {
+    const d: Deadline = .start(testing.io, "the session to end");
+    while (try isListed(in, id)) try d.tick();
+}
+
+fn expectRunsOn(in: *const Instances, id: *const registry.Id) !void {
+    const before = (try info(in, id)).frame;
+    const d: Deadline = .start(testing.io, "the session to run on");
+    while ((try info(in, id)).frame <= before) try d.tick();
+}
+
+test "attach: each way of leaving ends the attached session only, or none" {
+    if (is_windows) return error.SkipZigTest;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const other = try in.start(&.{ "--playable", "--speed", "1", "--rom", rom });
+    const Way = struct {
+        name: []const u8,
+        script: []const pty.Step,
+        exit: union(enum) { code: u8, signal: std.posix.SIG, any },
+        ends: bool,
+    };
+    const ways = [_]Way{
+        .{ .name = "q q", .script = &sessionMenuThen(Keys.typed('q')), .exit = .{ .code = 0 }, .ends = true },
+        .{ .name = "q x", .script = &sessionMenuThen(Keys.typed('x')), .exit = .{ .code = 0 }, .ends = true },
+        .{ .name = "q d", .script = &sessionMenuThen(Keys.typed('d')), .exit = .{ .code = 0 }, .ends = false },
+        .{ .name = "SIGTERM", .script = &.{.{ .bytes = "", .log = first_picture, .signal = .TERM }}, .exit = .{ .signal = .TERM }, .ends = true },
+        .{ .name = "closed window", .script = &.{.{ .bytes = "", .log = first_picture, .hangup = .with_sighup }}, .exit = .any, .ends = true },
+        .{ .name = "closed window, no SIGHUP", .script = &.{.{ .bytes = "", .log = first_picture, .hangup = .without_sighup }}, .exit = .any, .ends = true },
+        .{ .name = "SIGKILL", .script = &.{.{ .bytes = "", .log = first_picture, .signal = .KILL }}, .exit = .{ .signal = .KILL }, .ends = false },
+    };
+    for (ways) |way| {
+        errdefer std.debug.print("leaving by {s}\n", .{way.name});
+        const id = try in.start(&.{ "--playable", "--speed", "1", "--rom", rom });
+        var a: Attached = try .run(&in, &id, quiet_kitty, way.script);
+        defer a.deinit();
+        switch (way.exit) {
+            .code => |code| try a.r.expectExit(code),
+            .signal => |sig| try testing.expect(std.posix.W.IFSIGNALED(a.r.status) and std.posix.W.TERMSIG(a.r.status) == sig),
+            .any => {},
+        }
+        if (way.ends) {
+            if (way.exit == .code) try testing.expect(!try isListed(&in, &id)) else try waitUntilUnlisted(&in, &id);
+        } else try expectRunsOn(&in, &id);
+        try expectRunsOn(&in, &other);
+    }
+    in.killAll();
+    try in.waitForNone();
+    try in.expectNoFiles();
+}
+
+const SlowEnd = struct {
+    in: *const Instances,
+    lock: ?Io.File = null,
+
+    fn hold(ctx: *const anyopaque) anyerror!void {
+        const s: *SlowEnd = @ptrCast(@alignCast(@constCast(ctx)));
+        var dir = try Io.Dir.cwd().openDir(testing.io, s.in.path, .{});
+        defer dir.close(testing.io);
+        s.lock = try dir.createFile(testing.io, registry.guard_name, .{ .truncate = false, .lock = .exclusive });
+    }
+
+    fn release(ctx: *const anyopaque) anyerror!void {
+        const s: *SlowEnd = @ptrCast(@alignCast(@constCast(ctx)));
+        s.letGo();
+    }
+
+    fn letGo(s: *SlowEnd) void {
+        if (s.lock) |f| f.close(testing.io);
+        s.lock = null;
+    }
+};
+
+test "attach: a session that is slow to save is waited for; Ctrl-C stops the waiting, not the saving" {
+    if (is_windows) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |patient| {
+        var in: Instances = try .init();
+        defer in.deinit();
+        defer in.killAll();
+        const saves = try Io.Dir.path.join(testing.allocator, &.{ Io.Dir.path.dirname(in.path).?, "saves" });
+        defer testing.allocator.free(saves);
+        const id = try in.start(&.{ "--playable", "--rom", rom, "--saves.dir", saves });
+        var slow: SlowEnd = .{ .in = &in };
+        defer slow.letGo();
+        const last: pty.Step = if (patient)
+            .{ .bytes = "", .out = "Saving", .act = .{ .ctx = &slow, .func = SlowEnd.release } }
+        else
+            .{ .bytes = "\x1b[99;5u", .out = "Saving" };
+        var a: Attached = try .run(&in, &id, quiet_kitty, &.{
+            .{ .bytes = Keys.space, .log = first_picture, .act = .{ .ctx = &slow, .func = SlowEnd.hold } },
+            .{ .bytes = Keys.typed('q'), .out = menu_shown },
+            .{ .bytes = Keys.typed('q'), .out = session_menu_shown },
+            last,
+        });
+        defer a.deinit();
+        if (patient) try a.r.expectExit(0) else try a.expectEnd(0, " is still saving");
+        slow.letGo();
+        if (patient) try in.expectNone() else try in.waitForNone();
+        try in.expectNoFiles();
+        try in.tmp.dir.access(testing.io, "saves/saves/other/testcore.srm", .{});
+        try in.tmp.dir.access(testing.io, "saves/states/other/testcore/resume.state", .{});
+    }
+}
+
+const Hang = struct {
+    in: *const Instances,
+
+    fn do(ctx: *const anyopaque) anyerror!void {
+        const h: *const Hang = @ptrCast(@alignCast(ctx));
+        try h.in.expectCtl(&.{"resume"}, 0, "");
+        const d: Deadline = .start(testing.io, "the core to hang");
+        while (true) : (try d.tick()) {
+            const session_log = try h.in.tmp.dir.readFileAlloc(testing.io, "temui.log", testing.allocator, .limited(4 << 20));
+            defer testing.allocator.free(session_log);
+            if (std.mem.find(u8, session_log, "hanging after 30 frames") != null) return;
+        }
+    }
+};
+
+test "attach: a session whose core is stuck is stopped, however its only client leaves" {
+    if (is_windows) return error.SkipZigTest;
+    for ([_]enum { menu, impatient, sigterm }{ .menu, .impatient, .sigterm }) |by| {
+        var in: Instances = try .init();
+        defer in.deinit();
+        defer in.killAll();
+        const id = try in.start(&.{ "--playable", "--paused", "--rom", rom, "--option", testcore.hang_key ++ "=30" });
+        try in.expectCtl(&.{ "step", "1" }, 0, "frame 1");
+        const hang: Hang = .{ .in = &in };
+        const stuck: pty.Act = .{ .ctx = &hang, .func = Hang.do };
+        const menu = [_]pty.Step{
+            .{ .bytes = "", .log = first_picture, .act = stuck },
+            .{ .bytes = Keys.space },
+            .{ .bytes = Keys.typed('q'), .out = menu_shown },
+            .{ .bytes = Keys.typed('q'), .out = session_menu_shown },
+            .{ .bytes = "\x1b[99;5u", .out = "Waiting for the session" },
+        };
+        var a: Attached = try .run(&in, &id, quiet_kitty, switch (by) {
+            .menu => menu[0..4],
+            .impatient => &menu,
+            .sigterm => &.{ menu[0], .{ .bytes = "", .signal = .TERM } },
+        });
+        defer a.deinit();
+        switch (by) {
+            .menu => try a.expectEnd(1, " didn't answer, so it was stopped; what it hadn't saved is lost"),
+            .impatient => try a.expectEnd(1, " hasn't answered; it was told to stop"),
+            .sigterm => {},
+        }
+        if (by == .menu) try in.expectNoFiles();
+        try in.waitForNone();
+        try in.expectNoFiles();
+    }
+}
+
+test "attach: ending a session that others show asks first; Esc cancels, Enter ends it for all" {
+    if (is_windows) return error.SkipZigTest;
+    var in: Instances = try .init();
+    defer in.deinit();
+    defer in.killAll();
+    const id = try in.start(&.{ "--playable", "--rom", rom });
+    const socket = try in.waitForOne();
+    defer testing.allocator.free(socket);
+    var other = try @import("../testing/ControlClient.zig").remote(socket);
+    defer other.close();
+    try other.send("{\"id\":1,\"cmd\":\"join\"}\n");
+    const asks = "1 other client shows this session";
+    const again = sessionMenuThen(Keys.typed('x'));
+    var a: Attached = try .run(&in, &id, quiet_kitty, &(sessionMenuThen(Keys.typed('x')) ++ [_]pty.Step{
+        .{ .bytes = Keys.esc, .out = asks },
+        .{ .bytes = Keys.space, .log = "the session goes on" },
+        again[1],
+        again[2],
+        .{ .bytes = "\x1b[13u", .out = asks },
+    }));
+    defer a.deinit();
+    try a.r.expectExit(0);
+    var told = false;
+    while (other.line() catch null) |l| told = told or std.mem.find(u8, l, "\"event\":\"exit\"") != null;
+    try testing.expect(told);
+    try in.expectNone();
+}
+
 test "attach: a key reaches a playable core, and none reaches a watch-only one" {
     if (is_windows) return error.SkipZigTest;
     const flash = std.fmt.comptimePrint("\x1b[38;2;{d};{d};{d}m", .{ testcore.flash_rgb[0], testcore.flash_rgb[1], testcore.flash_rgb[2] });
@@ -631,7 +970,7 @@ test "attach: a key reaches a playable core, and none reaches a watch-only one" 
         const id = try in.start(args[0 .. args.len - @intFromBool(!playable)]);
         const leave_by: []const pty.Step = &.{
             .{ .bytes = Keys.a_down, .log = first_picture },
-            .{ .bytes = Keys.a_up ++ Keys.space, .out = if (playable) flash else "watching" },
+            .{ .bytes = Keys.a_up ++ Keys.space, .out = if (playable) flash else null, .log = if (playable) null else "info(client): stats: " },
             .{ .bytes = Keys.typed('q'), .out = menu_shown },
             .{ .bytes = Keys.typed('d'), .out = session_menu_shown },
         };
@@ -640,6 +979,7 @@ test "attach: a key reaches a playable core, and none reaches a watch-only one" 
         try a.expectEnd(0, "temui: detached from session ");
         try testing.expectEqual(playable, std.mem.find(u8, a.r.out.items, flash) != null);
         if (!playable) {
+            try testing.expect(std.mem.find(u8, a.r.out.items, "watching") != null);
             try testing.expect(std.mem.find(u8, a.r.out.items, "GAME") == null);
             try testing.expect(std.mem.find(u8, a.r.out.items, "save state") == null);
             try testing.expect(!(try info(&in, &id)).paused);

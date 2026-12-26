@@ -558,7 +558,7 @@ pub fn applyEffects(g: *Game, fx: *Modes.Effects, t: i96) Outcome {
         .open_browser => out.open_browser = true,
         .close_game => out.close_game = true,
         .open_controls => out.open_controls = true,
-        .set_mode, .can_play, .end_session, .detach => unreachable,
+        .set_mode, .can_play, .end_session, .end_for_all, .detach => unreachable,
     };
     return out;
 }

@@ -41,7 +41,7 @@ pub const Config = struct {
 const default_mapping = map.System.retropad.defaults();
 
 const Mode = common.Mode;
-const Modal = enum { none, reset_prompt, input_lost };
+const Modal = enum { none, reset_prompt, end_prompt, input_lost };
 const Transient = struct {
     kind: enum { ctrl_c, game_disabled },
     until: i96,
@@ -62,6 +62,7 @@ pub const Effect = union(enum) {
     set_mode: SetMode,
     can_play: bool,
     end_session,
+    end_for_all,
     detach,
     open_controls,
     audio: AudioCmd,
@@ -222,15 +223,15 @@ held_pause: bool = false,
 menu_open: ?Menu = null,
 modal: Modal = .none,
 transient: ?Transient = null,
-notice: ?struct { text: []const u8, until: i96 } = null,
+notice: ?struct { text: []const u8, until: ?i96 } = null,
 held: [max_held]keys.Key = undefined,
 held_len: usize = 0,
 hold: FixedHold = .{},
 sent: [map.max_controllers]host.Buttons = @splat(@splat(false)),
 rechecking: bool = false,
 watching: bool = false,
-reset_buf: [160]u8 = undefined,
-reset_lines: [2][]const u8 = undefined,
+prompt_buf: [160]u8 = undefined,
+prompt_lines: [2][]const u8 = undefined,
 
 pub fn init(config: Config) Modes {
     var m: Modes = .{ .config = config, .path = config.path, .held_pause = config.paused };
@@ -312,6 +313,17 @@ pub fn showNotice(m: *Modes, text: []const u8, now: i96) void {
     m.notice = .{ .text = text, .until = now + status_notice_ns };
 }
 
+pub fn holdNotice(m: *Modes, text: ?[]const u8) void {
+    m.notice = if (text) |t| .{ .text = t, .until = null } else null;
+}
+
+pub fn askEndForAll(m: *Modes, others: u32, out: *Effects) void {
+    var w: std.Io.Writer = .fixed(&m.prompt_buf);
+    w.print("{d} other client{s} this session. End it for everyone?", .{ others, if (others == 1) " shows" else "s show" }) catch unreachable;
+    m.prompt_lines = .{ w.buffered(), common.confirm_hint };
+    m.openModal(.end_prompt, out);
+}
+
 pub fn pausedOutside(m: *Modes, paused: bool, out: *Effects) void {
     m.held_pause = paused;
     log.info("{s} from outside", .{if (paused) "paused" else "resumed"});
@@ -323,7 +335,7 @@ pub fn tick(m: *Modes, now: i96, out: *Effects) void {
         m.transient = null;
         out.push(.layers_changed);
     };
-    if (m.notice) |n| if (now >= n.until) {
+    if (m.notice) |n| if (n.until) |until| if (now >= until) {
         m.notice = null;
         out.push(.layers_changed);
     };
@@ -343,7 +355,7 @@ pub fn nextDeadline(m: *const Modes) ?i96 {
 
 pub fn view(m: *const Modes) View {
     const box: ?Box = switch (m.modal) {
-        .reset_prompt => .{ .lines = &m.reset_lines, .modal = true },
+        .reset_prompt, .end_prompt => .{ .lines = &m.prompt_lines, .modal = true },
         .input_lost => .{ .lines = &input_lost_text, .modal = true },
         .none => if (m.transient) |t| .{
             .lines = switch (t.kind) {
@@ -457,7 +469,7 @@ fn ctrlC(m: *Modes, now: i96, out: *Effects) void {
         out.push(.quit);
         return;
     };
-    if (m.modal == .input_lost) m.closeModal(out);
+    if (m.modal == .input_lost or m.modal == .end_prompt) m.closeModal(out);
     m.menu_open = null;
     m.transient = .{ .kind = .ctrl_c, .until = now + common.ctrl_c_window_ns };
     log.info("Ctrl-C: press it again to quit", .{});
@@ -477,6 +489,12 @@ fn dismissModal(m: *Modes, e: keys.Event, paused: bool, out: *Effects) void {
                 out.push(.{ .engine = .step });
                 out.push(.force_present);
             }
+        },
+        .end_prompt => {
+            m.closeModal(out);
+            if (!enter) return log.info("the session goes on", .{});
+            log.info("end the session for everyone", .{});
+            out.push(.end_for_all);
         },
         .input_lost => m.closeModal(out),
     }
@@ -770,10 +788,10 @@ fn setMode(m: *Modes, mode: Mode, paused: bool, out: *Effects) void {
 fn openResetPrompt(m: *Modes, out: *Effects) void {
     const name = if (m.config.game_name.len > 0) m.config.game_name else "the game";
     const suffix = "? Unsaved progress is lost.";
-    const room = m.reset_buf.len - "Reset ".len - suffix.len;
-    var w: std.Io.Writer = .fixed(&m.reset_buf);
+    const room = m.prompt_buf.len - "Reset ".len - suffix.len;
+    var w: std.Io.Writer = .fixed(&m.prompt_buf);
     w.print("Reset {s}{s}", .{ term_text.utf8Cut(name, room), suffix }) catch unreachable;
-    m.reset_lines = .{ w.buffered(), common.confirm_hint };
+    m.prompt_lines = .{ w.buffered(), common.confirm_hint };
     m.openModal(.reset_prompt, out);
 }
 
@@ -2492,6 +2510,33 @@ test "of a session: without key releases it stays in TUI mode, whatever the sess
     h.recheck = true;
     const fx = h.key(press('i'), 2);
     try testing.expect(has(fx, .{ .can_play = true }) and has(fx, .{ .set_mode = .{ .mode = .game } }));
+}
+
+test "the prompt before ending a session that others show: only Enter ends it" {
+    var h: Harness = .init(of_session);
+    for ([_]struct { keys.Event, bool }{ .{ named(.escape), false }, .{ press('x'), false }, .{ named(.enter), true } }) |c| {
+        h.out.clear();
+        h.m.askEndForAll(2, &h.out);
+        const box = h.m.view().box.?;
+        try testing.expectEqualStrings("2 other clients show this session. End it for everyone?", box.lines[0]);
+        try testing.expect(box.modal);
+        try testing.expectEqual(c[1], has(h.key(c[0], 0), .end_for_all));
+        try testing.expect(h.m.view().box == null and h.m.view().mode == .game);
+    }
+    h.m.askEndForAll(1, &h.out);
+    try testing.expectEqualStrings("1 other client shows this session. End it for everyone?", h.m.view().box.?.lines[0]);
+    _ = h.key(ctrl('c'), 1);
+    try testing.expectEqualStrings(common.ctrl_c_text[0], h.m.view().box.?.lines[0]);
+}
+
+test "a held notice stays until it is taken away" {
+    var h: Harness = .init(of_session);
+    h.m.holdNotice("Saving…");
+    try testing.expectEqual(null, h.m.nextDeadline());
+    _ = h.tickAt(1000 * std.time.ms_per_s);
+    try testing.expectEqualStrings("Saving…", h.m.view().notice.?);
+    h.m.holdNotice(null);
+    try testing.expectEqual(null, h.m.view().notice);
 }
 
 test "watching: no game mode, no key for the core, and only what applies in the menu" {
